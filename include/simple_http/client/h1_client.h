@@ -104,6 +104,7 @@ class Http1ClientSession final : public ClientSession,
     bool has_active_exchange() const override { return m_busy; }
     Version version() const override { return Version::Http11; }
     bool upgrade_capable() const override { return m_target.version == HttpVersionPolicy::Http2Upgrade; }
+    void set_upgrade_head_timeout(std::chrono::milliseconds timeout) override { m_upgrade_head_timeout = timeout; }
     std::string_view authority() const override { return m_authority; }
     asio::any_io_executor executor() const override { return m_executor; }
 
@@ -385,7 +386,37 @@ class Http1ClientSession final : public ClientSession,
         }
         m_read_slot = asio::get_associated_cancellation_slot(done);
         auto self = this->shared_from_this();
-        read_head([self, stream, done = std::move(done)](error_code ec) mutable {
+        // The handshake reads the response head here, before the Client's normal
+        // head-budget wrapper runs, so this read needs its own deadline. It
+        // bounds only the head wait: complete_open() is reached after the whole
+        // request (including any up-front body) has been written.
+        struct HeadBudget {
+            std::shared_ptr<asio::steady_timer> timer;
+            bool finished{false};
+            bool timed_out{false};
+        };
+        auto budget = std::make_shared<HeadBudget>();
+        if (m_upgrade_head_timeout.count() > 0) {
+            budget->timer = std::make_shared<asio::steady_timer>(m_executor);
+            budget->timer->expires_after(m_upgrade_head_timeout);
+            budget->timer->async_wait([self, budget](error_code tec) {
+                if (tec || budget->finished)
+                    return;
+                budget->timed_out = true;
+                self->fail_exchange(make_error_code(client_errc::response_head_timeout));
+            });
+        }
+        read_head([self, stream, done = std::move(done), budget](error_code ec) mutable {
+            budget->finished = true;
+            if (budget->timer)
+                budget->timer->cancel();
+            if (budget->timed_out) {
+                // The deadline closed the transport; report the head timeout even
+                // if the read itself completed at the same instant.
+                self->fail_exchange(make_error_code(client_errc::response_head_timeout));
+                std::move(done)(make_error_code(client_errc::response_head_timeout), nullptr);
+                return;
+            }
             if (ec) {
                 // The request may already be on the wire and the peer may be
                 // switching protocols; the connection is not reusable, so
@@ -1178,6 +1209,7 @@ class Http1ClientSession final : public ClientSession,
     EngineLimits m_limits;
     ClientTarget m_target;
     std::chrono::milliseconds m_idle_timeout{};
+    std::chrono::milliseconds m_upgrade_head_timeout{};
     bool m_upgrade_attempt{false};
     bool m_upgrade_accepted{false};
 

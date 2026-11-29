@@ -998,15 +998,24 @@ inline std::shared_ptr<detail::ClientSession> Client::take_cached(std::string_vi
             // HTTP/1.1 session would silently skip the upgrade, so dial fresh.
             if (session->version() != Version::Http2 && !session->upgrade_capable())
                 return nullptr;
-        } else if (version != HttpVersionPolicy::Auto) {
-            const Version wanted = version == HttpVersionPolicy::Http11  ? Version::Http11
-                                   : version == HttpVersionPolicy::Http2 ? Version::Http2
-                                                                         : Version::Http3;
-            if (session->version() != wanted) {
-                // Do not reuse a connection of the wrong version. Keep it in
-                // the cache: a failed dial then leaves the previous (still
-                // valid) connection available for a later Auto request.
+        } else {
+            // An HTTP/1.1 session built for the h2c upgrade writes
+            // `Upgrade: h2c` on every exchange, so it must never serve a request
+            // that did not ask for the upgrade. Reusing it here would make a
+            // later plain (Auto/Http11) request silently attempt h2c on the
+            // cached connection.
+            if (session->version() == Version::Http11 && session->upgrade_capable())
                 return nullptr;
+            if (version != HttpVersionPolicy::Auto) {
+                const Version wanted = version == HttpVersionPolicy::Http11  ? Version::Http11
+                                       : version == HttpVersionPolicy::Http2 ? Version::Http2
+                                                                             : Version::Http3;
+                if (session->version() != wanted) {
+                    // Do not reuse a connection of the wrong version. Keep it in
+                    // the cache: a failed dial then leaves the previous (still
+                    // valid) connection available for a later Auto request.
+                    return nullptr;
+                }
             }
         }
         // A multiplexed session (h2/h3) can take another stream as long as it is
@@ -2273,6 +2282,11 @@ inline void Client::send_hop(std::shared_ptr<Request> request, std::string url, 
                 /*take=*/true);
         };
         if (ready) {
+            // An h2c upgrade reads the response head inside open_stream(); carry
+            // the per-request TTFB budget so that read is bounded like the
+            // normal post-open head read.
+            if (version == HttpVersionPolicy::Http2Upgrade)
+                ready->set_upgrade_head_timeout(head_budget);
             ready->open_stream(request, std::move(open_done));
             return;
         }
@@ -2282,40 +2296,43 @@ inline void Client::send_hop(std::shared_ptr<Request> request, std::string url, 
             early->request = request;
             early->done = std::move(open_done);
         }
-        self->dial(parsed_target->target, version, request->allow_0rtt(), early, cancel,
-                   [self, request, parsed_target, cancel, early, open_done = std::move(open_done)](
-                       error_code dec, std::shared_ptr<detail::ClientSession> session) mutable {
-                       // The session already took the request and its completion;
-                       // completing it again (even on cancellation) would invoke a
-                       // moved-from handler. Still cache the connection: the
-                       // early stream runs on it, and returning before cache()
-                       // left every 0-RTT request without a reusable session.
-                       if (early && early->submitted) {
-                           if (!dec && session)
-                               self->cache(parsed_target->origin, session);
-                           return;
-                       }
-                       auto fail = [&](error_code ec) {
-                           if (early)
-                               std::move(early->done)(ec, nullptr);
-                           else
-                               std::move(open_done)(ec, nullptr);
-                       };
-                       if (cancel && cancel->cancelled) {
-                           fail(make_error_code(asio::error::operation_aborted));
-                           return;
-                       }
-                       if (dec) {
-                           fail(dec);
-                           return;
-                       }
-                       self->cache(parsed_target->origin, session);
-                       if (early) {
-                           session->open_stream(std::move(early->request), std::move(early->done));
-                       } else {
-                           session->open_stream(request, std::move(open_done));
-                       }
-                   });
+        self->dial(
+            parsed_target->target, version, request->allow_0rtt(), early, cancel,
+            [self, request, parsed_target, cancel, early, version, head_budget,
+             open_done = std::move(open_done)](error_code dec, std::shared_ptr<detail::ClientSession> session) mutable {
+                // The session already took the request and its completion;
+                // completing it again (even on cancellation) would invoke a
+                // moved-from handler. Still cache the connection: the
+                // early stream runs on it, and returning before cache()
+                // left every 0-RTT request without a reusable session.
+                if (early && early->submitted) {
+                    if (!dec && session)
+                        self->cache(parsed_target->origin, session);
+                    return;
+                }
+                auto fail = [&](error_code ec) {
+                    if (early)
+                        std::move(early->done)(ec, nullptr);
+                    else
+                        std::move(open_done)(ec, nullptr);
+                };
+                if (cancel && cancel->cancelled) {
+                    fail(make_error_code(asio::error::operation_aborted));
+                    return;
+                }
+                if (dec) {
+                    fail(dec);
+                    return;
+                }
+                self->cache(parsed_target->origin, session);
+                if (early) {
+                    session->open_stream(std::move(early->request), std::move(early->done));
+                } else {
+                    if (version == HttpVersionPolicy::Http2Upgrade)
+                        session->set_upgrade_head_timeout(head_budget);
+                    session->open_stream(request, std::move(open_done));
+                }
+            });
     };
     if (session) {
         start(std::move(session));

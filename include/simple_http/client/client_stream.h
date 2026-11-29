@@ -13,6 +13,7 @@
 // sessions multiplex.
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -399,6 +400,11 @@ class ClientSession {
     // handshake; take_cached() uses this to decide whether the connection is
     // worth reusing for another upgrade request.
     virtual bool upgrade_capable() const { return false; }
+    // HTTP/1.1 h2c upgrade only. open_stream() reads the response head itself
+    // (to tell 101 from a normal fallback response) before returning, so the
+    // Client's usual head-budget wrapper has not started yet. This carries the
+    // per-request TTFB budget into that read. Other protocols ignore it.
+    virtual void set_upgrade_head_timeout(std::chrono::milliseconds /*timeout*/) {}
     virtual std::string_view authority() const = 0;
     virtual asio::any_io_executor executor() const = 0;
     virtual void close() = 0;

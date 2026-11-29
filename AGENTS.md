@@ -1311,6 +1311,21 @@ test/run.sh server-diff
     完成后 stream 的 head 缓存为空；公共 `Stream::async_read_head()` 仍必须保留
     head，不能改为 take。`client/client_stream.h`、`client/http.h`。
 
+61. **h2c upgrade 的响应头读取必须受 per-request head 预算约束**：
+    `Http1ClientSession::complete_open()` 在 `open_stream()` 内部读取 101/回退响应头，
+    早于 `Client` 常规的 `async_read_final_head_bounded`，所以这条读必须用
+    `set_upgrade_head_timeout()` 带进来的 TTFB 预算自行计时；否则对端只接受连接
+    不回复时会一直等到 `request_timeout`（默认 60s），忽略 `response_head_timeout`
+    和 `.timeout()`。计时只覆盖头等待，`complete_open()` 在请求（含 up-front body）
+    写完之后才进入。`client/client_stream.h`、`client/h1_client.h`、
+    `client/http.h`（`send_hop` 在 open 前设置预算）。
+
+62. **升级连接不能被非升级请求复用**：`m_target.version == Http2Upgrade` 的 h1
+    session 每次 exchange 都会写 `Upgrade: h2c`，所以 `take_cached()` 在
+    Auto/Http11 等非 `Http2Upgrade` 请求上必须拒绝 `upgrade_capable()` 的 h1
+    session（重新拨号），否则一次回退后缓存的连接会让后续普通请求静默尝试 h2c。
+    `client/http.h` 的 `take_cached`。
+
 ---
 
 ## 10. 已知限制与「注释过时」清单

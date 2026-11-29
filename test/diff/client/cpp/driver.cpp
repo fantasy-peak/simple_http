@@ -1078,6 +1078,33 @@ asio::awaitable<void> run_policy_group() {
         }
         emit(std::move(obs));
     }
+
+    // A connection built for the h2c upgrade must not be reused for a request
+    // that did not ask for it. 7810 ignores Upgrade, so the first request falls
+    // back to HTTP/1.1 and leaves an upgrade-capable h1 session cached; the
+    // plain Auto request that follows must dial fresh, not send Upgrade: h2c on
+    // it. The Go server strips the hop-by-hop Upgrade/Connection fields from the
+    // echo, but keeps HTTP2-Settings, so that header is the probe.
+    {
+        ClientConfig cfg;
+        cfg.default_version = HttpVersionPolicy::Auto;
+        Client client{co_await asio::this_coro::executor, cfg};
+        Observation obs;
+        obs.case_id = "policy.h2c_upgrade_not_reused";
+        obs.mode = "cpp-only";
+        auto first = co_await client_send(client.get(base + "/echo").version(HttpVersionPolicy::Http2Upgrade));
+        auto second = co_await client_send(client.get(base + "/echo"));
+        if (!first) {
+            obs.error = classify(first.error());
+        } else if (!second) {
+            obs.error = classify(second.error());
+        } else if (first->text().find("\"http2-settings\":") == std::string::npos) {
+            obs.error = "the h2c-upgrade request did not carry HTTP2-Settings";
+        } else if (second->text().find("\"http2-settings\":") != std::string::npos) {
+            obs.error = "a plain request reused the cached upgrade connection and sent Upgrade: h2c";
+        }
+        emit(std::move(obs));
+    }
 }
 
 // ---------------------------------------------------------------------------

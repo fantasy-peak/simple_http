@@ -488,7 +488,23 @@ class ParkedWriteClientTransport {
     explicit ParkedWriteClientTransport(asio::any_io_executor ex) : m_executor(std::move(ex)) {}
 
     template <typename Token> auto async_read_some(ByteSpan, Token &&token) {
-        auto initiation = [](auto handler) { std::move(handler)(make_error_code(asio::error::eof), 0); };
+        if (!m_park_reads) {
+            auto initiation = [](auto handler) { std::move(handler)(make_error_code(asio::error::eof), 0); };
+            return asio::async_initiate<Token, void(error_code, std::size_t)>(
+                ExecInit<decltype(initiation)>{std::move(initiation), m_executor}, token);
+        }
+        // Park the read so a test can observe the session while it waits for
+        // response bytes that never arrive.
+        auto initiation = [this](auto handler) {
+            auto state = std::make_shared<WriteState>();
+            state->exec = m_executor;
+            state->done = asio::any_completion_handler<void(error_code, std::size_t)>(std::move(handler));
+            auto slot = asio::get_associated_cancellation_slot(state->done);
+            if (slot.is_connected()) {
+                slot.template emplace<CancelWrite>(CancelWrite{state});
+            }
+            m_pending_read = std::move(state);
+        };
         return asio::async_initiate<Token, void(error_code, std::size_t)>(
             ExecInit<decltype(initiation)>{std::move(initiation), m_executor}, token);
     }
@@ -536,10 +552,18 @@ class ParkedWriteClientTransport {
     bool closed() const { return m_closed; }
     bool has_pending() const { return m_pending && !m_pending->finished; }
     const std::string &last_write() const { return m_last_write; }
+    void set_park_reads(bool value) { m_park_reads = value; }
+    bool has_pending_read() const { return m_pending_read && !m_pending_read->finished; }
 
     void complete_current(error_code ec) {
         if (m_pending) {
             auto state = std::move(m_pending);
+            state->finish(ec, 0);
+        }
+    }
+    void complete_current_read(error_code ec) {
+        if (m_pending_read) {
+            auto state = std::move(m_pending_read);
             state->finish(ec, 0);
         }
     }
@@ -556,6 +580,7 @@ class ParkedWriteClientTransport {
         }
         m_closed = true;
         complete_current(make_error_code(asio::error::operation_aborted));
+        complete_current_read(make_error_code(asio::error::operation_aborted));
     }
 
   private:
@@ -590,7 +615,9 @@ class ParkedWriteClientTransport {
 
     asio::any_io_executor m_executor;
     std::shared_ptr<WriteState> m_pending;
+    std::shared_ptr<WriteState> m_pending_read;
     std::string m_last_write;
+    bool m_park_reads{false};
     bool m_closed{false};
 };
 
@@ -626,6 +653,46 @@ TEST_CASE("client/h2c: an upgrade request advertises Upgrade and HTTP2-Settings"
     transport->complete_current(make_error_code(asio::error::operation_aborted));
     CHECK(opened);
     CHECK(open_ec == asio::error::operation_aborted);
+}
+
+// The upgrade handshake reads the response head inside open_stream(), before the
+// Client's normal head-budget wrapper starts. That read must still honour the
+// per-request TTFB budget instead of waiting for request_timeout.
+TEST_CASE("client/h2c: the upgrade head read honours the head budget", "[client]") {
+    asio::io_context ctx;
+    using Session = Http1ClientSession<ParkedWriteClientTransport>;
+    auto transport = std::make_shared<ParkedWriteClientTransport>(ctx.get_executor());
+    transport->set_park_reads(true);
+    ClientTarget target;
+    target.host = "example.com";
+    target.port = 80;
+    target.version = HttpVersionPolicy::Http2Upgrade;
+    auto session =
+        std::make_shared<Session>(transport, target.authority(), EngineLimits{}, target, std::chrono::milliseconds{0});
+    session->set_upgrade_head_timeout(50ms);
+
+    auto request = std::make_shared<Request>(Version::Http11, ctx.get_executor());
+    request->set_method(Method::Get);
+    request->set_target("/echo");
+
+    bool opened = false;
+    error_code open_ec;
+    session->open_stream(request, [&](error_code ec, std::shared_ptr<ClientStream>) {
+        opened = true;
+        open_ec = ec;
+    });
+    ctx.run_for(10ms);
+    REQUIRE(transport->has_pending());         // the request head is parked
+    transport->complete_current(error_code{}); // write done -> open() waits for the head
+    ctx.restart();
+    ctx.run_for(10ms);
+    REQUIRE(transport->has_pending_read()); // response head never arrives
+    CHECK_FALSE(opened);
+    ctx.restart();
+    ctx.run_for(100ms); // exceed the 50ms budget
+    REQUIRE(opened);
+    CHECK(open_ec == make_error_code(client_errc::response_head_timeout));
+    CHECK(transport->closed());
 }
 
 // Resolves only after a delay, giving a caller deadline time to win first.
