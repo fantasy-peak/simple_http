@@ -32,6 +32,7 @@ class FinishedClientStream final : public detail::ClientStream {
     bool finished() const override { return true; }
     Version version() const override { return Version::Http11; }
     std::uint32_t id() const override { return 0; }
+    std::shared_ptr<detail::ClientSession> session() const override { return nullptr; }
     asio::any_io_executor head_executor() const override { return m_executor; }
 
   private:
@@ -61,6 +62,7 @@ class TerminatorRecordingStream final : public detail::ClientStream {
     bool finished() const override { return false; }
     Version version() const override { return Version::Http11; }
     std::uint32_t id() const override { return 0; }
+    std::shared_ptr<detail::ClientSession> session() const override { return nullptr; }
     asio::any_io_executor head_executor() const override { return m_executor; }
 
     int writes{0};
@@ -295,6 +297,7 @@ class RecordingClientStream final : public detail::ClientStream {
     bool finished() const override { return true; }
     Version version() const override { return Version::Http11; }
     std::uint32_t id() const override { return 0; }
+    std::shared_ptr<detail::ClientSession> session() const override { return nullptr; }
     asio::any_io_executor head_executor() const override { return m_executor; }
 
     asio::cancellation_slot head_slot;

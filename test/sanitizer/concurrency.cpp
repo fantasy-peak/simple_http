@@ -51,7 +51,6 @@ asio::awaitable<void> run_client(unsigned short port, int id, int iterations) {
     const std::string base = "http://127.0.0.1:" + std::to_string(port);
     ClientConfig cfg;
     cfg.default_version = HttpVersionPolicy::Http11;
-    cfg.default_h2c = H2cMode::Off;
     cfg.connect_timeout = 2s;
     cfg.request_timeout = 5s;
     Client client{co_await asio::this_coro::executor, cfg};

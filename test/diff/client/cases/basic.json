@@ -170,5 +170,12 @@
     "client": {"version": "h2c-upgrade"},
     "request": {"method": "GET", "path": "/echo"},
     "expect": {"status": 200, "body_mode": "none"}
+  },
+  {
+    "id": "basic.h2c_upgrade_fallback",
+    "mode": "cpp-only",
+    "client": {"version": "h2c-upgrade-fallback"},
+    "request": {"method": "GET", "path": "/echo"},
+    "expect": {"status": 200, "body_mode": "none"}
   }
 ]

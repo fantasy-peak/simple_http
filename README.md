@@ -89,12 +89,12 @@ The library is header-only: `include/` contains no `.cpp` files.
 | HTTP/1.1 (plaintext, TLS) | Yes |
 | HTTP/2 over TLS via ALPN | Yes |
 | h2c prior knowledge | Yes (`HttpVersionPolicy::Http2` on an `http://` URL) |
-| h2c `Upgrade` | Not wired (`H2cMode` exists, but the client always uses prior knowledge) |
+| h2c `Upgrade` | Yes, explicit (`HttpVersionPolicy::Http2Upgrade`; plaintext only, up-front body required) |
 | HTTP/3 over QUIC | Optional, explicit only (`HttpVersionPolicy::Http3`) |
 | HTTP/3 0-RTT | Yes, opt-in per GET/HEAD (`get_0rtt` / `allow_0rtt`); no replay protection |
 | WebSocket over HTTP/1.1 | Yes |
 | WebSocket over HTTP/2 or HTTP/3 | No |
-| Redirects | Yes, off by default (`max_redirects = 0`) |
+| Redirects | Yes, followed by default up to 10 (`max_redirects`) |
 | Cookie jar | Yes |
 | Outbound proxy | HTTP CONNECT, HTTPS CONNECT, SOCKS5 |
 | gzip / brotli response decompression | Yes (gzip advertised by default) |
@@ -777,7 +777,7 @@ co_await writer->async_finish(boost::asio::use_awaitable);
 | `request_timeout` | 60 s |
 | `response_head_timeout` | 30 s |
 | `body_idle_timeout` | 0 (no limit) |
-| `max_redirects` | 0 (do not follow) |
+| `max_redirects` | 10 (Go's default; 0 = do not follow) |
 | `auto_decompress` | true, advertising `gzip` |
 | `accept_encodings` | `{"gzip"}` |
 | `retry` | no retries |
@@ -962,13 +962,17 @@ prerequisites.
 
 ## Known limitations
 
-- **Client h2c Upgrade is not wired.** `H2cMode::Upgrade` and
-  `ClientConfig::default_h2c` exist, but the client currently uses prior
-  knowledge for cleartext HTTP/2 (`HttpVersionPolicy::Http2`) and HTTP/1.1
-  otherwise.
+- **h2c Upgrade is explicit and plaintext-only.** `HttpVersionPolicy::Http2Upgrade`
+  sends `Upgrade: h2c`; on 101 the request becomes HTTP/2 stream 1, otherwise the
+  HTTP/1.1 response is returned and the connection stays HTTP/1.1. TLS rejects
+  the policy (ALPN already negotiates h2), and a streamed request body is
+  rejected because the complete request must be on the wire before the 101.
+  Plaintext `Auto` remains HTTP/1.1; `Http2` remains prior knowledge, like
+  `x/net/http2.Transport{AllowHTTP: true}`.
 - **Client retry is status-code based only.** `RetryPolicy::condition` and
   `require_replayable` are not consulted by the buffered implementation.
-- **Redirects are off by default.** Set `ClientConfig::max_redirects`.
+- **Redirects are followed by default, up to 10 (Go's `http.Client` default).**
+  Set `ClientConfig::max_redirects = 0` to return the 3xx itself.
 - **No UNIX-domain server listener.** `UnixAddress` is reserved and rejected
   at startup; the transport types exist but no listener serves them.
 - **No HTTP/3 WebSocket or extended CONNECT.**

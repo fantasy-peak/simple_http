@@ -8,9 +8,10 @@
 // streamed; responses are decoded from Content-Length, chunked framing or
 // close-delimited bodies, with trailer sections published on the stream.
 //
-// The session is deliberately narrower than the C++23 original for this first
-// port: h2c upgrade and the automatic Expect: 100-continue dance are deferred,
-// and an interim 100 is read through to the final response.
+// An `Http2Upgrade` session sends the request with `Upgrade: h2c` and, on a
+// 101, hands the transport to an HTTP/2 session with the original request as
+// stream 1 (RFC 9113 §3.2). The automatic Expect: 100-continue dance remains
+// deferred; an interim 100 is read through to the final response.
 
 #include <algorithm>
 #include <atomic>
@@ -37,6 +38,7 @@
 #include "../transport/transport.h"
 #include "client_config.h"
 #include "client_stream.h"
+#include "h2_client.h"
 
 namespace simple_http::detail {
 
@@ -58,6 +60,7 @@ template <typename Transport> class Http1ClientStream final : public ClientStrea
     bool finished() const override { return m_finished.load(std::memory_order_acquire); }
     Version version() const override { return Version::Http11; }
     std::uint32_t id() const override { return 0; }
+    std::shared_ptr<ClientSession> session() const override { return m_session; }
 
     void mark_finished() { m_finished.store(true, std::memory_order_release); }
 
@@ -80,9 +83,10 @@ class Http1ClientSession final : public ClientSession,
   public:
     using Executor = asio::any_io_executor;
 
-    Http1ClientSession(std::shared_ptr<Transport> transport, std::string authority, EngineLimits limits)
+    Http1ClientSession(std::shared_ptr<Transport> transport, std::string authority, EngineLimits limits,
+                       ClientTarget target = {}, std::chrono::milliseconds idle_timeout = {})
         : m_transport(std::move(transport)), m_executor(m_transport->get_executor()), m_authority(std::move(authority)),
-          m_limits(limits) {}
+          m_limits(limits), m_target(std::move(target)), m_idle_timeout(idle_timeout) {}
 
     void open_stream(std::shared_ptr<Request> request, OpenCompletion done) override {
         auto self = this->shared_from_this();
@@ -99,6 +103,7 @@ class Http1ClientSession final : public ClientSession,
     bool multiplexes() const override { return false; }
     bool has_active_exchange() const override { return m_busy; }
     Version version() const override { return Version::Http11; }
+    bool upgrade_capable() const override { return m_target.version == HttpVersionPolicy::Http2Upgrade; }
     std::string_view authority() const override { return m_authority; }
     asio::any_io_executor executor() const override { return m_executor; }
 
@@ -220,12 +225,21 @@ class Http1ClientSession final : public ClientSession,
             std::move(done)(make_error_code(client_errc::session_busy), nullptr);
             return;
         }
+        const bool upgrade = m_target.version == HttpVersionPolicy::Http2Upgrade;
+        if (upgrade && request->stream_body()) {
+            // The 101 can only be read after the complete request is on the
+            // wire; a body the caller has not produced yet cannot be upgraded.
+            std::move(done)(make_error_code(client_errc::invalid_spec), nullptr);
+            return;
+        }
         std::string head;
-        if (auto ec = build_request_head(*request, head); ec) {
+        if (auto ec = build_request_head(*request, head, upgrade); ec) {
             std::move(done)(ec, nullptr);
             return;
         }
         m_busy = true;
+        m_upgrade_attempt = upgrade;
+        m_upgrade_accepted = false;
         m_spec = std::move(request);
         m_close_after = m_spec->close();
         // Did this request ask for an interim 100-continue? If so the first 100
@@ -233,8 +247,10 @@ class Http1ClientSession final : public ClientSession,
         // so Stream can send the body only after the peer agreed. A final
         // response may also arrive instead -- a refusal -- and is surfaced too.
         m_expect_continue = false;
-        if (auto expect = m_spec->headers().get(field::expect)) {
-            m_expect_continue = icontains_ci(*expect, "100-continue");
+        if (!upgrade) {
+            if (auto expect = m_spec->headers().get(field::expect)) {
+                m_expect_continue = icontains_ci(*expect, "100-continue");
+            }
         }
         m_awaiting_final = false;
         m_head_parsed = false;
@@ -263,7 +279,7 @@ class Http1ClientSession final : public ClientSession,
                             std::move(done)(ec, nullptr);
                             return;
                         }
-                        std::move(done)(error_code{}, stream);
+                        self->complete_open(stream, std::move(done));
                     }));
             return;
         }
@@ -290,7 +306,7 @@ class Http1ClientSession final : public ClientSession,
                             std::move(done)(wec, nullptr);
                             return;
                         }
-                        std::move(done)(error_code{}, stream);
+                        self->complete_open(stream, std::move(done));
                     }));
                 return;
             }
@@ -321,7 +337,7 @@ class Http1ClientSession final : public ClientSession,
                                 std::move(done)(wec, nullptr);
                                 return;
                             }
-                            std::move(done)(error_code{}, stream);
+                            self->complete_open(stream, std::move(done));
                         }));
                 }));
             return;
@@ -338,7 +354,7 @@ class Http1ClientSession final : public ClientSession,
                         std::move(done)(ec, nullptr);
                         return;
                     }
-                    std::move(done)(error_code{}, stream);
+                    self->complete_open(stream, std::move(done));
                 }));
     }
 
@@ -358,12 +374,69 @@ class Http1ClientSession final : public ClientSession,
         return false;
     }
 
-    error_code build_request_head(const Request &request, std::string &out) {
+    // Finishes open_exchange(): a plain exchange returns its stream now; an
+    // Http2Upgrade exchange must read the response head first. A 101 hands the
+    // transport to an HTTP/2 session with the original request as stream 1; any
+    // other response is the normal HTTP/1.1 answer and keeps this session.
+    void complete_open(std::shared_ptr<Http1ClientStream<Transport>> stream, OpenCompletion done) {
+        if (!m_upgrade_attempt) {
+            std::move(done)(error_code{}, std::move(stream));
+            return;
+        }
+        m_read_slot = asio::get_associated_cancellation_slot(done);
+        auto self = this->shared_from_this();
+        read_head([self, stream, done = std::move(done)](error_code ec) mutable {
+            if (ec) {
+                // The request may already be on the wire and the peer may be
+                // switching protocols; the connection is not reusable, so
+                // close it even for a caller deadline.
+                self->fail_exchange(ec);
+                std::move(done)(ec, nullptr);
+                return;
+            }
+            if (!self->m_upgrade_accepted) {
+                // The peer ignored Upgrade and answered as HTTP/1.1; read_head()
+                // already published that head to `stream`.
+                std::move(done)(error_code{}, std::move(stream));
+                return;
+            }
+            // RFC 9113 §3.2: the HTTP/1.1 request becomes HTTP/2 stream 1.
+            // The peer already has it, so no HEADERS is sent; the h2 session
+            // starts from whatever followed the 101 head (usually the server
+            // preface / SETTINGS).
+            auto seed = std::move(self->m_spec);
+            auto carried = std::move(self->m_in);
+            self->m_in.clear();
+            self->m_alive = false;
+            self->m_busy = false;
+            self->m_current.reset();
+            auto h2_target = self->m_target;
+            h2_target.version = HttpVersionPolicy::Http2;
+            auto h2 = std::make_shared<Http2ClientSession<Transport>>(self->m_transport, std::move(h2_target),
+                                                                      self->m_limits, self->m_idle_timeout);
+            h2->start_with_stream(
+                std::move(seed), std::move(carried),
+                [self, done = std::move(done)](error_code sec, std::shared_ptr<ClientStream> h2stream) mutable {
+                    if (sec) {
+                        self->m_transport->close();
+                        std::move(done)(sec, nullptr);
+                        return;
+                    }
+                    std::move(done)(error_code{}, std::move(h2stream));
+                });
+        });
+    }
+
+    error_code build_request_head(const Request &request, std::string &out, bool upgrade) {
         // The method must be a real token: an empty token would serialize as
         // " /path HTTP/1.1" (leading SP), which no peer parses as our request.
         if (!is_http_token(request.method_token()) || contains_invalid_url_byte(request.target())) {
             return make_error_code(client_errc::invalid_spec);
         }
+        // The upgrade handshake owns the connection; a caller asking to close it
+        // cannot be honored.
+        if (upgrade && request.close())
+            return make_error_code(client_errc::invalid_spec);
         out.reserve(256);
         out.append(request.method_token());
         out.push_back(' ');
@@ -384,7 +457,7 @@ class Http1ClientSession final : public ClientSession,
             if (name == "connection")
                 has_connection = true;
             if (name == "content-length" || name == "transfer-encoding" || is_connection_specific_field(name) ||
-                name == "host") {
+                name == "host" || (upgrade && (name == "http2-settings" || name == "expect"))) {
                 continue; // framing and connection fields belong to the session
             }
             out.append(name);
@@ -417,7 +490,16 @@ class Http1ClientSession final : public ClientSession,
             out.append("content-length: 0\r\n");
         }
 
-        if (request.close()) {
+        if (upgrade) {
+            // RFC 9113 §3.2: the request carries the upgrade token, the
+            // connection token, and a base64url SETTINGS payload the server
+            // applies as the peer's initial SETTINGS.
+            out.append("connection: Upgrade, HTTP2-Settings\r\n");
+            out.append("upgrade: h2c\r\n");
+            out.append("http2-settings: ");
+            out.append(h2_settings_base64url(m_limits));
+            out.append("\r\n");
+        } else if (request.close()) {
             out.append("connection: close\r\n");
         } else if (!has_connection) {
             out.append("connection: keep-alive\r\n");
@@ -728,11 +810,27 @@ class Http1ClientSession final : public ClientSession,
             pos = end + 2;
         }
 
+        // A 101 is only legal as the answer to our own Upgrade: h2c request.
+        // The head terminates the HTTP/1.1 exchange; whatever follows it in
+        // m_in is the start of the HTTP/2 server preface / SETTINGS, and is
+        // handed to the HTTP/2 session by complete_open().
+        if (status == 101) {
+            if (!m_upgrade_attempt || head.version != Version::Http11 ||
+                !header_has_token(head.headers, "upgrade", "h2c")) {
+                done(make_error_code(client_errc::protocol_error));
+                return;
+            }
+            m_upgrade_accepted = true;
+            m_head_parsed = true;
+            done(error_code{});
+            return;
+        }
+
         // Interim responses: a 100 that answers our own Expect: 100-continue is
         // surfaced as the head so the caller can send the body; the final
         // response is then parsed on the next read_head. Every other 1xx is not
         // a final response and is skipped.
-        if (status >= 100 && status < 200 && status != 101) {
+        if (status >= 100 && status < 200) {
             if (status == 100 && m_expect_continue && !m_awaiting_final) {
                 m_awaiting_final = true;
                 // m_head_parsed stays false: this is not the final head, and the
@@ -1078,6 +1176,10 @@ class Http1ClientSession final : public ClientSession,
     asio::any_io_executor m_executor;
     std::string m_authority;
     EngineLimits m_limits;
+    ClientTarget m_target;
+    std::chrono::milliseconds m_idle_timeout{};
+    bool m_upgrade_attempt{false};
+    bool m_upgrade_accepted{false};
 
     std::shared_ptr<Request> m_spec;
     // Weak: the stream owns a strong reference to this session, so the session

@@ -98,6 +98,7 @@ class DecompressingClientStream final : public ClientStream,
     [[nodiscard]] const Headers &response_trailers() const noexcept override { return m_inner->response_trailers(); }
     Version version() const override { return m_inner->version(); }
     std::uint32_t id() const override { return m_inner->id(); }
+    std::shared_ptr<ClientSession> session() const override { return m_inner->session(); }
 
     void await_head(WriteCompletion done) override {
         auto self = shared_from_this();

@@ -83,12 +83,12 @@ token。C++17 下可以使用回调、`asio::deferred`、`asio::detached` 和
 | HTTP/1.1（明文、TLS） | 支持 |
 | HTTP/2 over TLS（ALPN） | 支持 |
 | h2c prior knowledge | 支持（`http://` URL + `HttpVersionPolicy::Http2`） |
-| h2c `Upgrade` | 尚未接线（`H2cMode` 存在，但客户端始终使用 prior knowledge） |
+| h2c `Upgrade` | 支持，需显式指定（`HttpVersionPolicy::Http2Upgrade`；仅明文，要求请求体已就绪） |
 | HTTP/3 over QUIC | 可选，且只能显式指定（`HttpVersionPolicy::Http3`） |
 | HTTP/3 0-RTT | 支持，按请求显式开启（`get_0rtt` / `allow_0rtt`），仅 GET/HEAD；无重放保护 |
 | WebSocket over HTTP/1.1 | 支持 |
 | WebSocket over HTTP/2 或 HTTP/3 | 不支持 |
-| 重定向 | 支持，默认关闭（`max_redirects = 0`） |
+| 重定向 | 支持，默认最多跟随 10 次（`max_redirects`） |
 | Cookie jar | 支持 |
 | 出站代理 | HTTP CONNECT、HTTPS CONNECT、SOCKS5 |
 | gzip / brotli 响应解压 | 支持（默认只广告 gzip） |
@@ -753,7 +753,7 @@ co_await writer->async_finish(boost::asio::use_awaitable);
 | `request_timeout` | 60 s |
 | `response_head_timeout` | 30 s |
 | `body_idle_timeout` | 0（不限制） |
-| `max_redirects` | 0（不跟随） |
+| `max_redirects` | 10（与 Go 一致；0 = 不跟随） |
 | `auto_decompress` | true，广告 `gzip` |
 | `accept_encodings` | `{"gzip"}` |
 | `retry` | 不重试 |
@@ -928,12 +928,16 @@ test/external/stress/run.sh cpp h3 --no-conformance
 
 ## 已知限制
 
-- **客户端 h2c Upgrade 尚未接线。** `H2cMode::Upgrade` 与
-  `ClientConfig::default_h2c` 存在，但客户端当前对明文 HTTP/2 使用 prior
-  knowledge（`HttpVersionPolicy::Http2`），其余情况使用 HTTP/1.1。
+- **h2c Upgrade 需要显式指定，且仅限明文。** `HttpVersionPolicy::Http2Upgrade`
+  发送 `Upgrade: h2c`；收到 101 后原请求成为 HTTP/2 stream 1，否则返回正常的
+  HTTP/1.1 响应并继续使用 HTTP/1.1。TLS 拒绝该策略（ALPN 已经协商 h2），
+  流式请求体也会被拒绝，因为 101 之前必须把完整请求写到线上。
+  明文 `Auto` 仍是 HTTP/1.1；`Http2` 仍是 prior knowledge，对应
+  `x/net/http2.Transport{AllowHTTP: true}`。
 - **客户端重试只基于状态码。** 缓冲实现不会读取 `RetryPolicy::condition` 与
   `require_replayable`。
-- **重定向默认关闭。** 需要设置 `ClientConfig::max_redirects`。
+- **重定向默认跟随 10 次（与 Go 的 `http.Client` 一致）。** 需要返回 3xx
+  本身时设置 `ClientConfig::max_redirects = 0`。
 - **没有 UNIX domain 服务端 listener。** `UnixAddress` 是保留类型，启动时会被
   拒绝；transport 类型存在，但没有 listener 使用它们。
 - **没有 HTTP/3 WebSocket 或 extended CONNECT。**

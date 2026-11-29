@@ -75,6 +75,9 @@ inline std::vector<unsigned char> alpn_wire_list(const ClientTarget &target, con
             // (see dial_h3). Kept here so the switch stays exhaustive.
             protos.emplace_back("h3");
             break;
+        case HttpVersionPolicy::Http2Upgrade:
+            // Rejected before the TLS handshake (h2c is plaintext-only). This
+            // branch only keeps the switch exhaustive.
         case HttpVersionPolicy::Auto:
         default:
             // h2 first: the server picks the first protocol it supports.

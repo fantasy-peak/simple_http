@@ -367,30 +367,34 @@ Method method_for(std::string_view name) {
 struct Endpoint {
     std::string base;
     HttpVersionPolicy policy{HttpVersionPolicy::Http11};
-    H2cMode h2c{H2cMode::Off};
     bool tls{};
 };
 
 Endpoint endpoint_for(std::string_view version) {
     if (version == "h2") {
-        return {"https://127.0.0.1:7811", HttpVersionPolicy::Http2, H2cMode::Off, true};
+        return {"https://127.0.0.1:7811", HttpVersionPolicy::Http2, true};
     }
     if (version == "tls") {
-        return {"https://127.0.0.1:7811", HttpVersionPolicy::Http11, H2cMode::Off, true};
+        return {"https://127.0.0.1:7811", HttpVersionPolicy::Http11, true};
     }
     if (version == "h2c") {
-        return {"http://127.0.0.1:7812", HttpVersionPolicy::Http2, H2cMode::PriorKnowledge, false};
+        return {"http://127.0.0.1:7812", HttpVersionPolicy::Http2, false};
     }
     if (version == "h2c-upgrade") {
-        return {"http://127.0.0.1:7812", HttpVersionPolicy::Http2, H2cMode::Upgrade, false};
+        return {"http://127.0.0.1:7812", HttpVersionPolicy::Http2Upgrade, false};
+    }
+    if (version == "h2c-upgrade-fallback") {
+        // 7810 is a plain HTTP/1.1 server: it ignores Upgrade, so this pins the
+        // non-101 path (return the HTTP/1.1 response and keep the connection).
+        return {"http://127.0.0.1:7810", HttpVersionPolicy::Http2Upgrade, false};
     }
     if (version == "h3") {
-        return {"https://127.0.0.1:7813", HttpVersionPolicy::Http3, H2cMode::Off, true};
+        return {"https://127.0.0.1:7813", HttpVersionPolicy::Http3, true};
     }
     if (version == "mtls") {
-        return {"https://127.0.0.1:7814", HttpVersionPolicy::Http11, H2cMode::Off, true};
+        return {"https://127.0.0.1:7814", HttpVersionPolicy::Http11, true};
     }
-    return {"http://127.0.0.1:7810", HttpVersionPolicy::Http11, H2cMode::Off, false};
+    return {"http://127.0.0.1:7810", HttpVersionPolicy::Http11, false};
 }
 
 std::string append_query(std::string path, const std::vector<HeaderKV> &query) {
@@ -415,7 +419,6 @@ ClientConfig make_config(const ClientSpec &spec) {
     const auto endpoint = endpoint_for(spec.version);
     ClientConfig cfg;
     cfg.default_version = endpoint.policy;
-    cfg.default_h2c = endpoint.h2c;
     cfg.max_redirects = static_cast<std::size_t>(std::max(0, spec.max_redirects));
     cfg.auto_decompress = spec.auto_decompress.value_or(true);
     if (!spec.accept_encodings.empty()) {
@@ -636,7 +639,6 @@ asio::awaitable<void> run_body_group() {
     const std::string base = "http://127.0.0.1:7810";
     ClientConfig cfg;
     cfg.default_version = HttpVersionPolicy::Http11;
-    cfg.default_h2c = H2cMode::Off;
     Client client{co_await asio::this_coro::executor, cfg};
 
     // 1. Streaming multipart: field + in-memory file part.
@@ -923,7 +925,6 @@ asio::awaitable<void> run_policy_group() {
     {
         ClientConfig cfg;
         cfg.default_version = HttpVersionPolicy::Http11;
-        cfg.default_h2c = H2cMode::Off;
         cfg.cookie_jar = std::make_shared<CookieJar>();
         Client client{co_await asio::this_coro::executor, cfg};
         (void)co_await client_send(client.get(base + "/cookies/set"));
@@ -966,7 +967,6 @@ asio::awaitable<void> run_policy_group() {
     {
         ClientConfig cfg;
         cfg.default_version = HttpVersionPolicy::Http11;
-        cfg.default_h2c = H2cMode::Off;
         Client client{co_await asio::this_coro::executor, cfg};
         auto response = co_await client_send(client.get("http://127.0.0.1:7810/a\tb"));
         Observation obs;
@@ -985,7 +985,6 @@ asio::awaitable<void> run_policy_group() {
     {
         ClientConfig cfg;
         cfg.default_version = HttpVersionPolicy::Http11;
-        cfg.default_h2c = H2cMode::Off;
         cfg.auto_decompress = true;
         cfg.accept_encodings = {"GZIP"};
         Client client{co_await asio::this_coro::executor, cfg};
@@ -1006,7 +1005,6 @@ asio::awaitable<void> run_policy_group() {
     {
         ClientConfig cfg;
         cfg.default_version = HttpVersionPolicy::Http11;
-        cfg.default_h2c = H2cMode::Off;
         cfg.request_timeout = 200ms;
         Client client{co_await asio::this_coro::executor, cfg};
         emit(co_await get_observation(client, base + "/slow?ms=2000", "policy.timeout"));
@@ -1019,7 +1017,6 @@ asio::awaitable<void> run_policy_group() {
                                     std::chrono::milliseconds idle, client_errc want) -> asio::awaitable<void> {
         ClientConfig cfg;
         cfg.default_version = HttpVersionPolicy::Http11;
-        cfg.default_h2c = H2cMode::Off;
         Client client{co_await asio::this_coro::executor, cfg};
         auto response =
             co_await client_send(client.get(base + path).header("user-agent", "diff-probe").timeout(head, idle));
@@ -1044,7 +1041,6 @@ asio::awaitable<void> run_policy_group() {
                           std::vector<std::string> no_proxy) -> asio::awaitable<void> {
         ClientConfig cfg;
         cfg.default_version = HttpVersionPolicy::Http11;
-        cfg.default_h2c = H2cMode::Off;
         cfg.proxy_from_env = false;
         cfg.proxy = ProxyConfig{.kind = kind, .host = "127.0.0.1", .port = proxy_port};
         cfg.no_proxy = std::move(no_proxy);
@@ -1061,7 +1057,6 @@ asio::awaitable<void> run_policy_group() {
     {
         ClientConfig cfg;
         cfg.default_version = HttpVersionPolicy::Http11;
-        cfg.default_h2c = H2cMode::Off;
         Client client{co_await asio::this_coro::executor, cfg};
         (void)co_await client_send(client.get(base + "/retry/reset"));
         emit(co_await get_observation(client, base + "/retry/2", "policy.retry_default_off"));
@@ -1071,7 +1066,6 @@ asio::awaitable<void> run_policy_group() {
     {
         ClientConfig cfg;
         cfg.default_version = HttpVersionPolicy::Http11;
-        cfg.default_h2c = H2cMode::Off;
         cfg.retry.max_retries = 2;
         cfg.retry.retry_statuses = {status::too_many_requests};
         cfg.retry.initial_backoff = 1ms;

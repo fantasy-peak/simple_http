@@ -46,7 +46,7 @@
 | HTTP/1.0 | 支持 | —（客户端只发 1.1） |
 | HTTP/1.1 | 支持 | 支持 |
 | HTTP/2 over TLS | 支持（ALPN） | 支持（ALPN） |
-| h2c Upgrade | 支持 | **未接线** |
+| h2c Upgrade | 支持 | 支持（显式 `HttpVersionPolicy::Http2Upgrade`，仅明文） |
 | h2c prior knowledge | 支持 | 支持（明文 `HttpVersionPolicy::Http2`） |
 | HTTP/3 over QUIC | 可选（`SIMPLE_HTTP_ENABLE_HTTP3`） | 可选，且仅显式 `HttpVersionPolicy::Http3` |
 | HTTP/3 0-RTT | 支持（默认开启） | 支持（`get_0rtt` / `allow_0rtt`，仅 GET/HEAD） |
@@ -577,7 +577,8 @@ auto ws = co_await client.async_open_websocket("wss://host/chat", WebSocketSpec{
 - `RequestBuilder`：`query`、`header(s)`、`content_type`、`basic_auth`、
   `bearer_auth`、`body`、`max_body_bytes`、`timeout`、`version`、`send`。
   **没有** `.json(...)` 便捷方法。
-- `send()` 返回缓冲 `Response`，应用重定向 / Cookie / 状态码重试 / 自动解压。
+- `send()` 返回缓冲 `Response`，应用重定向（默认最多 10 次，与 Go 的
+  `http.Client` 一致） / Cookie / 状态码重试 / 自动解压。
 - `async_open_stream()` 是显式流：**不**跟随重定向、不应用 Cookie、不重试；
   自动解压仍生效。
 - `Response`：`status`、`version`、`headers`、`header` / `header_owned`、
@@ -596,8 +597,10 @@ auto ws = co_await client.async_open_websocket("wss://host/chat", WebSocketSpec{
   `accept_encodings={"br","gzip"}`。
 - 状态码重试默认关闭（`retry_statuses` 为空）；显式设置后按 429/503 +
   `Retry-After` 重试。`RetryPolicy::condition` / `require_replayable` 当前**未使用**。
-- 明文 + `HttpVersionPolicy::Http2` 走 prior knowledge；`H2cMode::Upgrade`
-  当前**未接线**。
+- 明文 `HttpVersionPolicy::Auto` / `Http11` 走 HTTP/1.1；`Http2` 走 h2c
+  prior knowledge；`Http2Upgrade` 发 `Upgrade: h2c`，101 后原请求成为 h2
+  stream 1，否则按 h1 响应处理。该策略仅限明文，且要求请求体在发请求前已就绪
+  （流式 body 会被拒绝）。
 - HTTP/3 只在 `SIMPLE_HTTP_ENABLE_HTTP3` 下可用，且必须显式
   `HttpVersionPolicy::Http3` + `https://`；不支持代理、请求 trailers、1xx。
 - HTTP/3 0-RTT：`client.get_0rtt(url)` / `.allow_0rtt()`，仅 GET/HEAD。服务端默认
@@ -1317,10 +1320,11 @@ test/run.sh server-diff
 - 独立 Asio 构建（`SIMPLE_HTTP_USE_STANDALONE_ASIO`）不在 CI 矩阵中；该模式下
   `simple_http::error_code` 是 `std::error_code`，与默认 Boost.Asio 构建的
   `boost::system::error_code` 不是同一类型，跨构建的二进制/回调不可混用。
-- 客户端 `H2cMode::Upgrade` 未接线；`ClientConfig::default_h2c` 未被读取。
-  明文 `HttpVersionPolicy::Http2` 走 prior knowledge。
+- 客户端 h2c Upgrade 需显式 `HttpVersionPolicy::Http2Upgrade`，仅限明文，
+  且不支持流式请求体；明文 `Http2` 仍走 prior knowledge。
 - `RetryPolicy::condition` / `require_replayable` 未使用；只有状态码重试。
-- 重定向默认关闭（`max_redirects = 0`）。
+- 重定向默认跟随 10 次（与 Go 的 `http.Client` 一致）；`max_redirects = 0`
+  关闭。
 - 客户端没有传统连接池；只缓存一个 origin 的连接。
 - 客户端 `Response::text()` 与 `bytes()` 相同。
 - h1 客户端没有独立 idle timeout；h2 用 `ClientConfig::idle_timeout`。

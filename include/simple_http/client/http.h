@@ -992,7 +992,13 @@ inline std::shared_ptr<detail::ClientSession> Client::take_cached(std::string_vi
                                                                   HttpVersionPolicy version) const {
     if (m_cached_session && m_cached_origin == origin && m_cached_session->alive()) {
         auto session = m_cached_session;
-        if (version != HttpVersionPolicy::Auto) {
+        if (version == HttpVersionPolicy::Http2Upgrade) {
+            // An h2c upgrade request can reuse an already-upgraded HTTP/2
+            // session, or an HTTP/1.1 session built for the upgrade. A plain
+            // HTTP/1.1 session would silently skip the upgrade, so dial fresh.
+            if (session->version() != Version::Http2 && !session->upgrade_capable())
+                return nullptr;
+        } else if (version != HttpVersionPolicy::Auto) {
             const Version wanted = version == HttpVersionPolicy::Http11  ? Version::Http11
                                    : version == HttpVersionPolicy::Http2 ? Version::Http2
                                                                          : Version::Http3;
@@ -1055,13 +1061,21 @@ inline void Client::start_session(std::shared_ptr<Transport> transport, const de
         std::move(done)(make_error_code(client_errc::version_not_negotiated), nullptr);
         return;
     }
-    auto session = std::make_shared<detail::Http1ClientSession<Transport>>(transport, url.authority(), m_config.limits);
+    auto h1_target = url.to_target();
+    h1_target.version = version;
+    auto session = std::make_shared<detail::Http1ClientSession<Transport>>(
+        transport, h1_target.authority(), m_config.limits, std::move(h1_target), m_config.idle_timeout);
     std::move(done)(error_code{}, session);
 }
 
 template <typename Transport>
 inline void Client::start_negotiated_session(std::shared_ptr<Transport> transport, const detail::Url &url,
                                              HttpVersionPolicy version, DialDone done) const {
+    if (version == HttpVersionPolicy::Http2Upgrade) {
+        // h2c is a plaintext upgrade; TLS already negotiates h2 with ALPN.
+        std::move(done)(make_error_code(client_errc::invalid_spec), nullptr);
+        return;
+    }
     if (version == HttpVersionPolicy::Http11 && transport->alpn_selected() == "h2") {
         std::move(done)(make_error_code(client_errc::version_not_negotiated), nullptr);
         return;
@@ -1084,7 +1098,10 @@ inline void Client::start_negotiated_session(std::shared_ptr<Transport> transpor
         });
         return;
     }
-    auto session = std::make_shared<detail::Http1ClientSession<Transport>>(transport, url.authority(), m_config.limits);
+    auto h1_target = url.to_target();
+    h1_target.version = version;
+    auto session = std::make_shared<detail::Http1ClientSession<Transport>>(
+        transport, h1_target.authority(), m_config.limits, std::move(h1_target), m_config.idle_timeout);
     std::move(done)(error_code{}, session);
 }
 
@@ -1611,6 +1628,10 @@ inline void Client::dial(const detail::Url &url, HttpVersionPolicy version, bool
         return;
 #endif
     }
+    if (version == HttpVersionPolicy::Http2Upgrade && url.use_tls()) {
+        std::move(done)(make_error_code(client_errc::invalid_spec), nullptr);
+        return;
+    }
     auto selection = detail::select_proxy(m_config, url.to_target());
     if (!selection) {
         std::move(done)(selection.error(), nullptr);
@@ -2010,6 +2031,10 @@ inline void Client::send_hop(std::shared_ptr<Request> request, std::string url, 
                 std::move(done)(oec, Response{});
                 return;
             }
+            // An h2c upgrade returns a stream owned by the new HTTP/2 session;
+            // cache that session instead of the now-dead HTTP/1.1 one.
+            if (auto opened_session = stream->session())
+                self->cache(parsed_target->origin, std::move(opened_session));
             if (cancel) {
                 // The overall budget may have expired while this hop was
                 // dialing/opening; do not start an exchange the caller is no
