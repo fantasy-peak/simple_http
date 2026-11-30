@@ -6,88 +6,88 @@
         ["boost#b7c83bea"] = {
             repo = {
                 branch = "master",
-                commit = "1730b3e52c29bc0dc5dcdc4a1aeb0d3f362f2c10",
-                url = "https://gitcode.com/xmake-io/xmake-repo.git"
+                commit = "7060d07c57346764f3f7dfd8311ea2a885b51161",
+                url = "https://gitee.com/tboox/xmake-repo.git"
             },
             version = "1.92.0"
         },
         ["brotli#f56260b5"] = {
             repo = {
                 branch = "master",
-                commit = "3abfb00eecffc598dca57a4c4589d43274c5cc95",
-                url = "https://gitcode.com/xmake-io/xmake-repo.git"
+                commit = "7060d07c57346764f3f7dfd8311ea2a885b51161",
+                url = "https://gitee.com/tboox/xmake-repo.git"
             },
             version = "v1.2.0"
         },
         ["catch2#f56260b5"] = {
             repo = {
                 branch = "master",
-                commit = "3abfb00eecffc598dca57a4c4589d43274c5cc95",
-                url = "https://gitcode.com/xmake-io/xmake-repo.git"
+                commit = "7060d07c57346764f3f7dfd8311ea2a885b51161",
+                url = "https://gitee.com/tboox/xmake-repo.git"
             },
-            version = "v3.15.2"
+            version = "v3.16.1"
         },
         ["cmake#f56260b5"] = {
             repo = {
                 branch = "master",
-                commit = "8d8ece25f427532c0b1462536b81b7785afe9338",
-                url = "https://gitcode.com/xmake-io/xmake-repo.git"
+                commit = "7060d07c57346764f3f7dfd8311ea2a885b51161",
+                url = "https://gitee.com/tboox/xmake-repo.git"
             },
-            version = "4.1.2"
+            version = "4.3.4"
         },
         ["glaze#f56260b5"] = {
             repo = {
                 branch = "master",
-                commit = "1730b3e52c29bc0dc5dcdc4a1aeb0d3f362f2c10",
-                url = "https://gitcode.com/xmake-io/xmake-repo.git"
+                commit = "7060d07c57346764f3f7dfd8311ea2a885b51161",
+                url = "https://gitee.com/tboox/xmake-repo.git"
             },
-            version = "v7.9.0"
+            version = "v9.1.0"
         },
         ["nghttp3#f56260b5"] = {
             repo = {
                 branch = "master",
-                commit = "1730b3e52c29bc0dc5dcdc4a1aeb0d3f362f2c10",
-                url = "https://gitcode.com/xmake-io/xmake-repo.git"
+                commit = "7060d07c57346764f3f7dfd8311ea2a885b51161",
+                url = "https://gitee.com/tboox/xmake-repo.git"
             },
-            version = "v1.18.0"
+            version = "v1.19.0"
         },
         ["ngtcp2#02ac10ac"] = {
             repo = {
                 branch = "master",
-                commit = "1730b3e52c29bc0dc5dcdc4a1aeb0d3f362f2c10",
-                url = "https://gitcode.com/xmake-io/xmake-repo.git"
+                commit = "7060d07c57346764f3f7dfd8311ea2a885b51161",
+                url = "https://gitee.com/tboox/xmake-repo.git"
             },
             version = "1.26.0"
         },
         ["ninja#f56260b5"] = {
             repo = {
                 branch = "master",
-                commit = "8d8ece25f427532c0b1462536b81b7785afe9338",
-                url = "https://gitcode.com/xmake-io/xmake-repo.git"
+                commit = "7060d07c57346764f3f7dfd8311ea2a885b51161",
+                url = "https://gitee.com/tboox/xmake-repo.git"
             },
-            version = "1.13.2"
+            version = "v1.13.2"
         },
         ["openssl4#f56260b5"] = {
             repo = {
                 branch = "master",
-                commit = "1730b3e52c29bc0dc5dcdc4a1aeb0d3f362f2c10",
-                url = "https://gitcode.com/xmake-io/xmake-repo.git"
+                commit = "7060d07c57346764f3f7dfd8311ea2a885b51161",
+                url = "https://gitee.com/tboox/xmake-repo.git"
             },
             version = "4.0.3"
         },
         ["sfparse#f56260b5"] = {
             repo = {
                 branch = "master",
-                commit = "1730b3e52c29bc0dc5dcdc4a1aeb0d3f362f2c10",
-                url = "https://gitcode.com/xmake-io/xmake-repo.git"
+                commit = "7060d07c57346764f3f7dfd8311ea2a885b51161",
+                url = "https://gitee.com/tboox/xmake-repo.git"
             },
             version = "2024.12.15"
         },
         ["zlib#f56260b5"] = {
             repo = {
                 branch = "master",
-                commit = "3abfb00eecffc598dca57a4c4589d43274c5cc95",
-                url = "https://gitcode.com/xmake-io/xmake-repo.git"
+                commit = "7060d07c57346764f3f7dfd8311ea2a885b51161",
+                url = "https://gitee.com/tboox/xmake-repo.git"
             },
             version = "v1.3.2"
         }

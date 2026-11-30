@@ -117,6 +117,7 @@ template <typename Session, typename Id> class MultiplexedClientStream final : p
 
     bool finished() const override { return m_outcome->get() != StreamState::Open; }
     Version version() const override { return m_session->version(); }
+    std::shared_ptr<ClientSession> session() const override { return m_session; }
     std::uint32_t id() const override { return static_cast<std::uint32_t>(m_id); }
 
     void cancel(WriteCompletion done) override {

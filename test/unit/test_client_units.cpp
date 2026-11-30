@@ -133,7 +133,7 @@ TEST_CASE("client/url: to_target carries the destination", "[client]") {
     CHECK(target.use_tls);
     CHECK(target.authority() == "example.com:8443");
     CHECK(target.sni_host() == "example.com");
-    CHECK_FALSE(target.h2c_enabled()); // TLS targets never use h2c
+    CHECK(target.version == HttpVersionPolicy::Auto);
 }
 
 // --- targets and policy ------------------------------------------------------
@@ -155,11 +155,18 @@ TEST_CASE("client/target: defaults, ports and SNI", "[client]") {
     v6.port = 443;
     CHECK(v6.authority() == "[2001:db8::1]:443");
 
-    ClientTarget h2c;
-    CHECK(h2c.h2c_enabled()); // plaintext: h2c is on by default (the safe
-                              // Upgrade mode)
-    h2c.h2c = H2cMode::Off;
-    CHECK_FALSE(h2c.h2c_enabled());
+    // h2c is now expressed only by the version policy: Auto is HTTP/1.1 for
+    // plaintext, Http2 is prior knowledge, Http2Upgrade is the explicit
+    // handshake.
+    ClientTarget plain_h2c;
+    plain_h2c.version = HttpVersionPolicy::Http2;
+    CHECK_FALSE(plain_h2c.use_tls);
+}
+
+TEST_CASE("client/config: defaults match Go's http.Client", "[client]") {
+    ClientConfig cfg;
+    CHECK(cfg.default_version == HttpVersionPolicy::Auto);
+    CHECK(cfg.max_redirects == 10);
 }
 
 TEST_CASE("client/tls config: the ALPN list follows the version policy", "[client]") {
@@ -423,6 +430,7 @@ class ParkingClientStream final : public ClientStream {
     bool finished() const override { return false; }
     Version version() const override { return Version::Http11; }
     std::uint32_t id() const override { return 1; }
+    std::shared_ptr<ClientSession> session() const override { return nullptr; }
     asio::any_io_executor head_executor() const override { return m_executor; }
 
   private:
@@ -480,14 +488,31 @@ class ParkedWriteClientTransport {
     explicit ParkedWriteClientTransport(asio::any_io_executor ex) : m_executor(std::move(ex)) {}
 
     template <typename Token> auto async_read_some(ByteSpan, Token &&token) {
-        auto initiation = [](auto handler) { std::move(handler)(make_error_code(asio::error::eof), 0); };
+        if (!m_park_reads) {
+            auto initiation = [](auto handler) { std::move(handler)(make_error_code(asio::error::eof), 0); };
+            return asio::async_initiate<Token, void(error_code, std::size_t)>(
+                ExecInit<decltype(initiation)>{std::move(initiation), m_executor}, token);
+        }
+        // Park the read so a test can observe the session while it waits for
+        // response bytes that never arrive.
+        auto initiation = [this](auto handler) {
+            auto state = std::make_shared<WriteState>();
+            state->exec = m_executor;
+            state->done = asio::any_completion_handler<void(error_code, std::size_t)>(std::move(handler));
+            auto slot = asio::get_associated_cancellation_slot(state->done);
+            if (slot.is_connected()) {
+                slot.template emplace<CancelWrite>(CancelWrite{state});
+            }
+            m_pending_read = std::move(state);
+        };
         return asio::async_initiate<Token, void(error_code, std::size_t)>(
             ExecInit<decltype(initiation)>{std::move(initiation), m_executor}, token);
     }
 
     template <typename Token> auto async_write(ConstByteSpan buffer, Token &&token) {
-        auto size = buffer.size();
-        auto initiation = [this, size](auto handler) {
+        auto data = std::string{reinterpret_cast<const char *>(buffer.data()), buffer.size()};
+        auto initiation = [this, data = std::move(data)](auto handler) mutable {
+            m_last_write = std::move(data);
             auto state = std::make_shared<WriteState>();
             state->exec = m_executor;
             state->done = asio::any_completion_handler<void(error_code, std::size_t)>(std::move(handler));
@@ -496,18 +521,18 @@ class ParkedWriteClientTransport {
                 slot.template emplace<CancelWrite>(CancelWrite{state});
             }
             m_pending = std::move(state);
-            (void)size;
         };
         return asio::async_initiate<Token, void(error_code, std::size_t)>(
             ExecInit<decltype(initiation)>{std::move(initiation), m_executor}, token);
     }
 
     template <typename Token> auto async_write_seq(simple_http::span<const ConstByteSpan> buffers, Token &&token) {
-        std::size_t total = 0;
+        std::string data;
         for (const auto &buffer : buffers) {
-            total += buffer.size();
+            data.append(reinterpret_cast<const char *>(buffer.data()), buffer.size());
         }
-        auto initiation = [this, total](auto handler) {
+        auto initiation = [this, data = std::move(data)](auto handler) mutable {
+            m_last_write = std::move(data);
             auto state = std::make_shared<WriteState>();
             state->exec = m_executor;
             state->done = asio::any_completion_handler<void(error_code, std::size_t)>(std::move(handler));
@@ -516,7 +541,6 @@ class ParkedWriteClientTransport {
                 slot.template emplace<CancelWrite>(CancelWrite{state});
             }
             m_pending = std::move(state);
-            (void)total;
         };
         return asio::async_initiate<Token, void(error_code, std::size_t)>(
             ExecInit<decltype(initiation)>{std::move(initiation), m_executor}, token);
@@ -527,10 +551,19 @@ class ParkedWriteClientTransport {
     SslHandle tls_handle() const { return std::nullopt; }
     bool closed() const { return m_closed; }
     bool has_pending() const { return m_pending && !m_pending->finished; }
+    const std::string &last_write() const { return m_last_write; }
+    void set_park_reads(bool value) { m_park_reads = value; }
+    bool has_pending_read() const { return m_pending_read && !m_pending_read->finished; }
 
     void complete_current(error_code ec) {
         if (m_pending) {
             auto state = std::move(m_pending);
+            state->finish(ec, 0);
+        }
+    }
+    void complete_current_read(error_code ec) {
+        if (m_pending_read) {
+            auto state = std::move(m_pending_read);
             state->finish(ec, 0);
         }
     }
@@ -547,6 +580,7 @@ class ParkedWriteClientTransport {
         }
         m_closed = true;
         complete_current(make_error_code(asio::error::operation_aborted));
+        complete_current_read(make_error_code(asio::error::operation_aborted));
     }
 
   private:
@@ -581,8 +615,85 @@ class ParkedWriteClientTransport {
 
     asio::any_io_executor m_executor;
     std::shared_ptr<WriteState> m_pending;
+    std::shared_ptr<WriteState> m_pending_read;
+    std::string m_last_write;
+    bool m_park_reads{false};
     bool m_closed{false};
 };
+
+TEST_CASE("client/h2c: an upgrade request advertises Upgrade and HTTP2-Settings", "[client]") {
+    asio::io_context ctx;
+    using Session = Http1ClientSession<ParkedWriteClientTransport>;
+    auto transport = std::make_shared<ParkedWriteClientTransport>(ctx.get_executor());
+    ClientTarget target;
+    target.host = "example.com";
+    target.port = 80;
+    target.version = HttpVersionPolicy::Http2Upgrade;
+    auto session =
+        std::make_shared<Session>(transport, target.authority(), EngineLimits{}, target, std::chrono::milliseconds{0});
+
+    auto request = std::make_shared<Request>(Version::Http11, ctx.get_executor());
+    request->set_method(Method::Get);
+    request->set_target("/echo");
+
+    bool opened = false;
+    error_code open_ec;
+    session->open_stream(request, [&](error_code ec, std::shared_ptr<ClientStream>) {
+        opened = true;
+        open_ec = ec;
+    });
+    ctx.run_for(20ms);
+    REQUIRE(transport->has_pending());
+    const std::string &head = transport->last_write();
+    CHECK(head.find("upgrade: h2c\r\n") != std::string::npos);
+    CHECK(head.find("connection: Upgrade, HTTP2-Settings\r\n") != std::string::npos);
+    CHECK(head.find("http2-settings: ") != std::string::npos);
+    CHECK(head.find("connection: keep-alive") == std::string::npos);
+
+    transport->complete_current(make_error_code(asio::error::operation_aborted));
+    CHECK(opened);
+    CHECK(open_ec == asio::error::operation_aborted);
+}
+
+// The upgrade handshake reads the response head inside open_stream(), before the
+// Client's normal head-budget wrapper starts. That read must still honour the
+// per-request TTFB budget instead of waiting for request_timeout.
+TEST_CASE("client/h2c: the upgrade head read honours the head budget", "[client]") {
+    asio::io_context ctx;
+    using Session = Http1ClientSession<ParkedWriteClientTransport>;
+    auto transport = std::make_shared<ParkedWriteClientTransport>(ctx.get_executor());
+    transport->set_park_reads(true);
+    ClientTarget target;
+    target.host = "example.com";
+    target.port = 80;
+    target.version = HttpVersionPolicy::Http2Upgrade;
+    auto session =
+        std::make_shared<Session>(transport, target.authority(), EngineLimits{}, target, std::chrono::milliseconds{0});
+    session->set_upgrade_head_timeout(50ms);
+
+    auto request = std::make_shared<Request>(Version::Http11, ctx.get_executor());
+    request->set_method(Method::Get);
+    request->set_target("/echo");
+
+    bool opened = false;
+    error_code open_ec;
+    session->open_stream(request, [&](error_code ec, std::shared_ptr<ClientStream>) {
+        opened = true;
+        open_ec = ec;
+    });
+    ctx.run_for(10ms);
+    REQUIRE(transport->has_pending());         // the request head is parked
+    transport->complete_current(error_code{}); // write done -> open() waits for the head
+    ctx.restart();
+    ctx.run_for(10ms);
+    REQUIRE(transport->has_pending_read()); // response head never arrives
+    CHECK_FALSE(opened);
+    ctx.restart();
+    ctx.run_for(100ms); // exceed the 50ms budget
+    REQUIRE(opened);
+    CHECK(open_ec == make_error_code(client_errc::response_head_timeout));
+    CHECK(transport->closed());
+}
 
 // Resolves only after a delay, giving a caller deadline time to win first.
 ResolveFn delayed_resolve(std::chrono::milliseconds delay) {
@@ -759,6 +870,7 @@ class SlotProbeStream final : public ClientStream {
     bool finished() const override { return finish_called; }
     Version version() const override { return Version::Http11; }
     std::uint32_t id() const override { return 1; }
+    std::shared_ptr<ClientSession> session() const override { return nullptr; }
 
     asio::any_io_executor m_ex;
     std::string body;

@@ -43,15 +43,27 @@ class CookieJar;
 
 // Which HTTP version to use on the wire.
 enum class HttpVersionPolicy : std::uint8_t {
-    // https: ALPN decides — h2 when the peer selects it, HTTP/1.1 otherwise.
-    // http:  h2c per H2cMode (which may also end up as HTTP/1.1).
+    // https: ALPN decides — h2 when the peer selects it, HTTP/1.1 when the
+    // peer selects it or sends no ALPN extension.
+    // http:  HTTP/1.1 only. There is no automatic h2c probe; use Http2 below
+    // for prior knowledge or Http2Upgrade for the explicit Upgrade handshake.
     Auto = 0,
     // Force HTTP/1.1: no ALPN h2 offer, no h2c attempt.
     Http11 = 1,
-    // Require HTTP/2. TLS needs ALPN to select "h2"; plaintext uses h2c per
-    // H2cMode, and a peer that will not speak h2 fails with
-    // client_errc::version_not_negotiated.
+    // Require HTTP/2. TLS needs ALPN to select "h2"; plaintext sends the
+    // connection preface directly (h2c prior knowledge, RFC 9113 §3.4). A peer
+    // that will not speak h2 fails with client_errc::version_not_negotiated.
+    //
+    // This matches Go: net/http uses HTTP/1.1 for plaintext, and
+    // x/net/http2.Transport{AllowHTTP: true} is the prior-knowledge h2c mode.
     Http2 = 2,
+    // Plaintext only: send the request with `Upgrade: h2c` (RFC 9113 §3.2). On
+    // 101 the request becomes HTTP/2 stream 1 (no second copy is sent); on any
+    // other final response the connection stays HTTP/1.1 and that response is
+    // returned normally. TLS rejects this policy — ALPN already negotiates h2.
+    // A streamed request body is rejected: the upgrade handshake needs the
+    // complete request on the wire before the 101.
+    Http2Upgrade = 4,
     // Require HTTP/3. The target must be an https:// URL: QUIC carries its own
     // TLS 1.3, so there is no plaintext form. A peer that does not negotiate
     // the `h3` ALPN fails with client_errc::version_not_negotiated.
@@ -61,21 +73,6 @@ enum class HttpVersionPolicy : std::uint8_t {
     // the enumerator (source compatibility) but every dial fails with
     // version_not_negotiated.
     Http3 = 3,
-};
-
-// How plaintext HTTP/2 (h2c) is established.
-enum class H2cMode : std::uint8_t {
-    // Start with an HTTP/1.1 `Upgrade: h2c` request (RFC 9113 §3.2) and continue
-    // as h2 only if the peer answers 101. Costs one round trip, but interops with
-    // servers that ignore the upgrade (they simply answer the request as
-    // HTTP/1.1) as well as with servers that support it — the safe default.
-    Upgrade = 0,
-    // Send the connection preface straight away (RFC 9113 §3.4): no extra round
-    // trip, but a peer that does not speak h2 sees a malformed request line
-    // ("PRI * HTTP/2.0"). Only sensible when the peer is known to speak h2c.
-    PriorKnowledge = 1,
-    // Never speak h2 over plaintext: http:// is always HTTP/1.1.
-    Off = 2,
 };
 
 // TlsMinVersion lives in core/tls_version.h so the server's TlsConfig can share
@@ -290,7 +287,6 @@ struct ClientTarget {
     std::uint16_t port{0}; // 0 = the scheme default (80 for http, 443 for https)
     bool use_tls{false};
     HttpVersionPolicy version{HttpVersionPolicy::Auto};
-    H2cMode h2c{H2cMode::Upgrade};
     // TLS SNI / host-name verification override; empty = `host`.
     std::string sni;
     // Extra connection-policy discriminator, for cases the other fields cannot
@@ -323,8 +319,6 @@ struct ClientTarget {
         out.append(std::to_string(effective_port()));
         return out;
     }
-
-    bool h2c_enabled() const { return !use_tls && h2c != H2cMode::Off; }
 };
 
 } // namespace detail
@@ -354,9 +348,11 @@ struct ClientConfig {
     std::vector<std::string> no_proxy{};
 
     // Defaults for requests that name only a URL (which cannot express a version
-    // policy). A ClientTarget passed explicitly overrides them.
+    // policy). A ClientTarget passed explicitly overrides them. Plaintext Auto
+    // is HTTP/1.1; plaintext Http2 is h2c prior knowledge, mirroring Go's
+    // x/net/http2 AllowHTTP mode; Http2Upgrade performs the explicit h2c
+    // Upgrade handshake.
     HttpVersionPolicy default_version{HttpVersionPolicy::Auto};
-    H2cMode default_h2c{H2cMode::Upgrade};
     // Largest UDP datagram the HTTP/3 client asks ngtcp2 to build. QUIC's
     // minimum MTU is 1200, which is the safe choice for paths that clamp below
     // Ethernet (VPNs, tunnels, WSL2 — a 1472-byte datagram was observed to be
@@ -429,10 +425,8 @@ struct ClientConfig {
 
     // Redirect handling for the convenience level (get/post/put/…):
     //   * max_redirects — how many 3xx (301/302/303/307/308) with a Location to
-    //     follow. 0 = return the redirect response itself, like the session
-    //     level. Following is off by default because rewriting a request into a
-    //     different origin (and, for the 301/302/303 family, a different method
-    //     and body) is a decision the caller should be able to opt into.
+    //     follow. The default is 10, matching Go's http.Client; 0 means "return
+    //     the redirect response itself", like the session level.
     //   * cookie_jar — when set, Set-Cookie from followed responses is stored
     //     and a matching Cookie header is sent on later requests (Go's
     //     http.Client CookieJar). The jar is shared across redirect hops.
@@ -440,7 +434,7 @@ struct ClientConfig {
     // Redirect policies are Go-like: 301/302/303 turn a POST/PUT/DELETE into a
     // GET without a body; 307/308 keep the method and body; an https → http
     // hop is refused (redirect_to_insecure).
-    std::size_t max_redirects{0};
+    std::size_t max_redirects{10};
     std::shared_ptr<CookieJar> cookie_jar{};
 
     // Optional name-resolution override: return the endpoints to try, in order.

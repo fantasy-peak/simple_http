@@ -13,6 +13,7 @@
 // sessions multiplex.
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -109,6 +110,8 @@ inline error_code outcome_error(const StreamOutcome &outcome) {
 
 using ReadCompletion = asio::any_completion_handler<void(error_code, ReadResult)>;
 using OpenCompletion = asio::any_completion_handler<void(error_code, std::shared_ptr<class ClientStream>)>;
+
+class ClientSession;
 
 // A request that may be submitted as soon as the HTTP/3 0-RTT write keys are
 // installed, before the handshake completes. The dial continuation checks
@@ -214,6 +217,10 @@ class ClientStream {
     virtual bool finished() const = 0;
     virtual Version version() const = 0;
     virtual std::uint32_t id() const = 0;
+    // The session that owns this stream. An HTTP/1.1 session returns itself
+    // normally, or the HTTP/2 session after a successful h2c upgrade; the
+    // Client uses it to refresh its cache entry once the stream is open.
+    virtual std::shared_ptr<ClientSession> session() const = 0;
     // Set by the HTTP/3 session once the response head proves the exchange was
     // accepted 0-RTT. Other protocols never report it.
     virtual bool used_0rtt() const { return head().used_0rtt; }
@@ -389,6 +396,15 @@ class ClientSession {
     // a throwaway connection instead.
     virtual bool has_active_exchange() const { return false; }
     virtual Version version() const = 0;
+    // An HTTP/1.1 session built for `Http2Upgrade` can attempt the h2c
+    // handshake; take_cached() uses this to decide whether the connection is
+    // worth reusing for another upgrade request.
+    virtual bool upgrade_capable() const { return false; }
+    // HTTP/1.1 h2c upgrade only. open_stream() reads the response head itself
+    // (to tell 101 from a normal fallback response) before returning, so the
+    // Client's usual head-budget wrapper has not started yet. This carries the
+    // per-request TTFB budget into that read. Other protocols ignore it.
+    virtual void set_upgrade_head_timeout(std::chrono::milliseconds /*timeout*/) {}
     virtual std::string_view authority() const = 0;
     virtual asio::any_io_executor executor() const = 0;
     virtual void close() = 0;
