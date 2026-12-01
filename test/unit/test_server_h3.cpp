@@ -7,8 +7,9 @@
 #include <optional>
 #include <string>
 
-#include "simple_http.h"
+#include <simple_http/client.h>
 #include <simple_http/core/asio_compat.h>
+#include <simple_http/server.h>
 
 using namespace simple_http;
 

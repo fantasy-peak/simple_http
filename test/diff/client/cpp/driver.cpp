@@ -30,7 +30,7 @@
 
 #include <glaze/glaze.hpp>
 
-#include "simple_http.h"
+#include <simple_http/client.h>
 #include <simple_http/core/asio_compat.h>
 
 #include "../../../support/coro_compat.h"

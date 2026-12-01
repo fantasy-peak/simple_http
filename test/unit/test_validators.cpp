@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <string>
 
-#include "simple_http.h"
+#include <simple_http/proto.h>
 
 using namespace simple_http;
 

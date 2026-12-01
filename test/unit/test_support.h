@@ -21,8 +21,9 @@
 #include <utility>
 #include <vector>
 
-#include "simple_http.h"
 #include <simple_http/core/asio_compat.h>
+#include <simple_http/handler/router.h>
+#include <simple_http/proto.h>
 
 namespace simple_http::test {
 

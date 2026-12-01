@@ -7,8 +7,8 @@
 #include <string>
 #include <vector>
 
-#include "simple_http.h"
 #include "test_support.h"
+#include <simple_http/engine/h2/h2_engine.h>
 
 using namespace simple_http;
 using namespace simple_http::codec;

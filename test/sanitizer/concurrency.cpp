@@ -25,8 +25,9 @@
 #include <thread>
 #include <vector>
 
-#include "simple_http.h"
+#include <simple_http/client.h>
 #include <simple_http/core/asio_compat.h>
+#include <simple_http/server.h>
 
 #include "../support/coro_compat.h"
 

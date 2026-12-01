@@ -13,9 +13,9 @@
 #include <utility>
 #include <vector>
 
-#include "simple_http.h"
 #include "test_support.h"
 #include <simple_http/core/asio_compat.h>
+#include <simple_http/engine/h1/h1_engine.h>
 
 using namespace simple_http;
 using namespace simple_http::test;

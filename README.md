@@ -16,6 +16,10 @@ The library is header-only: `include/` contains no `.cpp` files.
 - **License:** MIT
 - **Minimum standard:** C++17
 - **Umbrella header:** `#include <simple_http.h>`
+- **Server-only aggregate:** `#include <simple_http/server.h>`
+- **Client-only aggregate:** `#include <simple_http/client.h>`
+- **Core + proto aggregate:** `#include <simple_http/proto.h>`
+- **Opt-in bridges:** `<simple_http/proxy.h>`, `handler/jwt.h`, `handler/jwks_fetch.h`, `openapi/openapi.h`
 
 ---
 

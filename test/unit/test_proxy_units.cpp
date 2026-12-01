@@ -7,7 +7,8 @@
 #include <string>
 #include <vector>
 
-#include "simple_http.h"
+#include <simple_http/client.h>
+#include <simple_http/handler/http_proxy.h>
 
 using namespace simple_http;
 using namespace simple_http::detail;

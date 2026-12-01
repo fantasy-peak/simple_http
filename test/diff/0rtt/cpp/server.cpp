@@ -9,8 +9,8 @@
 #include <iostream>
 #include <thread>
 
-#include "simple_http.h"
 #include <simple_http/core/asio_compat.h>
+#include <simple_http/server.h>
 
 namespace asio = simple_http::asio;
 using namespace simple_http;

@@ -75,6 +75,10 @@
 include/
   simple_http.h                     伞形头（聚合全部公共 API）
   simple_http/
+    server.h                        仅服务端聚合（不含 client/JWT/OpenAPI schema）
+    client.h                        仅客户端聚合
+    proto.h                         core + proto 聚合
+    proxy.h                         服务端反代桥接（引入 client）
     core/                           协议无关基础设施
       accept_encoding.h             Accept-Encoding qvalue
       address.h                     peer 地址展示（IPv4-mapped 处理）
@@ -149,7 +153,9 @@ include/
       conditionals.h
       router.h
       router_proxy.h                Router 反代注册定义（推迟实例化 client）
+      router_static.h               Router 静态文件注册定义
       http_proxy.h
+      jwks_fetch.h                  async_fetch_jwks_json（唯一依赖 client 的 JWKS 部分）
       static_files.h
       file_response.h               async_send_file
       upload.h                      async_read_body_to_file
@@ -1339,6 +1345,15 @@ test/run.sh server-diff
     路由时安装；`net/server.h` 因此不会把 `client/http.h` 带进 server-only TU。
     `handler/http_proxy.h`、`handler/router.h`、`handler/router_proxy.h`、
     `net/server.h`、`client/http.h`。
+
+64. **聚合头必须保持 client/glaze schema 可选**：`simple_http/server.h` 不包含
+    `proxy.h`、`handler/jwt.h`、`handler/jwks_fetch.h`、`openapi/openapi.h`；
+    `handler/router.h` 不 include `static_files.h`（静态阶段经
+    `detail::StaticStageFn` 由 `handler/router_static.h` 安装）也不 include
+    `openapi.h`（`record_operation` 在 `openapi_doc.h` 声明、在 `openapi.h`
+    定义）。`simple_http/client.h` 只含 `client/`；`simple_http.h` 保持全量。
+    `handler/router_static.h`、`handler/jwks_fetch.h`、`openapi/openapi_doc.h`、
+    `simple_http/server.h`、`simple_http/client.h`、`simple_http.h`。
 
 ---
 

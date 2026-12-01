@@ -35,8 +35,10 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
-#include "simple_http.h"
 #include <simple_http/core/asio_compat.h>
+#include <simple_http/handler/jwt.h>
+#include <simple_http/proxy.h>
+#include <simple_http/server.h>
 
 namespace asio = simple_http::asio;
 using namespace simple_http;

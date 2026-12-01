@@ -56,12 +56,8 @@
 #include "../core/types.h"
 #include "../engine/dispatcher.h"
 #include "../openapi/openapi_doc.h"
-#if SIMPLE_HTTP_HAS_GLAZE
-#include "../openapi/openapi.h"
-#endif
 #include "cors.h"
 #include "handler.h"
-#include "static_files.h"
 
 #ifdef SIMPLE_HTTP_USE_BOOST_REGEX
 #include <boost/regex.hpp>
@@ -81,14 +77,16 @@ struct HttpProxyRoute {
     std::vector<Middleware> middlewares;
 };
 
+class StaticFiles; // handler/static_files.h
+
 namespace detail {
 
-// The proxy runtime itself lives in handler/http_proxy.h, which includes the
-// client stack. Router only keeps a pointer to it: net/server.h includes this
-// header, and a server-only translation unit must not compile client/http.h.
-// handler/router_proxy.h installs the pointer when a proxy route is
-// registered (and is part of <simple_http.h>).
+// The proxy and static-file runtimes live in handler/http_proxy.h and
+// handler/static_files.h. Router only keeps pointers to them, so net/server.h
+// does not compile the client stack or the filesystem scanner.
 using HttpProxyRunner = void (*)(RequestPtr, ResponsePtr, bool, HttpProxyTarget, ClientConfig, HandlerCompletion);
+using StaticStageFn =
+    std::function<void(const RequestPtr &, const ResponsePtr &, asio::any_completion_handler<void(bool)>)>;
 
 } // namespace detail
 
@@ -314,22 +312,8 @@ class Router {
     template <typename Deferred = void>
     Router &http_proxy_regex(const std::string &pattern, HttpProxyTarget target, ClientConfig client_cfg = {});
 
-    // Registers a static file site. It becomes a dispatch stage (after routes,
-    // before the fallback), so a real route always wins over a file.
-    Router &static_files(std::shared_ptr<StaticFiles> site) {
-        if (!site || !site->enabled()) {
-            SIMPLE_HTTP_INFO_LOG("static files: ignoring a disabled site");
-            return *this;
-        }
-        if (!m_scopes.empty()) {
-            SIMPLE_HTTP_ERROR_LOG("static files: cannot register inside group('{}'); register the site outside "
-                                  "the group and protect its prefix with middleware",
-                                  m_scopes.back().prefix);
-            return *this;
-        }
-        m_static.push_back(std::move(site));
-        return *this;
-    }
+    // Registers a static file site. Defined in handler/router_static.h.
+    Router &static_files(std::shared_ptr<StaticFiles> site);
 
     template <typename F> Router &fallback(F &&handler) {
         m_fallback = make_handler(std::forward<F>(handler));
@@ -840,14 +824,13 @@ class Router {
                           HandlerCompletion done) const {
         if (index < m_static.size()) {
             auto self = this;
-            m_static[index]->try_serve(
-                req, res, [self, index, req, res, ssl, done = std::move(done)](bool served) mutable {
-                    if (served) {
-                        std::move(done)();
-                        return;
-                    }
-                    self->run_static_stage(index + 1, std::move(req), std::move(res), ssl, std::move(done));
-                });
+            m_static[index](req, res, [self, index, req, res, ssl, done = std::move(done)](bool served) mutable {
+                if (served) {
+                    std::move(done)();
+                    return;
+                }
+                self->run_static_stage(index + 1, std::move(req), std::move(res), ssl, std::move(done));
+            });
             return;
         }
         if (m_fallback) {
@@ -1272,7 +1255,7 @@ class Router {
     std::shared_ptr<openapi::OpenApiSpec> m_openapi{std::make_shared<openapi::OpenApiSpec>()};
     std::deque<std::pair<RegexRoute, RouteEntry>> m_regex;
     std::optional<Handler> m_fallback;
-    std::vector<std::shared_ptr<StaticFiles>> m_static;
+    std::vector<detail::StaticStageFn> m_static;
     std::vector<Middleware> m_middleware;
     Middleware m_cors;
     std::vector<RegistrationScope> m_scopes;

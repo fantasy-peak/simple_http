@@ -9,8 +9,8 @@
 
 #include <openssl/ssl.h>
 
-#include "simple_http.h"
 #include <simple_http/client/h3_session_cache.h>
+#include <simple_http/proto.h>
 #include <simple_http/quic/tls.h>
 
 #ifdef SIMPLE_HTTP_ENABLE_HTTP3

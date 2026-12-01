@@ -552,6 +552,13 @@ class OpenApiSpec {
     std::map<std::string, std::vector<Operation>> m_paths;
 };
 
+class Operation; // defined in openapi.h
+
+// Defined in openapi.h. Declared here so router.h can record descriptors
+// without including the glaze-backed schema machinery.
+inline void record_operation(OpenApiSpec &spec, const Operation &op, const std::vector<Method> &methods,
+                             const std::string &path);
+
 // The page Server::serve_swagger_ui serves: it loads swagger-ui-dist from a CDN
 // and points it at `spec_url`. Zero bundled assets; swap in a local
 // static_files site when an offline deployment needs them.
