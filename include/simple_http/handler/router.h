@@ -45,6 +45,7 @@
 #include <utility>
 #include <vector>
 
+#include "../client/client_config.h"
 #include "../core/asio_compat.h"
 #include "../core/glaze_support.h"
 #include "../core/http_field.h"
@@ -60,7 +61,6 @@
 #endif
 #include "cors.h"
 #include "handler.h"
-#include "http_proxy.h"
 #include "static_files.h"
 
 #ifdef SIMPLE_HTTP_USE_BOOST_REGEX
@@ -80,6 +80,17 @@ struct HttpProxyRoute {
     ClientConfig client_cfg;
     std::vector<Middleware> middlewares;
 };
+
+namespace detail {
+
+// The proxy runtime itself lives in handler/http_proxy.h, which includes the
+// client stack. Router only keeps a pointer to it: net/server.h includes this
+// header, and a server-only translation unit must not compile client/http.h.
+// handler/router_proxy.h installs the pointer when a proxy route is
+// registered (and is part of <simple_http.h>).
+using HttpProxyRunner = void (*)(RequestPtr, ResponsePtr, bool, HttpProxyTarget, ClientConfig, HandlerCompletion);
+
+} // namespace detail
 
 // A registered WebSocket route: the ws handler plus its middleware chain.
 struct WsRouteEntry {
@@ -291,26 +302,17 @@ class Router {
     }
 
     // --- HTTP reverse-proxy routes ---
-    Router &http_proxy(std::string path, HttpProxyTarget target, ClientConfig client_cfg = {}) {
-        auto scoped_registration = scoped(std::move(path), {});
-        m_http_proxy_exact.emplace(
-            std::move(scoped_registration.first),
-            HttpProxyRoute{std::move(target), std::move(client_cfg), std::move(scoped_registration.second)});
-        return *this;
-    }
-
-    Router &http_proxy_regex(const std::string &pattern, HttpProxyTarget target, ClientConfig client_cfg = {}) {
-        auto scoped_registration = scoped(pattern, {});
-        const std::string full_pattern = m_scopes.empty() ? pattern : scope_regex(pattern);
-        try {
-            m_http_proxy_regex.emplace_back(
-                RegexRoute{simple_http_regex::regex{full_pattern}},
-                HttpProxyRoute{std::move(target), std::move(client_cfg), std::move(scoped_registration.second)});
-        } catch (const std::exception &e) {
-            SIMPLE_HTTP_ERROR_LOG("invalid http proxy regex [{}]: {}", pattern, e.what());
-        }
-        return *this;
-    }
+    //
+    // Defined in handler/router_proxy.h. The definitions install the proxy
+    // runtime (handler/http_proxy.h), which pulls in the client stack; keeping
+    // them out of this header is what lets net/server.h avoid compiling
+    // client/http.h. The dummy template parameter keeps the definitions from
+    // being instantiated unless a proxy route is actually registered.
+    // <simple_http.h> includes router_proxy.h.
+    template <typename Deferred = void>
+    Router &http_proxy(std::string path, HttpProxyTarget target, ClientConfig client_cfg = {});
+    template <typename Deferred = void>
+    Router &http_proxy_regex(const std::string &pattern, HttpProxyTarget target, ClientConfig client_cfg = {});
 
     // Registers a static file site. It becomes a dispatch stage (after routes,
     // before the fallback), so a real route always wins over a file.
@@ -770,13 +772,26 @@ class Router {
         }
 
         if (auto proxy = find_http_proxy(path)) {
+            if (!m_http_proxy_runner) {
+                // A route can only be registered through http_proxy() /
+                // http_proxy_regex(), which also install the runner. This is a
+                // defensive failure for a Router linked without the proxy
+                // runtime (handler/router_proxy.h).
+                SIMPLE_HTTP_ERROR_LOG("http proxy route matched but no runner is installed; "
+                                      "include handler/router_proxy.h (or <simple_http.h>)");
+                res->status(status::internal_server_error);
+                res->content_type("text/plain; charset=utf-8");
+                res->async_send("500 Internal Server Error", finish_with(std::move(done)));
+                return;
+            }
             const bool client_is_tls = ssl.has_value() && *ssl != nullptr;
+            const detail::HttpProxyRunner runner = m_http_proxy_runner;
             auto target = std::move(proxy->target);
             auto client_cfg = std::move(proxy->client_cfg);
-            Next terminal = [client_is_tls, target = std::move(target), client_cfg = std::move(client_cfg)](
+            Next terminal = [runner, client_is_tls, target = std::move(target), client_cfg = std::move(client_cfg)](
                                 RequestPtr r, ResponsePtr w, SslHandle, HandlerCompletion finish) mutable {
-                run_http_proxy(std::move(r), std::move(w), client_is_tls, std::move(target), std::move(client_cfg),
-                               std::move(finish));
+                runner(std::move(r), std::move(w), client_is_tls, std::move(target), std::move(client_cfg),
+                       std::move(finish));
             };
             if (proxy->middlewares.empty()) {
                 terminal(std::move(req), std::move(res), ssl, std::move(done));
@@ -1277,6 +1292,9 @@ class Router {
 
     std::unordered_map<std::string, HttpProxyRoute, StringHash, std::equal_to<>> m_http_proxy_exact;
     std::deque<std::pair<RegexRoute, HttpProxyRoute>> m_http_proxy_regex;
+    // Installed by http_proxy()/http_proxy_regex() (handler/router_proxy.h).
+    // Null until then; no proxy route can exist, so dispatch never reaches it.
+    detail::HttpProxyRunner m_http_proxy_runner{nullptr};
 };
 
 } // namespace simple_http

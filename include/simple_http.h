@@ -92,6 +92,7 @@
 #include "simple_http/handler/jwt.h"
 #include "simple_http/handler/rate_limit.h"
 #include "simple_http/handler/router.h"
+#include "simple_http/handler/router_proxy.h"
 #include "simple_http/handler/secure_headers.h"
 #include "simple_http/handler/session.h"
 #include "simple_http/handler/upload.h"

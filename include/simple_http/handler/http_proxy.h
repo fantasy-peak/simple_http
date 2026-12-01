@@ -60,6 +60,13 @@ inline ClientConfig proxy_hop_client_config(ClientConfig cfg, const HttpProxyTar
 // and a reverse proxy that trusts it would read an arbitrary body into memory.
 inline constexpr std::size_t kHttpProxyMaxRequestBody = 64u * 1024 * 1024;
 
+// Function template on a dummy type for the same reason Client's hop entry
+// points are: the body names the concrete client/session specializations, so a
+// non-template definition would instantiate the whole client stack in every
+// translation unit that includes this header. It is instantiated by the
+// registration functions in handler/router_proxy.h, i.e. only by code that
+// actually registers a proxy route.
+template <typename Deferred = void>
 inline void run_http_proxy(RequestPtr req, ResponsePtr res, bool client_is_tls, HttpProxyTarget target,
                            ClientConfig client_cfg, HandlerCompletion done) {
     auto completion = std::make_shared<HandlerCompletion>(std::move(done));
