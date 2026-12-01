@@ -4,8 +4,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <string>
 
-#include "simple_http.h"
 #include "test_support.h"
+#include <simple_http/server.h>
 
 using namespace simple_http;
 using namespace simple_http::test;

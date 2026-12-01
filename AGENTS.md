@@ -75,6 +75,10 @@
 include/
   simple_http.h                     伞形头（聚合全部公共 API）
   simple_http/
+    server.h                        仅服务端聚合（不含 client/JWT/OpenAPI schema）
+    client.h                        仅客户端聚合
+    proto.h                         core + proto 聚合
+    proxy.h                         服务端反代桥接（引入 client）
     core/                           协议无关基础设施
       accept_encoding.h             Accept-Encoding qvalue
       address.h                     peer 地址展示（IPv4-mapped 处理）
@@ -148,7 +152,10 @@ include/
       cors.h
       conditionals.h
       router.h
+      router_proxy.h                Router 反代注册定义（推迟实例化 client）
+      router_static.h               Router 静态文件注册定义
       http_proxy.h
+      jwks_fetch.h                  async_fetch_jwks_json（唯一依赖 client 的 JWKS 部分）
       static_files.h
       file_response.h               async_send_file
       upload.h                      async_read_body_to_file
@@ -1325,6 +1332,31 @@ test/run.sh server-diff
     Auto/Http11 等非 `Http2Upgrade` 请求上必须拒绝 `upgrade_capable()` 的 h1
     session（重新拨号），否则一次回退后缓存的连接会让后续普通请求静默尝试 h2c。
     `client/http.h` 的 `take_cached`。
+
+63. **client 侧重的入口必须延迟实例化**：`Client::send_hop` / `dial` /
+    `dial_h3` / `dial_via_proxy` / `open_stream_hop` / `open_ws_hop` /
+    `open_ws_via_proxy`、`run_http_proxy`、`Router::http_proxy*`、
+    `Server::http_proxy*` 都是默认哑元参数的函数模板。它们的函数体直接命名
+    `Http1ClientSession<TlsTransport<ssl::stream<tcp::socket>>>` 一类具体类型；
+    换回非模板定义会让每个包含伞形头的 TU 在解析阶段实例化整套 h1/h2 ×
+    plain/TLS/nested client 栈（实测 +8~10 s/TU，且 PCH 无法消除）。同理，
+    `handler/router.h` 不得 include `handler/http_proxy.h`：`Router` 只存
+    `detail::HttpProxyRunner` 函数指针，由 `handler/router_proxy.h` 在注册代理
+    路由时安装；`net/server.h` 因此不会把 `client/http.h` 带进 server-only TU。
+    `handler/http_proxy.h`、`handler/router.h`、`handler/router_proxy.h`、
+    `net/server.h`、`client/http.h`。
+
+64. **聚合头必须保持 client/glaze schema 可选**：`simple_http/server.h` 不包含
+    `proxy.h`、`handler/jwt.h`、`handler/jwks_fetch.h`、`openapi/openapi.h`；
+    `handler/router.h` 不 include `static_files.h`（静态阶段经
+    `detail::StaticStageFn` 由 `handler/router_static.h` 安装）也不 include
+    `openapi.h`（`record_operation` 在 `openapi_doc.h` 声明、在 `openapi.h`
+    定义）。`simple_http/client.h` 只含 `client/`；`simple_http.h` 保持全量。
+    `handler/router_static.h`、`handler/jwks_fetch.h`、`openapi/openapi_doc.h`、
+    `simple_http/server.h`、`simple_http/client.h`、`simple_http.h`。
+    直接 include `net/server.h` 的 TU 在调用 `Server::static_files` 或
+    `Server::http_proxy*` 前还必须 include `handler/router_static.h` 或
+    `handler/router_proxy.h`，否则是链接期未定义。
 
 ---
 

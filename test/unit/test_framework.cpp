@@ -17,9 +17,15 @@
 #include <memory>
 #include <string>
 
-#include "simple_http.h"
 #include "test_support.h"
 #include <simple_http/core/asio_compat.h>
+#include <simple_http/handler/builtin_middleware.h>
+#include <simple_http/handler/csrf.h>
+#include <simple_http/handler/extract.h>
+#include <simple_http/handler/jwt.h>
+#include <simple_http/handler/session.h>
+#include <simple_http/handler/validation.h>
+#include <simple_http/openapi/openapi.h>
 
 using namespace simple_http;
 using namespace simple_http::test;

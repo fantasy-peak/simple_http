@@ -4,7 +4,7 @@
 #include <string>
 #include <string_view>
 
-#include "simple_http.h"
+#include <simple_http/client.h>
 
 using namespace simple_http;
 

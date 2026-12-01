@@ -45,6 +45,7 @@
 #include <utility>
 #include <vector>
 
+#include "../client/client_config.h"
 #include "../core/asio_compat.h"
 #include "../core/glaze_support.h"
 #include "../core/http_field.h"
@@ -55,13 +56,8 @@
 #include "../core/types.h"
 #include "../engine/dispatcher.h"
 #include "../openapi/openapi_doc.h"
-#if SIMPLE_HTTP_HAS_GLAZE
-#include "../openapi/openapi.h"
-#endif
 #include "cors.h"
 #include "handler.h"
-#include "http_proxy.h"
-#include "static_files.h"
 
 #ifdef SIMPLE_HTTP_USE_BOOST_REGEX
 #include <boost/regex.hpp>
@@ -80,6 +76,19 @@ struct HttpProxyRoute {
     ClientConfig client_cfg;
     std::vector<Middleware> middlewares;
 };
+
+class StaticFiles; // handler/static_files.h
+
+namespace detail {
+
+// The proxy and static-file runtimes live in handler/http_proxy.h and
+// handler/static_files.h. Router only keeps pointers to them, so net/server.h
+// does not compile the client stack or the filesystem scanner.
+using HttpProxyRunner = void (*)(RequestPtr, ResponsePtr, bool, HttpProxyTarget, ClientConfig, HandlerCompletion);
+using StaticStageFn =
+    std::function<void(const RequestPtr &, const ResponsePtr &, asio::any_completion_handler<void(bool)>)>;
+
+} // namespace detail
 
 // A registered WebSocket route: the ws handler plus its middleware chain.
 struct WsRouteEntry {
@@ -291,43 +300,20 @@ class Router {
     }
 
     // --- HTTP reverse-proxy routes ---
-    Router &http_proxy(std::string path, HttpProxyTarget target, ClientConfig client_cfg = {}) {
-        auto scoped_registration = scoped(std::move(path), {});
-        m_http_proxy_exact.emplace(
-            std::move(scoped_registration.first),
-            HttpProxyRoute{std::move(target), std::move(client_cfg), std::move(scoped_registration.second)});
-        return *this;
-    }
+    //
+    // Defined in handler/router_proxy.h. The definitions install the proxy
+    // runtime (handler/http_proxy.h), which pulls in the client stack; keeping
+    // them out of this header is what lets net/server.h avoid compiling
+    // client/http.h. The dummy template parameter keeps the definitions from
+    // being instantiated unless a proxy route is actually registered.
+    // <simple_http.h> includes router_proxy.h.
+    template <typename Deferred = void>
+    Router &http_proxy(std::string path, HttpProxyTarget target, ClientConfig client_cfg = {});
+    template <typename Deferred = void>
+    Router &http_proxy_regex(const std::string &pattern, HttpProxyTarget target, ClientConfig client_cfg = {});
 
-    Router &http_proxy_regex(const std::string &pattern, HttpProxyTarget target, ClientConfig client_cfg = {}) {
-        auto scoped_registration = scoped(pattern, {});
-        const std::string full_pattern = m_scopes.empty() ? pattern : scope_regex(pattern);
-        try {
-            m_http_proxy_regex.emplace_back(
-                RegexRoute{simple_http_regex::regex{full_pattern}},
-                HttpProxyRoute{std::move(target), std::move(client_cfg), std::move(scoped_registration.second)});
-        } catch (const std::exception &e) {
-            SIMPLE_HTTP_ERROR_LOG("invalid http proxy regex [{}]: {}", pattern, e.what());
-        }
-        return *this;
-    }
-
-    // Registers a static file site. It becomes a dispatch stage (after routes,
-    // before the fallback), so a real route always wins over a file.
-    Router &static_files(std::shared_ptr<StaticFiles> site) {
-        if (!site || !site->enabled()) {
-            SIMPLE_HTTP_INFO_LOG("static files: ignoring a disabled site");
-            return *this;
-        }
-        if (!m_scopes.empty()) {
-            SIMPLE_HTTP_ERROR_LOG("static files: cannot register inside group('{}'); register the site outside "
-                                  "the group and protect its prefix with middleware",
-                                  m_scopes.back().prefix);
-            return *this;
-        }
-        m_static.push_back(std::move(site));
-        return *this;
-    }
+    // Registers a static file site. Defined in handler/router_static.h.
+    Router &static_files(std::shared_ptr<StaticFiles> site);
 
     template <typename F> Router &fallback(F &&handler) {
         m_fallback = make_handler(std::forward<F>(handler));
@@ -770,13 +756,26 @@ class Router {
         }
 
         if (auto proxy = find_http_proxy(path)) {
+            if (!m_http_proxy_runner) {
+                // A route can only be registered through http_proxy() /
+                // http_proxy_regex(), which also install the runner. This is a
+                // defensive failure for a Router linked without the proxy
+                // runtime (handler/router_proxy.h).
+                SIMPLE_HTTP_ERROR_LOG("http proxy route matched but no runner is installed; "
+                                      "include handler/router_proxy.h (or <simple_http.h>)");
+                res->status(status::internal_server_error);
+                res->content_type("text/plain; charset=utf-8");
+                res->async_send("500 Internal Server Error", finish_with(std::move(done)));
+                return;
+            }
             const bool client_is_tls = ssl.has_value() && *ssl != nullptr;
+            const detail::HttpProxyRunner runner = m_http_proxy_runner;
             auto target = std::move(proxy->target);
             auto client_cfg = std::move(proxy->client_cfg);
-            Next terminal = [client_is_tls, target = std::move(target), client_cfg = std::move(client_cfg)](
+            Next terminal = [runner, client_is_tls, target = std::move(target), client_cfg = std::move(client_cfg)](
                                 RequestPtr r, ResponsePtr w, SslHandle, HandlerCompletion finish) mutable {
-                run_http_proxy(std::move(r), std::move(w), client_is_tls, std::move(target), std::move(client_cfg),
-                               std::move(finish));
+                runner(std::move(r), std::move(w), client_is_tls, std::move(target), std::move(client_cfg),
+                       std::move(finish));
             };
             if (proxy->middlewares.empty()) {
                 terminal(std::move(req), std::move(res), ssl, std::move(done));
@@ -825,14 +824,13 @@ class Router {
                           HandlerCompletion done) const {
         if (index < m_static.size()) {
             auto self = this;
-            m_static[index]->try_serve(
-                req, res, [self, index, req, res, ssl, done = std::move(done)](bool served) mutable {
-                    if (served) {
-                        std::move(done)();
-                        return;
-                    }
-                    self->run_static_stage(index + 1, std::move(req), std::move(res), ssl, std::move(done));
-                });
+            m_static[index](req, res, [self, index, req, res, ssl, done = std::move(done)](bool served) mutable {
+                if (served) {
+                    std::move(done)();
+                    return;
+                }
+                self->run_static_stage(index + 1, std::move(req), std::move(res), ssl, std::move(done));
+            });
             return;
         }
         if (m_fallback) {
@@ -1257,7 +1255,7 @@ class Router {
     std::shared_ptr<openapi::OpenApiSpec> m_openapi{std::make_shared<openapi::OpenApiSpec>()};
     std::deque<std::pair<RegexRoute, RouteEntry>> m_regex;
     std::optional<Handler> m_fallback;
-    std::vector<std::shared_ptr<StaticFiles>> m_static;
+    std::vector<detail::StaticStageFn> m_static;
     std::vector<Middleware> m_middleware;
     Middleware m_cors;
     std::vector<RegistrationScope> m_scopes;
@@ -1277,6 +1275,9 @@ class Router {
 
     std::unordered_map<std::string, HttpProxyRoute, StringHash, std::equal_to<>> m_http_proxy_exact;
     std::deque<std::pair<RegexRoute, HttpProxyRoute>> m_http_proxy_regex;
+    // Installed by http_proxy()/http_proxy_regex() (handler/router_proxy.h).
+    // Null until then; no proxy route can exist, so dispatch never reaches it.
+    detail::HttpProxyRunner m_http_proxy_runner{nullptr};
 };
 
 } // namespace simple_http

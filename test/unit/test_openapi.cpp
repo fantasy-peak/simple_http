@@ -11,9 +11,9 @@
 #include <variant>
 #include <vector>
 
-#include "simple_http.h"
 #include "test_support.h"
 #include <simple_http/core/asio_compat.h>
+#include <simple_http/openapi/openapi.h>
 
 using namespace simple_http;
 using namespace simple_http::test;

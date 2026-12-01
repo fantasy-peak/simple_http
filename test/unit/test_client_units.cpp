@@ -9,8 +9,8 @@
 #include <vector>
 
 #include "../support/static_fixture.h"
-#include "simple_http.h"
 #include "test_support.h"
+#include <simple_http/client.h>
 #include <simple_http/core/asio_compat.h>
 
 using namespace simple_http;

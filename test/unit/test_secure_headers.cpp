@@ -6,9 +6,9 @@
 #include <memory>
 #include <string>
 
-#include "simple_http.h"
 #include "test_support.h"
 #include <simple_http/core/asio_compat.h>
+#include <simple_http/server.h>
 
 using namespace simple_http;
 using namespace simple_http::test;

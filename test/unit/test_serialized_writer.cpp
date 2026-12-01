@@ -14,7 +14,6 @@
 #include <string>
 #include <vector>
 
-#include "simple_http.h"
 #include "simple_http/transport/serialized_writer.h"
 #include "test_support.h"
 #include <simple_http/core/asio_compat.h>

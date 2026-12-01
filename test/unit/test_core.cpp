@@ -4,7 +4,6 @@
 #include <string>
 #include <vector>
 
-#include "simple_http.h"
 #include "test_support.h"
 
 using namespace simple_http;

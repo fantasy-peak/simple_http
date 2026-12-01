@@ -27,8 +27,8 @@
 #include <string_view>
 #include <thread>
 
-#include "simple_http.h"
 #include <simple_http/core/asio_compat.h>
+#include <simple_http/server.h>
 
 #include "../support/coro_compat.h"
 

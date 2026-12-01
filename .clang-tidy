@@ -1,0 +1,46 @@
+# clang-tidy settings.
+#
+#   clang-tidy -p build-dbg --header-filter='include/simple_http/.*' test/server/fixtures/server.cpp
+#
+# The build already treats warnings as errors, and CI runs a sanitizer build.
+# What neither does is read the code: unused parameters, accidental copies of
+# expensive types, exception-unsafe patterns and the rest of this list are
+# invisible to the compiler and to the tests alike.
+#
+# This is a header-only library, so everything worth checking lives in headers —
+# HeaderFilterRegex is what makes the checks apply to it at all rather than only
+# to the test translation units that include it.
+---
+Checks: >
+  bugprone-*,
+  performance-*,
+  modernize-*,
+  cppcoreguidelines-*,
+  misc-*,
+  readability-*,
+
+  # Checks that fight the standard library or restate decisions this project has
+  # already made deliberately.
+  -modernize-use-trailing-return-type,
+  -modernize-use-nodiscard,
+  -modernize-concat-nested-namespaces,
+  -readability-identifier-length,
+  -readability-magic-numbers,
+  -readability-identifier-naming,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -cppcoreguidelines-pro-type-vararg,
+  -cppcoreguidelines-avoid-non-const-global-variables,
+  -cppcoreguidelines-pro-bounds-array-to-pointer-decay,
+  -cppcoreguidelines-pro-bounds-pointer-arithmetic,
+  -cppcoreguidelines-avoid-do-while,
+  -misc-non-private-member-variables-in-classes,
+
+WarningsAsErrors: ''
+HeaderFilterRegex: 'include/simple_http/.*'
+FormatStyle: file
+CheckOptions:
+  # Coroutines and asio handlers are deliberately not nodiscard-clean: a
+  # `co_spawn(..., asio::detached)` whose result is ignored is the normal shape,
+  # and the library returns [[nodiscard]] awaitables where it matters.
+  - key: cppcoreguidelines-special-member-functions.AllowSoleDefaultDtor
+    value: true

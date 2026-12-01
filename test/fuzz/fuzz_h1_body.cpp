@@ -15,8 +15,9 @@
 #include <string>
 #include <utility>
 
-#include "simple_http.h"
 #include <simple_http/core/asio_compat.h>
+#include <simple_http/engine/h1/h1_engine.h>
+#include <simple_http/proto.h>
 
 #include "../support/coro_compat.h"
 

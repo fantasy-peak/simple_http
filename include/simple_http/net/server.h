@@ -279,14 +279,22 @@ class Server {
         return *this;
     }
 
+    // Function templates on a dummy type: instantiating them is what pulls in
+    // the proxy runtime and, through it, the client stack. A non-template
+    // definition here would drag client/http.h into every server-only
+    // translation unit. The definitions live in handler/router_proxy.h;
+    // <simple_http.h> includes both.
+    template <typename Deferred = void>
     Server &http_proxy(std::string path, HttpProxyTarget target, ClientConfig client_cfg = {}) {
-        m_router->http_proxy(std::move(path), std::move(target), std::move(client_cfg));
+        m_router->template http_proxy<Deferred>(std::move(path), std::move(target), std::move(client_cfg));
         return *this;
     }
+    template <typename Deferred = void>
     Server &http_proxy_regex(const std::string &pattern, HttpProxyTarget target, ClientConfig client_cfg = {}) {
-        m_router->http_proxy_regex(pattern, std::move(target), std::move(client_cfg));
+        m_router->template http_proxy_regex<Deferred>(pattern, std::move(target), std::move(client_cfg));
         return *this;
     }
+    // Defined in handler/router_static.h; include it or <simple_http/server.h>.
     Server &static_files(std::shared_ptr<StaticFiles> site) {
         m_router->static_files(std::move(site));
         return *this;

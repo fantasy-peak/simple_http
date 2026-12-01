@@ -15,9 +15,9 @@
 #include <string_view>
 #include <vector>
 
-#include "simple_http.h"
 #include "test_support.h"
 #include <simple_http/core/asio_compat.h>
+#include <simple_http/engine/h1/h1_engine.h>
 
 #if defined(SIMPLE_HTTP_USE_STANDALONE_ASIO)
 #include <asio/experimental/awaitable_operators.hpp>

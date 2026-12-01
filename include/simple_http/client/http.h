@@ -777,23 +777,35 @@ class Client : public std::enable_shared_from_this<Client> {
     friend class RequestBuilder;
     using DialDone = asio::any_completion_handler<void(error_code, std::shared_ptr<detail::ClientSession>)>;
 
+    // These entry points are function templates on a dummy type on purpose.
+    // Their bodies name the concrete transport/session specializations
+    // (Http1ClientSession<TlsTransport<ssl::stream<...>>>, the nested-TLS and
+    // h2 variants, ...), so a non-template definition would instantiate that
+    // whole stack in every translation unit that merely includes this header
+    // -- measured at ~8s per TU. Deferring to a template keeps the include
+    // cheap and pays the instantiation only in TUs that actually use Client.
+    template <typename Deferred = void>
     void send_hop(std::shared_ptr<Request> request, std::string url, std::size_t max_body_bytes, std::size_t redirects,
                   std::size_t retries, std::chrono::milliseconds response_head_timeout,
                   std::chrono::milliseconds body_idle_timeout, HttpVersionPolicy version,
                   std::shared_ptr<detail::HopCancel> cancel,
                   asio::any_completion_handler<void(error_code, Response)> done) const;
+    template <typename Deferred = void>
     void open_stream_hop(std::string url, StreamSpec spec, std::size_t max_body_bytes,
                          std::shared_ptr<detail::HopCancel> cancel,
                          asio::any_completion_handler<void(error_code, std::shared_ptr<Stream>)> done) const;
     // `cancel` is the overall request_timeout's flag. The dial callbacks may run
     // after that timeout completed the caller and destroyed a stack Client, so
     // they must stop before dereferencing `self`.
+    template <typename Deferred = void>
     void dial(const detail::Url &url, HttpVersionPolicy version, bool allow_0rtt,
               std::shared_ptr<detail::EarlyOpen> early, std::shared_ptr<detail::HopCancel> cancel, DialDone done) const;
 #ifdef SIMPLE_HTTP_ENABLE_HTTP3
+    template <typename Deferred = void>
     void dial_h3(const detail::Url &url, bool allow_0rtt, std::shared_ptr<detail::EarlyOpen> early,
                  std::shared_ptr<detail::HopCancel> cancel, DialDone done) const;
 #endif
+    template <typename Deferred = void>
     void dial_via_proxy(const detail::Url &url, const ProxyConfig &proxy, HttpVersionPolicy version,
                         std::shared_ptr<detail::HopCancel> cancel, DialDone done) const;
     // Builds the h1/h2 session for an already-connected byte stream. `version`
@@ -811,8 +823,10 @@ class Client : public std::enable_shared_from_this<Client> {
     void tls_handshake_and_start(std::shared_ptr<Transport> transport, const detail::Url &url,
                                  HttpVersionPolicy version, std::shared_ptr<detail::HopCancel> cancel,
                                  DialDone done) const;
+    template <typename Deferred = void>
     void open_ws_hop(std::string url, WebSocketSpec spec, std::shared_ptr<detail::HopCancel> cancel,
                      asio::any_completion_handler<void(error_code, std::shared_ptr<WebSocket>)> done) const;
+    template <typename Deferred = void>
     void open_ws_via_proxy(const detail::Url &url, const ProxyConfig &proxy, std::string path, std::string authority,
                            WebSocketSpec spec, std::shared_ptr<detail::HopCancel> cancel,
                            asio::any_completion_handler<void(error_code, std::shared_ptr<WebSocket>)> done) const;
@@ -1623,6 +1637,7 @@ inline std::string resolve_redirect(const Url &base, std::string_view location) 
 
 } // namespace detail
 
+template <typename Deferred>
 inline void Client::dial(const detail::Url &url, HttpVersionPolicy version, bool allow_0rtt,
                          std::shared_ptr<detail::EarlyOpen> early, std::shared_ptr<detail::HopCancel> cancel,
                          DialDone done) const {
@@ -1724,6 +1739,7 @@ inline void Client::dial(const detail::Url &url, HttpVersionPolicy version, bool
 }
 
 #ifdef SIMPLE_HTTP_ENABLE_HTTP3
+template <typename Deferred>
 inline void Client::dial_h3(const detail::Url &url, bool allow_0rtt, std::shared_ptr<detail::EarlyOpen> early,
                             std::shared_ptr<detail::HopCancel> cancel, DialDone done) const {
     if (cancel && cancel->cancelled) {
@@ -1787,6 +1803,7 @@ inline void Client::dial_h3(const detail::Url &url, bool allow_0rtt, std::shared
 }
 #endif
 
+template <typename Deferred>
 inline void Client::dial_via_proxy(const detail::Url &url, const ProxyConfig &proxy, HttpVersionPolicy version,
                                    std::shared_ptr<detail::HopCancel> cancel, DialDone done) const {
     auto self = keep_alive();
@@ -1973,6 +1990,7 @@ inline void Client::dial_via_proxy(const detail::Url &url, const ProxyConfig &pr
         });
 }
 
+template <typename Deferred>
 inline void Client::send_hop(std::shared_ptr<Request> request, std::string url, std::size_t max_body_bytes,
                              std::size_t redirects, std::size_t retries,
                              std::chrono::milliseconds response_head_timeout,
@@ -2341,6 +2359,7 @@ inline void Client::send_hop(std::shared_ptr<Request> request, std::string url, 
     }
 }
 
+template <typename Deferred>
 inline void
 Client::open_stream_hop(std::string url, StreamSpec spec, std::size_t max_body_bytes,
                         std::shared_ptr<detail::HopCancel> cancel,
@@ -2505,6 +2524,7 @@ inline void Client::ws_tls_handshake_and_start(
         });
 }
 
+template <typename Deferred>
 inline void
 Client::open_ws_via_proxy(const detail::Url &url, const ProxyConfig &proxy, std::string path, std::string authority,
                           WebSocketSpec spec, std::shared_ptr<detail::HopCancel> cancel,
@@ -2712,6 +2732,7 @@ Client::open_ws_via_proxy(const detail::Url &url, const ProxyConfig &proxy, std:
         });
 }
 
+template <typename Deferred>
 inline void Client::open_ws_hop(std::string url, WebSocketSpec spec, std::shared_ptr<detail::HopCancel> cancel,
                                 asio::any_completion_handler<void(error_code, std::shared_ptr<WebSocket>)> done) const {
     if (cancel && cancel->cancelled) {

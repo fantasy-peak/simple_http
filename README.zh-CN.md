@@ -16,6 +16,10 @@ token。C++17 下可以使用回调、`asio::deferred`、`asio::detached` 和
 - **许可证：** MIT
 - **最低标准：** C++17
 - **伞形头：** `#include <simple_http.h>`
+- **仅服务端聚合：** `#include <simple_http/server.h>`
+- **仅客户端聚合：** `#include <simple_http/client.h>`
+- **core + proto 聚合：** `#include <simple_http/proto.h>`
+- **可选桥接：** `<simple_http/proxy.h>`、`handler/jwt.h`、`handler/jwks_fetch.h`、`openapi/openapi.h`
 
 ---
 
