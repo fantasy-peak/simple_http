@@ -294,6 +294,7 @@ class Server {
         m_router->template http_proxy_regex<Deferred>(pattern, std::move(target), std::move(client_cfg));
         return *this;
     }
+    // Defined in handler/router_static.h; include it or <simple_http/server.h>.
     Server &static_files(std::shared_ptr<StaticFiles> site) {
         m_router->static_files(std::move(site));
         return *this;

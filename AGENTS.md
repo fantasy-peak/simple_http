@@ -1354,6 +1354,9 @@ test/run.sh server-diff
     定义）。`simple_http/client.h` 只含 `client/`；`simple_http.h` 保持全量。
     `handler/router_static.h`、`handler/jwks_fetch.h`、`openapi/openapi_doc.h`、
     `simple_http/server.h`、`simple_http/client.h`、`simple_http.h`。
+    直接 include `net/server.h` 的 TU 在调用 `Server::static_files` 或
+    `Server::http_proxy*` 前还必须 include `handler/router_static.h` 或
+    `handler/router_proxy.h`，否则是链接期未定义。
 
 ---
 

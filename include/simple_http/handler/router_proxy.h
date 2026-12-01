@@ -21,7 +21,9 @@ namespace simple_http {
 
 template <typename Deferred>
 inline Router &Router::http_proxy(std::string path, HttpProxyTarget target, ClientConfig client_cfg) {
-    m_http_proxy_runner = &run_http_proxy<Deferred>;
+    // Do not forward Deferred: it would instantiate a separate run_http_proxy
+    // (and client stack) per distinct type for no benefit.
+    m_http_proxy_runner = &run_http_proxy<>;
     auto scoped_registration = scoped(std::move(path), {});
     m_http_proxy_exact.emplace(
         std::move(scoped_registration.first),
@@ -31,7 +33,7 @@ inline Router &Router::http_proxy(std::string path, HttpProxyTarget target, Clie
 
 template <typename Deferred>
 inline Router &Router::http_proxy_regex(const std::string &pattern, HttpProxyTarget target, ClientConfig client_cfg) {
-    m_http_proxy_runner = &run_http_proxy<Deferred>;
+    m_http_proxy_runner = &run_http_proxy<>;
     auto scoped_registration = scoped(pattern, {});
     const std::string full_pattern = m_scopes.empty() ? pattern : scope_regex(pattern);
     try {
