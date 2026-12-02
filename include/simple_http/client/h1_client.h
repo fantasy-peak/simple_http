@@ -929,7 +929,6 @@ class Http1ClientSession final : public ClientSession,
             m_body_complete = true;
         }
 
-        m_status = status;
         m_head_parsed = true;
         // RFC 9112 §9.3: an HTTP/1.0 response is close-delimited unless it says
         // "Connection: keep-alive". Caching it as reusable sends the next request
@@ -1234,7 +1233,6 @@ class Http1ClientSession final : public ClientSession,
     // Cancellation slot of the pending head/body read, captured at the entry
     // points so per-operation deadlines survive the intermediate wrappers.
     asio::cancellation_slot m_read_slot;
-    int m_status{0};
     BodyMode m_body_mode{BodyMode::None};
     std::uint64_t m_body_remaining{0};
     // Chunked body state: bytes left in the current chunk, and whether the

@@ -67,7 +67,7 @@ class Body {
     // an empty executor and throw bad_executor.
     Body(Body &&other) noexcept
         : m_exec(other.m_exec), m_capacity(other.m_capacity), m_channel(std::move(other.m_channel)), m_eof(other.m_eof),
-          m_pending_eof(other.m_pending_eof), m_terminated(other.m_terminated), m_fed(other.m_fed),
+          m_pending_eof(other.m_pending_eof), m_terminated(other.m_terminated),
           m_pending_error(std::move(other.m_pending_error)), m_on_consumed(std::move(other.m_on_consumed)),
           m_first_read_hook(std::move(other.m_first_read_hook)), m_pull(std::move(other.m_pull)),
           m_decoder(std::move(other.m_decoder)), m_max_decoded(other.m_max_decoded),
@@ -82,7 +82,6 @@ class Body {
         m_eof = other.m_eof;
         m_pending_eof = other.m_pending_eof;
         m_terminated = other.m_terminated;
-        m_fed = other.m_fed;
         m_pending_error = std::move(other.m_pending_error);
         m_on_consumed = std::move(other.m_on_consumed);
         m_first_read_hook = std::move(other.m_first_read_hook);
@@ -127,9 +126,6 @@ class Body {
     [[nodiscard]] asio::any_io_executor get_executor() const noexcept { return m_exec; }
 
     bool eof() const { return m_eof; }
-    // Whether any chunk was handed to feed() (set_body included). Lets a client
-    // tell "no body was ever supplied" from "a body was fed but not finished".
-    bool fed() const { return m_fed; }
     // Whether finish()/fail() has been called. A directly-fed body must be
     // finished before it can be handed to the buffered client send().
     bool finished() const { return m_terminated; }
@@ -141,7 +137,6 @@ class Body {
     [[nodiscard]] bool feed(std::string &&data) {
         if (!channel().try_send(error_code{}, std::move(data)))
             return false;
-        m_fed = true;
         return true;
     }
 
@@ -203,7 +198,6 @@ class Body {
         m_max_decoded = max_decoded;
         return true;
     }
-    bool decoding() const { return static_cast<bool>(m_decoder); }
 
   private:
     // The frame channel is created on first use. HTTP/1.x runs the body in pull
@@ -518,7 +512,6 @@ class Body {
     bool m_pending_eof{false};
     // A terminator (finish or fail) has been recorded; only the first one wins.
     bool m_terminated{false};
-    bool m_fed{false};
     std::optional<error_code> m_pending_error;
     std::function<void(std::size_t)> m_on_consumed;
     FirstReadHook m_first_read_hook;

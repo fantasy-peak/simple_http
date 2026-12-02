@@ -650,6 +650,11 @@ class Server {
         // stop() reaches a shard by posting a task to the same context.
         struct WorkerState {
             std::vector<std::weak_ptr<std::function<void()>>> closers;
+            // Sweep expired entries only once the vector has grown since the
+            // last sweep. Sweeping on every accept made a burst of N
+            // connections cost O(N^2) expired-entry scans; doubling the
+            // threshold makes each sweep amortised O(1) per registration.
+            std::size_t sweep_at{64};
         };
         std::vector<WorkerState> workers;
 
@@ -662,13 +667,17 @@ class Server {
 
         // Worker-thread only.
         void register_closer(std::size_t worker, const std::shared_ptr<std::function<void()>> &closer) {
-            auto &closers = workers[worker].closers;
-            // Drop entries whose connection is gone; otherwise a long-running
-            // server grows this vector by one slot per connection until stop().
-            closers.erase(
-                std::remove_if(closers.begin(), closers.end(),
-                               [](const std::weak_ptr<std::function<void()>> &entry) { return entry.expired(); }),
-                closers.end());
+            auto &state = workers[worker];
+            auto &closers = state.closers;
+            if (closers.size() >= state.sweep_at) {
+                // Drop entries whose connection is gone; otherwise a long-running
+                // server grows this vector by one slot per connection until stop().
+                closers.erase(
+                    std::remove_if(closers.begin(), closers.end(),
+                                   [](const std::weak_ptr<std::function<void()>> &entry) { return entry.expired(); }),
+                    closers.end());
+                state.sweep_at = std::max<std::size_t>(64, closers.size() * 2);
+            }
             closers.push_back(closer);
         }
 

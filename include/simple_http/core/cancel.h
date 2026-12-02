@@ -63,19 +63,6 @@ template <typename Handler, typename Slot> bool install_cancel_handler(Slot slot
     return true;
 }
 
-// Complete a caller from a cancellation handler without destroying its
-// cancellation_state while the signal is still emitting. The completion must
-// always be posted to the owner executor, never invoked inline.
-template <typename Executor, typename Done> void post_cancelled(Executor executor, Done done) {
-    asio::post(std::move(executor), [done = std::move(done)]() mutable { std::move(done)(cancelled_error()); });
-}
-
-template <typename Executor, typename Done, typename Arg> void post_cancelled(Executor executor, Done done, Arg arg) {
-    asio::post(std::move(executor), [done = std::move(done), arg = std::move(arg)]() mutable {
-        std::move(done)(cancelled_error(), std::move(arg));
-    });
-}
-
 // RAII owner for the single handler installed in a slot that belongs to one
 // operation (not a caller-owned associator). `clear()` before completing, and
 // the destructor also clears it so a dropped operation cannot leave a stale

@@ -773,8 +773,8 @@ class WebSocket {
     template <typename Token> auto async_read(Token &&token) {
         auto backend = m_backend;
         return asio::async_compose<Token, void(error_code, WsMessage)>(
-            ReadOp{[backend](WsReadCompletion done) mutable { backend->read(std::move(done)); },
-                   backend->get_executor()},
+            make_read_op([backend](WsReadCompletion done) mutable { backend->read(std::move(done)); },
+                         backend->get_executor()),
             token, backend->get_executor());
     }
 
@@ -787,10 +787,9 @@ class WebSocket {
     template <typename Token> auto async_write(std::string data, bool text, Token &&token) {
         auto backend = m_backend;
         return asio::async_compose<Token, void(error_code)>(
-            WriteOp{[backend, data = std::move(data), text](WriteCompletion done) mutable {
-                        backend->write(std::move(data), text, std::move(done));
-                    },
-                    backend->get_executor()},
+            make_write_op([backend, data = std::move(data), text](
+                              WriteCompletion done) mutable { backend->write(std::move(data), text, std::move(done)); },
+                          backend->get_executor()),
             token, backend->get_executor());
     }
 
@@ -803,28 +802,26 @@ class WebSocket {
     template <typename Token> auto async_write_view(std::string_view data, bool text, Token &&token) {
         auto backend = m_backend;
         return asio::async_compose<Token, void(error_code)>(
-            WriteOp{[backend, data, text](WriteCompletion done) mutable {
-                        backend->write_view(data, text, std::move(done));
-                    },
-                    backend->get_executor()},
+            make_write_op([backend, data,
+                           text](WriteCompletion done) mutable { backend->write_view(data, text, std::move(done)); },
+                          backend->get_executor()),
             token, backend->get_executor());
     }
 
     template <typename Token> auto async_ping(std::string payload, Token &&token) {
         auto backend = m_backend;
         return asio::async_compose<Token, void(error_code)>(
-            WriteOp{[backend, payload = std::move(payload)](WriteCompletion done) mutable {
-                        backend->ping(std::move(payload), std::move(done));
-                    },
-                    backend->get_executor()},
+            make_write_op([backend, payload = std::move(payload)](
+                              WriteCompletion done) mutable { backend->ping(std::move(payload), std::move(done)); },
+                          backend->get_executor()),
             token, backend->get_executor());
     }
 
     template <typename Token> auto async_close(Token &&token) {
         auto backend = m_backend;
         return asio::async_compose<Token, void(error_code)>(
-            WriteOp{[backend](WriteCompletion done) mutable { backend->close(std::move(done)); },
-                    backend->get_executor()},
+            make_write_op([backend](WriteCompletion done) mutable { backend->close(std::move(done)); },
+                          backend->get_executor()),
             token, backend->get_executor());
     }
 
@@ -840,22 +837,22 @@ class WebSocket {
 
     template <typename Token> auto async_enable_write_compression(bool enable, Token &&token) {
         auto backend = m_backend;
-        return asio::async_compose<Token, void(error_code)>(WriteOp{[backend, enable](WriteCompletion done) mutable {
-                                                                        backend->enable_write_compression(
-                                                                            enable, std::move(done));
-                                                                    },
-                                                                    backend->get_executor()},
+        return asio::async_compose<Token, void(error_code)>(make_write_op(
+                                                                [backend, enable](WriteCompletion done) mutable {
+                                                                    backend->enable_write_compression(enable,
+                                                                                                      std::move(done));
+                                                                },
+                                                                backend->get_executor()),
                                                             token, backend->get_executor());
     }
 
     template <typename Token> auto async_set_compression_level(int level, Token &&token) {
         auto backend = m_backend;
-        return asio::async_compose<Token, void(error_code)>(WriteOp{[backend, level](WriteCompletion done) mutable {
-                                                                        backend->set_compression_level(level,
-                                                                                                       std::move(done));
-                                                                    },
-                                                                    backend->get_executor()},
-                                                            token, backend->get_executor());
+        return asio::async_compose<Token, void(error_code)>(
+            make_write_op([backend, level](
+                              WriteCompletion done) mutable { backend->set_compression_level(level, std::move(done)); },
+                          backend->get_executor()),
+            token, backend->get_executor());
     }
 
     bool compression_negotiated() const { return m_backend->compression_negotiated(); }
@@ -867,8 +864,13 @@ class WebSocket {
     void run_writer() { m_backend->run_writer(); }
 
   private:
-    struct ReadOp {
-        std::function<void(WsReadCompletion)> start;
+    // Templated on the start callable: storing the lambda directly (instead of
+    // a std::function) removes a type-erasure allocation from every read and
+    // write. The factory functions below name the deduced type explicitly,
+    // because aggregate CTAD only exists from C++20 and this header also builds
+    // on the C++17 baseline.
+    template <typename Start> struct ReadOp {
+        Start start;
         asio::any_io_executor ex;
         bool started{false};
 
@@ -879,7 +881,7 @@ class WebSocket {
                 started = true;
                 // The completion handler construction below moves this
                 // composed operation (including `start`) into it; invoke a local
-                // copy so the call target is not a moved-from std::function.
+                // move so the call target is not the moved-from member.
                 auto action = std::move(start);
                 action(WsReadCompletion(std::move(self)));
                 return;
@@ -888,8 +890,8 @@ class WebSocket {
         }
     };
 
-    struct WriteOp {
-        std::function<void(WriteCompletion)> start;
+    template <typename Start> struct WriteOp {
+        Start start;
         asio::any_io_executor ex;
         bool started{false};
 
@@ -905,6 +907,14 @@ class WebSocket {
             self.complete(ec);
         }
     };
+
+    template <typename Start> static ReadOp<std::decay_t<Start>> make_read_op(Start &&start, asio::any_io_executor ex) {
+        return {std::forward<Start>(start), std::move(ex)};
+    }
+    template <typename Start>
+    static WriteOp<std::decay_t<Start>> make_write_op(Start &&start, asio::any_io_executor ex) {
+        return {std::forward<Start>(start), std::move(ex)};
+    }
 
     std::shared_ptr<WsBackend> m_backend;
 };

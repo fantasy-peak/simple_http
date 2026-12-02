@@ -265,12 +265,6 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
         send_loop();
     }
 
-    // Stop admitting new connections while leaving the established ones
-    // running. The server calls this when it starts draining: packets for a
-    // known CID still reach their connection, but an Initial for a new one is
-    // dropped instead of allocating state and a handler.
-    void begin_drain() { m_draining.store(true, std::memory_order_release); }
-
     Executor get_executor() const { return m_executor; }
 
     // Stop listening. Connections are left alone; use shutdown_connections()
@@ -473,11 +467,7 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
 
         // No connection owns this Destination Connection ID. Either it is a new
         // Initial (which is how connections are born), or it is a stale packet
-        // for a connection that is gone. During a drain we refuse to give a
-        // new connection a handler slot: existing CIDs were handled above.
-        if (m_draining.load(std::memory_order_acquire)) {
-            return;
-        }
+        // for a connection that is gone.
         ngtcp2_pkt_hd hd{};
         if (ngtcp2_accept(&hd, data.data(), data.size()) != 0) {
             // A packet we cannot accept. If it is a short-header packet long
@@ -610,7 +600,6 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
         // this entry each fragment looks like a new connection, the ClientHello
         // is never reassembled, and no session ticket is ever decrypted.
         associate_cid(span<const std::uint8_t>{vc.dcid, vc.dcidlen}, std::weak_ptr<Connection>(conn));
-        m_live.push_back(conn);
         conn->on_datagram(data, remote);
 
         serve(conn);
@@ -623,7 +612,6 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
         auto self = this->shared_from_this();
         m_serve(conn, [self, conn]() mutable {
             conn->async_await_closed([self, conn]() mutable {
-                self->m_live.erase(std::remove(self->m_live.begin(), self->m_live.end(), conn), self->m_live.end());
                 // Its IDs are dead with it: nothing can route to this connection
                 // again, and the weak entries would otherwise outlive it by the
                 // process.
@@ -892,13 +880,11 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
     // Which keys in `m_by_cid` belong to which connection, so they can be
     // released when it ends (see associate_cid / forget_cids).
     std::unordered_map<const Connection *, std::vector<CidKey>> m_cids_by_conn;
-    std::vector<ConnectionPtr> m_live;
 
     std::deque<SendItem> m_send_queue;
     asio::experimental::concurrent_channel<void(error_code)> m_send_wake{m_executor, 128};
     bool m_started{false};
     bool m_closed{false};
-    std::atomic<bool> m_draining{false};
 };
 
 } // namespace simple_http::quic

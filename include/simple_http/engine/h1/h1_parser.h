@@ -502,19 +502,7 @@ class H1Parser {
     }
 
     static bool is_http_scheme(std::string_view scheme) {
-        auto eq = [](std::string_view a, std::string_view b) {
-            if (a.size() != b.size()) {
-                return false;
-            }
-            for (std::size_t i = 0; i < a.size(); ++i) {
-                const char c = static_cast<char>(a[i] >= 'A' && a[i] <= 'Z' ? a[i] - 'A' + 'a' : a[i]);
-                if (c != b[i]) {
-                    return false;
-                }
-            }
-            return true;
-        };
-        return eq(scheme, "http") || eq(scheme, "https");
+        return iequals_ci(scheme, "http") || iequals_ci(scheme, "https");
     }
 
     // Header field parsing: split on the first ':', skip leading spaces in the

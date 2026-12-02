@@ -49,13 +49,6 @@ class HpackDecoder {
     // on a malformed block returns false and sets last_error().
     bool decode(std::string_view block, std::vector<HpackHeader> &out);
 
-    // Convenience: decode into a fresh vector.
-    std::vector<HpackHeader> decode(std::string_view block) {
-        std::vector<HpackHeader> out;
-        decode(block, out);
-        return out;
-    }
-
     unsigned int last_error() const { return m_error; }
 
     // The size advertised in SETTINGS_HEADER_TABLE_SIZE: the largest dynamic
@@ -394,8 +387,7 @@ inline bool HpackDecoder::decode(std::string_view block, std::vector<HpackHeader
                 return false;
             std::string name, value;
             if (index != 0) {
-                std::string dummy;
-                if (!resolve_index(index, name, dummy)) {
+                if (!resolve_index_name(index, name)) {
                     m_error = 40152;
                     return false;
                 }

@@ -30,6 +30,7 @@ TEST_CASE("content_encoding: negotiation honouring q-values", "[compression]") {
     CHECK(pick("gzip", config) == "gzip");
     CHECK(pick("br", config) == "br");
     CHECK(pick("GZIP", config) == "gzip");   // case-insensitive
+    CHECK(pick("x-gzip", config) == "gzip"); // historical alias
     CHECK(pick("gzip, br", config) == "br"); // tie goes to brotli
     CHECK(pick("br, gzip", config) == "br");
 
@@ -238,4 +239,7 @@ TEST_CASE("content_encoding: negotiation reads the q parameter, not any letter q
     CHECK_FALSE(negotiate_encoding("gzip;Q=0", config).has_value());
     CHECK(negotiate_encoding("gzip;quality=0", config).value_or("") == "gzip");
     CHECK(negotiate_encoding("gzip;mode=q=0", config).value_or("") == "gzip");
+    // The shared parser treats an unparseable qvalue as if the parameter were
+    // absent (q=1), matching core/accept_encoding.h.
+    CHECK(negotiate_encoding("br;q=abc", config).value_or("") == "br");
 }

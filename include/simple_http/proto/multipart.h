@@ -376,6 +376,14 @@ class MultipartForm {
     std::string build() const {
         std::string out;
         const std::string delim = "--" + m_boundary;
+        // The body size is known up front; reserve it (plus a per-part margin
+        // for the fixed field names and the quote() escapes) instead of growing
+        // the string once per part.
+        std::size_t expected = delim.size() + 4;
+        for (const Part &p : m_parts) {
+            expected += p.data.size() + p.name.size() + p.filename.size() + p.content_type.size() + 64;
+        }
+        out.reserve(expected);
         for (const Part &p : m_parts) {
             out += delim;
             out += "\r\nContent-Disposition: form-data; name=\"" + quote(p.name) + "\"";

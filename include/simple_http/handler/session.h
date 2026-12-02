@@ -70,19 +70,6 @@ inline std::string random_token(std::size_t bytes = 32) {
     return base64_url_encode(raw);
 }
 
-// Constant-time equality for cookie/header tokens (and anything else where a
-// timing side channel would leak the expected value).
-inline bool constant_time_equal(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    unsigned char diff = 0;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
-    }
-    return diff == 0;
-}
-
 // The data a SessionStore persists. Kept deliberately plain (string keys and
 // values) so a store can serialize it however it likes.
 struct SessionData {
@@ -274,13 +261,18 @@ inline Middleware session(std::shared_ptr<SessionStore> store, SessionConfig con
         // state and must run on the connection executor.
         auto exec = req->executor();
 
-        auto after_load = [store, config, req, res, ssl, next, exec,
+        auto after_load = [store, config, req, res, ssl, next, exec, cookie,
                            done = std::move(done)](error_code ec, std::optional<SessionData> loaded) mutable {
             std::string id;
             SessionData data;
             bool fresh = false;
             if (!ec && loaded) {
-                id = std::string{*req->cookie(config.cookie_name)};
+                // Reuse the view resolved before the asynchronous store call:
+                // the request (and its header storage) is captured here, so it
+                // stays valid and the Cookie field is not scanned a second time.
+                if (cookie) {
+                    id = std::string{*cookie};
+                }
                 data = std::move(*loaded);
             }
             if (id.empty()) {

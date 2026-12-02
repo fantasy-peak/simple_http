@@ -403,25 +403,6 @@ inline std::size_t ws_encode_header(char *out, WsOpcode opcode, std::uint64_t le
     return n;
 }
 
-inline void ws_append_header(std::string &out, WsOpcode opcode, std::uint64_t len, bool rsv1 = false) {
-    char buf[10];
-    out.append(buf, ws_encode_header(buf, opcode, len, rsv1));
-}
-
-// Builds a complete server->client data frame (header + payload).
-inline std::string ws_encode_frame(WsOpcode opcode, std::string_view payload, bool rsv1 = false) {
-    std::string out;
-    out.reserve(payload.size() + 10);
-    ws_append_header(out, opcode, payload.size(), rsv1);
-    out.append(payload);
-    return out;
-}
-
-inline std::string ws_encode_text(std::string_view payload) { return ws_encode_frame(WsOpcode::Text, payload); }
-inline std::string ws_encode_binary(std::string_view payload) { return ws_encode_frame(WsOpcode::Binary, payload); }
-inline std::string ws_encode_pong(std::string_view payload) { return ws_encode_frame(WsOpcode::Pong, payload); }
-inline std::string ws_encode_ping(std::string_view payload) { return ws_encode_frame(WsOpcode::Ping, payload); }
-
 // Whether `code` is one a peer is allowed to put on the wire (RFC 6455 §7.4.1).
 // 1004 is reserved, 1005/1006 exist only to be *reported* locally, and 1015 is
 // reserved for a TLS failure only the stack can report — a Close carrying any
@@ -551,14 +532,6 @@ inline std::string ws_close_payload(std::uint16_t code = 1000) {
     payload.push_back(static_cast<char>((code >> 8) & 0xFF));
     payload.push_back(static_cast<char>(code & 0xFF));
     return payload;
-}
-
-// Builds a Close frame; an optional status code is encoded as a 2-byte prefix.
-inline std::string ws_encode_close(std::uint16_t code = 1000) {
-    std::string payload;
-    payload.push_back(static_cast<char>((code >> 8) & 0xFF));
-    payload.push_back(static_cast<char>(code & 0xFF));
-    return ws_encode_frame(WsOpcode::Close, payload);
 }
 
 } // namespace simple_http

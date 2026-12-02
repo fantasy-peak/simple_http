@@ -584,37 +584,6 @@ class Http2ClientSession final : public MultiplexedClientSession<Http2ClientSess
     }
 
   private:
-    // A FIFO of body chunks. std::deque allocates its node map in the default
-    // constructor even when empty, which showed up as several allocations per
-    // h2 stream; a vector with a read cursor allocates only once a chunk is
-    // actually queued.
-    class StringQueue {
-      public:
-        void push_back(std::string value) { m_items.push_back(std::move(value)); }
-        [[nodiscard]] bool empty() const { return m_head >= m_items.size(); }
-        [[nodiscard]] std::size_t size() const { return m_items.size() - m_head; }
-        std::string &front() { return m_items[m_head]; }
-        const std::string &front() const { return m_items[m_head]; }
-        void pop_front() {
-            ++m_head;
-            if (m_head == m_items.size()) {
-                m_items.clear();
-                m_head = 0;
-            } else if (m_head >= 32 && m_head * 2 >= m_items.size()) {
-                m_items.erase(m_items.begin(), m_items.begin() + static_cast<std::ptrdiff_t>(m_head));
-                m_head = 0;
-            }
-        }
-        void clear() {
-            m_items.clear();
-            m_head = 0;
-        }
-
-      private:
-        std::vector<std::string> m_items;
-        std::size_t m_head{0};
-    };
-
     struct Stream {
         std::uint32_t id{0};
         // Weak: the caller owns its stream handle, and the stream owns the
@@ -794,7 +763,7 @@ class Http2ClientSession final : public MultiplexedClientSession<Http2ClientSess
             // between the two is a request-smuggling shape.
             if (name.empty() || name.front() == ':' || is_connection_specific(name) || name == "content-length")
                 continue;
-            if (!is_http_token(name) || contains_ctl(name) || contains_ctl(value)) {
+            if (!valid_request_field(name, value)) {
                 // Refuse the request instead of silently dropping the field: a
                 // caller that put CR/LF into a value is trying to inject a
                 // header, and a mismatch between what it asked for and what
@@ -1357,7 +1326,7 @@ class Http2ClientSession final : public MultiplexedClientSession<Http2ClientSess
         int status = 0;
         bool saw_status = false;
         for (auto &f : fields) {
-            if (contains_ctl(f.name) || contains_ctl(f.value) || has_leading_or_trailing_ws(f.value)) { // §8.2.1
+            if (!valid_response_field(f.name, f.value)) { // §8.2.1
                 reset_stream(id, codec::H2_PROTOCOL_ERROR);
                 return true;
             }
@@ -1370,24 +1339,18 @@ class Http2ClientSession final : public MultiplexedClientSession<Http2ClientSess
                     return true;
                 }
                 saw_status = true;
-                status = parse_status(f.value);
+                status = parse_response_status(f.value);
                 if (status == 0) {
                     reset_stream(id, codec::H2_PROTOCOL_ERROR);
                     return true;
                 }
                 continue;
             }
-            for (char c : f.name) { // uppercase field names are malformed (§8.2.1)
-                if (c >= 'A' && c <= 'Z') {
-                    reset_stream(id, codec::H2_PROTOCOL_ERROR);
-                    return true;
-                }
-            }
-            // A regular field name is an HTTP/1.1 token (RFC 9113 §8.2.1).
-            // HPACK can encode any byte sequence; letting "x y" or "a:b"
-            // through would surface fields that no HTTP/1.1 serializer can
-            // reproduce. The server engine applies the same rule.
-            if (!is_http_token(f.name)) {
+            // A regular field name is a lowercase HTTP/1.1 token (RFC 9113
+            // §8.2.1). HPACK can encode any byte sequence; letting "x y",
+            // "a:b" or "X-Name" through would surface fields that no HTTP/1.1
+            // serializer can reproduce. The server engine applies the same rule.
+            if (!valid_response_field_name(f.name)) {
                 reset_stream(id, codec::H2_PROTOCOL_ERROR);
                 return true;
             }
@@ -1503,18 +1466,6 @@ class Http2ClientSession final : public MultiplexedClientSession<Http2ClientSess
     bool content_length_ok(const Stream &st) const {
         return st.declared_content_length < 0 ||
                static_cast<std::int64_t>(st.body_received) == st.declared_content_length;
-    }
-
-    static int parse_status(std::string_view value) {
-        if (value.size() != 3)
-            return 0;
-        int status = 0;
-        for (char c : value) {
-            if (c < '0' || c > '9')
-                return 0;
-            status = status * 10 + (c - '0');
-        }
-        return (status >= 100 && status <= 599) ? status : 0;
     }
 
     bool on_data(const codec::H2FrameHeader &hdr, std::string_view payload) {

@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -21,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "../core/asio_compat.h"
 #include "../core/base64.h"
@@ -36,6 +38,90 @@
 #include "client_config.h"
 
 namespace simple_http::detail {
+
+// A FIFO of body chunks, shared by the h2 and h3 client sessions.
+//
+// std::deque allocates its node map in the default constructor even when empty,
+// which showed up as several allocations per stream; a vector with a read cursor
+// allocates only once a chunk is actually queued. `begin()`/`end()` expose the
+// live (unconsumed) range for the nghttp3 read callback.
+class StringQueue {
+  public:
+    void push_back(std::string value) { m_items.push_back(std::move(value)); }
+    template <typename... Args> void emplace_back(Args &&...args) { m_items.emplace_back(std::forward<Args>(args)...); }
+    [[nodiscard]] bool empty() const { return m_head >= m_items.size(); }
+    [[nodiscard]] std::size_t size() const { return m_items.size() - m_head; }
+    std::string &front() { return m_items[m_head]; }
+    const std::string &front() const { return m_items[m_head]; }
+    void pop_front() {
+        ++m_head;
+        if (m_head == m_items.size()) {
+            m_items.clear();
+            m_head = 0;
+        } else if (m_head >= 32 && m_head * 2 >= m_items.size()) {
+            m_items.erase(m_items.begin(), m_items.begin() + static_cast<std::ptrdiff_t>(m_head));
+            m_head = 0;
+        }
+    }
+    void clear() {
+        m_items.clear();
+        m_head = 0;
+    }
+
+    using iterator = std::vector<std::string>::iterator;
+    using const_iterator = std::vector<std::string>::const_iterator;
+    iterator begin() { return m_items.begin() + static_cast<std::ptrdiff_t>(m_head); }
+    iterator end() { return m_items.end(); }
+    const_iterator begin() const { return m_items.begin() + static_cast<std::ptrdiff_t>(m_head); }
+    const_iterator end() const { return m_items.end(); }
+
+  private:
+    std::vector<std::string> m_items;
+    std::size_t m_head{0};
+};
+
+// Response field syntax shared by the h2 and h3 clients. RFC 9110 §5.5/§5.6.2
+// applies through RFC 9113 §8.2.1 and RFC 9114 §4.1.2: a field value must not
+// carry CR/LF/NUL and must not lead or trail with SP/HTAB, and a regular field
+// name must be a lowercase HTTP token (pseudo-headers are the caller's job).
+inline bool valid_response_field(std::string_view name, std::string_view value) noexcept {
+    return !contains_ctl(name) && !contains_ctl(value) && !has_leading_or_trailing_ws(value);
+}
+
+inline bool valid_response_field_name(std::string_view name) noexcept {
+    if (!is_http_token(name)) {
+        return false;
+    }
+    for (char c : name) {
+        if (c >= 'A' && c <= 'Z') {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Request field syntax used when serializing an outbound message: a token name
+// and a value with no CR/LF/NUL. is_http_token already rejects control bytes in
+// the name.
+inline bool valid_request_field(std::string_view name, std::string_view value) noexcept {
+    return is_http_token(name) && !contains_ctl(value);
+}
+
+// RFC 9110 §15: status-code is exactly three digits in 100..599. 0 is the
+// callers' "malformed / no status seen" sentinel.
+inline int parse_response_status(std::string_view value) noexcept {
+    if (value.size() != 3) {
+        return 0;
+    }
+    int status = 0;
+    for (char c : value) {
+        if (c < '0' || c > '9') {
+            return 0;
+        }
+        status = status * 10 + (c - '0');
+    }
+    return (status >= 100 && status <= 599) ? status : 0;
+}
 
 // The response head, as async_read_head() returns it.
 struct ResponseHead {
@@ -123,14 +209,6 @@ struct EarlyOpen {
     OpenCompletion done;
     bool submitted{false};
 };
-
-// A concurrent_channel receive cancelled through the caller's cancellation
-// slot completes with the experimental channel category, not
-// operation_aborted. Callers that hold a per-phase deadline need the standard
-// code to map the wait back to response_head_timeout/body_idle_timeout.
-inline bool is_cancellation_error(const error_code &ec) noexcept {
-    return ec == asio::error::operation_aborted || ec == asio::experimental::error::channel_cancelled;
-}
 
 // One request/response exchange. Completion signatures:
 //   async_write / async_finish / async_finish_trailers / async_cancel -> void(error_code)

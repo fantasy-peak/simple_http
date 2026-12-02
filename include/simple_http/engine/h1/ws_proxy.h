@@ -73,7 +73,7 @@ inline std::string rebuild_request_head(const ParsedHead &head, std::string_view
 
 namespace detail {
 
-// The state machine behind run_ws_proxy. Every asynchronous step captures
+// The state machine behind async_run_ws_proxy. Every asynchronous step captures
 // `shared_from_this()`; the final completion runs exactly once.
 template <typename Transport> class WsProxyRun : public std::enable_shared_from_this<WsProxyRun<Transport>> {
   public:
@@ -409,16 +409,6 @@ auto async_run_ws_proxy(std::shared_ptr<Transport> client, const ParsedHead &hea
             state->start();
         },
         token);
-}
-
-// One-shot form for callers that only need the old awaitable-style "run it and
-// forget the result" shape.
-template <typename Transport>
-void run_ws_proxy(std::shared_ptr<Transport> client, const ParsedHead &head, std::string initial, WsProxyTarget target,
-                  std::chrono::steady_clock::duration idle_timeout = std::chrono::seconds(120),
-                  std::size_t max_header_bytes = 64 * 1024, std::string peer_address = {}, bool client_is_tls = false) {
-    async_run_ws_proxy(std::move(client), head, std::move(initial), std::move(target), idle_timeout, max_header_bytes,
-                       std::move(peer_address), client_is_tls, [](bool) {});
 }
 
 } // namespace simple_http

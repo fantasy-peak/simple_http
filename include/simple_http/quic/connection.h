@@ -358,7 +358,6 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
     QuicConnection &operator=(const QuicConnection &) = delete;
 
     [[nodiscard]] Executor get_executor() const { return m_executor; }
-    [[nodiscard]] bool closed() const noexcept { return m_closed; }
     [[nodiscard]] bool init_failed() const noexcept { return m_init_failed; }
 
     // The peer as the rest of the library thinks of it. Requests carry a
@@ -542,16 +541,6 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
     // sent STOP_SENDING).
     void shutdown_stream_read(std::int64_t stream_id, std::uint64_t app_error_code) noexcept;
 
-    // Give the peer credit for a request stream that has finished, so it may
-    // open another.
-    //
-    // ngtcp2 raises MAX_STREAMS by itself only for streams it never announced
-    // through `stream_open`; for every other one the application has to say when
-    // it is done. A server that never says it lets a client open exactly
-    // `initial_max_streams_bidi` requests on a connection and then stall — which
-    // looks like a working server that dies on the hundredth request.
-    void extend_max_streams_bidi(std::uint64_t count = 1) noexcept;
-
     // Cancel the response half: RESET_STREAM with this application code.
     void reset_stream(std::int64_t stream_id, std::uint64_t app_error_code) noexcept;
 
@@ -561,9 +550,6 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
 
     // Application-level close with an HTTP/3 error code.
     void close(std::uint64_t app_error_code, std::string_view reason) noexcept;
-
-    // The same, for a QUIC transport error ngtcp2 raised.
-    void shutdown(std::uint64_t app_error_code) noexcept { close(app_error_code, {}); }
 
     // ngtcp2's connection, for the crypto helper's `get_conn`.
     [[nodiscard]] ngtcp2_conn *native_conn() noexcept override { return m_conn; }
@@ -1207,13 +1193,6 @@ void QuicConnection<Executor>::reset_stream(std::int64_t stream_id, std::uint64_
         return;
     if (ngtcp2_conn_shutdown_stream(m_conn, 0, stream_id, app_error_code) != 0)
         return;
-    poke();
-}
-
-template <typename Executor> void QuicConnection<Executor>::extend_max_streams_bidi(std::uint64_t count) noexcept {
-    if (m_closed || m_conn == nullptr || count == 0)
-        return;
-    ngtcp2_conn_extend_max_streams_bidi(m_conn, count);
     poke();
 }
 

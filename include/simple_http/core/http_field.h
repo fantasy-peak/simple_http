@@ -92,11 +92,6 @@ inline std::string_view trim_ows(std::string_view s) noexcept {
 // case-insensitive and each element is OWS-trimmed: `Connection`, `Upgrade`,
 // `Vary` and `Cache-Control` are token lists, where a substring test would make
 // "not-close" close a connection.
-// Compatibility aliases for the pre-consolidation spellings. New code should
-// use trim_ows / value_has_token; these keep downstream sources compiling after
-// the helpers moved here.
-inline std::string_view trim_ascii(std::string_view s) noexcept { return trim_ows(s); }
-
 inline bool value_has_token(std::string_view value, std::string_view token) noexcept {
     std::size_t pos = 0;
     for (;;) {

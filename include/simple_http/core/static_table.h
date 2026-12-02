@@ -104,6 +104,9 @@ struct StaticRepresentation {
     std::string disk_path;
     std::uint64_t size{0};
     std::string etag;
+    // Captured by the same stat() that produced `etag`, so the entry does not
+    // have to stat the file a second time.
+    std::int64_t mtime_unix{0};
     // Non-null when the file was small enough to be read at startup, in which
     // case serving it involves no filesystem access at all. Shared so the entry
     // stays immutable and a coroutine can keep the bytes alive cheaply.
@@ -481,6 +484,7 @@ inline bool StaticTable::load(std::string &error) {
             rep.size = 0;
         const auto mtime = std::filesystem::last_write_time(rep.disk_path, se);
         const std::int64_t mtime_s = se ? 0 : detail::file_time_to_unix(mtime);
+        rep.mtime_unix = mtime_s;
 
         std::string suffix;
         if (ends_with(rel, ".br")) {
@@ -517,10 +521,7 @@ inline bool StaticTable::load(std::string &error) {
         auto entry = std::make_shared<StaticEntry>();
         entry->identity = make_representation(rel, budget);
         entry->content_type = std::string{mime::by_extension(rel)};
-
-        std::error_code se;
-        const auto mtime = std::filesystem::last_write_time(entry->identity.disk_path, se);
-        entry->mtime = se ? 0 : detail::file_time_to_unix(mtime);
+        entry->mtime = entry->identity.mtime_unix;
 
         const std::string url = "/" + rel;
         for (const auto &p : m_config.immutable_prefixes) {

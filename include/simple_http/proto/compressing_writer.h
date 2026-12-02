@@ -38,10 +38,18 @@ namespace simple_http {
 class CompressingResponseSink final : public ResponseSink,
                                       public std::enable_shared_from_this<CompressingResponseSink> {
   public:
+    // Compatibility constructor for callers (tests, mostly) that have not
+    // parsed Accept-Encoding yet; resolve() falls back to parsing it from the
+    // request. The engine path uses the five-argument form below.
     CompressingResponseSink(std::shared_ptr<ResponseSink> inner, asio::any_io_executor executor,
                             std::shared_ptr<Request> request, bool head_request)
         : m_inner(std::move(inner)), m_executor(std::move(executor)), m_request(std::move(request)),
           m_head_request(head_request) {}
+
+    CompressingResponseSink(std::shared_ptr<ResponseSink> inner, asio::any_io_executor executor,
+                            std::shared_ptr<Request> request, bool head_request, AcceptEncoding accept)
+        : m_inner(std::move(inner)), m_executor(std::move(executor)), m_request(std::move(request)),
+          m_head_request(head_request), m_accept(accept), m_accept_parsed(true) {}
 
     // --- one-shot: the only path that knows the full length ---
 
@@ -229,8 +237,12 @@ class CompressingResponseSink final : public ResponseSink,
         if (!cfg || !cfg->enabled || m_head_request) {
             return m_active = false;
         }
-        const auto accept = request->header("accept-encoding");
-        auto encoding = negotiate_encoding(accept.value_or(std::string_view{}), *cfg);
+        // The engine path parsed the header once in maybe_compress_writer();
+        // other constructors fall back to parsing it here.
+        const AcceptEncoding accept =
+            m_accept_parsed ? m_accept
+                            : parse_accept_encoding(request->header("accept-encoding").value_or(std::string_view{}));
+        auto encoding = negotiate_encoding(accept, *cfg);
         if (!encoding) {
             return m_active = false;
         }
@@ -286,18 +298,15 @@ class CompressingResponseSink final : public ResponseSink,
     }
 
     static void merge_vary(Headers &headers) {
-        const auto existing = headers.get_all("vary");
-        if (existing.empty()) {
-            headers.add_lower("vary", "Accept-Encoding");
-            return;
-        }
         // Vary is a list-valued field and may legally be split over several
         // lines. Reading only the first and then erasing every occurrence
         // silently dropped the other dimensions.
+        bool seen = false;
         bool has_star = false;
         bool has_accept_encoding = false;
         std::string merged;
-        for (auto value : existing) {
+        headers.for_each("vary", [&](std::string_view value) {
+            seen = true;
             if (value_has_token(value, "*"))
                 has_star = true;
             if (value_has_token(value, "accept-encoding"))
@@ -305,6 +314,10 @@ class CompressingResponseSink final : public ResponseSink,
             if (!merged.empty())
                 merged += ", ";
             merged += value;
+        });
+        if (!seen) {
+            headers.add_lower("vary", "Accept-Encoding");
+            return;
         }
         if (has_star || has_accept_encoding) {
             return;
@@ -355,6 +368,8 @@ class CompressingResponseSink final : public ResponseSink,
     CompressionConfig m_config{};     // resolved lazily from m_request
     std::string m_encoding;
     bool m_head_request{false};
+    AcceptEncoding m_accept{};
+    bool m_accept_parsed{false};
     bool m_resolved{false};
     bool m_active{false};
     State m_state{State::Passthrough};
@@ -376,13 +391,15 @@ inline std::shared_ptr<ResponseSink> maybe_compress_writer(std::shared_ptr<Respo
     }
     // Probe with a policy-enabling config so only the client's Accept-Encoding
     // matters here; the real policy (min_bytes, types, ...) is applied later.
+    // Parse the header once here and hand the result to the sink.
+    const AcceptEncoding parsed = parse_accept_encoding(*accept);
     CompressionConfig probe;
     probe.enabled = true;
-    if (!negotiate_encoding(*accept, probe)) {
+    if (!negotiate_encoding(parsed, probe)) {
         return inner;
     }
     return std::make_shared<CompressingResponseSink>(std::move(inner), std::move(executor), std::move(request),
-                                                     head_request);
+                                                     head_request, parsed);
 }
 
 } // namespace simple_http

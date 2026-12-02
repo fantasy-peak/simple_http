@@ -333,7 +333,7 @@ class WsDeflater {
         }
         m_strm.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(plain.data()));
         m_strm.avail_in = static_cast<uInt>(plain.size());
-        std::array<char, 16384> tmp{};
+        std::array<char, 16384> tmp;
         int rc = Z_OK;
         for (;;) {
             m_strm.next_out = reinterpret_cast<Bytef *>(tmp.data());
@@ -423,7 +423,7 @@ class WsInflater {
         }
         m_strm.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(in.data()));
         m_strm.avail_in = static_cast<uInt>(in.size());
-        std::array<char, 16384> tmp{};
+        std::array<char, 16384> tmp;
         for (;;) {
             m_strm.next_out = reinterpret_cast<Bytef *>(tmp.data());
             m_strm.avail_out = static_cast<uInt>(tmp.size());

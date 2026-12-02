@@ -103,10 +103,9 @@ struct H3Stream {
 
     // --- inbound body -------------------------------------------------------
     std::deque<std::string> in_q;
-    std::size_t in_bytes{0};
     // Total DATA bytes received for this request, whether already consumed or
     // still queued. Bounds the request body the same way h1's max_body_bytes
-    // does; in_bytes alone cannot, because a consuming handler keeps it small.
+    // does.
     std::uint64_t body_received{0};
     // Body bytes the handler actually read (and for which credit was already
     // extended). Shared with the consume hook, which can run on any thread.
@@ -118,7 +117,6 @@ struct H3Stream {
     // We told ngtcp2 to stop reading this request (STOP_SENDING): the handler
     // returned without consuming the body, so nobody will ever read it.
     bool read_stopped{false};
-    bool in_fin{false};
     // DATA frames nghttp3 delivered while the Body channel was full. They are
     // moved into the channel as the handler reads; parking them here (instead
     // of resetting the stream) keeps a fast sender from failing a handler that
@@ -145,9 +143,6 @@ struct H3Stream {
     // the engine reset it. Writers must not park on out_space after this: no
     // ACK or window update is ever going to arrive.
     bool out_aborted{false};
-    // nghttp3 parked this stream because its body was not ready; it has to be
-    // resumed when it is, or the stream never sends again.
-    bool data_blocked{false};
     Signal out_space;
 
     // Response trailer section (RFC 9110 §6.5). Owned here so the nghttp3_nv
@@ -161,14 +156,12 @@ struct H3Stream {
     bool trailer_signaled{false}; // the data reader suppressed END_STREAM for the trailer section
 
     // --- response -----------------------------------------------------------
-    bool response_started{false};
     // The response ended together with its HEADERS — no reader was installed
     // (a bodyless response, or HEAD). A response whose body follows is not
     // covered by this: it ends when the reader reports EOF.
     bool end_stream_sent{false};
 
     [[nodiscard]] std::uint64_t out_end() const noexcept { return out_base + out_bytes; }
-    [[nodiscard]] bool stream_ended() const noexcept { return request_complete && end_stream_sent; }
 };
 
 } // namespace simple_http::h3

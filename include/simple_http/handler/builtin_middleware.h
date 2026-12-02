@@ -63,6 +63,26 @@ inline std::string random_hex(std::size_t bytes) {
     return out;
 }
 
+// Whether `path` matches one of a middleware's excluded entries. A trailing '/'
+// marks a directory: match the bare prefix and its children, but not a sibling
+// that merely shares the characters ("/api/" must not exclude "/apix").
+inline bool path_is_excluded(const std::vector<std::string> &excluded, std::string_view path) {
+    for (const std::string &entry : excluded) {
+        if (entry.empty()) {
+            continue;
+        }
+        if (entry.back() == '/') {
+            const std::string_view prefix{entry.data(), entry.size() - 1};
+            if (path == prefix || starts_with(path, entry)) {
+                return true;
+            }
+        } else if (path == entry) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace detail
 
 // Access log: one structured record per request, emitted after the chain
@@ -187,19 +207,6 @@ inline Middleware recovery() {
     };
 }
 
-namespace basic_auth_detail {
-
-inline bool constant_time_equal(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size())
-        return false;
-    unsigned char diff = 0;
-    for (std::size_t i = 0; i < a.size(); ++i)
-        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
-    return diff == 0;
-}
-
-} // namespace basic_auth_detail
-
 // HTTP Basic authentication (RFC 7617).
 inline Middleware basic_auth(std::string username, std::string password) {
     const std::string expected = username + ":" + password;
@@ -210,7 +217,7 @@ inline Middleware basic_auth(std::string username, std::string password) {
             constexpr std::string_view scheme = "Basic ";
             if (auth->size() > scheme.size() && iequals_ci(auth->substr(0, scheme.size()), scheme)) {
                 const std::string decoded = base64_decode(std::string{auth->substr(scheme.size())});
-                ok = basic_auth_detail::constant_time_equal(decoded, expected);
+                ok = constant_time_equal(decoded, expected);
             }
         }
         if (!ok) {
@@ -677,27 +684,8 @@ inline Middleware decompress_request(RequestDecompressionConfig config = {},
                                      std::function<bool(const Request &)> skip = {}) {
     return [config = std::move(config), skip = std::move(skip)](RequestPtr req, ResponsePtr res, SslHandle ssl,
                                                                 Next next, HandlerCompletion done) {
-        bool covered = true;
         const std::string_view path = req->path();
-        for (const std::string &entry : config.excluded_paths) {
-            if (entry.empty()) {
-                continue;
-            }
-            if (entry.back() == '/') {
-                // A directory entry must stop at a path-segment boundary: with a
-                // bare prefix, "/api/" also excluded "/apix". Match the bare
-                // prefix and its children, but nothing that merely shares the
-                // characters.
-                const std::string_view prefix{entry.data(), entry.size() - 1};
-                if (path == prefix || starts_with(path, entry)) {
-                    covered = false;
-                    break;
-                }
-            } else if (path == entry) {
-                covered = false;
-                break;
-            }
-        }
+        bool covered = !detail::path_is_excluded(config.excluded_paths, path);
         if (covered && skip && skip(*req)) {
             covered = false;
         }
@@ -759,27 +747,8 @@ inline Middleware compress(CompressionConfig config = {}, std::function<bool(con
     config.enabled = true;
     return [config = std::move(config), skip = std::move(skip)](RequestPtr req, ResponsePtr res, SslHandle ssl,
                                                                 Next next, HandlerCompletion done) {
-        bool covered = true;
         const std::string_view path = req->path();
-        for (const std::string &entry : config.excluded_paths) {
-            if (entry.empty()) {
-                continue;
-            }
-            if (entry.back() == '/') {
-                // A directory entry must stop at a path-segment boundary: with a
-                // bare prefix, "/api/" also excluded "/apix". Match the bare
-                // prefix and its children, but nothing that merely shares the
-                // characters.
-                const std::string_view prefix{entry.data(), entry.size() - 1};
-                if (path == prefix || starts_with(path, entry)) {
-                    covered = false;
-                    break;
-                }
-            } else if (path == entry) {
-                covered = false;
-                break;
-            }
-        }
+        bool covered = !detail::path_is_excluded(config.excluded_paths, path);
         if (covered && skip && skip(*req)) {
             covered = false;
         }

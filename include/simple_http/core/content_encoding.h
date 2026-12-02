@@ -27,6 +27,7 @@
 #include <string>
 #include <string_view>
 
+#include "accept_encoding.h" // parse_accept_encoding / coding_q
 #include "compression.h"
 #include "http_field.h" // trim_ows / value_has_token
 #include "qvalue.h"     // parse_qvalue
@@ -526,64 +527,15 @@ inline std::string decompress_all(std::string_view encoding, std::string_view in
 //
 // Ties go to brotli: at equal quality it produces a smaller body, and the extra
 // CPU is the caller's choice (they enabled compression).
-inline std::optional<std::string> negotiate_encoding(std::string_view accept_encoding,
-                                                     const CompressionConfig &config) {
-    if (!config.enabled || accept_encoding.empty()) {
+inline std::optional<std::string> negotiate_encoding(const AcceptEncoding &ae, const CompressionConfig &config) {
+    if (!config.enabled) {
         return std::nullopt;
     }
 
-    // -1 means "not mentioned"; the `*` entry fills the gaps.
-    double q_brotli = -1.0;
-    double q_gzip = -1.0;
-    double q_any = 0.0; // per RFC 9110, an absent `*` means "not acceptable"
-
-    std::size_t pos = 0;
-    while (pos <= accept_encoding.size()) {
-        const auto comma = accept_encoding.find(',', pos);
-        std::string_view token =
-            accept_encoding.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos);
-        pos = (comma == std::string_view::npos) ? accept_encoding.size() + 1 : comma + 1;
-
-        token = trim_ows(token);
-        if (token.empty()) {
-            continue;
-        }
-        const auto semi = token.find(';');
-        const std::string_view name = trim_ows(semi == std::string_view::npos ? token : token.substr(0, semi));
-        double q = 1.0;
-        if (semi != std::string_view::npos) {
-            // See accept_encoding.h: q must be a parameter *name*, matched
-            // case-insensitively — not the first "q=" substring.
-            std::string_view params = token.substr(semi + 1);
-            while (!params.empty()) {
-                const auto next = params.find(';');
-                const auto param = trim_ows(params.substr(0, next));
-                const auto eq = param.find('=');
-                if (eq != std::string_view::npos && iequals_ci(trim_ows(param.substr(0, eq)), "q")) {
-                    q = parse_qvalue(trim_ows(param.substr(eq + 1)));
-                    break;
-                }
-                if (next == std::string_view::npos)
-                    break;
-                params.remove_prefix(next + 1);
-            }
-        }
-
-        if (iequals_ci(name, kEncodingBrotli)) {
-            q_brotli = q;
-        } else if (iequals_ci(name, kEncodingGzip)) {
-            q_gzip = q;
-        } else if (name == "*") {
-            q_any = q;
-        }
-    }
-
-    if (q_brotli < 0) {
-        q_brotli = q_any;
-    }
-    if (q_gzip < 0) {
-        q_gzip = q_any;
-    }
+    // coding_q resolves an explicit value or the `*` wildcard; -1 (not
+    // mentioned and no wildcard) is not acceptable, exactly like q=0.
+    const double q_brotli = coding_q(ae.br, ae);
+    const double q_gzip = coding_q(ae.gzip, ae);
 
     if (q_brotli > 0 && q_brotli >= q_gzip) {
         return std::string{kEncodingBrotli};
@@ -592,6 +544,17 @@ inline std::optional<std::string> negotiate_encoding(std::string_view accept_enc
         return std::string{kEncodingGzip};
     }
     return std::nullopt;
+}
+
+// Header spelling. Callers that already parsed the field (the compressing sink
+// does, to decide whether to wrap at all) use the AcceptEncoding overload above
+// instead of parsing a second time.
+inline std::optional<std::string> negotiate_encoding(std::string_view accept_encoding,
+                                                     const CompressionConfig &config) {
+    if (!config.enabled || accept_encoding.empty()) {
+        return std::nullopt;
+    }
+    return negotiate_encoding(parse_accept_encoding(accept_encoding), config);
 }
 
 // --- content-type rule ----------------------------------------------------
