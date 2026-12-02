@@ -643,6 +643,16 @@ func makeHandler(state *serverState, staticRoot string) http.Handler {
 		r.URL.Path = "/backend"
 		proxy.ServeHTTP(w, r)
 	})
+	// ReverseProxy relays a backend 3xx unchanged; it never follows it. The C++
+	// hop must do the same (302 + Location, no user-agent redirect handling).
+	mux.HandleFunc("/backend-redirect", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "/login")
+		w.WriteHeader(http.StatusFound)
+	})
+	mux.HandleFunc("/proxy-redirect", func(w http.ResponseWriter, r *http.Request) {
+		r.URL.Path = "/backend-redirect"
+		proxy.ServeHTTP(w, r)
+	})
 	mux.HandleFunc("/decode", func(w http.ResponseWriter, r *http.Request) {
 		data := readAll(r)
 		encoding := strings.ToLower(r.Header.Get("Content-Encoding"))
@@ -650,7 +660,7 @@ func makeHandler(state *serverState, staticRoot string) http.Handler {
 		case "":
 			writeText(w, http.StatusOK, "ce=none;cl=none;"+string(data))
 			return
-		case "gzip":
+		case "gzip", "x-gzip": // x-gzip is the historical alias of gzip
 		default:
 			writeText(w, http.StatusUnsupportedMediaType, "unsupported content coding")
 			return
@@ -733,6 +743,42 @@ func makeHandler(state *serverState, staticRoot string) http.Handler {
 		}
 		w.Header().Set("X-Request-Id", id)
 		writeText(w, http.StatusOK, id)
+	})
+	trustedProxies := map[string]bool{"127.0.0.1": true, "::1": true}
+	mux.HandleFunc("/client-ip", func(w http.ResponseWriter, r *http.Request) {
+		peer := r.RemoteAddr
+		if host, _, err := net.SplitHostPort(peer); err == nil {
+			peer = host
+		}
+		ip := peer
+		if trustedProxies[peer] {
+			// X-Real-IP wins when it parses as an address; otherwise
+			// X-Forwarded-For is walked right-to-left and the first untrusted
+			// hop wins. The C++ real_ip middleware applies the same rule.
+			if xri := r.Header.Get("X-Real-IP"); xri != "" && net.ParseIP(xri) != nil {
+				ip = xri
+			} else if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+				var hops []string
+				for _, h := range strings.Split(xff, ",") {
+					if h = strings.TrimSpace(h); h != "" {
+						hops = append(hops, h)
+					}
+				}
+				if len(hops) > 0 {
+					ip = hops[0]
+					for i := len(hops) - 1; i >= 0; i-- {
+						if !trustedProxies[hops[i]] {
+							ip = hops[i]
+							break
+						}
+					}
+				}
+			}
+		}
+		writeText(w, http.StatusOK, ip)
+	})
+	mux.HandleFunc("/strip/", func(w http.ResponseWriter, r *http.Request) {
+		writeText(w, http.StatusOK, strings.TrimPrefix(r.URL.Path, "/strip"))
 	})
 	mux.HandleFunc("/rate", func(w http.ResponseWriter, r *http.Request) {
 		state.mu.Lock()

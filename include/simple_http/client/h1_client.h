@@ -703,7 +703,9 @@ class Http1ClientSession final : public ClientSession,
     //     carry control bytes;
     //   * duplicate Content-Length, Transfer-Encoding + Content-Length, and
     //     unsupported transfer codings are protocol errors;
-    //   * the status code is exactly three digits in 100..599.
+    //   * the status code is exactly three digits in 100..999 (600..999 are
+    //     reserved but tolerated, matching Go's net/http client; 0 is the
+    //     "malformed / no status seen" sentinel).
     template <typename Handler> void read_head(Handler &&handler) {
         auto done = std::forward<Handler>(handler);
         const auto marker = m_in.find("\r\n\r\n");
@@ -780,7 +782,7 @@ class Http1ClientSession final : public ClientSession,
             }
             status = status * 10 + (c - '0');
         }
-        if (status < 100 || status > 599) {
+        if (status < 100 || status > 999) {
             done(make_error_code(client_errc::protocol_error));
             return;
         }

@@ -45,6 +45,13 @@ namespace simple_http::detail {
 // which showed up as several allocations per stream; a vector with a read cursor
 // allocates only once a chunk is actually queued. `begin()`/`end()` expose the
 // live (unconsumed) range for the nghttp3 read callback.
+//
+// Do NOT use this for a queue whose elements' addresses are handed to an
+// external consumer (e.g. nghttp3_vec). Growing the vector reallocates and moves
+// the std::strings, and an SSO string's data() moves with the object, so a
+// pointer taken before the push can dangle. h3_client's out_q therefore stays a
+// std::deque; only queues read through begin()/end() or front() (in_queue) may
+// use this.
 class StringQueue {
   public:
     void push_back(std::string value) { m_items.push_back(std::move(value)); }
@@ -107,8 +114,12 @@ inline bool valid_request_field(std::string_view name, std::string_view value) n
     return is_http_token(name) && !contains_ctl(value);
 }
 
-// RFC 9110 §15: status-code is exactly three digits in 100..599. 0 is the
-// callers' "malformed / no status seen" sentinel.
+// RFC 9110 §15: status-code is exactly three digits. 100..599 are the defined
+// classes; 600..999 are reserved and undefined. A client is lenient about the
+// latter: Go's net/http ReadResponse accepts the whole three-digit range
+// 100..999, and the differential suite pins that behaviour, so simple_http's
+// clients accept it too. 0 is the callers' "malformed / no status seen"
+// sentinel.
 inline int parse_response_status(std::string_view value) noexcept {
     if (value.size() != 3) {
         return 0;
@@ -120,7 +131,7 @@ inline int parse_response_status(std::string_view value) noexcept {
         }
         status = status * 10 + (c - '0');
     }
-    return (status >= 100 && status <= 599) ? status : 0;
+    return (status >= 100 && status <= 999) ? status : 0;
 }
 
 // The response head, as async_read_head() returns it.

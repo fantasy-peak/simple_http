@@ -99,7 +99,7 @@ namespace detail {
 // because the SPA fallback must omit them: see try_serve.
 inline void apply_common_headers(const std::string &server_header, const ResponsePtr &res,
                                  const std::string &content_type, std::string_view cache_control,
-                                 std::optional<std::string_view> etag, std::int64_t mtime) {
+                                 std::optional<std::string_view> etag, std::int64_t mtime, bool not_modified = false) {
     if (!server_header.empty()) {
         res->header(field::server, server_header);
     }
@@ -107,10 +107,15 @@ inline void apply_common_headers(const std::string &server_header, const Respons
     res->header(field::cache_control, std::string{cache_control});
     if (etag)
         res->header(field::etag, std::string{*etag});
-    if (mtime > 0)
+    // RFC 9110 §15.4.5 does not require Content-Type or Last-Modified on a 304,
+    // and Go's writeNotModified deliberately strips both (along with
+    // Content-Length and Content-Encoding) so a revalidating cache cannot pick
+    // up metadata for a body it is not receiving. Match that behavior.
+    if (mtime > 0 && !not_modified)
         res->header(field::last_modified, http_date(mtime));
     res->header(field::vary, "Accept-Encoding");
-    res->content_type(content_type);
+    if (!not_modified)
+        res->content_type(content_type);
 }
 
 } // namespace detail
@@ -267,9 +272,13 @@ inline void StaticFiles::try_serve(const RequestPtr &req, const ResponsePtr &res
 
     const std::string_view encoding = wants_range ? std::string_view{} : detail::content_encoding_of(*entry, *rep);
 
-    auto apply_headers = [&] {
-        detail::apply_common_headers(m_config.server_header, res, entry->content_type, cache_control, etag, mtime);
-        if (!encoding.empty())
+    auto apply_headers = [&](bool not_modified = false) {
+        detail::apply_common_headers(m_config.server_header, res, entry->content_type, cache_control, etag, mtime,
+                                     not_modified);
+        // A 304 carries no representation metadata for a body it is not sending
+        // (Go's writeNotModified removes Content-Encoding too); Accept-Ranges
+        // stays, matching the Go static handler.
+        if (!not_modified && !encoding.empty())
             res->header(field::content_encoding, std::string{encoding});
         res->header(field::accept_ranges, "bytes");
     };
@@ -279,7 +288,7 @@ inline void StaticFiles::try_serve(const RequestPtr &req, const ResponsePtr &res
         if (auto inm = req->header(field::if_none_match)) {
             if (etag_matches(*inm, rep->etag)) {
                 res->status(status::not_modified);
-                apply_headers();
+                apply_headers(/*not_modified=*/true);
                 // No content-length on a 304 (RFC 9110 §15.4.5), and no body: the
                 // response ends at the header block.
                 res->async_send_bodyless([done = std::move(done)](error_code) mutable { std::move(done)(true); });
@@ -288,7 +297,7 @@ inline void StaticFiles::try_serve(const RequestPtr &req, const ResponsePtr &res
         } else if (auto ims = req->header(field::if_modified_since)) {
             if (auto t = parse_http_date(*ims); t && entry->mtime <= *t) {
                 res->status(status::not_modified);
-                apply_headers();
+                apply_headers(/*not_modified=*/true);
                 res->async_send_bodyless([done = std::move(done)](error_code) mutable { std::move(done)(true); });
                 return;
             }

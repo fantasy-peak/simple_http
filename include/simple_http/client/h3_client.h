@@ -1651,7 +1651,16 @@ class Http3ClientSession final : public MultiplexedClientSession<Http3ClientSess
         std::size_t in_bytes{0};
 
         // request body
-        StringQueue out_q;
+        //
+        // Must be a container that keeps element addresses stable.
+        // read_response_data() hands out_q[i].data() to nghttp3_vec, and
+        // nghttp3/ngtcp2 may hold those pointers across a blocked stream or a
+        // retransmission until on_acked() pops the chunk. A vector-backed queue
+        // (StringQueue) reallocates and moves elements as it grows, and an SSO
+        // string's data() moves with the object -- leaving the vec pointers
+        // dangling. in_queue above never exposes element addresses, so it is
+        // safe as a StringQueue.
+        std::deque<std::string> out_q;
         std::uint64_t out_base{0};
         std::uint64_t out_bytes{0};
         std::uint64_t out_write{0};

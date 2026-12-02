@@ -346,6 +346,8 @@ func routingCases() []caseSpec {
 		{ID: "routing.host_lookalike", Method: "GET", Path: "/who", Host: "evil-example.com"},
 		{ID: "routing.fallback", Method: "GET", Path: "/definitely-not-a-route.json"},
 		{ID: "routing.query_duplicate", Method: "GET", Path: "/list?q=a&q=b&page=2"},
+		// Any-method routes accept extension tokens too (RFC 9110 method = token).
+		{ID: "routing.custom_method", Method: "PURGE", Path: "/plain"},
 		// The router must see the same method/path/authority over h2 and h3 as
 		// it does over HTTP/1.1.
 		{ID: "routing.template_h2", Method: "GET", Path: "/users/42", Protocol: "h2c"},
@@ -417,6 +419,9 @@ func bodyCases() []caseSpec {
 		{ID: "body.gzip_request", Method: "POST", Path: "/decode",
 			Headers: map[string]string{"Content-Encoding": "gzip"},
 			Body:    gzipBytes([]byte("hello decompressed"))},
+		{ID: "body.x_gzip_request", Method: "POST", Path: "/decode",
+			Headers: map[string]string{"Content-Encoding": "x-gzip"},
+			Body:    gzipBytes([]byte("hello x-gzip"))},
 		{ID: "body.deflate_request", Method: "POST", Path: "/decode",
 			Headers: map[string]string{"Content-Encoding": "deflate"}, Body: []byte("x")},
 		{ID: "body.bad_gzip", Method: "POST", Path: "/decode",
@@ -442,6 +447,7 @@ func semanticsCases() []caseSpec {
 		{ID: "semantics.tls_echo", Method: "POST", Path: "/echo", Body: []byte("over tls"), Protocol: "tls"},
 		{ID: "semantics.h3_echo", Method: "POST", Path: "/echo", Body: []byte("over h3"), Protocol: "h3"},
 		{ID: "semantics.proxy", Method: "GET", Path: "/proxy"},
+		{ID: "semantics.proxy_redirect", Method: "GET", Path: "/proxy-redirect"},
 	}
 }
 
@@ -464,8 +470,20 @@ func middlewareCases() []caseSpec {
 			Headers: map[string]string{"Authorization": "Basic dXNlcjpwYXNz"}},
 		{ID: "middleware.request_id", Method: "GET", Path: "/request-id",
 			Headers: map[string]string{"X-Request-Id": "fixed-id"}},
+		// The loopback peer is trusted, so X-Forwarded-For is resolved
+		// right-to-left: 127.0.0.1 is a trusted hop, 203.0.113.5 is the client.
+		{ID: "middleware.real_ip", Method: "GET", Path: "/client-ip",
+			Headers: map[string]string{"X-Forwarded-For": "203.0.113.5, 127.0.0.1"}},
+		{ID: "middleware.real_ip_x_real", Method: "GET", Path: "/client-ip",
+			Headers: map[string]string{"X-Real-IP": "198.51.100.7", "X-Forwarded-For": "203.0.113.5"}},
+		{ID: "middleware.strip_prefix", Method: "GET", Path: "/strip/hello"},
 		{ID: "middleware.gzip", Method: "GET", Path: "/gzip",
 			Headers: map[string]string{"Accept-Encoding": "gzip"}, Decompress: true},
+		// x-gzip is the historical alias of gzip. Both the C++ compression
+		// middleware (parse_accept_encoding) and the Go reference handler
+		// accept it, so the negotiated response must match.
+		{ID: "middleware.gzip_x_gzip", Method: "GET", Path: "/gzip",
+			Headers: map[string]string{"Accept-Encoding": "x-gzip"}, Decompress: true},
 		{ID: "middleware.cors_allowed_h2", Method: "GET", Path: "/cors", Protocol: "h2c",
 			Headers: map[string]string{"Origin": "https://app.example.com"}},
 		{ID: "middleware.cors_preflight_h2", Method: "OPTIONS", Path: "/cors", Protocol: "h2c",
@@ -523,10 +541,13 @@ func staticCases() []caseSpec {
 	return []caseSpec{
 		{ID: "static.index", Method: "GET", Path: "/"},
 		{ID: "static.file", Method: "GET", Path: "/data.txt"},
+		{ID: "static.head", Method: "HEAD", Path: "/data.txt"},
 		{ID: "static.spa", Method: "GET", Path: "/user/123"},
 		{ID: "static.missing_asset", Method: "GET", Path: "/missing.js"},
 		{ID: "static.range", Method: "GET", Path: "/data.txt",
 			Headers: map[string]string{"Range": "bytes=0-4"}},
+		{ID: "static.range_invalid", Method: "GET", Path: "/data.txt",
+			Headers: map[string]string{"Range": "bytes=999999-"}},
 		{ID: "static.precompressed", Method: "GET", Path: "/data.txt",
 			Headers: map[string]string{"Accept-Encoding": "gzip"}, Decompress: true},
 		{ID: "static.precompressed_br", Method: "GET", Path: "/data.txt",
@@ -851,6 +872,30 @@ func runJWT(h harness, target string) {
 	emitAuth("framework.jwt_bad_scheme", "Basic abc")
 }
 
+// If-Modified-Since: fetch Last-Modified, then re-request with it. Both servers
+// should answer 304 and send no body.
+func runIfModifiedSince(h harness, target string) {
+	base := h.base(target, caseSpec{})
+	client := clientFor("h1", nil)
+	first, _ := http.NewRequest("GET", base+"/data.txt", nil)
+	resp, err := client.Do(first)
+	lastModified := ""
+	if err == nil {
+		lastModified = resp.Header.Get("Last-Modified")
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	second, _ := http.NewRequest("GET", base+"/data.txt", nil)
+	if lastModified != "" {
+		second.Header.Set("If-Modified-Since", lastModified)
+	}
+	resp, err = client.Do(second)
+	obs := observe(resp, err, false)
+	obs.Case = "static.if_modified_since"
+	obs.Target = target
+	emit(obs)
+}
+
 func runETag(h harness, target string) {
 	base := h.base(target, caseSpec{})
 	client := clientFor("h1", nil)
@@ -995,6 +1040,7 @@ func main() {
 	case "static":
 		for _, target := range []string{"cpp", "go"} {
 			runETag(h, target)
+			runIfModifiedSince(h, target)
 		}
 	}
 }

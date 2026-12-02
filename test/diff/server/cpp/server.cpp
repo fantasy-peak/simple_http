@@ -357,6 +357,15 @@ template <typename ServerT> void register_routes(ServerT &server, const std::sha
         co_await res->status(status::ok).async_send("backend", asio::use_awaitable);
     });
     server.http_proxy("/proxy", HttpProxyTarget{.host = "127.0.0.1", .port = 7820, .rewrite_path = "/backend"});
+    // A backend that answers with a redirect: the hop is a reverse proxy, not a
+    // user agent, so it relays the 302 and its Location unchanged instead of
+    // following it (matching httputil.ReverseProxy). This pins the login-flow
+    // fix: a POST answered with 302 + Set-Cookie must reach the client.
+    server.route(any_methods, "/backend-redirect", [](RequestPtr, ResponsePtr res) -> asio::awaitable<void> {
+        co_await res->status(status::found).header(field::location, "/login").async_send("", asio::use_awaitable);
+    });
+    server.http_proxy("/proxy-redirect",
+                      HttpProxyTarget{.host = "127.0.0.1", .port = 7820, .rewrite_path = "/backend-redirect"});
 
     // Request decompression is opt-in middleware; the handler sees the decoded
     // bytes and the headers are removed, matching the Go reference handler.
@@ -494,6 +503,20 @@ template <typename ServerT> void register_routes(ServerT &server, const std::sha
                  [](std::shared_ptr<Request> req, std::shared_ptr<ResponseWriter> res) -> asio::awaitable<void> {
                      co_await res->status(status::ok)
                          .async_send(std::string{req->header("x-request-id").value_or("missing")}, asio::use_awaitable);
+                 });
+    // real_ip: the loopback peer is the trusted proxy (the probe). X-Forwarded-For
+    // is walked right-to-left and the first untrusted hop wins -- the same rule
+    // the Go reference applies.
+    server.route(
+        any_methods, "/client-ip", {middleware::real_ip({"127.0.0.1", "::1"})},
+        [](std::shared_ptr<Request> req, std::shared_ptr<ResponseWriter> res) -> asio::awaitable<void> {
+            const middleware::ClientIp *ip = req->get_state<middleware::ClientIp>();
+            co_await res->status(status::ok).async_send(ip ? ip->value : std::string{"none"}, asio::use_awaitable);
+        });
+    // strip_prefix: the handler observes the path with "/strip" removed.
+    server.route({Method::Get}, "/strip/{*rest}", {middleware::strip_prefix("/strip")},
+                 [](std::shared_ptr<Request> req, std::shared_ptr<ResponseWriter> res) -> asio::awaitable<void> {
+                     co_await res->status(status::ok).async_send(std::string{req->path()}, asio::use_awaitable);
                  });
     auto limiter = std::make_shared<middleware::RateLimiter>(/*rate=*/0.001, /*burst=*/1, /*max_keys=*/16);
     server.route(any_methods, "/rate", {middleware::rate_limit(limiter)},

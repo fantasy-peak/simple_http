@@ -103,6 +103,18 @@
     "expect": {"status": 204, "body_mode": "none"}
   },
   {
+    "id": "basic.status_600",
+    "client": {"version": "h1"},
+    "request": {"method": "GET", "path": "/status/600"},
+    "expect": {"status": 600, "body_mode": "exact"}
+  },
+  {
+    "id": "basic.h2_status_600",
+    "client": {"version": "h2"},
+    "request": {"method": "GET", "path": "/status/600"},
+    "expect": {"status": 600, "body_mode": "exact"}
+  },
+  {
     "id": "basic.redirect_off",
     "client": {"version": "h1", "max_redirects": 0},
     "request": {"method": "GET", "path": "/redirect/302"},
