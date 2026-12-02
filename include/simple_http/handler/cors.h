@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -229,16 +230,18 @@ inline constexpr std::size_t kMaxEchoedMethodBytes = 32;
 // Fills in the preflight-only fields: the advertised methods and headers, and
 // max-age. Allow-Origin and Vary are the caller's, since they depend on the
 // origin check the caller already made.
-inline void apply_preflight(const CorsConfig &cfg, const RequestPtr &req, const ResponsePtr &res) {
+inline void apply_preflight(const CorsConfig &cfg, std::string_view allow_methods_value,
+                            std::string_view allow_headers_value, std::optional<std::string_view> requested_method,
+                            const RequestPtr &req, const ResponsePtr &res) {
     // A configured list wins — "whatever the routes support" is not knowable from
     // here. Empty echoes the requested method, so a PUT/DELETE API is not broken
     // by the permissive default. A value that is not a token, or is oversized, is
     // omitted: that fails the preflight, the same answer as a method the policy
     // does not allow, and keeps a malformed value out of the response head.
     if (!cfg.allow_methods.empty()) {
-        res->header(field::access_control_allow_methods, join(cfg.allow_methods, ", "));
-    } else if (auto requested = req->header(field::access_control_request_method)) {
-        const auto method = trim_ows(*requested);
+        res->header(field::access_control_allow_methods, std::string{allow_methods_value});
+    } else if (requested_method) {
+        const auto method = trim_ows(*requested_method);
         if (is_http_token(method) && method.size() <= kMaxEchoedMethodBytes) {
             res->header(field::access_control_allow_methods, std::string{method});
         }
@@ -249,7 +252,7 @@ inline void apply_preflight(const CorsConfig &cfg, const RequestPtr &req, const 
         const auto value = trim_ows(*requested);
         if (value.empty()) {
             if (!cfg.allow_headers.empty()) {
-                res->header(field::access_control_allow_headers, join(cfg.allow_headers, ", "));
+                res->header(field::access_control_allow_headers, std::string{allow_headers_value});
             }
         } else if (!cfg.allow_headers.empty()) {
             if (all_headers_allowed(cfg.allow_headers, value)) {
@@ -262,7 +265,7 @@ inline void apply_preflight(const CorsConfig &cfg, const RequestPtr &req, const 
         }
     } else if (!cfg.allow_headers.empty()) {
         // The client asked for nothing; still tell it what it may ask for.
-        res->header(field::access_control_allow_headers, join(cfg.allow_headers, ", "));
+        res->header(field::access_control_allow_headers, std::string{allow_headers_value});
     }
 
     if (cfg.max_age.count() > 0) {
@@ -283,7 +286,15 @@ inline void apply_preflight(const CorsConfig &cfg, const RequestPtr &req, const 
 // before any handler or static site writes a header. Called later, merge
 // instead.
 inline Middleware make_cors_middleware(CorsConfig cfg) {
-    return [cfg = std::move(cfg)](RequestPtr req, ResponsePtr res, SslHandle ssl, Next next, HandlerCompletion done) {
+    // The policy is immutable after this point; join the list-valued headers
+    // once instead of on every preflight or cross-origin response.
+    std::string allow_methods_value = cors_detail::join(cfg.allow_methods, ", ");
+    std::string allow_headers_value = cors_detail::join(cfg.allow_headers, ", ");
+    std::string expose_headers_value = cors_detail::join(cfg.expose_headers, ", ");
+    return [cfg = std::move(cfg), allow_methods_value = std::move(allow_methods_value),
+            allow_headers_value = std::move(allow_headers_value),
+            expose_headers_value = std::move(expose_headers_value)](RequestPtr req, ResponsePtr res, SslHandle ssl,
+                                                                    Next next, HandlerCompletion done) {
         // A missing or empty Origin is a pass-through rather than a dereference:
         // only cross-origin requests are CORS-filtered.
         const auto origin = req->header(field::origin);
@@ -295,8 +306,8 @@ inline Middleware make_cors_middleware(CorsConfig cfg) {
         // A preflight is exactly "OPTIONS + Access-Control-Request-Method". A plain
         // OPTIONS is an ordinary cross-origin request: headers are added and the
         // route still runs.
-        const bool preflight =
-            req->method() == Method::Options && req->header(field::access_control_request_method).has_value();
+        const auto requested_method = req->header(field::access_control_request_method);
+        const bool preflight = req->method() == Method::Options && requested_method.has_value();
 
         if (cors_detail::origin_allowed(cfg, *origin)) {
             // "*" is illegal next to credentials, and wrong under an explicit
@@ -332,7 +343,7 @@ inline Middleware make_cors_middleware(CorsConfig cfg) {
                 if (mirror)
                     vary.insert(0, "Origin, ");
                 res->replace_header(field::vary, std::move(vary));
-                cors_detail::apply_preflight(cfg, req, res);
+                cors_detail::apply_preflight(cfg, allow_methods_value, allow_headers_value, requested_method, req, res);
                 // Bodyless: no body, no Content-Length, no chunked terminator. A
                 // framed empty body on a keep-alive connection desynchronizes the
                 // peer.
@@ -341,8 +352,8 @@ inline Middleware make_cors_middleware(CorsConfig cfg) {
                 return; // answered here — a preflight never reaches a route
             }
 
-            if (!cfg.expose_headers.empty()) {
-                res->header(field::access_control_expose_headers, cors_detail::join(cfg.expose_headers, ", "));
+            if (!expose_headers_value.empty()) {
+                res->header(field::access_control_expose_headers, expose_headers_value);
             }
             // CORS is a browser gate, not authorization: the route still runs.
             next(std::move(req), std::move(res), ssl, std::move(done));

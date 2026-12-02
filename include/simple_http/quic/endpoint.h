@@ -46,6 +46,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -162,7 +163,7 @@ template <typename ConnectionType> class SharedCidRegistry {
 
     // Hands the datagram to the connection's executor. False means no live
     // connection owns this CID (caller may answer a stateless reset).
-    bool route(const CidKey &key, std::string datagram, const asio::ip::udp::endpoint &from) {
+    bool route(const CidKey &key, std::string_view datagram, const asio::ip::udp::endpoint &from) {
         std::lock_guard lock(m_mutex);
         auto it = m_entries.find(key);
         if (it == m_entries.end())
@@ -175,7 +176,7 @@ template <typename ConnectionType> class SharedCidRegistry {
         // post() never runs the handler inline, so holding the lock here cannot
         // re-enter this registry. Do not log per datagram: a migrated connection
         // forwards every packet through here.
-        asio::post(it->second.exec, [conn = std::move(conn), data = std::move(datagram), from]() mutable {
+        asio::post(it->second.exec, [conn = std::move(conn), data = std::string{datagram}, from]() mutable {
             conn->on_datagram(
                 span<const std::uint8_t>{reinterpret_cast<const std::uint8_t *>(data.data()), data.size()}, from);
         });
@@ -461,7 +462,8 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
         // SO_REUSEPORT socket even though the connection lives here; forward it
         // to the owning endpoint before treating the CID as unknown.
         if (m_shared_cids &&
-            m_shared_cids->route(key, std::string(reinterpret_cast<const char *>(data.data()), data.size()), remote)) {
+            m_shared_cids->route(key, std::string_view{reinterpret_cast<const char *>(data.data()), data.size()},
+                                 remote)) {
             return;
         }
 
@@ -734,7 +736,7 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
     }
 
     void send_version_negotiation(const ngtcp2_version_cid &vc, const asio::ip::udp::endpoint &remote) {
-        std::array<std::uint8_t, kMaxDatagram> buf{};
+        std::array<std::uint8_t, kMaxDatagram> buf;
         // The server must swap the connection IDs in its answer (§6.1): the
         // client checks that its own SCID came back as the DCID, which is what
         // stops an off-path attacker from injecting a downgrade.
@@ -746,8 +748,8 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
     }
 
     void send_retry(const ngtcp2_pkt_hd &hd, const ngtcp2_version_cid &vc, const asio::ip::udp::endpoint &remote) {
-        std::array<std::uint8_t, kMaxDatagram> buf{};
-        std::array<std::uint8_t, NGTCP2_CRYPTO_MAX_RETRY_TOKENLEN2> token{};
+        std::array<std::uint8_t, kMaxDatagram> buf;
+        std::array<std::uint8_t, NGTCP2_CRYPTO_MAX_RETRY_TOKENLEN2> token;
         // The Retry's own Source Connection ID, which the client will echo as
         // its DCID. Validating against it is what binds the token to the Retry.
         ngtcp2_cid retry_scid{};
@@ -782,8 +784,8 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
         constexpr std::size_t kMinTotal = kTokenLen + NGTCP2_MIN_STATELESS_RESET_RANDLEN;
         if (packet_len <= kMinTotal)
             return;
-        std::array<std::uint8_t, kMaxDatagram> buf{};
-        std::array<std::uint8_t, NGTCP2_STATELESS_RESET_TOKENLEN> token{};
+        std::array<std::uint8_t, kMaxDatagram> buf;
+        std::array<std::uint8_t, NGTCP2_STATELESS_RESET_TOKENLEN> token;
         ngtcp2_cid cid{};
         // Derived from the DCID in the packet and our secret, so any observer of
         // that packet can compute it (RFC 9000 §10.3.1) — which is exactly what
@@ -796,7 +798,7 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
         if (ngtcp2_crypto_generate_stateless_reset_token(token.data(), m_secret.data(), m_secret.size(), &cid) != 0) {
             return;
         }
-        std::array<std::uint8_t, kMaxDatagram> rand{};
+        std::array<std::uint8_t, kMaxDatagram> rand;
         const std::size_t rand_len =
             std::min(packet_len - 1 - kTokenLen, rand.size() - kTokenLen); // >= 5 by the check above
         if (RAND_bytes(rand.data(), static_cast<int>(rand_len)) != 1)

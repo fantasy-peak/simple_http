@@ -98,27 +98,24 @@ inline std::string base64_decode_alphabet(const std::array<int, 256> &rev, std::
     return out;
 }
 
+// One reverse table per alphabet. Building it is identical except for the
+// 64-character alphabet, so the loop lives in one place.
+template <std::size_t N> constexpr std::array<int, 256> make_base64_reverse(const char (&alphabet)[N]) {
+    std::array<int, 256> table{};
+    for (auto &entry : table)
+        entry = -1;
+    for (int i = 0; i < 64; ++i)
+        table[static_cast<unsigned char>(alphabet[i])] = i;
+    return table;
+}
+
 inline const std::array<int, 256> &base64_std_reverse() {
-    static constexpr std::array<int, 256> rev = [] {
-        std::array<int, 256> table{};
-        for (std::size_t k = 0; k < table.size(); ++k)
-            table[k] = -1;
-        for (int i = 0; i < 64; ++i)
-            table[static_cast<unsigned char>(base64_std_alphabet[i])] = i;
-        return table;
-    }();
+    static constexpr auto rev = make_base64_reverse(base64_std_alphabet);
     return rev;
 }
 
 inline const std::array<int, 256> &base64_url_reverse() {
-    static constexpr std::array<int, 256> rev = [] {
-        std::array<int, 256> table{};
-        for (std::size_t k = 0; k < table.size(); ++k)
-            table[k] = -1;
-        for (int i = 0; i < 64; ++i)
-            table[static_cast<unsigned char>(base64_url_alphabet[i])] = i;
-        return table;
-    }();
+    static constexpr auto rev = make_base64_reverse(base64_url_alphabet);
     return rev;
 }
 

@@ -288,7 +288,7 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
                    std::vector<std::uint32_t> versions, asio::ip::udp::endpoint local, asio::ip::udp::endpoint remote,
                    span<const std::uint8_t> reset_secret, DatagramSink sink)
         : m_executor(exec), m_timer(exec), m_wake(exec, 1), m_closed_signal(exec, 1), m_config(config),
-          m_bootstrap(bootstrap), m_versions(std::move(versions)), m_local(std::move(local)),
+          m_bootstrap(std::move(bootstrap)), m_versions(std::move(versions)), m_local(std::move(local)),
           m_remote(std::move(remote)), m_sink(std::move(sink)), m_crypto(this) {
         m_reset_secret_len = std::min(reset_secret.size(), m_reset_secret.size());
         std::copy_n(reset_secret.begin(), m_reset_secret_len, m_reset_secret.begin());

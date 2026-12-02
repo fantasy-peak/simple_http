@@ -386,13 +386,19 @@ class MultipartForm {
         out.reserve(expected);
         for (const Part &p : m_parts) {
             out += delim;
-            out += "\r\nContent-Disposition: form-data; name=\"" + quote(p.name) + "\"";
+            out += "\r\nContent-Disposition: form-data; name=\"";
+            out += quote(p.name);
+            out.push_back('"');
             if (!p.filename.empty()) {
-                out += "; filename=\"" + quote(p.filename) + "\"";
+                out += "; filename=\"";
+                out += quote(p.filename);
+                out.push_back('"');
             }
             out += "\r\n";
             if (!p.content_type.empty()) {
-                out += "Content-Type: " + p.content_type + "\r\n";
+                out += "Content-Type: ";
+                out += p.content_type;
+                out += "\r\n";
             }
             out += "\r\n";
             out += p.data;

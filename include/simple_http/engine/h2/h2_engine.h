@@ -1761,19 +1761,6 @@ template <typename Transport> class Http2Engine : public std::enable_shared_from
     // line when the proxy replays it.
     static bool valid_h2_path(std::string_view p) noexcept { return valid_pseudo_path(p); }
 
-    // A field value may contain VCHAR, SP, HTAB and obs-text, but no other CTL
-    // and not DEL. contains_ctl() only knows CR/LF/NUL — enough to stop header
-    // injection, not enough to reject a malformed field.
-    static bool has_forbidden_value_byte(std::string_view s) noexcept {
-        for (unsigned char c : s) {
-            if (c == '\t')
-                continue;
-            if (c < 0x20 || c == 0x7F)
-                return true;
-        }
-        return false;
-    }
-
     // RFC 9113 §8.2.2: the HTTP/1.1 connection-specific fields, which a client
     // must not send in HTTP/2. A hop downstream that acted on one — say
     // `transfer-encoding: chunked` replayed through a proxy route — would be
@@ -1851,7 +1838,7 @@ template <typename Transport> class Http2Engine : public std::enable_shared_from
             // peer inject request lines/headers into whatever HTTP/1.1 message is
             // built downstream (handlers, reverse proxy). A request is malformed ->
             // stream error (§8.1.1); the connection stays usable.
-            if (contains_ctl(f.name) || has_forbidden_value_byte(f.value) || has_leading_or_trailing_ws(f.value)) {
+            if (contains_ctl(f.name) || contains_invalid_field_value(f.value) || has_leading_or_trailing_ws(f.value)) {
                 SIMPLE_HTTP_ERROR_LOG("h2 field with CR/LF/NUL (stream={}); resetting stream", stream_id);
                 reset_stream(stream_id, codec::H2_PROTOCOL_ERROR);
                 return true; // stream is gone: the caller must not dispatch it

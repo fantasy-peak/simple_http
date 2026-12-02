@@ -99,14 +99,14 @@ namespace detail {
 // because the SPA fallback must omit them: see try_serve.
 inline void apply_common_headers(const std::string &server_header, const ResponsePtr &res,
                                  const std::string &content_type, std::string_view cache_control,
-                                 const std::optional<std::string> &etag, std::int64_t mtime) {
+                                 std::optional<std::string_view> etag, std::int64_t mtime) {
     if (!server_header.empty()) {
         res->header(field::server, server_header);
     }
     res->header(field::date, std::string{http_date_now()});
     res->header(field::cache_control, std::string{cache_control});
     if (etag)
-        res->header(field::etag, *etag);
+        res->header(field::etag, std::string{*etag});
     if (mtime > 0)
         res->header(field::last_modified, http_date(mtime));
     res->header(field::vary, "Accept-Encoding");
@@ -262,7 +262,7 @@ inline void StaticFiles::try_serve(const RequestPtr &req, const ResponsePtr &res
     // Omitting them leaves nothing to revalidate against, so the page is fetched
     // every time — which is what `no-cache` means anyway.
     const std::string cache_control = spa_hit ? "no-cache" : m_table.cache_control_for(*entry);
-    const std::optional<std::string> etag = spa_hit ? std::nullopt : std::optional<std::string>{rep->etag};
+    const std::optional<std::string_view> etag = spa_hit ? std::nullopt : std::optional<std::string_view>{rep->etag};
     const std::int64_t mtime = spa_hit ? 0 : entry->mtime;
 
     const std::string_view encoding = wants_range ? std::string_view{} : detail::content_encoding_of(*entry, *rep);
@@ -354,8 +354,6 @@ inline void StaticFiles::try_serve(const RequestPtr &req, const ResponsePtr &res
     if (range) {
         res->header(field::content_range, "bytes " + std::to_string(range->first) + "-" + std::to_string(range->last) +
                                               "/" + std::to_string(rep->size));
-    }
-    if (range) {
         // A 206 describes only the bytes being sent, including when the
         // representation is the SPA fallback page: the full-file length here
         // makes HTTP/2/3 clients wait for bytes that never come.

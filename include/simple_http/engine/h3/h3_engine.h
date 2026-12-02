@@ -286,7 +286,7 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine<Connection>>
     using Channel = h3::Channel;
 
     explicit Http3Engine(std::shared_ptr<Connection> conn, EngineLimits limits = {})
-        : m_conn(std::move(conn)), m_executor(m_conn->get_executor()), m_limits(limits) {}
+        : m_conn(std::move(conn)), m_executor(m_conn->get_executor()), m_limits(std::move(limits)) {}
 
     Http3Engine(const Http3Engine &) = delete;
     Http3Engine &operator=(const Http3Engine &) = delete;

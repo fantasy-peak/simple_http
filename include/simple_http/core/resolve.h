@@ -69,8 +69,8 @@ class ResolveOp {
                 // (m_resolve, m_host), so snapshot everything the invocation
                 // needs first -- otherwise the call below would run off the
                 // moved-from function/string (bad_function_call, empty host).
-                ResolveFn resolve = m_resolve;
-                std::string host = m_host;
+                ResolveFn resolve = std::move(m_resolve);
+                std::string host = std::move(m_host);
                 // The caller's executor, handed to the hook so an asynchronous
                 // DNS client can run the lookup on the connection's thread. No
                 // type erasure is involved: this is the concrete executor the
