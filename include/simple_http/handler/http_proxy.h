@@ -49,6 +49,13 @@ inline bool proxy_drops_response_field(std::string_view name) {
 // and an explicit proxy_from_env=false is honored even when the route opts in.
 inline ClientConfig proxy_hop_client_config(ClientConfig cfg, const HttpProxyTarget &target) {
     cfg.proxy_from_env = cfg.proxy_from_env && target.use_env_proxy;
+    // A reverse proxy relays the upstream's answer; it is not a user agent. If
+    // the hop followed a 3xx, the backend's redirect would be replaced by the
+    // target's response and its Set-Cookie/Location dropped -- which breaks
+    // every login flow that answers a POST with 302 + Set-Cookie (code-server,
+    // most session middleware). The client default is Go's http.Client (10);
+    // the proxy default is Go's ReverseProxy (relay the 3xx unchanged).
+    cfg.max_redirects = 0;
     return cfg;
 }
 
