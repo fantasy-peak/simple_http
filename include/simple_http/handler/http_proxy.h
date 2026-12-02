@@ -49,6 +49,13 @@ inline bool proxy_drops_response_field(std::string_view name) {
 // and an explicit proxy_from_env=false is honored even when the route opts in.
 inline ClientConfig proxy_hop_client_config(ClientConfig cfg, const HttpProxyTarget &target) {
     cfg.proxy_from_env = cfg.proxy_from_env && target.use_env_proxy;
+    // A reverse proxy relays the upstream's answer; it is not a user agent. If
+    // the hop followed a 3xx, the backend's redirect would be replaced by the
+    // target's response and its Set-Cookie/Location dropped -- which breaks
+    // every login flow that answers a POST with 302 + Set-Cookie (code-server,
+    // most session middleware). The client default is Go's http.Client (10);
+    // the proxy default is Go's ReverseProxy (relay the 3xx unchanged).
+    cfg.max_redirects = 0;
     return cfg;
 }
 
@@ -59,6 +66,9 @@ inline ClientConfig proxy_hop_client_config(ClientConfig cfg, const HttpProxyTar
 // defaults to 64 MiB but its documented "0 = no limit" is a valid configuration,
 // and a reverse proxy that trusts it would read an arbitrary body into memory.
 inline constexpr std::size_t kHttpProxyMaxRequestBody = 64u * 1024 * 1024;
+// Bound on the upstream response body buffered before it is handed to the
+// caller. Same value as the request bound, but a distinct policy knob.
+inline constexpr std::size_t kHttpProxyMaxResponseBody = 64u * 1024 * 1024;
 
 // Function template on a dummy type for the same reason Client's hop entry
 // points are: the body names the concrete client/session specializations, so a
@@ -169,7 +179,7 @@ inline void run_http_proxy(RequestPtr req, ResponsePtr res, bool client_is_tls, 
         std::make_shared<Client>(req->executor(), detail::proxy_hop_client_config(std::move(client_cfg), target));
     const std::string url = std::string{target.tls ? "https://" : "http://"} + target.host + ":" +
                             std::to_string(target.port == 0 ? (target.tls ? 443 : 80) : target.port) + forwarded_target;
-    const std::size_t cap = 64u * 1024 * 1024;
+    const std::size_t cap = kHttpProxyMaxResponseBody;
 
     auto forward = [client, url, cap, req, res, target, outbound, send_error, completion](std::string body) mutable {
         if (!body.empty())

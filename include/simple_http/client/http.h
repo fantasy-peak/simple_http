@@ -566,56 +566,6 @@ class Stream : public std::enable_shared_from_this<Stream> {
         }
     };
 
-    struct ReadHeadOp {
-        Stream &self;
-        std::chrono::milliseconds timeout;
-        int phase{0};
-
-        asio::any_io_executor get_executor() const { return self.m_stream->head_executor(); }
-
-        template <typename Self> void operator()(Self &s, error_code ec = {}, detail::ResponseHead head = {}) {
-            if (phase == 0) {
-                phase = 1;
-                if (timeout.count() > 0) {
-                    self.m_stream->async_read_head(asio::cancel_after(timeout, std::move(s)));
-                } else {
-                    self.m_stream->async_read_head(std::move(s));
-                }
-                return;
-            }
-            if (ec == asio::error::operation_aborted || ec == asio::error::timed_out) {
-                s.complete(make_error_code(client_errc::response_head_timeout), detail::ResponseHead{});
-                return;
-            }
-            s.complete(ec, std::move(head));
-        }
-    };
-
-    struct ReadOp {
-        Stream &self;
-        std::chrono::milliseconds timeout;
-        int phase{0};
-
-        asio::any_io_executor get_executor() const { return self.m_stream->head_executor(); }
-
-        template <typename Self> void operator()(Self &s, error_code ec = {}, ReadResult result = {}) {
-            if (phase == 0) {
-                phase = 1;
-                if (timeout.count() > 0) {
-                    self.m_stream->async_read(asio::cancel_after(timeout, std::move(s)));
-                } else {
-                    self.m_stream->async_read(std::move(s));
-                }
-                return;
-            }
-            if (ec == asio::error::operation_aborted || ec == asio::error::timed_out) {
-                s.complete(make_error_code(client_errc::body_idle_timeout), ReadResult{});
-                return;
-            }
-            s.complete(ec, std::move(result));
-        }
-    };
-
     std::shared_ptr<detail::ClientStream> m_stream;
     std::chrono::milliseconds m_head_timeout{};
     std::chrono::milliseconds m_idle_timeout{};
@@ -645,6 +595,22 @@ class Client : public std::enable_shared_from_this<Client> {
         }
         if (m_config.tls.verify_peer || !m_config.tls.cert_chain_file.empty())
             m_tls_context = detail::make_client_ssl_context(m_config.tls);
+        // The advertised coding list is a function of the immutable config;
+        // normalising and joining it per request allocated on every send.
+        if (m_config.auto_decompress && !m_config.accept_encodings.empty()) {
+            m_normalized_accept_encodings = detail::normalize_accept_encodings(m_config.accept_encodings);
+            if (!m_normalized_accept_encodings.empty()) {
+                m_accept_encoding_header = detail::join_encodings(m_normalized_accept_encodings);
+            }
+        }
+        // Proxy selection inputs are fixed for the Client's lifetime: parse the
+        // config list once and snapshot the environment (and its NO_PROXY list)
+        // instead of doing both on every dial.
+        m_no_proxy_rules = detail::parse_no_proxy(m_config.no_proxy);
+        if (m_config.proxy_from_env) {
+            m_proxy_env = detail::ProxyEnvironment::from_environment();
+            m_env_no_proxy_rules = detail::parse_no_proxy(m_proxy_env.no_proxy);
+        }
     }
     Client(const Client &) = delete;
     Client &operator=(const Client &) = delete;
@@ -860,6 +826,13 @@ class Client : public std::enable_shared_from_this<Client> {
 
     asio::any_io_executor m_executor;
     ClientConfig m_config;
+    // Precomputed from m_config in the constructor; both are immutable after.
+    std::vector<std::string> m_normalized_accept_encodings;
+    std::string m_accept_encoding_header;
+    // Proxy selection inputs, likewise parsed/snapshotted once in the ctor.
+    detail::ProxyEnvironment m_proxy_env;
+    std::vector<detail::NoProxyRule> m_no_proxy_rules;
+    std::vector<detail::NoProxyRule> m_env_no_proxy_rules;
     std::shared_ptr<asio::ssl::context> m_tls_context;
     mutable std::string m_cached_origin;
     mutable std::shared_ptr<detail::ClientSession> m_cached_session;
@@ -878,7 +851,106 @@ class RequestBuilder {
     RequestBuilder(const Client *client, Method method, std::string url)
         : m_client(client), m_method(method), m_url(std::move(url)) {}
 
-    RequestBuilder &query(std::initializer_list<std::pair<std::string_view, std::string_view>> kv) {
+    // Every mutator has an lvalue and an rvalue form. The rvalue form keeps a
+    // fluent chain built from a temporary (`client.post(url).body(x).send(...)`)
+    // an rvalue all the way to send(), which can then move the headers and body
+    // into the Request instead of copying them. A named builder uses the lvalue
+    // form and stays reusable after send().
+    RequestBuilder &query(std::initializer_list<std::pair<std::string_view, std::string_view>> kv) & {
+        apply_query(kv);
+        return *this;
+    }
+    RequestBuilder &&query(std::initializer_list<std::pair<std::string_view, std::string_view>> kv) && {
+        apply_query(kv);
+        return std::move(*this);
+    }
+    RequestBuilder &header(std::string_view name, std::string value) & {
+        m_headers.add(std::string{name}, std::move(value));
+        return *this;
+    }
+    RequestBuilder &&header(std::string_view name, std::string value) && {
+        m_headers.add(std::string{name}, std::move(value));
+        return std::move(*this);
+    }
+    RequestBuilder &headers(Headers h) & {
+        m_headers = std::move(h);
+        return *this;
+    }
+    RequestBuilder &&headers(Headers h) && {
+        m_headers = std::move(h);
+        return std::move(*this);
+    }
+    RequestBuilder &content_type(std::string_view ct) & { return header("content-type", std::string{ct}); }
+    RequestBuilder &&content_type(std::string_view ct) && {
+        header("content-type", std::string{ct});
+        return std::move(*this);
+    }
+    RequestBuilder &basic_auth(std::string user, std::string pass) & {
+        return header(field::authorization, "Basic " + base64_encode(user + ":" + pass));
+    }
+    RequestBuilder &&basic_auth(std::string user, std::string pass) && {
+        header(field::authorization, "Basic " + base64_encode(user + ":" + pass));
+        return std::move(*this);
+    }
+    RequestBuilder &bearer_auth(std::string token) & {
+        return header(field::authorization, "Bearer " + std::move(token));
+    }
+    RequestBuilder &&bearer_auth(std::string token) && {
+        header(field::authorization, "Bearer " + std::move(token));
+        return std::move(*this);
+    }
+    RequestBuilder &body(std::string value) & {
+        m_body = std::move(value);
+        return *this;
+    }
+    RequestBuilder &&body(std::string value) && {
+        m_body = std::move(value);
+        return std::move(*this);
+    }
+    RequestBuilder &max_body_bytes(std::size_t value) & {
+        m_max_body_bytes = value;
+        return *this;
+    }
+    RequestBuilder &&max_body_bytes(std::size_t value) && {
+        m_max_body_bytes = value;
+        return std::move(*this);
+    }
+    RequestBuilder &timeout(std::chrono::milliseconds head, std::chrono::milliseconds idle = {}) & {
+        m_head_timeout = head;
+        m_idle_timeout = idle;
+        return *this;
+    }
+    RequestBuilder &&timeout(std::chrono::milliseconds head, std::chrono::milliseconds idle = {}) && {
+        m_head_timeout = head;
+        m_idle_timeout = idle;
+        return std::move(*this);
+    }
+    RequestBuilder &version(HttpVersionPolicy policy) & {
+        m_version = policy;
+        return *this;
+    }
+    RequestBuilder &&version(HttpVersionPolicy policy) && {
+        m_version = policy;
+        return std::move(*this);
+    }
+    // Opt this GET/HEAD into HTTP/3 0-RTT. Other methods fail with
+    // client_errc::invalid_spec when send() runs.
+    RequestBuilder &allow_0rtt() & {
+        m_allow_0rtt = true;
+        return *this;
+    }
+    RequestBuilder &&allow_0rtt() && {
+        m_allow_0rtt = true;
+        return std::move(*this);
+    }
+
+    // `send` on an rvalue moves the builder's payload into the Request; on an
+    // lvalue it copies, so a named builder stays reusable.
+    template <typename Token> auto send(Token &&token) & { return send_impl(false, std::forward<Token>(token)); }
+    template <typename Token> auto send(Token &&token) && { return send_impl(true, std::forward<Token>(token)); }
+
+  private:
+    void apply_query(std::initializer_list<std::pair<std::string_view, std::string_view>> kv) {
         if (kv.size() != 0) {
             std::string addition;
             for (const auto &[key, value] : kv) {
@@ -891,48 +963,9 @@ class RequestBuilder {
             m_url += (m_url.find('?') == std::string::npos ? '?' : '&');
             m_url += addition;
         }
-        return *this;
-    }
-    RequestBuilder &header(std::string_view name, std::string value) {
-        m_headers.add(std::string{name}, std::move(value));
-        return *this;
-    }
-    RequestBuilder &headers(Headers h) {
-        m_headers = std::move(h);
-        return *this;
-    }
-    RequestBuilder &content_type(std::string_view ct) { return header("content-type", std::string{ct}); }
-    RequestBuilder &basic_auth(std::string user, std::string pass) {
-        return header(field::authorization, "Basic " + base64_encode(user + ":" + pass));
-    }
-    RequestBuilder &bearer_auth(std::string token) {
-        return header(field::authorization, "Bearer " + std::move(token));
-    }
-    RequestBuilder &body(std::string value) {
-        m_body = std::move(value);
-        return *this;
-    }
-    RequestBuilder &max_body_bytes(std::size_t value) {
-        m_max_body_bytes = value;
-        return *this;
-    }
-    RequestBuilder &timeout(std::chrono::milliseconds head, std::chrono::milliseconds idle = {}) {
-        m_head_timeout = head;
-        m_idle_timeout = idle;
-        return *this;
-    }
-    RequestBuilder &version(HttpVersionPolicy policy) {
-        m_version = policy;
-        return *this;
-    }
-    // Opt this GET/HEAD into HTTP/3 0-RTT. Other methods fail with
-    // client_errc::invalid_spec when send() runs.
-    RequestBuilder &allow_0rtt() {
-        m_allow_0rtt = true;
-        return *this;
     }
 
-    template <typename Token> auto send(Token &&token) {
+    template <typename Token> auto send_impl(bool take, Token &&token) {
         const Method wire = wire_method(m_method);
         const bool early = is_0rtt(m_method) || m_allow_0rtt;
         if (early && wire != Method::Get && wire != Method::Head) {
@@ -945,29 +978,32 @@ class RequestBuilder {
         auto request = std::make_shared<Request>(Version::Http11, m_client->executor());
         request->set_method(wire);
         request->set_allow_0rtt(early);
-        request->mutable_headers() = m_headers;
-        const auto &config = m_client->config();
+        if (take)
+            request->mutable_headers() = std::move(m_headers);
+        else
+            request->mutable_headers() = m_headers;
         // Advertise only codings this build can actually decode; advertising an
         // unsupported one makes the server compress a body we would then have to
-        // pass through raw (or fail to decode).
-        if (config.auto_decompress && wire != Method::Head && !request->header(field::accept_encoding) &&
-            !request->header(field::range) && !config.accept_encodings.empty()) {
-            const auto encodings = detail::normalize_accept_encodings(config.accept_encodings);
-            if (!encodings.empty()) {
-                request->mutable_headers().add(std::string{field::accept_encoding}, detail::join_encodings(encodings));
-                request->set_state(detail::AutoDecompressMark{});
-            }
+        // pass through raw (or fail to decode). The value was normalised once
+        // by the Client constructor.
+        if (!m_client->m_accept_encoding_header.empty() && wire != Method::Head &&
+            !request->header(field::accept_encoding) && !request->header(field::range)) {
+            request->mutable_headers().add(std::string{field::accept_encoding}, m_client->m_accept_encoding_header);
+            request->set_state(detail::AutoDecompressMark{});
         }
-        if (!m_body.empty())
-            request->set_buffered_body(m_body);
+        if (!m_body.empty()) {
+            if (take)
+                request->set_buffered_body(std::move(m_body));
+            else
+                request->set_buffered_body(m_body);
+        }
         if (wire == Method::Head)
             request->set_close(false);
         const std::size_t cap = m_max_body_bytes != 0 ? m_max_body_bytes : m_client->config().limits.max_body_bytes;
-        return m_client->async_send(std::move(request), m_url, cap, m_head_timeout, m_idle_timeout, m_version,
-                                    std::forward<Token>(token));
+        return m_client->async_send(std::move(request), take ? std::move(m_url) : m_url, cap, m_head_timeout,
+                                    m_idle_timeout, m_version, std::forward<Token>(token));
     }
 
-  private:
     const Client *m_client;
     Method m_method;
     std::string m_url;
@@ -1259,29 +1295,28 @@ inline void async_proxy_tunnel_bounded(asio::any_io_executor ex, std::chrono::mi
     start(asio::any_completion_handler<void(error_code)>([finish](error_code ec) mutable { finish(ec); }));
 }
 
-// Reads a response head under a deadline. The timer emits into a cancellation
-// signal bound to the read, so the pending socket read is aborted and the
-// caller sees `reason` instead of the inner operation_aborted. A zero limit
-// disables the deadline.
-inline void async_read_head_bounded(std::shared_ptr<ClientStream> stream, std::chrono::milliseconds limit,
-                                    client_errc reason,
-                                    asio::any_completion_handler<void(error_code, ResponseHead)> done,
-                                    bool take = false) {
+// Shared per-operation deadline wrapper for the buffered client. `start`
+// receives the stream and a completion handler already bound to the internal
+// cancellation signal, and must start the inner read. A zero limit takes the
+// fast path: no timer, no signal, no wrapper allocation. Caller-slot
+// cancellation is not forwarded here; the Stream members (read_head_with /
+// read_with) do that through their own wrapper, because forwarding needs a
+// signal that outlives the caller's slot handler.
+template <typename Value, typename Start>
+inline void async_read_bounded_impl(std::shared_ptr<ClientStream> stream, std::chrono::milliseconds limit,
+                                    client_errc reason, asio::any_completion_handler<void(error_code, Value)> done,
+                                    Start &&start) {
     if (limit.count() <= 0) {
         // No deadline: hand the completion straight to the stream. Every caller
         // keeps the stream alive through its own state, and this avoids
         // allocating the timer/signal wrapper for the common no-timeout case.
-        if (take) {
-            stream->async_read_head_take(std::move(done));
-        } else {
-            stream->async_read_head(std::move(done));
-        }
+        start(*stream, std::move(done));
         return;
     }
     struct State {
         std::shared_ptr<ClientStream> stream;
         client_errc reason;
-        asio::any_completion_handler<void(error_code, ResponseHead)> done;
+        asio::any_completion_handler<void(error_code, Value)> done;
         asio::steady_timer timer;
         asio::cancellation_signal signal;
         bool finished{false};
@@ -1293,38 +1328,48 @@ inline void async_read_head_bounded(std::shared_ptr<ClientStream> stream, std::c
 
     auto state = std::make_shared<State>(std::move(stream), reason);
     state->done = std::move(done);
-    auto finish = [state](error_code ec, ResponseHead head) {
+    auto finish = [state](error_code ec, Value value) {
         if (state->finished) {
             return;
         }
         state->finished = true;
         state->timer.cancel();
         auto completion = std::move(state->done);
-        std::move(completion)(ec, std::move(head));
+        std::move(completion)(ec, std::move(value));
     };
-    if (limit.count() > 0) {
-        state->timer.expires_after(limit);
-        state->timer.async_wait([state](error_code ec) {
-            if (ec || state->finished) {
-                return;
-            }
-            state->timed_out = true;
-            state->signal.emit(asio::cancellation_type::terminal);
-        });
-    }
-    auto on_head =
-        asio::bind_cancellation_slot(state->signal.slot(), [state, finish](error_code ec, ResponseHead head) mutable {
-            if (ec == asio::error::operation_aborted && state->timed_out) {
-                finish(make_error_code(state->reason), ResponseHead{});
-                return;
-            }
-            finish(ec, std::move(head));
-        });
-    if (take) {
-        state->stream->async_read_head_take(std::move(on_head));
-    } else {
-        state->stream->async_read_head(std::move(on_head));
-    }
+    state->timer.expires_after(limit);
+    state->timer.async_wait([state](error_code ec) {
+        if (ec || state->finished) {
+            return;
+        }
+        state->timed_out = true;
+        state->signal.emit(asio::cancellation_type::terminal);
+    });
+    auto on = asio::bind_cancellation_slot(state->signal.slot(), [state, finish](error_code ec, Value value) mutable {
+        if (ec == asio::error::operation_aborted && state->timed_out) {
+            finish(make_error_code(state->reason), Value{});
+            return;
+        }
+        finish(ec, std::move(value));
+    });
+    start(*state->stream, std::move(on));
+}
+
+// Reads a response head under a deadline. The timer emits into a cancellation
+// signal bound to the read, so the pending socket read is aborted and the
+// caller sees `reason` instead of the inner operation_aborted.
+inline void async_read_head_bounded(std::shared_ptr<ClientStream> stream, std::chrono::milliseconds limit,
+                                    client_errc reason,
+                                    asio::any_completion_handler<void(error_code, ResponseHead)> done,
+                                    bool take = false) {
+    async_read_bounded_impl<ResponseHead>(std::move(stream), limit, reason, std::move(done),
+                                          [take](ClientStream &s, auto handler) {
+                                              if (take) {
+                                                  s.async_read_head_take(std::move(handler));
+                                              } else {
+                                                  s.async_read_head(std::move(handler));
+                                              }
+                                          });
 }
 
 // Reads the final (non-informational) response head. The h1/h2 sessions surface
@@ -1377,54 +1422,8 @@ inline void read_final_head_next(const std::shared_ptr<FinalHeadState> &state) {
 // Same shape for a single body read (per-read idle deadline).
 inline void async_read_bounded(std::shared_ptr<ClientStream> stream, std::chrono::milliseconds limit,
                                client_errc reason, asio::any_completion_handler<void(error_code, ReadResult)> done) {
-    if (limit.count() <= 0) {
-        // No per-read deadline: skip the timer/signal wrapper. The owning
-        // ReadAllBoundedState/DiscardBoundedState keeps the stream alive.
-        stream->read(std::move(done));
-        return;
-    }
-    struct State {
-        std::shared_ptr<ClientStream> stream;
-        client_errc reason;
-        asio::any_completion_handler<void(error_code, ReadResult)> done;
-        asio::steady_timer timer;
-        asio::cancellation_signal signal;
-        bool finished{false};
-        bool timed_out{false};
-
-        State(std::shared_ptr<ClientStream> s, client_errc r)
-            : stream(std::move(s)), reason(r), timer(stream->head_executor()) {}
-    };
-
-    auto state = std::make_shared<State>(std::move(stream), reason);
-    state->done = std::move(done);
-    auto finish = [state](error_code ec, ReadResult result) {
-        if (state->finished) {
-            return;
-        }
-        state->finished = true;
-        state->timer.cancel();
-        auto completion = std::move(state->done);
-        std::move(completion)(ec, std::move(result));
-    };
-    if (limit.count() > 0) {
-        state->timer.expires_after(limit);
-        state->timer.async_wait([state](error_code ec) {
-            if (ec || state->finished) {
-                return;
-            }
-            state->timed_out = true;
-            state->signal.emit(asio::cancellation_type::terminal);
-        });
-    }
-    state->stream->async_read(
-        asio::bind_cancellation_slot(state->signal.slot(), [state, finish](error_code ec, ReadResult result) mutable {
-            if (ec == asio::error::operation_aborted && state->timed_out) {
-                finish(make_error_code(state->reason), ReadResult{});
-                return;
-            }
-            finish(ec, std::move(result));
-        }));
+    async_read_bounded_impl<ReadResult>(std::move(stream), limit, reason, std::move(done),
+                                        [](ClientStream &s, auto handler) { s.read(std::move(handler)); });
 }
 
 // Read the whole body with a per-read idle deadline and an optional cap.
@@ -1656,7 +1655,8 @@ inline void Client::dial(const detail::Url &url, HttpVersionPolicy version, bool
         std::move(done)(make_error_code(client_errc::invalid_spec), nullptr);
         return;
     }
-    auto selection = detail::select_proxy(m_config, url.to_target());
+    auto selection =
+        detail::select_proxy(m_config, url.to_target(), m_proxy_env, m_no_proxy_rules, m_env_no_proxy_rules);
     if (!selection) {
         std::move(done)(selection.error(), nullptr);
         return;
@@ -2381,14 +2381,11 @@ Client::open_stream_hop(std::string url, StreamSpec spec, std::size_t max_body_b
         return;
     }
     detail::ResponseDecoding decoding;
-    if (m_config.auto_decompress && wire != Method::Head && !spec.headers.get(field::accept_encoding) &&
-        !spec.headers.get(field::range) && !m_config.accept_encodings.empty()) {
-        const auto encodings = detail::normalize_accept_encodings(m_config.accept_encodings);
-        if (!encodings.empty()) {
-            spec.headers.add(std::string{field::accept_encoding}, detail::join_encodings(encodings));
-            decoding.enabled = true;
-            decoding.encodings = encodings;
-        }
+    if (!m_accept_encoding_header.empty() && wire != Method::Head && !spec.headers.get(field::accept_encoding) &&
+        !spec.headers.get(field::range)) {
+        spec.headers.add(std::string{field::accept_encoding}, m_accept_encoding_header);
+        decoding.enabled = true;
+        decoding.encodings = m_normalized_accept_encodings;
     }
     auto request = std::make_shared<Request>(Version::Http11, m_executor);
     request->set_method(wire);
@@ -2757,7 +2754,8 @@ inline void Client::open_ws_hop(std::string url, WebSocketSpec spec, std::shared
     const std::string path = std::string{target.target};
     const std::string authority = target.authority();
 
-    auto selection = detail::select_proxy(m_config, target.to_target());
+    auto selection =
+        detail::select_proxy(m_config, target.to_target(), m_proxy_env, m_no_proxy_rules, m_env_no_proxy_rules);
     if (!selection) {
         std::move(done)(selection.error(), nullptr);
         return;

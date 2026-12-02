@@ -1354,7 +1354,7 @@ class Http3ClientSession final : public MultiplexedClientSession<Http3ClientSess
             return;
         if (!field_within_budget(stream_id, st, name, value))
             return;
-        if (contains_ctl(name) || contains_ctl(value) || has_leading_or_trailing_ws(value)) {
+        if (!valid_response_field(name, value)) {
             st.failed = true;
             st.outcome->set(StreamState::Failed, make_error_code(client_errc::protocol_error));
             return;
@@ -1364,20 +1364,13 @@ class Http3ClientSession final : public MultiplexedClientSession<Http3ClientSess
                 st.status_text.assign(value);
             return; // other pseudo-headers are not response state we surface
         }
-        // Regular field names are HTTP/1.1 tokens and must be lowercase
-        // (RFC 9113 §8.2.1 / RFC 9114 §4.1.2). QPACK can encode arbitrary
-        // bytes, so this has to be checked here.
-        if (!is_http_token(name)) {
+        // Regular field names are lowercase HTTP/1.1 tokens (RFC 9113 §8.2.1 /
+        // RFC 9114 §4.1.2). QPACK can encode arbitrary bytes, so this has to be
+        // checked here.
+        if (!valid_response_field_name(name)) {
             st.failed = true;
             st.outcome->set(StreamState::Failed, make_error_code(client_errc::protocol_error));
             return;
-        }
-        for (char c : name) {
-            if (c >= 'A' && c <= 'Z') {
-                st.failed = true;
-                st.outcome->set(StreamState::Failed, make_error_code(client_errc::protocol_error));
-                return;
-            }
         }
         st.header_tmp.emplace_back(std::string{name}, std::string{value});
     }
@@ -1399,7 +1392,7 @@ class Http3ClientSession final : public MultiplexedClientSession<Http3ClientSess
         // A section before the final head with a 1xx status is informational
         // (100-continue, 103 Early Hints); the final response follows. Only 100
         // is surfaced — it is what a caller waiting on `Expect` needs.
-        const int status = parse_status(st.status_text);
+        const int status = parse_response_status(st.status_text);
         if (!st.head_seen && status >= 100 && status < 200) {
             if (status == status::continue_) {
                 ResponseHead interim;
@@ -1469,26 +1462,18 @@ class Http3ClientSession final : public MultiplexedClientSession<Http3ClientSess
             return;
         if (!field_within_budget(stream_id, st, name, value))
             return;
-        if (contains_ctl(name) || contains_ctl(value) || has_leading_or_trailing_ws(value)) {
+        if (!valid_response_field(name, value)) {
             st.failed = true;
             st.outcome->set(StreamState::Failed, make_error_code(client_errc::protocol_error));
             return;
         }
         if (!name.empty() && name.front() == ':')
             return; // pseudo-headers are not valid in a trailer section
-        // Trailer names are regular fields: a token, lowercase, and not
-        // carrying the upper-case spelling HPACK/QPACK can encode verbatim.
-        if (!is_http_token(name)) {
+        // Trailer names are regular fields: a lowercase token.
+        if (!valid_response_field_name(name)) {
             st.failed = true;
             st.outcome->set(StreamState::Failed, make_error_code(client_errc::protocol_error));
             return;
-        }
-        for (char c : name) {
-            if (c >= 'A' && c <= 'Z') {
-                st.failed = true;
-                st.outcome->set(StreamState::Failed, make_error_code(client_errc::protocol_error));
-                return;
-            }
         }
         st.trailer_tmp.emplace_back(std::string{name}, std::string{value});
     }
@@ -1662,10 +1647,19 @@ class Http3ClientSession final : public MultiplexedClientSession<Http3ClientSess
         std::size_t decoded_field_bytes{0};
         std::vector<std::pair<std::string, std::string>> header_tmp;
         std::vector<std::pair<std::string, std::string>> trailer_tmp;
-        std::deque<std::string> in_queue;
+        StringQueue in_queue;
         std::size_t in_bytes{0};
 
         // request body
+        //
+        // Must be a container that keeps element addresses stable.
+        // read_response_data() hands out_q[i].data() to nghttp3_vec, and
+        // nghttp3/ngtcp2 may hold those pointers across a blocked stream or a
+        // retransmission until on_acked() pops the chunk. A vector-backed queue
+        // (StringQueue) reallocates and moves elements as it grows, and an SSO
+        // string's data() moves with the object -- leaving the vec pointers
+        // dangling. in_queue above never exposes element addresses, so it is
+        // safe as a StringQueue.
         std::deque<std::string> out_q;
         std::uint64_t out_base{0};
         std::uint64_t out_bytes{0};
@@ -1804,20 +1798,6 @@ class Http3ClientSession final : public MultiplexedClientSession<Http3ClientSess
         return static_cast<h3::H3CallbackSink *>(conn_user_data)->read_response_data(stream_id, vec, veccnt, flags);
     }
 
-    static int parse_status(std::string_view text) noexcept {
-        if (text.empty())
-            return 0;
-        int value = 0;
-        for (char c : text) {
-            if (c < '0' || c > '9')
-                return 0;
-            value = value * 10 + (c - '0');
-            if (value > 999)
-                return 0;
-        }
-        return value;
-    }
-
     static nghttp3_nv make_nv(std::string_view name, std::string_view value) {
         nghttp3_nv nv{};
         nv.name = reinterpret_cast<const std::uint8_t *>(name.data());
@@ -1866,7 +1846,7 @@ class Http3ClientSession final : public MultiplexedClientSession<Http3ClientSess
             if (name.empty() || name.front() == ':' || is_connection_specific_field(name) || name == "host" ||
                 name == "content-length")
                 continue;
-            if (!is_http_token(name) || contains_ctl(name) || contains_ctl(value)) {
+            if (!valid_request_field(name, value)) {
                 SIMPLE_HTTP_ERROR_LOG("h3 client: invalid header '{}'", name);
                 return make_error_code(client_errc::invalid_header);
             }

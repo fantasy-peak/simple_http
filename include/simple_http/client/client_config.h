@@ -38,6 +38,12 @@
 
 namespace simple_http {
 
+namespace detail {
+// "host:port", bracketing IPv6 literals. Defined below; shared by Url,
+// ClientTarget and ProxyConfig.
+inline std::string format_authority(std::string_view host, std::uint16_t port);
+} // namespace detail
+
 // Feeds ClientConfig::cookie_jar; defined in client/cookie_jar.h.
 class CookieJar;
 
@@ -261,19 +267,7 @@ struct ProxyConfig {
     }
 
     // "host:port", bracketing IPv6 literals.
-    std::string authority() const {
-        std::string out;
-        if (host.find(':') != std::string::npos) {
-            out.push_back('[');
-            out.append(host);
-            out.push_back(']');
-        } else {
-            out.append(host);
-        }
-        out.push_back(':');
-        out.append(std::to_string(effective_port()));
-        return out;
-    }
+    std::string authority() const { return detail::format_authority(host, effective_port()); }
 };
 
 // Where to connect and how to speak there. A `Client` keeps one connection per
@@ -282,6 +276,28 @@ struct ProxyConfig {
 // API.
 namespace detail {
 
+// Asio's make_address parses both IPv4 and IPv6 literals; anything else is a
+// host name. Shared by the TLS SNI check and the NO_PROXY rules.
+inline bool is_ip_literal(std::string_view host) {
+    error_code ec;
+    (void)asio::ip::make_address(std::string{host}, ec);
+    return !ec;
+}
+
+inline std::string format_authority(std::string_view host, std::uint16_t port) {
+    std::string out;
+    if (host.find(':') != std::string_view::npos) {
+        out.push_back('[');
+        out.append(host);
+        out.push_back(']');
+    } else {
+        out.append(host);
+    }
+    out.push_back(':');
+    out.append(std::to_string(port));
+    return out;
+}
+
 struct ClientTarget {
     std::string host{"127.0.0.1"};
     std::uint16_t port{0}; // 0 = the scheme default (80 for http, 443 for https)
@@ -289,10 +305,6 @@ struct ClientTarget {
     HttpVersionPolicy version{HttpVersionPolicy::Auto};
     // TLS SNI / host-name verification override; empty = `host`.
     std::string sni;
-    // Extra connection-policy discriminator, for cases the other fields cannot
-    // express (different credentials for the same origin, a different TLS
-    // customization hook, …).
-    std::string pool_tag;
 
     // The port actually dialed.
     std::uint16_t effective_port() const {
@@ -306,19 +318,7 @@ struct ClientTarget {
 
     // "host:port" as it appears in the Host header / :authority. IPv6 literals
     // are bracketed, as the authority grammar requires.
-    std::string authority() const {
-        std::string out;
-        if (host.find(':') != std::string::npos) {
-            out.push_back('[');
-            out.append(host);
-            out.push_back(']');
-        } else {
-            out.append(host);
-        }
-        out.push_back(':');
-        out.append(std::to_string(effective_port()));
-        return out;
-    }
+    std::string authority() const { return format_authority(host, effective_port()); }
 };
 
 } // namespace detail

@@ -1271,7 +1271,7 @@ test/run.sh server-diff
     head/body / 等头取消用例。
 55. **取消适配器统一入口**：改变 completion handler 形状只能用
     `forward_cancel_slot()`；自定义槽处理器用 `install_cancel_handler()` /
-    `SlotGuard`；从取消处理器完成调用方用 `post_cancelled()`。禁止把
+    `SlotGuard`。禁止把
     `any_completion_handler` 包进普通 lambda（会丢 executor/allocator/slot）。
     请求子槽优先用 `cancellation_registration()` 并在完成时释放，
     `active_cancellation_slots()` 必须回到 0。`core/cancel.h`；

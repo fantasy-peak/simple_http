@@ -34,5 +34,11 @@
     "client": {"version": "h3", "auto_decompress": true},
     "request": {"method": "GET", "path": "/compress/gzip?body=h3-compressed"},
     "expect": {"status": 200, "body_mode": "exact"}
+  },
+  {
+    "id": "h3.status_600",
+    "client": {"version": "h3"},
+    "request": {"method": "GET", "path": "/status/600"},
+    "expect": {"status": 600, "body_mode": "exact"}
   }
 ]

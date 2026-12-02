@@ -957,3 +957,25 @@ TEST_CASE("client/transport: tcp async_shutdown submits its completion", "[clien
     ctx.run();
     CHECK(done);
 }
+
+TEST_CASE("client/response: shared field syntax and status parsing", "[client]") {
+    CHECK(parse_response_status("200") == 200);
+    CHECK(parse_response_status("599") == 599);
+    CHECK(parse_response_status("99") == 0);    // must be three digits
+    CHECK(parse_response_status("600") == 600); // reserved 6xx, tolerated like Go
+    CHECK(parse_response_status("999") == 999); // top of the three-digit range
+    CHECK(parse_response_status("1000") == 0);  // four digits
+    CHECK(parse_response_status("2a0") == 0);   // non-digit
+    CHECK(parse_response_status("") == 0);
+
+    CHECK(valid_response_field("content-type", "text/plain"));
+    CHECK_FALSE(valid_response_field("content-type", "text/plain\r\n"));
+    CHECK_FALSE(valid_response_field("content-type", " text/plain"));
+    CHECK_FALSE(valid_response_field("content-type", "text/plain "));
+    CHECK_FALSE(valid_response_field("content\ntype", "text/plain"));
+
+    CHECK(valid_response_field_name("content-type"));
+    CHECK_FALSE(valid_response_field_name("Content-Type")); // must be lowercase
+    CHECK_FALSE(valid_response_field_name("content type"));
+    CHECK_FALSE(valid_response_field_name(":status")); // pseudo-headers handled by callers
+}

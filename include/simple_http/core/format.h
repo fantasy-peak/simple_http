@@ -74,7 +74,11 @@ void append_arg(std::string &out, const T &) {
     out.append("<value>");
 }
 
-inline void format_into(std::string &out, std::string_view fmt) {
+// Appends the literal run before the next `{}` placeholder, expanding `{{` and
+// `}}`. Returns the placeholder's offset, or fmt.size() when there is none
+// (stop_at_placeholder=false never stops, so the no-argument overload keeps a
+// literal "{}" verbatim, as before).
+inline std::size_t append_literal(std::string &out, std::string_view fmt, bool stop_at_placeholder) {
     for (std::size_t i = 0; i < fmt.size(); ++i) {
         const char c = fmt[i];
         if (c == '{' && i + 1 < fmt.size() && fmt[i + 1] == '{') {
@@ -83,32 +87,30 @@ inline void format_into(std::string &out, std::string_view fmt) {
         } else if (c == '}' && i + 1 < fmt.size() && fmt[i + 1] == '}') {
             out.push_back('}');
             ++i;
+        } else if (stop_at_placeholder && c == '{' && i + 1 < fmt.size() && fmt[i + 1] == '}') {
+            return i;
         } else {
             out.push_back(c);
         }
     }
+    return fmt.size();
+}
+
+inline void format_into(std::string &out, std::string_view fmt) {
+    (void)append_literal(out, fmt, /*stop_at_placeholder=*/false);
 }
 
 template <typename T, typename... Rest>
 void format_into(std::string &out, std::string_view fmt, T &&value, Rest &&...rest) {
-    for (std::size_t i = 0; i < fmt.size(); ++i) {
-        const char c = fmt[i];
-        if (c == '{' && i + 1 < fmt.size() && fmt[i + 1] == '{') {
-            out.push_back('{');
-            ++i;
-        } else if (c == '}' && i + 1 < fmt.size() && fmt[i + 1] == '}') {
-            out.push_back('}');
-            ++i;
-        } else if (c == '{' && i + 1 < fmt.size() && fmt[i + 1] == '}') {
-            append_arg(out, std::forward<T>(value));
-            format_into(out, fmt.substr(i + 2), std::forward<Rest>(rest)...);
-            return;
-        } else {
-            out.push_back(c);
-        }
+    const std::size_t pos = append_literal(out, fmt, /*stop_at_placeholder=*/true);
+    if (pos == fmt.size()) {
+        // More arguments than placeholders: the extras are intentionally
+        // ignored, matching the lenient behaviour the old hand-written
+        // messages assumed.
+        return;
     }
-    // More arguments than placeholders: the extras are intentionally ignored,
-    // matching the lenient behaviour the old hand-written messages assumed.
+    append_arg(out, std::forward<T>(value));
+    format_into(out, fmt.substr(pos + 2), std::forward<Rest>(rest)...);
 }
 
 } // namespace detail

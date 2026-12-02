@@ -98,6 +98,26 @@ class Headers {
 
     const std::vector<value_type> &fields() const { return m_fields; }
 
+    // Visits the values of `name` (case-insensitively) without the temporary
+    // vector get_all() returns. `fn` may stop the scan by returning true.
+    template <typename Fn> bool any_value(std::string_view name, Fn &&fn) const {
+        for (const auto &f : m_fields) {
+            if (iequals_ascii(f.first, name) && fn(f.second)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Visits every value of `name`; no early stop and no allocation.
+    template <typename Fn> void for_each(std::string_view name, Fn &&fn) const {
+        for (const auto &f : m_fields) {
+            if (iequals_ascii(f.first, name)) {
+                fn(f.second);
+            }
+        }
+    }
+
   private:
     // Allocation-free ASCII case-insensitive equality, lowercasing only `rhs`.
     //
@@ -131,11 +151,7 @@ class Headers {
 // comma-separated value list (case-insensitive, OWS-trimmed). `Connection` and
 // `Upgrade` are token lists, not opaque strings, and both may legally repeat.
 inline bool header_has_token(const Headers &headers, std::string_view name, std::string_view token) {
-    for (auto value : headers.get_all(name)) {
-        if (value_has_token(value, token))
-            return true;
-    }
-    return false;
+    return headers.any_value(name, [token](std::string_view value) { return value_has_token(value, token); });
 }
 
 // Every value nominated by the Connection field(s), lowercased. Those fields

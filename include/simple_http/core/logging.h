@@ -177,21 +177,28 @@ inline void store_sink(std::shared_ptr<LogSink> sink) noexcept { std::atomic_sto
 
 #endif
 
-// The value of an attr rendered for the text sink.
-inline std::string attr_text(const Attr &attr) {
-    std::string out;
+// Appends an attr's rendered value directly to the log line, avoiding a
+// temporary string per attribute.
+inline void append_attr_text(std::string &out, const Attr &attr) {
     std::visit(
         [&out](const auto &arg) {
             using T = std::decay_t<decltype(arg)>;
             if constexpr (std::is_same_v<T, std::string_view>) {
-                out.assign(arg.data(), arg.size());
+                out.append(arg.data(), arg.size());
             } else if constexpr (std::is_same_v<T, bool>) {
-                out = arg ? "true" : "false";
+                out.append(arg ? "true" : "false");
             } else {
-                out = simple_http::format("{}", arg);
+                detail::format_into(out, "{}", arg);
             }
         },
         attr.value);
+}
+
+// The value of an attr rendered for the text sink (kept for tests and callers
+// that need an owning string).
+inline std::string attr_text(const Attr &attr) {
+    std::string out;
+    append_attr_text(out, attr);
     return out;
 }
 
@@ -241,7 +248,7 @@ class StreamSink final : public FileSinkBase {
             line += ' ';
             line += attr.key;
             line += '=';
-            line += attr_text(attr);
+            append_attr_text(line, attr);
         }
         line.push_back('\n');
         write_line(line);

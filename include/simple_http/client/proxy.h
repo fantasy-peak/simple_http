@@ -210,12 +210,6 @@ struct NoProxyRule {
     std::uint16_t port{0}; // 0 = any port
 };
 
-inline bool parse_ip_literal(std::string_view host) {
-    error_code ec;
-    (void)asio::ip::make_address(std::string{host}, ec);
-    return !ec;
-}
-
 // One comma-separated entry. Supported: "*", an exact host, a bare or
 // leading-dot domain (both also match its subdomains), host:port, an IPv4/IPv6
 // literal, and a bracketed IPv6 with an optional port. CIDR prefixes and glob
@@ -263,7 +257,7 @@ inline std::optional<NoProxyRule> parse_no_proxy_entry(std::string_view entry) {
         if (!url_valid_port(port_str, rule.port))
             return std::nullopt;
     }
-    rule.ip = parse_ip_literal(rule.host);
+    rule.ip = is_ip_literal(rule.host);
     return rule;
 }
 
@@ -296,7 +290,7 @@ inline std::vector<NoProxyRule> parse_no_proxy(const std::vector<std::string> &e
 // match the exact address only.
 inline bool no_proxy_matches(const std::vector<NoProxyRule> &rules, std::string_view host, std::uint16_t port) {
     const std::string lowered = ascii_lower_copy(host);
-    const bool host_is_ip = parse_ip_literal(lowered);
+    const bool host_is_ip = is_ip_literal(lowered);
     for (const auto &rule : rules) {
         if (rule.any)
             return true;
@@ -373,9 +367,13 @@ struct ProxyEnvironment {
 // evaluated first: ClientConfig::no_proxy always applies; the environment's
 // NO_PROXY is used only for environment-selected proxies and only when the
 // config list is empty.
+// Same selection with the NO_PROXY rules already parsed (the Client does this
+// once, since both the config and the process environment are immutable for its
+// lifetime).
 inline result<std::optional<ProxyConfig>> select_proxy(const ClientConfig &config, const ClientTarget &target,
-                                                       const ProxyEnvironment &env) {
-    const auto config_rules = parse_no_proxy(config.no_proxy);
+                                                       const ProxyEnvironment &env,
+                                                       const std::vector<NoProxyRule> &config_rules,
+                                                       const std::vector<NoProxyRule> &env_rules) {
     if (config.proxy) {
         if (!config_rules.empty() && no_proxy_matches(config_rules, target.host, target.effective_port()))
             return std::optional<ProxyConfig>{};
@@ -386,9 +384,7 @@ inline result<std::optional<ProxyConfig>> select_proxy(const ClientConfig &confi
     if (!config.proxy_from_env)
         return std::optional<ProxyConfig>{};
 
-    std::vector<NoProxyRule> rules = config_rules;
-    if (rules.empty())
-        rules = parse_no_proxy(env.no_proxy);
+    const std::vector<NoProxyRule> &rules = config_rules.empty() ? env_rules : config_rules;
     if (no_proxy_matches(rules, target.host, target.effective_port()))
         return std::optional<ProxyConfig>{};
 
@@ -400,6 +396,11 @@ inline result<std::optional<ProxyConfig>> select_proxy(const ClientConfig &confi
     if (!parsed)
         return result<std::optional<ProxyConfig>>(parsed.error());
     return std::optional<ProxyConfig>{std::move(*parsed)};
+}
+
+inline result<std::optional<ProxyConfig>> select_proxy(const ClientConfig &config, const ClientTarget &target,
+                                                       const ProxyEnvironment &env) {
+    return select_proxy(config, target, env, parse_no_proxy(config.no_proxy), parse_no_proxy(env.no_proxy));
 }
 
 inline result<std::optional<ProxyConfig>> select_proxy(const ClientConfig &config, const ClientTarget &target) {

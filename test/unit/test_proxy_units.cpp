@@ -316,3 +316,13 @@ TEST_CASE("handler/http_proxy: the ambient proxy is off unless use_env_proxy is 
     explicit_off.proxy_from_env = false;
     CHECK_FALSE(proxy_hop_client_config(explicit_off, target_desc).proxy_from_env);
 }
+
+// A reverse proxy relays the upstream's answer; it is not a user agent. If the
+// hop followed a 3xx, a backend that answers a POST with 302 + Set-Cookie (the
+// usual login flow) would have its redirect replaced by the target's response,
+// dropping the cookie and making login impossible.
+TEST_CASE("handler/http_proxy: a hop relays 3xx instead of following it", "[handler][proxy]") {
+    ClientConfig defaults; // Go http.Client semantics: follow up to 10
+    REQUIRE(defaults.max_redirects > 0);
+    CHECK(proxy_hop_client_config(defaults, HttpProxyTarget{}).max_redirects == 0);
+}

@@ -90,7 +90,17 @@ CASE_OPTIONS: dict[str, dict] = {
     "static.precompressed": {"body_mode": "exact"},
     "static.etag_304": {"body_mode": "none", "ignore_headers": ["content-type"]},
     "semantics.gzip": {"body_mode": "exact"},
+    # A reverse proxy relays the backend's 3xx (Location included) instead of
+    # following it; the body is empty on both sides.
+    "semantics.proxy_redirect": {"body_mode": "none", "compare_headers": ["location"]},
     "middleware.gzip": {"body_mode": "exact"},
+    "middleware.gzip_x_gzip": {"body_mode": "exact"},
+    "middleware.real_ip": {"body_mode": "exact"},
+    "middleware.real_ip_x_real": {"body_mode": "exact"},
+    "middleware.strip_prefix": {"body_mode": "exact"},
+    "static.head": {"body_mode": "none", "compare_headers": ["content-type"]},
+    "static.range_invalid": {"body_mode": "none", "compare_headers": ["content-range"]},
+    "static.if_modified_since": {"body_mode": "none", "compare_headers": ["last-modified"]},
     "middleware.secure_plain": {"body_mode": "exact"},
     "middleware.secure_tls": {"body_mode": "exact"},
     "semantics.h3_echo": {"body_mode": "json"},

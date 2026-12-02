@@ -194,6 +194,20 @@ inline bool iequals_ci(std::string_view a, std::string_view b) noexcept {
     return true;
 }
 
+// Constant-time equality for cookie/header tokens (and anything else where a
+// timing side channel would leak the expected value). Shared by the session,
+// CSRF, JWT and basic-auth code.
+inline bool constant_time_equal(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    unsigned char diff = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    }
+    return diff == 0;
+}
+
 // ASCII case-insensitive substring test (allocation-free).
 inline bool icontains_ci(std::string_view haystack, std::string_view needle) noexcept {
     if (needle.empty())

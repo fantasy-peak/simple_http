@@ -48,19 +48,7 @@ struct Url {
     }
 
     // "host:port", bracketing IPv6 literals as the Host header requires.
-    std::string authority() const {
-        std::string out;
-        if (host.find(':') != std::string::npos) {
-            out.push_back('[');
-            out.append(host);
-            out.push_back(']');
-        } else {
-            out.append(host);
-        }
-        out.push_back(':');
-        out.append(std::to_string(effective_port()));
-        return out;
-    }
+    std::string authority() const { return format_authority(host, effective_port()); }
 
     // The ClientTarget that reaches this URL.
     ClientTarget to_target() const {

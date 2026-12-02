@@ -59,6 +59,7 @@ inline bool etag_matches(std::string_view header_value, std::string_view etag) {
             v.remove_prefix(2);
         return v;
     };
+    const auto expected = strip(etag);
     std::size_t pos = 0;
     while (pos <= header_value.size()) {
         // Split on commas outside a quoted opaque-tag: an ETag may legally be
@@ -77,7 +78,7 @@ inline bool etag_matches(std::string_view header_value, std::string_view etag) {
         auto trimmed = strip(item);
         if (trimmed == "*")
             return true;
-        if (!trimmed.empty() && trimmed == strip(etag))
+        if (!trimmed.empty() && trimmed == expected)
             return true;
         if (comma == std::string_view::npos)
             break;

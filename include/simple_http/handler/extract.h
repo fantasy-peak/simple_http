@@ -195,7 +195,7 @@ template <typename T> struct Extractor<Json<T>> {
             req, asio::bind_cancellation_slot(slot, [done = std::move(done), registration = std::move(registration)](
                                                         error_code ec, result<T> value) mutable {
                 if (!value) {
-                    const error_code inner = value ? error_code{} : value.error();
+                    const error_code inner = value.error();
                     (void)ec;
                     done(HttpError{body_error_status(inner), "invalid_json", "malformed JSON request body",
                                    inner.message()},

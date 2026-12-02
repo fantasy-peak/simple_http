@@ -49,15 +49,6 @@ inline int client_new_session_cb(SSL *ssl, SSL_SESSION *session) {
 }
 #endif
 
-// Whether `host` is an IP literal (an IPv4/IPv6 address rather than a name).
-// Certificate matching for an IP goes through X509_VERIFY_PARAM_set1_ip_asc,
-// not set1_host, so the two cases must be told apart.
-inline bool is_ip_literal(std::string_view host) {
-    error_code ec;
-    (void)asio::ip::make_address(std::string{host}, ec);
-    return !ec;
-}
-
 // The ALPN protocol list to offer, in TLS wire format (length-prefixed).
 // TlsClientConfig::alpn overrides the policy-derived default.
 inline std::vector<unsigned char> alpn_wire_list(const ClientTarget &target, const TlsClientConfig &cfg) {

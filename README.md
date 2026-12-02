@@ -849,8 +849,10 @@ server.http_proxy("/api", target);
 `preserve_inbound_forwarding`, `hooks` (`rewrite`, `modify_response`,
 `error_handler`) and `use_env_proxy`. The request path is forwarded with a
 configurable rewrite; hop-by-hop fields and `Connection`-nominated fields are
-stripped on both sides. The current implementation buffers the whole request
-and response body (response cap 64 MiB).
+stripped on both sides. The hop is a reverse proxy, not a user agent: an
+upstream 3xx (and its `Location`/`Set-Cookie`) is relayed unchanged rather than
+followed, so backend login flows work. The current implementation buffers the
+whole request and response body (response cap 64 MiB).
 
 ### Static files
 

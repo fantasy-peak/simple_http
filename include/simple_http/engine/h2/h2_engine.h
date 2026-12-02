@@ -214,74 +214,11 @@ template <typename Transport> class Http2ResponseSink final : public ResponseSin
     }
 
     void send_chunk(std::string data, WriteCompletion done) override {
-        auto eng = m_engine.lock();
-        if (!eng || !eng->alive()) {
-            std::move(done)(make_error_code(asio::error::not_connected));
-            return;
-        }
-        if (m_head_request) {
-            std::move(done)(error_code{});
-            return;
-        }
-        if (!m_head_started) {
-            // RFC 9113 §8: a stream begins with HEADERS. A DATA frame sent first
-            // is a connection-level protocol error at the peer and would take
-            // every other stream on the connection with it, so refuse a body
-            // write that async_begin() did not precede.
-            std::move(done)(make_error_code(asio::error::invalid_argument));
-            return;
-        }
-        if (!eng->stream_writable(m_stream_id)) {
-            std::move(done)(make_error_code(asio::error::not_connected));
-            return;
-        }
-        // Keep the caller's cancellation slot on the wait: wrapping the
-        // completion in a plain lambda would drop its associators, and a
-        // per-operation timer could then never release a parked writer.
-        const auto id = m_stream_id;
-        const auto slot = asio::get_associated_cancellation_slot(done);
-        eng->await_out_space(id, forward_cancel_slot(slot, [eng, id, data = std::move(data),
-                                                            done = std::move(done)](error_code ec) mutable {
-                                 if (ec) {
-                                     std::move(done)(ec);
-                                     return;
-                                 }
-                                 eng->enqueue_body(id, std::move(data), /*last=*/false);
-                                 std::move(done)(error_code{});
-                             }));
+        send_body(std::move(data), false, std::move(done));
     }
 
     void send_last(std::string data, WriteCompletion done) override {
-        auto eng = m_engine.lock();
-        if (!eng || !eng->alive()) {
-            std::move(done)(make_error_code(asio::error::not_connected));
-            return;
-        }
-        if (m_head_request) {
-            std::move(done)(error_code{});
-            return;
-        }
-        if (!m_head_started) {
-            // See send_chunk(): a body frame before the response HEADERS is a
-            // connection-level protocol error at the peer.
-            std::move(done)(make_error_code(asio::error::invalid_argument));
-            return;
-        }
-        if (!eng->stream_writable(m_stream_id)) {
-            std::move(done)(make_error_code(asio::error::not_connected));
-            return;
-        }
-        const auto id = m_stream_id;
-        const auto slot = asio::get_associated_cancellation_slot(done);
-        eng->await_out_space(id, forward_cancel_slot(slot, [eng, id, data = std::move(data),
-                                                            done = std::move(done)](error_code ec) mutable {
-                                 if (ec) {
-                                     std::move(done)(ec);
-                                     return;
-                                 }
-                                 eng->enqueue_body(id, std::move(data), /*last=*/true);
-                                 std::move(done)(error_code{});
-                             }));
+        send_body(std::move(data), true, std::move(done));
     }
 
     void send_trailers(Headers trailers, WriteCompletion done) override {
@@ -334,6 +271,47 @@ template <typename Transport> class Http2ResponseSink final : public ResponseSin
     bool m_continue_sent{false};
     // A final response HEADERS block has been submitted; no interim may follow.
     bool m_head_started{false};
+
+    // Shared body write: validate the stream, wait for output space (keeping the
+    // caller's cancellation slot) and enqueue one DATA chunk. `last` marks the
+    // final chunk with END_STREAM.
+    void send_body(std::string data, bool last, WriteCompletion done) {
+        auto eng = m_engine.lock();
+        if (!eng || !eng->alive()) {
+            std::move(done)(make_error_code(asio::error::not_connected));
+            return;
+        }
+        if (m_head_request) {
+            std::move(done)(error_code{});
+            return;
+        }
+        if (!m_head_started) {
+            // RFC 9113 §8: a stream begins with HEADERS. A DATA frame sent first
+            // is a connection-level protocol error at the peer and would take
+            // every other stream on the connection with it, so refuse a body
+            // write that async_begin() did not precede.
+            std::move(done)(make_error_code(asio::error::invalid_argument));
+            return;
+        }
+        if (!eng->stream_writable(m_stream_id)) {
+            std::move(done)(make_error_code(asio::error::not_connected));
+            return;
+        }
+        // Keep the caller's cancellation slot on the wait: wrapping the
+        // completion in a plain lambda would drop its associators, and a
+        // per-operation timer could then never release a parked writer.
+        const auto id = m_stream_id;
+        const auto slot = asio::get_associated_cancellation_slot(done);
+        eng->await_out_space(id, forward_cancel_slot(slot, [eng, id, data = std::move(data), last,
+                                                            done = std::move(done)](error_code ec) mutable {
+                                 if (ec) {
+                                     std::move(done)(ec);
+                                     return;
+                                 }
+                                 eng->enqueue_body(id, std::move(data), last);
+                                 std::move(done)(error_code{});
+                             }));
+    }
 };
 
 template <typename Transport> class Http2Engine : public std::enable_shared_from_this<Http2Engine<Transport>> {
@@ -467,7 +445,7 @@ template <typename Transport> class Http2Engine : public std::enable_shared_from
         // seen none of the earlier ones. HTTP/3 sends it as well, renewing the
         // entry's expiry for a client that already knew how to get here.
         if (status >= 200) {
-            if (const std::string alt_svc = m_limits.alt_svc_value(); !alt_svc.empty()) {
+            if (const std::string &alt_svc = m_limits.alt_svc_value(); !alt_svc.empty()) {
                 codec::hpack_append_literal(block, "alt-svc", alt_svc);
             }
         }
@@ -1783,19 +1761,6 @@ template <typename Transport> class Http2Engine : public std::enable_shared_from
     // line when the proxy replays it.
     static bool valid_h2_path(std::string_view p) noexcept { return valid_pseudo_path(p); }
 
-    // A field value may contain VCHAR, SP, HTAB and obs-text, but no other CTL
-    // and not DEL. contains_ctl() only knows CR/LF/NUL — enough to stop header
-    // injection, not enough to reject a malformed field.
-    static bool has_forbidden_value_byte(std::string_view s) noexcept {
-        for (unsigned char c : s) {
-            if (c == '\t')
-                continue;
-            if (c < 0x20 || c == 0x7F)
-                return true;
-        }
-        return false;
-    }
-
     // RFC 9113 §8.2.2: the HTTP/1.1 connection-specific fields, which a client
     // must not send in HTTP/2. A hop downstream that acted on one — say
     // `transfer-encoding: chunked` replayed through a proxy route — would be
@@ -1873,7 +1838,7 @@ template <typename Transport> class Http2Engine : public std::enable_shared_from
             // peer inject request lines/headers into whatever HTTP/1.1 message is
             // built downstream (handlers, reverse proxy). A request is malformed ->
             // stream error (§8.1.1); the connection stays usable.
-            if (contains_ctl(f.name) || has_forbidden_value_byte(f.value) || has_leading_or_trailing_ws(f.value)) {
+            if (contains_ctl(f.name) || contains_invalid_field_value(f.value) || has_leading_or_trailing_ws(f.value)) {
                 SIMPLE_HTTP_ERROR_LOG("h2 field with CR/LF/NUL (stream={}); resetting stream", stream_id);
                 reset_stream(stream_id, codec::H2_PROTOCOL_ERROR);
                 return true; // stream is gone: the caller must not dispatch it
@@ -1893,32 +1858,12 @@ template <typename Transport> class Http2Engine : public std::enable_shared_from
             }
 
             if (pseudo) {
-                bool *seen = nullptr;
                 if (f.name == ":method") {
-                    seen = &seen_method;
-                } else if (f.name == ":scheme") {
-                    seen = &seen_scheme;
-                } else if (f.name == ":path") {
-                    seen = &seen_path;
-                } else if (f.name == ":authority") {
-                    seen = &seen_authority;
-                } else if (f.name == ":protocol") {
-                    // RFC 8441: the extended-CONNECT protocol selector. Only
-                    // meaningful together with :method = CONNECT; validated below.
-                    seen = &seen_protocol;
-                } else {
-                    // :status and every other pseudo-header belong to a response,
-                    // or to nothing at all — either way a client must not send one.
-                    malformed(std::string{"unknown pseudo-header "} + f.name);
-                    return true;
-                }
-                if (*seen) {
-                    malformed(std::string{"duplicate "} + f.name);
-                    return true;
-                }
-                *seen = true;
-
-                if (f.name == ":method") {
+                    if (seen_method) {
+                        malformed("duplicate :method");
+                        return true;
+                    }
+                    seen_method = true;
                     // The method is replayed into an HTTP/1.1 request line by
                     // the reverse proxy and the WebSocket upstream handshake, so
                     // it has to re-parse as a token.
@@ -1927,7 +1872,21 @@ template <typename Transport> class Http2Engine : public std::enable_shared_from
                         return true;
                     }
                     st.request->set_method_token(f.value);
+                } else if (f.name == ":scheme") {
+                    if (seen_scheme) {
+                        malformed("duplicate :scheme");
+                        return true;
+                    }
+                    // Presence only: nothing downstream consumes the scheme, and
+                    // an engine only runs once the connection's security is
+                    // already settled.
+                    seen_scheme = true;
                 } else if (f.name == ":path") {
+                    if (seen_path) {
+                        malformed("duplicate :path");
+                        return true;
+                    }
+                    seen_path = true;
                     // Origin-form or "*" (OPTIONS); a fragment never belongs in
                     // a request target, and a raw SP would split the request
                     // line downstream.
@@ -1937,13 +1896,27 @@ template <typename Transport> class Http2Engine : public std::enable_shared_from
                     }
                     st.request->set_target(std::move(f.value));
                 } else if (f.name == ":authority") {
+                    if (seen_authority) {
+                        malformed("duplicate :authority");
+                        return true;
+                    }
+                    seen_authority = true;
                     authority = std::move(f.value);
                 } else if (f.name == ":protocol") {
+                    // RFC 8441: the extended-CONNECT protocol selector; only
+                    // meaningful with :method = CONNECT, validated below.
+                    if (seen_protocol) {
+                        malformed("duplicate :protocol");
+                        return true;
+                    }
+                    seen_protocol = true;
                     st.protocol = std::move(f.value);
+                } else {
+                    // :status and every other pseudo-header belong to a response,
+                    // or to nothing at all — either way a client must not send one.
+                    malformed(std::string{"unknown pseudo-header "} + f.name);
+                    return true;
                 }
-                // :scheme is checked for presence and then dropped: nothing
-                // downstream consumes it, and an engine only runs once the
-                // connection's security is already settled.
                 continue;
             }
 
@@ -2247,7 +2220,16 @@ template <typename Transport> class Http2Engine : public std::enable_shared_from
                 // These delivered bytes owe connection-level credit until the
                 // handler consumes them (or the stream is torn down).
                 st.recv_owed_conn += static_cast<std::int64_t>(data.size());
-                if (!st.paused_empty() || !st.request->body().feed(std::string{data})) {
+                if (st.paused_empty()) {
+                    // Fast path: hand the frame straight to the handler. feed()
+                    // leaves its argument intact when the channel is full, so a
+                    // failed send can park that same string instead of copying
+                    // the payload a second time.
+                    std::string chunk{data};
+                    if (!st.request->body().feed(std::move(chunk))) {
+                        st.paused_frames.emplace_back(std::move(chunk));
+                    }
+                } else {
                     // The handler has not drained the body, so the channel is full.
                     // Park the frame on this stream rather than dropping it (the
                     // bytes are already counted against the connection window, so
@@ -2739,8 +2721,7 @@ template <typename Transport> class Http2Engine : public std::enable_shared_from
         // §8.1.2.6: a request whose peer half is already closed must have sent
         // exactly the declared content-length. END_STREAM on the header block
         // used to bypass on_data()'s short-body check entirely.
-        if (it->second.half_closed_remote && it->second.declared_content_length >= 0 &&
-            it->second.body_received != it->second.declared_content_length) {
+        if (it->second.half_closed_remote && !remote_content_length_ok(it->second)) {
             SIMPLE_HTTP_ERROR_LOG("h2: request body short of content-length at END_STREAM (stream={}, declared={}, "
                                   "seen={})",
                                   stream_id, it->second.declared_content_length, it->second.body_received);

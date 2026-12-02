@@ -288,7 +288,7 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
                    std::vector<std::uint32_t> versions, asio::ip::udp::endpoint local, asio::ip::udp::endpoint remote,
                    span<const std::uint8_t> reset_secret, DatagramSink sink)
         : m_executor(exec), m_timer(exec), m_wake(exec, 1), m_closed_signal(exec, 1), m_config(config),
-          m_bootstrap(bootstrap), m_versions(std::move(versions)), m_local(std::move(local)),
+          m_bootstrap(std::move(bootstrap)), m_versions(std::move(versions)), m_local(std::move(local)),
           m_remote(std::move(remote)), m_sink(std::move(sink)), m_crypto(this) {
         m_reset_secret_len = std::min(reset_secret.size(), m_reset_secret.size());
         std::copy_n(reset_secret.begin(), m_reset_secret_len, m_reset_secret.begin());
@@ -358,7 +358,6 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
     QuicConnection &operator=(const QuicConnection &) = delete;
 
     [[nodiscard]] Executor get_executor() const { return m_executor; }
-    [[nodiscard]] bool closed() const noexcept { return m_closed; }
     [[nodiscard]] bool init_failed() const noexcept { return m_init_failed; }
 
     // The peer as the rest of the library thinks of it. Requests carry a
@@ -542,16 +541,6 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
     // sent STOP_SENDING).
     void shutdown_stream_read(std::int64_t stream_id, std::uint64_t app_error_code) noexcept;
 
-    // Give the peer credit for a request stream that has finished, so it may
-    // open another.
-    //
-    // ngtcp2 raises MAX_STREAMS by itself only for streams it never announced
-    // through `stream_open`; for every other one the application has to say when
-    // it is done. A server that never says it lets a client open exactly
-    // `initial_max_streams_bidi` requests on a connection and then stall — which
-    // looks like a working server that dies on the hundredth request.
-    void extend_max_streams_bidi(std::uint64_t count = 1) noexcept;
-
     // Cancel the response half: RESET_STREAM with this application code.
     void reset_stream(std::int64_t stream_id, std::uint64_t app_error_code) noexcept;
 
@@ -561,9 +550,6 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
 
     // Application-level close with an HTTP/3 error code.
     void close(std::uint64_t app_error_code, std::string_view reason) noexcept;
-
-    // The same, for a QUIC transport error ngtcp2 raised.
-    void shutdown(std::uint64_t app_error_code) noexcept { close(app_error_code, {}); }
 
     // ngtcp2's connection, for the crypto helper's `get_conn`.
     [[nodiscard]] ngtcp2_conn *native_conn() noexcept override { return m_conn; }
@@ -1210,13 +1196,6 @@ void QuicConnection<Executor>::reset_stream(std::int64_t stream_id, std::uint64_
     poke();
 }
 
-template <typename Executor> void QuicConnection<Executor>::extend_max_streams_bidi(std::uint64_t count) noexcept {
-    if (m_closed || m_conn == nullptr || count == 0)
-        return;
-    ngtcp2_conn_extend_max_streams_bidi(m_conn, count);
-    poke();
-}
-
 template <typename Executor>
 void QuicConnection<Executor>::shutdown_stream_write(std::int64_t stream_id, std::uint64_t app_error_code) noexcept {
     if (m_closed || m_conn == nullptr)
@@ -1403,11 +1382,12 @@ template <typename Executor> bool QuicConnection<Executor>::flush_writes() {
 
     for (;;) {
         // The aggregate buffer: up to kPacketsPerFlush full datagrams, one GSO
-        // segment when there is that much to say. The server moves the vector
-        // into its send queue, so it needs a fresh allocation per non-empty
-        // flush. The client's sink sends inline and consumes the bytes before
-        // this function returns, so it reuses a per-connection scratch: most
-        // step() iterations have nothing to write, and those must not allocate.
+        // segment when there is that much to say. Both roles reuse a
+        // per-connection scratch and copy the bytes ngtcp2 produced into the
+        // SendItem: most step() iterations have nothing to write, so allocating
+        // (and zero-initialising) `needed` bytes before ngtcp2 says whether a
+        // packet is pending would charge every wake-up for nothing. It would
+        // also leave every queued packet holding a `needed`-sized capacity.
         const std::size_t packets_per_flush = kPacketsPerFlush;
         // ngtcp2 is told to use `max_udp_payload_size` as both the MTU and the
         // shaping ceiling (see make_ngtcp2_params). Allocating kMaxDatagram
@@ -1416,17 +1396,10 @@ template <typename Executor> bool QuicConnection<Executor>::flush_writes() {
         const auto configured_payload = static_cast<std::size_t>(m_config.max_udp_payload_size);
         const std::size_t max_datagram = max_datagram_size(configured_payload);
         const std::size_t needed = max_datagram * packets_per_flush;
-        std::vector<std::uint8_t> owned;
-        std::uint8_t *buf = nullptr;
-        if (m_client) {
-            if (m_flush_scratch.size() < needed) {
-                m_flush_scratch.resize(needed);
-            }
-            buf = m_flush_scratch.data();
-        } else {
-            owned.resize(needed);
-            buf = owned.data();
+        if (m_flush_scratch.size() < needed) {
+            m_flush_scratch.resize(needed);
         }
+        std::uint8_t *buf = m_flush_scratch.data();
         ngtcp2_path_storage ps;
         ngtcp2_path_storage_zero(&ps);
         ngtcp2_pkt_info pi{};
@@ -1458,14 +1431,10 @@ template <typename Executor> bool QuicConnection<Executor>::flush_writes() {
         if (item.to.port() == 0)
             item.to = m_remote;
         item.gso_size = static_cast<std::uint16_t>(gso_size);
-        if (m_client) {
-            // The client sink consumes the bytes inline; copying out of the
-            // scratch is one memcpy and keeps the scratch reusable.
-            item.data.assign(buf, buf + n);
-        } else {
-            owned.resize(static_cast<std::size_t>(n));
-            item.data = std::move(owned);
-        }
+        // Copy exactly what ngtcp2 produced: the next loop iteration reuses the
+        // scratch, and the queued item must not keep the full aggregate
+        // capacity alive.
+        item.data.assign(buf, buf + n);
         m_sink(std::move(item));
     }
 }

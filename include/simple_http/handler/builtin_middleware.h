@@ -63,6 +63,26 @@ inline std::string random_hex(std::size_t bytes) {
     return out;
 }
 
+// Whether `path` matches one of a middleware's excluded entries. A trailing '/'
+// marks a directory: match the bare prefix and its children, but not a sibling
+// that merely shares the characters ("/api/" must not exclude "/apix").
+inline bool path_is_excluded(const std::vector<std::string> &excluded, std::string_view path) {
+    for (const std::string &entry : excluded) {
+        if (entry.empty()) {
+            continue;
+        }
+        if (entry.back() == '/') {
+            const std::string_view prefix{entry.data(), entry.size() - 1};
+            if (path == prefix || starts_with(path, entry)) {
+                return true;
+            }
+        } else if (path == entry) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace detail
 
 // Access log: one structured record per request, emitted after the chain
@@ -187,19 +207,6 @@ inline Middleware recovery() {
     };
 }
 
-namespace basic_auth_detail {
-
-inline bool constant_time_equal(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size())
-        return false;
-    unsigned char diff = 0;
-    for (std::size_t i = 0; i < a.size(); ++i)
-        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
-    return diff == 0;
-}
-
-} // namespace basic_auth_detail
-
 // HTTP Basic authentication (RFC 7617).
 inline Middleware basic_auth(std::string username, std::string password) {
     const std::string expected = username + ":" + password;
@@ -210,7 +217,7 @@ inline Middleware basic_auth(std::string username, std::string password) {
             constexpr std::string_view scheme = "Basic ";
             if (auth->size() > scheme.size() && iequals_ci(auth->substr(0, scheme.size()), scheme)) {
                 const std::string decoded = base64_decode(std::string{auth->substr(scheme.size())});
-                ok = basic_auth_detail::constant_time_equal(decoded, expected);
+                ok = constant_time_equal(decoded, expected);
             }
         }
         if (!ok) {
@@ -225,7 +232,11 @@ inline Middleware basic_auth(std::string username, std::string password) {
 
 namespace real_ip_detail {
 
-inline bool ip_covered(std::string_view entry, std::string_view ip) {
+// Whether `host` — the already-parsed form of `ip` — falls inside `entry`.
+// A non-CIDR entry is still compared as text: that is the historical contract
+// (and avoids accepting a non-canonical spelling of an address). Callers that
+// test several entries against the same address parse it once and reuse it.
+inline bool ip_covered_with_host(std::string_view entry, std::string_view ip, const asio::ip::address &host) {
     const std::size_t slash = entry.find('/');
     if (slash == std::string_view::npos) {
         return iequals_ci(entry, ip);
@@ -261,11 +272,6 @@ inline bool ip_covered(std::string_view entry, std::string_view ip) {
     if (net_ec) {
         return false;
     }
-    error_code host_ec;
-    const auto host = asio::ip::make_address(std::string{ip}, host_ec);
-    if (host_ec) {
-        return false;
-    }
     if (net.is_v4() != host.is_v4()) {
         return false;
     }
@@ -298,9 +304,39 @@ inline bool ip_covered(std::string_view entry, std::string_view ip) {
     return true;
 }
 
+inline bool ip_covered(std::string_view entry, std::string_view ip) {
+    if (entry.find('/') == std::string_view::npos) {
+        return iequals_ci(entry, ip);
+    }
+    error_code host_ec;
+    const auto host = asio::ip::make_address(std::string{ip}, host_ec);
+    if (host_ec) {
+        return false;
+    }
+    return ip_covered_with_host(entry, ip, host);
+}
+
 inline bool peer_is_trusted(std::string_view peer, const std::vector<std::string> &trusted) {
+    // Parse the peer at most once instead of once per trusted entry. Entries
+    // without a prefix stay a text comparison, so they are checked even when
+    // the peer is not an address.
+    bool have_peer = false;
+    bool peer_valid = false;
+    asio::ip::address peer_addr;
     for (const auto &entry : trusted) {
-        if (ip_covered(entry, peer)) {
+        if (entry.find('/') == std::string_view::npos) {
+            if (iequals_ci(entry, peer)) {
+                return true;
+            }
+            continue;
+        }
+        if (!have_peer) {
+            error_code peer_ec;
+            peer_addr = asio::ip::make_address(std::string{peer}, peer_ec);
+            have_peer = true;
+            peer_valid = !peer_ec;
+        }
+        if (peer_valid && ip_covered_with_host(entry, peer, peer_addr)) {
             return true;
         }
     }
@@ -320,10 +356,13 @@ inline Middleware real_ip(std::vector<std::string> trusted_proxies = {}) {
             // attacker controlling a trusted hop) must not mint "evil" as an IP.
             bool have_real = false;
             if (const auto x_real = req->header("x-real-ip"); x_real && !x_real->empty()) {
+                // Build the owned value once; on success it is moved into the
+                // request state instead of being copied a second time.
+                std::string real{*x_real};
                 error_code ip_ec;
-                asio::ip::make_address(std::string{*x_real}, ip_ec);
+                asio::ip::make_address(real, ip_ec);
                 if (!ip_ec) {
-                    req->set_state(ClientIp{std::string{*x_real}});
+                    req->set_state(ClientIp{std::move(real)});
                     have_real = true;
                 }
             }
@@ -352,22 +391,44 @@ inline Middleware real_ip(std::vector<std::string> trusted_proxies = {}) {
                     if (!hops.empty()) {
                         std::string_view chosen = hops.front();
                         for (auto it = hops.rbegin(); it != hops.rend(); ++it) {
+                            const std::string_view hop = *it;
                             bool is_trusted = false;
+                            bool have_hop = false;
+                            bool hop_valid = false;
+                            asio::ip::address hop_addr;
                             for (const auto &t : trusted) {
-                                if (real_ip_detail::ip_covered(t, *it)) {
+                                // A non-CIDR entry is a text comparison; only a
+                                // CIDR entry needs the address, and the same hop
+                                // is tested against every entry, so parse it at
+                                // most once.
+                                if (t.find('/') == std::string::npos) {
+                                    if (iequals_ci(t, hop)) {
+                                        is_trusted = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if (!have_hop) {
+                                    error_code hop_ec;
+                                    hop_addr = asio::ip::make_address(std::string{hop}, hop_ec);
+                                    have_hop = true;
+                                    hop_valid = !hop_ec;
+                                }
+                                if (hop_valid && real_ip_detail::ip_covered_with_host(t, hop, hop_addr)) {
                                     is_trusted = true;
                                     break;
                                 }
                             }
                             if (!is_trusted) {
-                                chosen = *it;
+                                chosen = hop;
                                 break;
                             }
                         }
+                        std::string chosen_str{chosen};
                         error_code chosen_ec;
-                        asio::ip::make_address(std::string{chosen}, chosen_ec);
+                        asio::ip::make_address(chosen_str, chosen_ec);
                         if (!chosen_ec) {
-                            req->set_state(ClientIp{std::string{chosen}});
+                            req->set_state(ClientIp{std::move(chosen_str)});
                         }
                     }
                 }
@@ -623,27 +684,8 @@ inline Middleware decompress_request(RequestDecompressionConfig config = {},
                                      std::function<bool(const Request &)> skip = {}) {
     return [config = std::move(config), skip = std::move(skip)](RequestPtr req, ResponsePtr res, SslHandle ssl,
                                                                 Next next, HandlerCompletion done) {
-        bool covered = true;
         const std::string_view path = req->path();
-        for (const std::string &entry : config.excluded_paths) {
-            if (entry.empty()) {
-                continue;
-            }
-            if (entry.back() == '/') {
-                // A directory entry must stop at a path-segment boundary: with a
-                // bare prefix, "/api/" also excluded "/apix". Match the bare
-                // prefix and its children, but nothing that merely shares the
-                // characters.
-                const std::string_view prefix{entry.data(), entry.size() - 1};
-                if (path == prefix || starts_with(path, entry)) {
-                    covered = false;
-                    break;
-                }
-            } else if (path == entry) {
-                covered = false;
-                break;
-            }
-        }
+        bool covered = !detail::path_is_excluded(config.excluded_paths, path);
         if (covered && skip && skip(*req)) {
             covered = false;
         }
@@ -705,27 +747,8 @@ inline Middleware compress(CompressionConfig config = {}, std::function<bool(con
     config.enabled = true;
     return [config = std::move(config), skip = std::move(skip)](RequestPtr req, ResponsePtr res, SslHandle ssl,
                                                                 Next next, HandlerCompletion done) {
-        bool covered = true;
         const std::string_view path = req->path();
-        for (const std::string &entry : config.excluded_paths) {
-            if (entry.empty()) {
-                continue;
-            }
-            if (entry.back() == '/') {
-                // A directory entry must stop at a path-segment boundary: with a
-                // bare prefix, "/api/" also excluded "/apix". Match the bare
-                // prefix and its children, but nothing that merely shares the
-                // characters.
-                const std::string_view prefix{entry.data(), entry.size() - 1};
-                if (path == prefix || starts_with(path, entry)) {
-                    covered = false;
-                    break;
-                }
-            } else if (path == entry) {
-                covered = false;
-                break;
-            }
-        }
+        bool covered = !detail::path_is_excluded(config.excluded_paths, path);
         if (covered && skip && skip(*req)) {
             covered = false;
         }

@@ -85,7 +85,6 @@ namespace simple_http {
 
 // HTTP/3 error codes, spelled as nghttp3 spells them, so that a grep for a code
 // found in a trace lands on the same name the library reports.
-inline constexpr std::uint64_t kH3NoError = NGHTTP3_H3_NO_ERROR;
 inline constexpr std::uint64_t kH3InternalError = NGHTTP3_H3_INTERNAL_ERROR;
 inline constexpr std::uint64_t kH3ExcessiveLoad = NGHTTP3_H3_EXCESSIVE_LOAD;
 inline constexpr std::uint64_t kH3RequestCancelled = NGHTTP3_H3_REQUEST_CANCELLED;
@@ -285,10 +284,9 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine<Connection>>
     // uses: a second nudge while the waiter is already runnable is not
     // information, so dropping it is correct.
     using Channel = h3::Channel;
-    using Signal = h3::Signal;
 
     explicit Http3Engine(std::shared_ptr<Connection> conn, EngineLimits limits = {})
-        : m_conn(std::move(conn)), m_executor(m_conn->get_executor()), m_limits(limits) {}
+        : m_conn(std::move(conn)), m_executor(m_conn->get_executor()), m_limits(std::move(limits)) {}
 
     Http3Engine(const Http3Engine &) = delete;
     Http3Engine &operator=(const Http3Engine &) = delete;
@@ -335,21 +333,6 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine<Connection>>
     }
 
     [[nodiscard]] bool alive() const { return m_alive; }
-    [[nodiscard]] Executor get_executor() { return m_executor; }
-
-    // Begin a graceful shutdown: tell the peer not to open new streams, and let
-    // the ones in flight finish (§5.2). nghttp3 sends the GOAWAY; there is no
-    // API to choose its error code, which is why the error paths below close the
-    // connection instead of inventing one.
-    void shutdown() {
-        if (h3() != nullptr)
-            (void)nghttp3_conn_submit_shutdown_notice(m_h3);
-        m_conn->flush();
-    }
-
-    // Wake the send loop. The engine does not own one — writing happens in
-    // `next_stream_data()` — so this is the connection's.
-    void flush() { m_conn->flush(); }
 
     // --- called by Http3ResponseSink (already hopped onto our executor) ---
 
@@ -417,7 +400,6 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine<Connection>>
             reset_stream(stream_id, kH3InternalError);
             return;
         }
-        stream.response_started = true;
         stream.end_stream_sent = end_stream;
         // Nothing is queued yet for a streamed response. If the write loop runs
         // before the first enqueue_body, the reader reports "not ready" — which
@@ -444,7 +426,6 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine<Connection>>
         // Nothing else will restart it: this is that moment, and missing it is
         // the classic deadlock of the pull model.
         if (h3() != nullptr) {
-            stream.data_blocked = false;
             (void)nghttp3_conn_resume_stream(m_h3, stream_id);
         }
         m_conn->flush();
@@ -472,7 +453,6 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine<Connection>>
         // Nothing else will produce body for this stream; wake nghttp3 so its
         // final (EOF) read happens and the deferred submit is scheduled.
         if (h3() != nullptr) {
-            stream.data_blocked = false;
             (void)nghttp3_conn_resume_stream(m_h3, stream_id);
         }
         m_conn->flush();
@@ -662,9 +642,6 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine<Connection>>
         // zero uni-stream window.
         if (h3() != nullptr)
             (void)nghttp3_conn_block_stream(m_h3, stream_id);
-        auto it = m_streams.find(stream_id);
-        if (it != m_streams.end())
-            it->second->data_blocked = true;
     }
 
     void on_stream_shut_wr(std::int64_t stream_id) noexcept override {
@@ -1261,9 +1238,7 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine<Connection>>
         m_conn->extend_connection_offset(nconsumed);
     }
 
-    void on_peer_settings(const nghttp3_proto_settings &settings) noexcept override {
-        m_peer_max_field_section = settings.max_field_section_size;
-    }
+    void on_peer_settings(const nghttp3_proto_settings & /*settings*/) noexcept override {}
 
     void on_shutdown(std::int64_t /*push_id*/) noexcept override {
         // The peer is going away. Nothing to do: its in-flight requests still
@@ -1361,7 +1336,6 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine<Connection>>
             // for this — returning zero vectors without EOF trips an assertion
             // inside nghttp3 — so the error code is the only correct answer, and
             // `enqueue_body` is what clears it.
-            stream.data_blocked = true;
             return NGHTTP3_ERR_WOULDBLOCK;
         }
         // The whole body has now been handed over (this call's slice included).
@@ -1734,7 +1708,6 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine<Connection>>
     std::array<quic::ByteVec, 8> m_vec{};
     std::size_t m_vec_count{0};
 
-    std::uint64_t m_peer_max_field_section{0};
     // Set by a callback that has decided a stream is bad, drained by the parse
     // that is still running (nghttp3 must not be re-entered from a callback).
     // A list rather than a single id: QPACK can deliver a blocked request's

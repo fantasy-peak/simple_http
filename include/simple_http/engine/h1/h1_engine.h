@@ -61,6 +61,10 @@
 
 namespace simple_http {
 
+// The interim 100-continue line: the response sink writes it and the engine
+// owns the lazy "send it once" state.
+inline constexpr std::string_view kContinueResponse = "HTTP/1.1 100 Continue\r\n\r\n";
+
 // A connection-level idle deadline shared between the engine and the response
 // writer(s) it creates.
 using SharedDeadline = std::shared_ptr<std::chrono::steady_clock::time_point>;
@@ -168,7 +172,6 @@ class Http1ResponseSink final : public ResponseSink, public std::enable_shared_f
     // CRLF of the last data chunk followed by the terminating chunk, written as
     // one static tail so the final chunk needs no concatenation.
     static constexpr std::string_view kChunkEnd = "\r\n0\r\n\r\n";
-    static constexpr std::string_view kContinueResponse = "HTTP/1.1 100 Continue\r\n\r\n";
     static constexpr std::string_view kAltSvcPrefix = "alt-svc: ";
     static constexpr std::string_view kKeepAliveConnection = "connection: keep-alive\r\n";
     static constexpr std::string_view kCloseConnection = "connection: close\r\n";
@@ -569,7 +572,6 @@ template <typename Transport> class Http1Engine : public std::enable_shared_from
   private:
     using LineCompletion = asio::any_completion_handler<void(error_code, std::string)>;
     using PullCompletion = Body::ReadCompletion;
-    using PullAttention = std::function<void(bool)>;
     using CancelSlot = asio::cancellation_slot;
 
     // A body pull waiting behind the active one. If the caller's cancellation
@@ -1285,7 +1287,6 @@ template <typename Transport> class Http1Engine : public std::enable_shared_from
     // Reads one CRLF- or LF-terminated line, topping up from the transport.
     void read_line(LineCompletion done, CancelSlot slot = {}) {
         auto state = std::make_shared<std::string>();
-        m_body_state.line_overflow = false;
         loop_read_line(std::move(state), std::move(done), slot);
     }
 
@@ -1300,7 +1301,6 @@ template <typename Transport> class Http1Engine : public std::enable_shared_from
             return;
         }
         if (m_in.size() >= m_limits.max_header_bytes) {
-            m_body_state.line_overflow = true;
             std::move(done)(make_error_code(asio::error::message_size), std::string{});
             return;
         }
@@ -1863,16 +1863,13 @@ template <typename Transport> class Http1Engine : public std::enable_shared_from
         // the same error instead of a clean eof (a cancelled request must not
         // look like a completed body to a queued reader).
         error_code failure{};
-        bool line_overflow{false};
         bool expect_continue{false};
         void reset() { *this = BodyState{}; }
     };
 
-    static constexpr std::string_view kContinueResponse = "HTTP/1.1 100 Continue\r\n\r\n";
     static constexpr std::size_t kReadChunkBytes = 8192;
 
     enum class TransportOwner { Engine, WebSocket, Http2 };
-    [[nodiscard]] bool handed_off() const { return m_owner != TransportOwner::Engine; }
 
     std::shared_ptr<Transport> m_transport;
     asio::any_io_executor m_executor;

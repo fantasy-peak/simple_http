@@ -354,6 +354,7 @@ class Router {
     Router &use(Middleware middleware) {
         if (m_scopes.empty()) {
             m_middleware.push_back(std::move(middleware));
+            m_middleware_snapshot = std::make_shared<const std::vector<Middleware>>(m_middleware);
             m_chain_built.store(false, std::memory_order_relaxed);
         } else {
             m_scopes.back().mws.push_back(std::move(middleware));
@@ -457,8 +458,10 @@ class Router {
         if (m_ws_regex.empty()) {
             return nullptr;
         }
+        // Regex engines need an owning std::string; build it once for the whole
+        // candidate list instead of once per pattern.
+        const std::string p{path};
         for (const auto &[route, entry] : m_ws_regex) {
-            const std::string p{path};
             if (detail::safe_regex_match(p, route.pattern)) {
                 return &entry;
             }
@@ -479,8 +482,8 @@ class Router {
         if (m_http_proxy_regex.empty()) {
             return std::nullopt;
         }
+        const std::string p{path};
         for (const auto &[route, proxy] : m_http_proxy_regex) {
-            const std::string p{path};
             simple_http_regex::smatch match;
             if (detail::safe_regex_match(p, match, route.pattern)) {
                 HttpProxyRoute out = proxy;
@@ -505,8 +508,8 @@ class Router {
         if (m_ws_proxy_regex.empty()) {
             return std::nullopt;
         }
+        const std::string p{path};
         for (const auto &[route, target] : m_ws_proxy_regex) {
-            const std::string p{path};
             simple_http_regex::smatch m;
             if (detail::safe_regex_match(p, m, route.pattern)) {
                 WsProxyTarget out = target;
@@ -523,23 +526,26 @@ class Router {
     // global middleware chain, then the route's group + per-route middleware,
     // ending at the engine's upgrade terminal.
     std::optional<WsHandlerFn> make_ws_handler_fn(const WsRouteEntry &route) const {
-        const std::vector<Middleware> global = m_middleware;
-        return [route, global](std::shared_ptr<Request> req, std::shared_ptr<ResponseWriter> res, SslHandle ssl,
-                               WsUpgrade up, WsUpgradeCompletion done) {
-            auto upgraded = std::make_shared<bool>(false);
-            WsHandler handler = route.handler;
-            Next terminal = [upgraded, up = std::move(up), handler = std::move(handler)](
-                                RequestPtr r, ResponsePtr rw, SslHandle, HandlerCompletion next_done) mutable {
-                *upgraded = true;
-                up(std::move(r), std::move(rw), to_callback_ws_handler(std::move(handler)),
-                   [next_done = std::move(next_done)](error_code, bool) mutable { std::move(next_done)(); });
+        // Capture the shared immutable snapshot refreshed by use() instead of
+        // copying the whole global chain per upgrade. The per-invocation copy
+        // below still produces an independent vector to append route.mws to.
+        return
+            [route, global = m_middleware_snapshot](std::shared_ptr<Request> req, std::shared_ptr<ResponseWriter> res,
+                                                    SslHandle ssl, WsUpgrade up, WsUpgradeCompletion done) {
+                auto upgraded = std::make_shared<bool>(false);
+                WsHandler handler = route.handler;
+                Next terminal = [upgraded, up = std::move(up), handler = std::move(handler)](
+                                    RequestPtr r, ResponsePtr rw, SslHandle, HandlerCompletion next_done) mutable {
+                    *upgraded = true;
+                    up(std::move(r), std::move(rw), to_callback_ws_handler(std::move(handler)),
+                       [next_done = std::move(next_done)](error_code, bool) mutable { std::move(next_done)(); });
+                };
+                std::vector<Middleware> middlewares = *global;
+                middlewares.insert(middlewares.end(), route.mws.begin(), route.mws.end());
+                Next chain = compose_middleware(std::move(middlewares), std::move(terminal));
+                chain(std::move(req), std::move(res), ssl,
+                      [upgraded, done = std::move(done)]() mutable { std::move(done)(error_code{}, *upgraded); });
             };
-            std::vector<Middleware> middlewares = global;
-            middlewares.insert(middlewares.end(), route.mws.begin(), route.mws.end());
-            Next chain = compose_middleware(std::move(middlewares), std::move(terminal));
-            chain(std::move(req), std::move(res), ssl,
-                  [upgraded, done = std::move(done)]() mutable { std::move(done)(error_code{}, *upgraded); });
-        };
     }
 
     // --- dispatch (satisfies the engine Dispatcher) ---
@@ -1257,6 +1263,10 @@ class Router {
     std::optional<Handler> m_fallback;
     std::vector<detail::StaticStageFn> m_static;
     std::vector<Middleware> m_middleware;
+    // Immutable snapshot of m_middleware, refreshed by use(). WebSocket
+    // upgrades capture it instead of copying the chain per upgrade.
+    std::shared_ptr<const std::vector<Middleware>> m_middleware_snapshot{
+        std::make_shared<const std::vector<Middleware>>()};
     Middleware m_cors;
     std::vector<RegistrationScope> m_scopes;
     mutable Next m_chain;

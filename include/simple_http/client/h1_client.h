@@ -364,15 +364,7 @@ class Http1ClientSession final : public ClientSession,
     // head below, where a CRLF value would start an attacker-authored field or
     // a whole second request.
     static bool invalid_request_field(std::string_view name, std::string_view value) {
-        if (!is_http_token(name))
-            return true;
-        for (unsigned char c : value) {
-            if (c == '\t')
-                continue;
-            if (c < 0x20 || c == 0x7F)
-                return true;
-        }
-        return false;
+        return !is_http_token(name) || contains_invalid_field_value(value);
     }
 
     // Finishes open_exchange(): a plain exchange returns its stream now; an
@@ -711,17 +703,9 @@ class Http1ClientSession final : public ClientSession,
     //     carry control bytes;
     //   * duplicate Content-Length, Transfer-Encoding + Content-Length, and
     //     unsupported transfer codings are protocol errors;
-    //   * the status code is exactly three digits in 100..599.
-    static bool has_forbidden_field_value(std::string_view value) {
-        for (unsigned char c : value) {
-            if (c == '\t')
-                continue;
-            if (c < 0x20 || c == 0x7F)
-                return true;
-        }
-        return false;
-    }
-
+    //   * the status code is exactly three digits in 100..999 (600..999 are
+    //     reserved but tolerated, matching Go's net/http client; 0 is the
+    //     "malformed / no status seen" sentinel).
     template <typename Handler> void read_head(Handler &&handler) {
         auto done = std::forward<Handler>(handler);
         const auto marker = m_in.find("\r\n\r\n");
@@ -798,7 +782,7 @@ class Http1ClientSession final : public ClientSession,
             }
             status = status * 10 + (c - '0');
         }
-        if (status < 100 || status > 599) {
+        if (status < 100 || status > 999) {
             done(make_error_code(client_errc::protocol_error));
             return;
         }
@@ -833,7 +817,7 @@ class Http1ClientSession final : public ClientSession,
                 return;
             }
             const std::string_view value = trim_ows(line.substr(colon + 1));
-            if (has_forbidden_field_value(value)) {
+            if (contains_invalid_field_value(value)) {
                 done(make_error_code(client_errc::protocol_error));
                 return;
             }
@@ -929,7 +913,6 @@ class Http1ClientSession final : public ClientSession,
             m_body_complete = true;
         }
 
-        m_status = status;
         m_head_parsed = true;
         // RFC 9112 §9.3: an HTTP/1.0 response is close-delimited unless it says
         // "Connection: keep-alive". Caching it as reusable sends the next request
@@ -1234,7 +1217,6 @@ class Http1ClientSession final : public ClientSession,
     // Cancellation slot of the pending head/body read, captured at the entry
     // points so per-operation deadlines survive the intermediate wrappers.
     asio::cancellation_slot m_read_slot;
-    int m_status{0};
     BodyMode m_body_mode{BodyMode::None};
     std::uint64_t m_body_remaining{0};
     // Chunked body state: bytes left in the current chunk, and whether the
