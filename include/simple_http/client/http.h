@@ -878,7 +878,106 @@ class RequestBuilder {
     RequestBuilder(const Client *client, Method method, std::string url)
         : m_client(client), m_method(method), m_url(std::move(url)) {}
 
-    RequestBuilder &query(std::initializer_list<std::pair<std::string_view, std::string_view>> kv) {
+    // Every mutator has an lvalue and an rvalue form. The rvalue form keeps a
+    // fluent chain built from a temporary (`client.post(url).body(x).send(...)`)
+    // an rvalue all the way to send(), which can then move the headers and body
+    // into the Request instead of copying them. A named builder uses the lvalue
+    // form and stays reusable after send().
+    RequestBuilder &query(std::initializer_list<std::pair<std::string_view, std::string_view>> kv) & {
+        apply_query(kv);
+        return *this;
+    }
+    RequestBuilder &&query(std::initializer_list<std::pair<std::string_view, std::string_view>> kv) && {
+        apply_query(kv);
+        return std::move(*this);
+    }
+    RequestBuilder &header(std::string_view name, std::string value) & {
+        m_headers.add(std::string{name}, std::move(value));
+        return *this;
+    }
+    RequestBuilder &&header(std::string_view name, std::string value) && {
+        m_headers.add(std::string{name}, std::move(value));
+        return std::move(*this);
+    }
+    RequestBuilder &headers(Headers h) & {
+        m_headers = std::move(h);
+        return *this;
+    }
+    RequestBuilder &&headers(Headers h) && {
+        m_headers = std::move(h);
+        return std::move(*this);
+    }
+    RequestBuilder &content_type(std::string_view ct) & { return header("content-type", std::string{ct}); }
+    RequestBuilder &&content_type(std::string_view ct) && {
+        header("content-type", std::string{ct});
+        return std::move(*this);
+    }
+    RequestBuilder &basic_auth(std::string user, std::string pass) & {
+        return header(field::authorization, "Basic " + base64_encode(user + ":" + pass));
+    }
+    RequestBuilder &&basic_auth(std::string user, std::string pass) && {
+        header(field::authorization, "Basic " + base64_encode(user + ":" + pass));
+        return std::move(*this);
+    }
+    RequestBuilder &bearer_auth(std::string token) & {
+        return header(field::authorization, "Bearer " + std::move(token));
+    }
+    RequestBuilder &&bearer_auth(std::string token) && {
+        header(field::authorization, "Bearer " + std::move(token));
+        return std::move(*this);
+    }
+    RequestBuilder &body(std::string value) & {
+        m_body = std::move(value);
+        return *this;
+    }
+    RequestBuilder &&body(std::string value) && {
+        m_body = std::move(value);
+        return std::move(*this);
+    }
+    RequestBuilder &max_body_bytes(std::size_t value) & {
+        m_max_body_bytes = value;
+        return *this;
+    }
+    RequestBuilder &&max_body_bytes(std::size_t value) && {
+        m_max_body_bytes = value;
+        return std::move(*this);
+    }
+    RequestBuilder &timeout(std::chrono::milliseconds head, std::chrono::milliseconds idle = {}) & {
+        m_head_timeout = head;
+        m_idle_timeout = idle;
+        return *this;
+    }
+    RequestBuilder &&timeout(std::chrono::milliseconds head, std::chrono::milliseconds idle = {}) && {
+        m_head_timeout = head;
+        m_idle_timeout = idle;
+        return std::move(*this);
+    }
+    RequestBuilder &version(HttpVersionPolicy policy) & {
+        m_version = policy;
+        return *this;
+    }
+    RequestBuilder &&version(HttpVersionPolicy policy) && {
+        m_version = policy;
+        return std::move(*this);
+    }
+    // Opt this GET/HEAD into HTTP/3 0-RTT. Other methods fail with
+    // client_errc::invalid_spec when send() runs.
+    RequestBuilder &allow_0rtt() & {
+        m_allow_0rtt = true;
+        return *this;
+    }
+    RequestBuilder &&allow_0rtt() && {
+        m_allow_0rtt = true;
+        return std::move(*this);
+    }
+
+    // `send` on an rvalue moves the builder's payload into the Request; on an
+    // lvalue it copies, so a named builder stays reusable.
+    template <typename Token> auto send(Token &&token) & { return send_impl(false, std::forward<Token>(token)); }
+    template <typename Token> auto send(Token &&token) && { return send_impl(true, std::forward<Token>(token)); }
+
+  private:
+    void apply_query(std::initializer_list<std::pair<std::string_view, std::string_view>> kv) {
         if (kv.size() != 0) {
             std::string addition;
             for (const auto &[key, value] : kv) {
@@ -891,48 +990,9 @@ class RequestBuilder {
             m_url += (m_url.find('?') == std::string::npos ? '?' : '&');
             m_url += addition;
         }
-        return *this;
-    }
-    RequestBuilder &header(std::string_view name, std::string value) {
-        m_headers.add(std::string{name}, std::move(value));
-        return *this;
-    }
-    RequestBuilder &headers(Headers h) {
-        m_headers = std::move(h);
-        return *this;
-    }
-    RequestBuilder &content_type(std::string_view ct) { return header("content-type", std::string{ct}); }
-    RequestBuilder &basic_auth(std::string user, std::string pass) {
-        return header(field::authorization, "Basic " + base64_encode(user + ":" + pass));
-    }
-    RequestBuilder &bearer_auth(std::string token) {
-        return header(field::authorization, "Bearer " + std::move(token));
-    }
-    RequestBuilder &body(std::string value) {
-        m_body = std::move(value);
-        return *this;
-    }
-    RequestBuilder &max_body_bytes(std::size_t value) {
-        m_max_body_bytes = value;
-        return *this;
-    }
-    RequestBuilder &timeout(std::chrono::milliseconds head, std::chrono::milliseconds idle = {}) {
-        m_head_timeout = head;
-        m_idle_timeout = idle;
-        return *this;
-    }
-    RequestBuilder &version(HttpVersionPolicy policy) {
-        m_version = policy;
-        return *this;
-    }
-    // Opt this GET/HEAD into HTTP/3 0-RTT. Other methods fail with
-    // client_errc::invalid_spec when send() runs.
-    RequestBuilder &allow_0rtt() {
-        m_allow_0rtt = true;
-        return *this;
     }
 
-    template <typename Token> auto send(Token &&token) {
+    template <typename Token> auto send_impl(bool take, Token &&token) {
         const Method wire = wire_method(m_method);
         const bool early = is_0rtt(m_method) || m_allow_0rtt;
         if (early && wire != Method::Get && wire != Method::Head) {
@@ -945,7 +1005,10 @@ class RequestBuilder {
         auto request = std::make_shared<Request>(Version::Http11, m_client->executor());
         request->set_method(wire);
         request->set_allow_0rtt(early);
-        request->mutable_headers() = m_headers;
+        if (take)
+            request->mutable_headers() = std::move(m_headers);
+        else
+            request->mutable_headers() = m_headers;
         const auto &config = m_client->config();
         // Advertise only codings this build can actually decode; advertising an
         // unsupported one makes the server compress a body we would then have to
@@ -958,16 +1021,19 @@ class RequestBuilder {
                 request->set_state(detail::AutoDecompressMark{});
             }
         }
-        if (!m_body.empty())
-            request->set_buffered_body(m_body);
+        if (!m_body.empty()) {
+            if (take)
+                request->set_buffered_body(std::move(m_body));
+            else
+                request->set_buffered_body(m_body);
+        }
         if (wire == Method::Head)
             request->set_close(false);
         const std::size_t cap = m_max_body_bytes != 0 ? m_max_body_bytes : m_client->config().limits.max_body_bytes;
-        return m_client->async_send(std::move(request), m_url, cap, m_head_timeout, m_idle_timeout, m_version,
-                                    std::forward<Token>(token));
+        return m_client->async_send(std::move(request), take ? std::move(m_url) : m_url, cap, m_head_timeout,
+                                    m_idle_timeout, m_version, std::forward<Token>(token));
     }
 
-  private:
     const Client *m_client;
     Method m_method;
     std::string m_url;

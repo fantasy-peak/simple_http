@@ -2247,7 +2247,16 @@ template <typename Transport> class Http2Engine : public std::enable_shared_from
                 // These delivered bytes owe connection-level credit until the
                 // handler consumes them (or the stream is torn down).
                 st.recv_owed_conn += static_cast<std::int64_t>(data.size());
-                if (!st.paused_empty() || !st.request->body().feed(std::string{data})) {
+                if (st.paused_empty()) {
+                    // Fast path: hand the frame straight to the handler. feed()
+                    // leaves its argument intact when the channel is full, so a
+                    // failed send can park that same string instead of copying
+                    // the payload a second time.
+                    std::string chunk{data};
+                    if (!st.request->body().feed(std::move(chunk))) {
+                        st.paused_frames.emplace_back(std::move(chunk));
+                    }
+                } else {
                     // The handler has not drained the body, so the channel is full.
                     // Park the frame on this stream rather than dropping it (the
                     // bytes are already counted against the connection window, so

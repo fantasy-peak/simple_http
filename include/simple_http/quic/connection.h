@@ -1403,11 +1403,12 @@ template <typename Executor> bool QuicConnection<Executor>::flush_writes() {
 
     for (;;) {
         // The aggregate buffer: up to kPacketsPerFlush full datagrams, one GSO
-        // segment when there is that much to say. The server moves the vector
-        // into its send queue, so it needs a fresh allocation per non-empty
-        // flush. The client's sink sends inline and consumes the bytes before
-        // this function returns, so it reuses a per-connection scratch: most
-        // step() iterations have nothing to write, and those must not allocate.
+        // segment when there is that much to say. Both roles reuse a
+        // per-connection scratch and copy the bytes ngtcp2 produced into the
+        // SendItem: most step() iterations have nothing to write, so allocating
+        // (and zero-initialising) `needed` bytes before ngtcp2 says whether a
+        // packet is pending would charge every wake-up for nothing. It would
+        // also leave every queued packet holding a `needed`-sized capacity.
         const std::size_t packets_per_flush = kPacketsPerFlush;
         // ngtcp2 is told to use `max_udp_payload_size` as both the MTU and the
         // shaping ceiling (see make_ngtcp2_params). Allocating kMaxDatagram
@@ -1416,17 +1417,10 @@ template <typename Executor> bool QuicConnection<Executor>::flush_writes() {
         const auto configured_payload = static_cast<std::size_t>(m_config.max_udp_payload_size);
         const std::size_t max_datagram = max_datagram_size(configured_payload);
         const std::size_t needed = max_datagram * packets_per_flush;
-        std::vector<std::uint8_t> owned;
-        std::uint8_t *buf = nullptr;
-        if (m_client) {
-            if (m_flush_scratch.size() < needed) {
-                m_flush_scratch.resize(needed);
-            }
-            buf = m_flush_scratch.data();
-        } else {
-            owned.resize(needed);
-            buf = owned.data();
+        if (m_flush_scratch.size() < needed) {
+            m_flush_scratch.resize(needed);
         }
+        std::uint8_t *buf = m_flush_scratch.data();
         ngtcp2_path_storage ps;
         ngtcp2_path_storage_zero(&ps);
         ngtcp2_pkt_info pi{};
@@ -1458,14 +1452,10 @@ template <typename Executor> bool QuicConnection<Executor>::flush_writes() {
         if (item.to.port() == 0)
             item.to = m_remote;
         item.gso_size = static_cast<std::uint16_t>(gso_size);
-        if (m_client) {
-            // The client sink consumes the bytes inline; copying out of the
-            // scratch is one memcpy and keeps the scratch reusable.
-            item.data.assign(buf, buf + n);
-        } else {
-            owned.resize(static_cast<std::size_t>(n));
-            item.data = std::move(owned);
-        }
+        // Copy exactly what ngtcp2 produced: the next loop iteration reuses the
+        // scratch, and the queued item must not keep the full aggregate
+        // capacity alive.
+        item.data.assign(buf, buf + n);
         m_sink(std::move(item));
     }
 }

@@ -155,8 +155,12 @@ class WsFrameParser {
 
     // Attempts to decode the next complete frame from the buffer.
     Status next(WsFrame &out) {
-        const auto *data = reinterpret_cast<const unsigned char *>(m_buf.data());
-        std::size_t size = m_buf.size();
+        // Read from the unconsumed suffix. The consumed prefix is only erased
+        // in a batch (see the compaction at the end of a frame), so parsing a
+        // run of small frames no longer memmoves the whole remaining buffer
+        // once per frame.
+        const auto *data = reinterpret_cast<const unsigned char *>(m_buf.data()) + m_off;
+        std::size_t size = m_buf.size() - m_off;
         if (size < 2)
             return Status::NeedMore;
 
@@ -265,7 +269,7 @@ class WsFrameParser {
         // single large frame was re-validated from scratch O(n²). m_partial_active
         // is cleared when a frame completes, so this is exactly once per frame.
         if (!m_partial_active) {
-            m_partial_start = pos;
+            m_partial_start = m_off + pos; // absolute offset within m_buf
             m_partial_len = static_cast<std::size_t>(payload_len);
             m_partial_off = 0;
             m_partial_rsv1 = rsv1; // known from the frame's first octet
@@ -290,7 +294,19 @@ class WsFrameParser {
         }
 
         m_partial_active = false;
-        m_buf.erase(0, pos + static_cast<std::size_t>(payload_len));
+        m_off += pos + static_cast<std::size_t>(payload_len);
+        // No in-flight frame refers into m_buf now, so the consumed prefix can
+        // be dropped. Compact only once it is large enough to pay for the
+        // memmove, and only when it is at least half the buffer: erasing after
+        // every frame made a batch of small frames O(frames * buffered bytes),
+        // while this keeps the cost amortised O(1) per byte consumed.
+        if (m_off == m_buf.size()) {
+            m_buf.clear();
+            m_off = 0;
+        } else if (m_off >= kCompactFloor && m_off * 2 >= m_buf.size()) {
+            m_buf.erase(0, m_off);
+            m_off = 0;
+        }
         return Status::Frame;
     }
 
@@ -340,7 +356,12 @@ class WsFrameParser {
     bool pending_rsv1() const { return m_partial_active && m_partial_rsv1; }
 
   private:
+    // Earliest consumed-prefix size worth a compaction memmove. A read batch is
+    // typically ~8 KiB, so this keeps small-frame batches from ever hitting it.
+    static constexpr std::size_t kCompactFloor = 4096;
+
     std::string m_buf;
+    std::size_t m_off = 0; // consumed prefix of m_buf; next() reads from here
     std::uint64_t m_max_payload;
     bool m_expect_masked{true}; // true = server (client frames are masked)
     bool m_allow_rsv1{false};   // RSV1 accepted on data frames (permessage-deflate)

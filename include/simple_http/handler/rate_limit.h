@@ -35,6 +35,7 @@
 
 #include "../core/http_field.h"
 #include "../core/http_status.h"
+#include "../core/types.h"      // StringHash / detail::unordered_find
 #include "builtin_middleware.h" // ClientIp (detail::request_key)
 #include "handler.h"
 
@@ -137,11 +138,14 @@ class RateLimiter {
     bool try_acquire(std::string_view key) {
         std::lock_guard<std::mutex> lock(m_mutex);
         const auto now = std::chrono::steady_clock::now();
-        std::string owned{key};
-        auto it = m_buckets.find(owned);
+        // Heterogeneous lookup: on the C++20 build this materialises no
+        // std::string at all; the C++17 fallback pays one key construction, as
+        // the old unconditional `owned` did. The owned key is now created only
+        // on the insert path.
+        auto it = simple_http::detail::unordered_find(m_buckets, key);
         if (it == m_buckets.end()) {
             make_room_locked(now);
-            m_lru.push_front(std::move(owned));
+            m_lru.emplace_front(key);
             auto lru_it = m_lru.begin();
             auto [inserted, ok] =
                 m_buckets.emplace(*lru_it, Entry{std::make_shared<TokenBucket>(m_rate, m_burst), lru_it, now});
@@ -170,7 +174,7 @@ class RateLimiter {
     // the shared-bucket one.
     std::int64_t seconds_until_token(std::string_view key) const {
         std::lock_guard<std::mutex> lock(m_mutex);
-        auto it = m_buckets.find(std::string{key});
+        auto it = simple_http::detail::unordered_find(m_buckets, key);
         if (it == m_buckets.end()) {
             return 0;
         }
@@ -227,7 +231,9 @@ class RateLimiter {
     std::size_t m_max_keys;
     std::chrono::milliseconds m_idle_ttl;
     mutable std::mutex m_mutex;
-    std::unordered_map<std::string, Entry> m_buckets;
+    // Transparent hashing/equality so a lookup by string_view can avoid
+    // materialising a std::string on the C++20 build.
+    std::unordered_map<std::string, Entry, StringHash, std::equal_to<>> m_buckets;
     std::list<std::string> m_lru; // front = most recently used
 };
 

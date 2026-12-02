@@ -225,7 +225,11 @@ inline Middleware basic_auth(std::string username, std::string password) {
 
 namespace real_ip_detail {
 
-inline bool ip_covered(std::string_view entry, std::string_view ip) {
+// Whether `host` — the already-parsed form of `ip` — falls inside `entry`.
+// A non-CIDR entry is still compared as text: that is the historical contract
+// (and avoids accepting a non-canonical spelling of an address). Callers that
+// test several entries against the same address parse it once and reuse it.
+inline bool ip_covered_with_host(std::string_view entry, std::string_view ip, const asio::ip::address &host) {
     const std::size_t slash = entry.find('/');
     if (slash == std::string_view::npos) {
         return iequals_ci(entry, ip);
@@ -261,11 +265,6 @@ inline bool ip_covered(std::string_view entry, std::string_view ip) {
     if (net_ec) {
         return false;
     }
-    error_code host_ec;
-    const auto host = asio::ip::make_address(std::string{ip}, host_ec);
-    if (host_ec) {
-        return false;
-    }
     if (net.is_v4() != host.is_v4()) {
         return false;
     }
@@ -298,9 +297,39 @@ inline bool ip_covered(std::string_view entry, std::string_view ip) {
     return true;
 }
 
+inline bool ip_covered(std::string_view entry, std::string_view ip) {
+    if (entry.find('/') == std::string_view::npos) {
+        return iequals_ci(entry, ip);
+    }
+    error_code host_ec;
+    const auto host = asio::ip::make_address(std::string{ip}, host_ec);
+    if (host_ec) {
+        return false;
+    }
+    return ip_covered_with_host(entry, ip, host);
+}
+
 inline bool peer_is_trusted(std::string_view peer, const std::vector<std::string> &trusted) {
+    // Parse the peer at most once instead of once per trusted entry. Entries
+    // without a prefix stay a text comparison, so they are checked even when
+    // the peer is not an address.
+    bool have_peer = false;
+    bool peer_valid = false;
+    asio::ip::address peer_addr;
     for (const auto &entry : trusted) {
-        if (ip_covered(entry, peer)) {
+        if (entry.find('/') == std::string_view::npos) {
+            if (iequals_ci(entry, peer)) {
+                return true;
+            }
+            continue;
+        }
+        if (!have_peer) {
+            error_code peer_ec;
+            peer_addr = asio::ip::make_address(std::string{peer}, peer_ec);
+            have_peer = true;
+            peer_valid = !peer_ec;
+        }
+        if (peer_valid && ip_covered_with_host(entry, peer, peer_addr)) {
             return true;
         }
     }
@@ -320,10 +349,13 @@ inline Middleware real_ip(std::vector<std::string> trusted_proxies = {}) {
             // attacker controlling a trusted hop) must not mint "evil" as an IP.
             bool have_real = false;
             if (const auto x_real = req->header("x-real-ip"); x_real && !x_real->empty()) {
+                // Build the owned value once; on success it is moved into the
+                // request state instead of being copied a second time.
+                std::string real{*x_real};
                 error_code ip_ec;
-                asio::ip::make_address(std::string{*x_real}, ip_ec);
+                asio::ip::make_address(real, ip_ec);
                 if (!ip_ec) {
-                    req->set_state(ClientIp{std::string{*x_real}});
+                    req->set_state(ClientIp{std::move(real)});
                     have_real = true;
                 }
             }
@@ -352,22 +384,44 @@ inline Middleware real_ip(std::vector<std::string> trusted_proxies = {}) {
                     if (!hops.empty()) {
                         std::string_view chosen = hops.front();
                         for (auto it = hops.rbegin(); it != hops.rend(); ++it) {
+                            const std::string_view hop = *it;
                             bool is_trusted = false;
+                            bool have_hop = false;
+                            bool hop_valid = false;
+                            asio::ip::address hop_addr;
                             for (const auto &t : trusted) {
-                                if (real_ip_detail::ip_covered(t, *it)) {
+                                // A non-CIDR entry is a text comparison; only a
+                                // CIDR entry needs the address, and the same hop
+                                // is tested against every entry, so parse it at
+                                // most once.
+                                if (t.find('/') == std::string::npos) {
+                                    if (iequals_ci(t, hop)) {
+                                        is_trusted = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if (!have_hop) {
+                                    error_code hop_ec;
+                                    hop_addr = asio::ip::make_address(std::string{hop}, hop_ec);
+                                    have_hop = true;
+                                    hop_valid = !hop_ec;
+                                }
+                                if (hop_valid && real_ip_detail::ip_covered_with_host(t, hop, hop_addr)) {
                                     is_trusted = true;
                                     break;
                                 }
                             }
                             if (!is_trusted) {
-                                chosen = *it;
+                                chosen = hop;
                                 break;
                             }
                         }
+                        std::string chosen_str{chosen};
                         error_code chosen_ec;
-                        asio::ip::make_address(std::string{chosen}, chosen_ec);
+                        asio::ip::make_address(chosen_str, chosen_ec);
                         if (!chosen_ec) {
-                            req->set_state(ClientIp{std::string{chosen}});
+                            req->set_state(ClientIp{std::move(chosen_str)});
                         }
                     }
                 }
