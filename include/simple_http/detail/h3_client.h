@@ -55,6 +55,14 @@
 #include "simple_http/quic/connection.h"
 #include "simple_http/quic/tls.h"
 #include "simple_http/quic/udp.h"
+#include <boost/capy/cond.hpp>
+#include <boost/corosio/delay.hpp>
+#include <boost/corosio/endpoint.hpp>
+#include <boost/corosio/io_context.hpp>
+#include <boost/corosio/ip_address.hpp>
+#include <boost/corosio/ipv4_address.hpp>
+#include <boost/corosio/ipv6_address.hpp>
+#include <boost/corosio/timeout.hpp>
 
 namespace simple_http::h3 {
 

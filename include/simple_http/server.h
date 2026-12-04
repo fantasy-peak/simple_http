@@ -13,9 +13,9 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <future>
 #include <memory>
 #include <optional>
+#include <semaphore>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -26,10 +26,23 @@
 #include <utility>
 
 #include "simple_http/config.h"
-#include "simple_http/h1_session.h"
-#include "simple_http/h2_session.h"
+#include "simple_http/detail/h1_session.h"
+#include "simple_http/detail/h2_session.h"
 #include "simple_http/middleware.h"
 #include "simple_http/router.h"
+#include <boost/capy/ex/run_async.hpp>
+#include <boost/corosio/delay.hpp>
+#include <boost/corosio/endpoint.hpp>
+#include <boost/corosio/family.hpp>
+#include <boost/corosio/io_context.hpp>
+#include <boost/corosio/ipv4_address.hpp>
+#include <boost/corosio/openssl_stream.hpp>
+#include <boost/corosio/socket_option.hpp>
+#include <boost/corosio/tcp_acceptor.hpp>
+#include <boost/corosio/tcp_socket.hpp>
+#include <boost/corosio/timeout.hpp>
+#include <boost/corosio/tls_context.hpp>
+#include <boost/corosio/tls_stream.hpp>
 
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
 #include "simple_http/engine/h3/h3_engine.h"
@@ -662,18 +675,16 @@ class Server {
             if (m_workers[i]->context.stopped()) {
                 continue;
             }
-            auto promise = std::make_shared<std::promise<void>>();
-            auto future = promise->get_future();
-            capy::run_async(m_workers[i]->context.get_executor())(
-                shutdown_quic_endpoint(m_quic_endpoints[i], std::move(promise)));
-            (void)future.wait_for(std::chrono::seconds(1));
+            auto done = std::make_shared<std::binary_semaphore>(1);
+            capy::run_async(m_workers[i]->context.get_executor())(shutdown_quic_endpoint(m_quic_endpoints[i], done));
+            (void)done->try_acquire_for(std::chrono::seconds(1));
         }
     }
 
     static capy::task<> shutdown_quic_endpoint(std::shared_ptr<quic::QuicEndpoint> endpoint,
-                                               std::shared_ptr<std::promise<void>> promise) {
+                                               std::shared_ptr<std::binary_semaphore> done) {
         endpoint->shutdown_on_executor();
-        promise->set_value();
+        done->release();
         co_return;
     }
 #endif

@@ -22,6 +22,12 @@
 #endif
 
 #include "simple_http/config.h"
+#include <boost/corosio/endpoint.hpp>
+#include <boost/corosio/family.hpp>
+#include <boost/corosio/io_context.hpp>
+#include <boost/corosio/socket_option.hpp>
+#include <boost/corosio/udp_socket.hpp>
+#include <boost/corosio/wait_type.hpp>
 
 namespace simple_http {
 

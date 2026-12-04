@@ -39,6 +39,7 @@
 #include "simple_http/request.h"
 #include "simple_http/response.h"
 #include "simple_http/websocket.h"
+#include <boost/corosio/io_context.hpp>
 
 namespace simple_http {
 

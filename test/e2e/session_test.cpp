@@ -1,3 +1,8 @@
+#include <boost/corosio/endpoint.hpp>
+#include <boost/corosio/io_context.hpp>
+#include <boost/corosio/socket_option.hpp>
+#include <boost/corosio/tcp_acceptor.hpp>
+
 // End-to-end test for the coroutine-native session, CSRF and rate-limit
 // middleware. Uses a raw POSIX client (like next/test/h1_test.cpp) so the
 // checks exercise real wire behavior: Set-Cookie, Cookie, 403, 429 and
@@ -7,7 +12,7 @@
 // than the umbrella: the umbrella also pulls in the in-progress HTTP/2 tree,
 // which is unrelated here (same rationale as next/test/middleware_test.cpp).
 #include <simple_http/csrf.h>
-#include <simple_http/h1_session.h>
+#include <simple_http/detail/h1_session.h>
 #include <simple_http/rate_limit.h>
 #include <simple_http/session.h>
 

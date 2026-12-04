@@ -24,6 +24,8 @@
 #include "simple_http/core/types.h"
 #include "simple_http/router.h"
 #include "simple_http/websocket.h"
+#include <boost/corosio/io_context.hpp>
+#include <boost/corosio/timeout.hpp>
 
 namespace simple_http {
 namespace detail {

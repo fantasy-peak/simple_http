@@ -42,7 +42,6 @@
 #include <utility>
 #include <vector>
 
-#include "simple_http/async_queue.h"
 #include "simple_http/body.h"
 #include "simple_http/config.h"
 #include "simple_http/core/http_field.h"
@@ -53,6 +52,7 @@
 #include "simple_http/core/span.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/version.h"
+#include "simple_http/detail/async_queue.h"
 #include "simple_http/engine/h3/h3_callbacks.h"
 #include "simple_http/engine/h3/h3_settings.h"
 #include "simple_http/engine/h3/h3_stream.h"
@@ -62,6 +62,9 @@
 #include "simple_http/request.h"
 #include "simple_http/response.h"
 #include "simple_http/router.h"
+#include <boost/capy/ex/async_event.hpp>
+#include <boost/corosio/endpoint.hpp>
+#include <boost/corosio/io_context.hpp>
 
 namespace simple_http::h3 {
 

@@ -5,6 +5,7 @@
 // callers decide when to refresh (there is no background cache).
 
 #include "simple_http/client.h"
+#include <boost/corosio/io_context.hpp>
 
 #include <cstddef>
 #include <string>

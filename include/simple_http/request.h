@@ -23,6 +23,8 @@
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/types.h"
 #include "simple_http/proto/headers.h"
+#include <boost/capy/ex/run_async.hpp>
+#include <boost/corosio/io_context.hpp>
 
 namespace simple_http {
 

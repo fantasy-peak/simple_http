@@ -1,15 +1,19 @@
 #pragma once
 
-// Core aliases for the coroutine API: capy tasks on the corosio reactor,
-// std::error_code, and the Result<T...> shape used by fallible operations.
+// Core aliases for the coroutine API: capy tasks, std::error_code, and the
+// Result<T...> shape used by fallible operations.
 
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/ex/run_async.hpp>
+#include <boost/capy/results.hpp>
 #include <boost/capy/task.hpp>
-#include <boost/corosio.hpp>
 
 #include <cstddef>
 #include <system_error>
+
+// Declared so the alias below compiles; include a concrete corosio header
+// before using its types.
+namespace boost::corosio {}
 
 namespace simple_http {
 

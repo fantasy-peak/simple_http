@@ -46,6 +46,9 @@
 #include "simple_http/quic/ngtcp2_crypto.h"
 #include "simple_http/quic/protocol.h"
 #include "simple_http/quic/tls.h"
+#include <boost/capy/cond.hpp>
+#include <boost/corosio/delay.hpp>
+#include <boost/corosio/io_context.hpp>
 
 #include <algorithm>
 #include <array>

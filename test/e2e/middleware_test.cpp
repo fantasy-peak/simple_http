@@ -1,10 +1,15 @@
+#include <boost/corosio/endpoint.hpp>
+#include <boost/corosio/io_context.hpp>
+#include <boost/corosio/socket_option.hpp>
+#include <boost/corosio/tcp_acceptor.hpp>
+
 // End-to-end tests for the coroutine-native built-in middleware.
 // Uses a raw POSIX client (like next/test/h1_test.cpp) so the checks exercise
 // the real wire behavior: headers, status codes and bodies.
 
 // Include the HTTP/1 server slice directly rather than the umbrella: the
 // umbrella also pulls in the in-progress HTTP/2 tree, which is unrelated here.
-#include <simple_http/h1_session.h>
+#include <simple_http/detail/h1_session.h>
 #include <simple_http/middleware.h>
 
 #include <arpa/inet.h>

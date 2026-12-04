@@ -19,6 +19,11 @@ HTTP/3，以及 WebSocket —— 服务器端与客户端都覆盖。
 - **仅客户端聚合：** `#include <simple_http/client.h>`
 - **core + proto 聚合：** `#include <simple_http/proto.h>`
 
+**编译开销：** `<simple_http.h>` 会一并拉入 JSON、OpenAPI、JWT（以及 glaze）。
+只需要一侧的翻译单元应包含 `simple_http/server.h` 或 `simple_http/client.h`，
+它们不依赖 glaze 系列头。`config.h` 不再转出 corosio 伞形头，用到哪些类型就
+包含对应的 `boost/corosio/...` 头。
+
 ---
 
 ## 目录

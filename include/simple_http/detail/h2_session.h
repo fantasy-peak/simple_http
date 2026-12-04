@@ -22,7 +22,6 @@
 #include <utility>
 #include <vector>
 
-#include "simple_http/async_queue.h"
 #include "simple_http/body.h"
 #include "simple_http/config.h"
 #include "simple_http/core/http_date.h"
@@ -32,6 +31,7 @@
 #include "simple_http/core/limits.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/version.h"
+#include "simple_http/detail/async_queue.h"
 #include "simple_http/engine/h2/h2_frame.h"
 #include "simple_http/engine/h2/hpack_decode.h"
 #include "simple_http/engine/h2/hpack_encoder.h"
@@ -39,6 +39,14 @@
 #include "simple_http/response.h"
 #include "simple_http/router.h"
 #include "simple_http/websocket.h"
+#include <boost/capy/cond.hpp>
+#include <boost/capy/error.hpp>
+#include <boost/capy/ex/async_event.hpp>
+#include <boost/capy/ex/run_async.hpp>
+#include <boost/capy/io/any_stream.hpp>
+#include <boost/corosio/io_context.hpp>
+#include <boost/corosio/shutdown_type.hpp>
+#include <boost/corosio/timeout.hpp>
 
 namespace simple_http {
 

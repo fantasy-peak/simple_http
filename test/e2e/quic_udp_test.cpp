@@ -1,3 +1,7 @@
+#include <boost/corosio/endpoint.hpp>
+#include <boost/corosio/io_context.hpp>
+#include <boost/corosio/ipv4_address.hpp>
+
 // corosio native-fd UDP batch/GSO data plane smoke test.
 
 #include <simple_http/quic/udp.h>

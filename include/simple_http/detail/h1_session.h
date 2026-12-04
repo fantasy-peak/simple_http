@@ -26,12 +26,22 @@
 #include "simple_http/core/limits.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/version.h"
+#include "simple_http/detail/h2_session.h"
 #include "simple_http/engine/h1/h1_parser.h"
-#include "simple_http/h2_session.h"
 #include "simple_http/request.h"
 #include "simple_http/response.h"
 #include "simple_http/router.h"
 #include "simple_http/websocket.h"
+#include <boost/capy/cond.hpp>
+#include <boost/capy/io/any_stream.hpp>
+#include <boost/corosio/endpoint.hpp>
+#include <boost/corosio/io_context.hpp>
+#include <boost/corosio/openssl_stream.hpp>
+#include <boost/corosio/shutdown_type.hpp>
+#include <boost/corosio/tcp_socket.hpp>
+#include <boost/corosio/timeout.hpp>
+#include <boost/corosio/tls_context.hpp>
+#include <boost/corosio/tls_stream.hpp>
 
 namespace simple_http {
 

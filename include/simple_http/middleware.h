@@ -33,7 +33,6 @@
 #include <boost/capy/ex/this_coro.hpp>
 #include <boost/corosio/timeout.hpp>
 
-#include "simple_http/compressing_sink.h"
 #include "simple_http/config.h"
 #include "simple_http/core/accept_encoding.h"
 #include "simple_http/core/base64.h"
@@ -46,9 +45,12 @@
 #include "simple_http/core/logging.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/validators.h"
+#include "simple_http/detail/compressing_sink.h"
 #include "simple_http/request.h"
 #include "simple_http/response.h"
 #include "simple_http/router.h" // Middleware, Next
+#include <boost/capy/cond.hpp>
+#include <boost/corosio/timeout.hpp>
 
 namespace simple_http {
 

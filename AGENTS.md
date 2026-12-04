@@ -76,17 +76,15 @@ include/
     proto.h                         core + proto 聚合头
     body.h  request.h  response.h  websocket.h
     router.h  middleware.h  extract.h  validation.h
-    h1_session.h                    HTTP/1.x 服务端会话
-    h2_session.h                    HTTP/2 服务端会话（帧层 + HPACK）
-    h3_client.h                     HTTP/3 客户端适配
     client_errors.h  client_stream.h
     session.h  csrf.h  jwt.h  jwks.h  jwks_fetch.h
     rate_limit.h  file_response.h  upload.h
     multipart.h  multipart_stream.h  params.h  json.h  error_body.h
     openapi.h  openapi_doc.h  http_proxy.h  ws_proxy.h  sse.h  sse_writer.h
-    app_state.h  async_queue.h  compressing_sink.h  config.h
+    app_state.h  config.h
     client/                         multipart_stream（客户端流式上传）
     core/                           协议无关基础设施（limits/url_*/logging/压缩）
+    detail/                         内部实现（会话、h3 客户端、sink、字节队列）
     proto/                          Headers、WebSocket 帧、deflate 等值类型
     engine/h1/  engine/h2/  engine/h3/   解析器与协议引擎
     quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（udp.h，宏门控）
@@ -103,6 +101,14 @@ test/
 
 `include.asio-bak/`（若存在）、`build-*`、`.cache/`、`v2ray-cpp/`、`bin/` 不是
 公共接口，不要据此写文档或改代码。
+
+### 2.1 编译开销
+
+- 伞形头会拉入 glaze（JSON/OpenAPI/JWT）；只用一个方向时用 `server.h` /
+  `client.h`。
+- `config.h` 只提供 capy 别名与 `ByteStream`，不再转出 corosio 伞形头；用到
+  `corosio::*` 的头必须显式包含具体的 `boost/corosio/...`。
+- `detail/` 是内部实现，公共头可以包含，用户代码不应直接包含。
 
 ---
 

@@ -43,9 +43,18 @@
 #include "simple_http/proto/headers.h"
 #include "simple_http/sse.h"
 #include "simple_http/websocket.h"
+#include <boost/capy/io/any_stream.hpp>
+#include <boost/corosio/delay.hpp>
+#include <boost/corosio/io_context.hpp>
+#include <boost/corosio/openssl_stream.hpp>
+#include <boost/corosio/resolver.hpp>
+#include <boost/corosio/tcp_socket.hpp>
+#include <boost/corosio/timeout.hpp>
+#include <boost/corosio/tls_context.hpp>
+#include <boost/corosio/tls_stream.hpp>
 
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3) && defined(__linux__)
-#include "simple_http/h3_client.h"
+#include "simple_http/detail/h3_client.h"
 #endif
 
 namespace simple_http {

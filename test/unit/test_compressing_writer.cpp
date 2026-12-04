@@ -14,11 +14,11 @@
 #include <string_view>
 #include <utility>
 
-#include <simple_http/compressing_sink.h>
 #include <simple_http/config.h>
 #include <simple_http/core/content_encoding.h>
 #include <simple_http/core/http_field.h>
 #include <simple_http/core/http_status.h>
+#include <simple_http/detail/compressing_sink.h>
 #include <simple_http/response.h>
 
 #include "coro_test_support.h"
