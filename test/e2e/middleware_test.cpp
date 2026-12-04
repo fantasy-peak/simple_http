@@ -91,9 +91,9 @@ class TestServer {
                 co_return;
             }
             (void)peer.set_option(coro::corosio::socket_option::no_delay{true});
-            std::string peer_text = coro::detail::peer_string(peer);
+            std::string peer_text = coro::h1::detail::peer_string(peer);
             coro::capy::run_async(context.get_executor())(
-                coro::h1_session(std::move(peer), router, coro::H1Limits{}, std::move(peer_text)));
+                coro::h1::session(std::move(peer), router, coro::H1Limits{}, std::move(peer_text)));
         }
     }
 

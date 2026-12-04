@@ -8,6 +8,7 @@
 #include <simple_http/engine/h1/h1_parser.h>
 
 using namespace simple_http;
+using namespace simple_http::h1;
 
 // --- request head ------------------------------------------------------------
 
@@ -369,7 +370,7 @@ TEST_CASE("h1/response parser: reset_after_head skips an informational response"
 TEST_CASE("h1/parser: forbidden field-value bytes, SWAR fast path matches the naive "
           "check",
           "[h1]") {
-    namespace hd = h1_detail;
+    namespace hd = h1::detail;
     auto naive = [](std::string_view v) {
         for (char ch : v) {
             auto c = static_cast<unsigned char>(ch);

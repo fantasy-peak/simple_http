@@ -35,10 +35,11 @@
 #include "simple_http/proto/headers.h"
 
 namespace simple_http {
+namespace h1 {
 
 // Shared line/field scanning for both head parsers. Kept free of parser state
 // so the request and response sides cannot drift apart.
-namespace h1_detail {
+namespace detail {
 
 // Where a header block ends and which line endings it used.
 struct HeadEnd {
@@ -211,7 +212,7 @@ inline FieldLine parse_field_line(std::string_view line, Headers &out) {
     return FieldLine::Ok;
 }
 
-} // namespace h1_detail
+} // namespace detail
 
 struct ParsedHead {
     Method method = Method::Unknown;
@@ -301,8 +302,8 @@ class H1Parser {
         // differential (a header after the earlier blank line is body to the
         // front end and a header here). So find the earliest of the four
         // forms, then reject a head that mixes the two line-ending styles.
-        h1_detail::HeadEnd term;
-        if (!h1_detail::locate_head_end(bytes, m_scan_from, term)) {
+        detail::HeadEnd term;
+        if (!detail::locate_head_end(bytes, m_scan_from, term)) {
             m_scan_from = bytes.size() >= 3 ? bytes.size() - 3 : 0;
             return State::NeedMore;
         }
@@ -315,7 +316,7 @@ class H1Parser {
         // in the target is a control byte there and is reported by
         // parse_request_line (40006), not as a line-ending error.
         const std::size_t first_lf = bytes.find('\n');
-        if (!h1_detail::line_endings_are_consistent(bytes, term, first_lf)) {
+        if (!detail::line_endings_are_consistent(bytes, term, first_lf)) {
             m_error = 40007; // mixed CRLF/LF line endings or a bare CR
             return State::Error;
         }
@@ -357,7 +358,7 @@ class H1Parser {
 
     // Returns the next CRLF/LF-delimited line and advances pos past the newline.
     static std::string_view next_line(std::string_view block, std::size_t &pos) {
-        return h1_detail::next_line(block, pos);
+        return detail::next_line(block, pos);
     }
 
     bool parse_request_line(std::string_view line) {
@@ -392,7 +393,7 @@ class H1Parser {
             return false;
         }
         for (char ch : method_tok) {
-            if (!h1_detail::is_tchar(static_cast<unsigned char>(ch))) {
+            if (!detail::is_tchar(static_cast<unsigned char>(ch))) {
                 m_error = 40006; // method must be a token (RFC 9110 §5.6.2)
                 return false;
             }
@@ -508,13 +509,13 @@ class H1Parser {
     // Header field parsing: split on the first ':', skip leading spaces in the
     // value, lowercase the field name.
     bool parse_header_line(std::string_view line) {
-        switch (h1_detail::parse_field_line(line, m_head.headers)) {
-        case h1_detail::FieldLine::Ok:
+        switch (detail::parse_field_line(line, m_head.headers)) {
+        case detail::FieldLine::Ok:
             return true;
-        case h1_detail::FieldLine::Malformed:
+        case detail::FieldLine::Malformed:
             m_error = 40003;
             return false;
-        case h1_detail::FieldLine::NameTooLong:
+        case detail::FieldLine::NameTooLong:
             m_error = 40004;
             return false;
         }
@@ -564,13 +565,13 @@ class H1ResponseParser {
         // smuggling differential. Mixed line endings are refused for the same
         // reason.
         std::string_view bytes{m_buf};
-        h1_detail::HeadEnd term;
-        if (!h1_detail::locate_head_end(bytes, m_scan_from, term)) {
+        detail::HeadEnd term;
+        if (!detail::locate_head_end(bytes, m_scan_from, term)) {
             m_scan_from = bytes.size() >= 3 ? bytes.size() - 3 : 0;
             return State::NeedMore;
         }
         const std::size_t first_lf = bytes.find('\n');
-        if (!h1_detail::line_endings_are_consistent(bytes, term, first_lf)) {
+        if (!detail::line_endings_are_consistent(bytes, term, first_lf)) {
             return State::Error;
         }
         std::string_view block{bytes.data(), term.pos};
@@ -605,16 +606,16 @@ class H1ResponseParser {
   private:
     bool parse_block(std::string_view block) {
         std::size_t pos = 0;
-        std::string_view line = h1_detail::next_line(block, pos);
+        std::string_view line = detail::next_line(block, pos);
         if (!parse_status_line(line))
             return false;
         while (pos < block.size()) {
-            std::string_view hline = h1_detail::next_line(block, pos);
+            std::string_view hline = detail::next_line(block, pos);
             // A blank line means the block-end scan and this line scan disagree;
             // refuse rather than let a field after it be adopted.
             if (hline.empty())
                 return false;
-            if (h1_detail::parse_field_line(hline, m_head.headers) != h1_detail::FieldLine::Ok)
+            if (detail::parse_field_line(hline, m_head.headers) != detail::FieldLine::Ok)
                 return false;
         }
         return true;
@@ -659,4 +660,5 @@ class H1ResponseParser {
     bool m_accept_any_status = false;
 };
 
+} // namespace h1
 } // namespace simple_http

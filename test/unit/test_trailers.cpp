@@ -361,22 +361,21 @@ TEST_CASE("trailers/h2: trailers are a trailing HEADERS frame with END_STREAM", 
     H2Conn conn{port};
     REQUIRE(conn.valid());
     REQUIRE(conn.handshake());
-    REQUIRE(
-        conn.send_headers(1, codec::H2_FLAG_END_HEADERS | codec::H2_FLAG_END_STREAM, request_fields("GET", "/grpc")));
+    REQUIRE(conn.send_headers(1, h2::H2_FLAG_END_HEADERS | h2::H2_FLAG_END_STREAM, request_fields("GET", "/grpc")));
 
-    std::vector<codec::HpackHeader> fields;
+    std::vector<h2::HpackHeader> fields;
     std::vector<H2Frame> frames;
     std::string data;
     REQUIRE(conn.read_stream(1, fields, data, &frames));
 
     CHECK(data == "hello");
     REQUIRE(frames.size() >= 3);
-    CHECK(frames[0].type == static_cast<std::uint8_t>(codec::H2FrameType::Headers));
-    CHECK(frames[1].type == static_cast<std::uint8_t>(codec::H2FrameType::Data));
-    CHECK((frames[1].flags & codec::H2_FLAG_END_STREAM) == 0); // END_STREAM withheld
-    CHECK(frames.back().type == static_cast<std::uint8_t>(codec::H2FrameType::Headers));
-    CHECK((frames.back().flags & codec::H2_FLAG_END_STREAM) != 0);
-    CHECK((frames.back().flags & codec::H2_FLAG_END_HEADERS) != 0);
+    CHECK(frames[0].type == static_cast<std::uint8_t>(h2::H2FrameType::Headers));
+    CHECK(frames[1].type == static_cast<std::uint8_t>(h2::H2FrameType::Data));
+    CHECK((frames[1].flags & h2::H2_FLAG_END_STREAM) == 0); // END_STREAM withheld
+    CHECK(frames.back().type == static_cast<std::uint8_t>(h2::H2FrameType::Headers));
+    CHECK((frames.back().flags & h2::H2_FLAG_END_STREAM) != 0);
+    CHECK((frames.back().flags & h2::H2_FLAG_END_HEADERS) != 0);
 
     bool saw_status = false;
     for (const auto &field : fields) {
@@ -407,15 +406,15 @@ TEST_CASE("trailers/h2: request trailers reach Request::trailers()", "[trailers]
     H2Conn conn{port};
     REQUIRE(conn.valid());
     REQUIRE(conn.handshake());
-    REQUIRE(conn.send_headers(1, codec::H2_FLAG_END_HEADERS, request_fields("POST", "/echo")));
-    REQUIRE(conn.send_frame(codec::H2FrameType::Data, 0, 1, "abc"));
+    REQUIRE(conn.send_headers(1, h2::H2_FLAG_END_HEADERS, request_fields("POST", "/echo")));
+    REQUIRE(conn.send_frame(h2::H2FrameType::Data, 0, 1, "abc"));
 
     std::string trailer_block;
-    codec::hpack_append_literal(trailer_block, "x-check", "yes");
-    REQUIRE(conn.send_frame(codec::H2FrameType::Headers, codec::H2_FLAG_END_HEADERS | codec::H2_FLAG_END_STREAM, 1,
-                            trailer_block));
+    h2::hpack_append_literal(trailer_block, "x-check", "yes");
+    REQUIRE(
+        conn.send_frame(h2::H2FrameType::Headers, h2::H2_FLAG_END_HEADERS | h2::H2_FLAG_END_STREAM, 1, trailer_block));
 
-    std::vector<codec::HpackHeader> fields;
+    std::vector<h2::HpackHeader> fields;
     std::string data;
     REQUIRE(conn.read_stream(1, fields, data));
     CHECK(data == "abc:yes");
@@ -436,17 +435,16 @@ TEST_CASE("trailers/h2: a HEAD response with trailers ends at HEADERS", "[traile
     H2Conn conn{port};
     REQUIRE(conn.valid());
     REQUIRE(conn.handshake());
-    REQUIRE(
-        conn.send_headers(1, codec::H2_FLAG_END_HEADERS | codec::H2_FLAG_END_STREAM, request_fields("HEAD", "/head")));
+    REQUIRE(conn.send_headers(1, h2::H2_FLAG_END_HEADERS | h2::H2_FLAG_END_STREAM, request_fields("HEAD", "/head")));
 
-    std::vector<codec::HpackHeader> fields;
+    std::vector<h2::HpackHeader> fields;
     std::vector<H2Frame> frames;
     std::string data;
     REQUIRE(conn.read_stream(1, fields, data, &frames));
 
     REQUIRE(frames.size() == 1);
-    CHECK(frames[0].type == static_cast<std::uint8_t>(codec::H2FrameType::Headers));
-    CHECK((frames[0].flags & codec::H2_FLAG_END_STREAM) != 0);
+    CHECK(frames[0].type == static_cast<std::uint8_t>(h2::H2FrameType::Headers));
+    CHECK((frames[0].flags & h2::H2_FLAG_END_STREAM) != 0);
     CHECK(data.empty());
     conn.close();
     server.stop();
@@ -464,16 +462,15 @@ TEST_CASE("trailers/h2: a 204 response never carries a DATA frame", "[trailers][
     H2Conn conn{port};
     REQUIRE(conn.valid());
     REQUIRE(conn.handshake());
-    REQUIRE(
-        conn.send_headers(1, codec::H2_FLAG_END_HEADERS | codec::H2_FLAG_END_STREAM, request_fields("GET", "/none")));
+    REQUIRE(conn.send_headers(1, h2::H2_FLAG_END_HEADERS | h2::H2_FLAG_END_STREAM, request_fields("GET", "/none")));
 
-    std::vector<codec::HpackHeader> fields;
+    std::vector<h2::HpackHeader> fields;
     std::vector<H2Frame> frames;
     std::string data;
     REQUIRE(conn.read_stream(1, fields, data, &frames));
 
     REQUIRE(frames.size() == 1);
-    CHECK((frames[0].flags & codec::H2_FLAG_END_STREAM) != 0);
+    CHECK((frames[0].flags & h2::H2_FLAG_END_STREAM) != 0);
     bool saw_204 = false;
     for (const auto &field : fields) {
         if (field.name == ":status" && field.value == "204") {

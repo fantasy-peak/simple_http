@@ -45,23 +45,23 @@ template <typename Stream> http::capy::task<bool> read_exact(Stream &stream, std
 }
 
 template <typename Stream>
-http::capy::task<bool> send_frame(Stream &stream, http::codec::H2FrameType type, std::uint8_t flags, std::uint32_t id,
+http::capy::task<bool> send_frame(Stream &stream, http::h2::H2FrameType type, std::uint8_t flags, std::uint32_t id,
                                   std::string_view payload) {
     std::string frame;
-    frame.reserve(http::codec::kH2FrameHeaderSize + payload.size());
-    http::codec::serialize_frame_header(frame, static_cast<std::uint32_t>(payload.size()),
-                                        static_cast<std::uint8_t>(type), flags, id);
+    frame.reserve(http::h2::kH2FrameHeaderSize + payload.size());
+    http::h2::serialize_frame_header(frame, static_cast<std::uint32_t>(payload.size()), static_cast<std::uint8_t>(type),
+                                     flags, id);
     frame.append(payload);
     co_return co_await write_all(stream, frame);
 }
 
 template <typename Stream>
-http::capy::task<bool> read_frame(Stream &stream, http::codec::H2FrameHeader &header, std::string &payload) {
+http::capy::task<bool> read_frame(Stream &stream, http::h2::H2FrameHeader &header, std::string &payload) {
     std::string head;
-    if (!co_await read_exact(stream, head, http::codec::kH2FrameHeaderSize)) {
+    if (!co_await read_exact(stream, head, http::h2::kH2FrameHeaderSize)) {
         co_return false;
     }
-    if (!http::codec::parse_frame_header(head, header)) {
+    if (!http::h2::parse_frame_header(head, header)) {
         co_return false;
     }
     if (!co_await read_exact(stream, payload, header.length)) {
@@ -72,44 +72,43 @@ http::capy::task<bool> read_frame(Stream &stream, http::codec::H2FrameHeader &he
 
 std::string request_headers(std::string_view method, std::string_view path) {
     std::string block;
-    http::codec::hpack_append_literal(block, ":method", method);
-    http::codec::hpack_append_literal(block, ":path", path);
-    http::codec::hpack_append_literal(block, ":scheme", "http");
-    http::codec::hpack_append_literal(block, ":authority", "test");
+    http::h2::hpack_append_literal(block, ":method", method);
+    http::h2::hpack_append_literal(block, ":path", path);
+    http::h2::hpack_append_literal(block, ":scheme", "http");
+    http::h2::hpack_append_literal(block, ":authority", "test");
     return block;
 }
 
 // Reads frames for one stream until END_STREAM, answering SETTINGS/PING.
 template <typename Stream>
 http::capy::task<bool> read_response(Stream &stream, std::uint32_t wanted, int &status, std::string &body) {
-    http::codec::HpackDecoder decoder;
+    http::h2::HpackDecoder decoder;
     for (;;) {
-        http::codec::H2FrameHeader header;
+        http::h2::H2FrameHeader header;
         std::string payload;
         if (!co_await read_frame(stream, header, payload)) {
             co_return false;
         }
-        switch (static_cast<http::codec::H2FrameType>(header.type)) {
-        case http::codec::H2FrameType::Settings:
-            if ((header.flags & http::codec::H2_FLAG_ACK) == 0) {
-                if (!co_await send_frame(stream, http::codec::H2FrameType::Settings, http::codec::H2_FLAG_ACK, 0, {})) {
+        switch (static_cast<http::h2::H2FrameType>(header.type)) {
+        case http::h2::H2FrameType::Settings:
+            if ((header.flags & http::h2::H2_FLAG_ACK) == 0) {
+                if (!co_await send_frame(stream, http::h2::H2FrameType::Settings, http::h2::H2_FLAG_ACK, 0, {})) {
                     co_return false;
                 }
             }
             break;
-        case http::codec::H2FrameType::Ping:
-            if ((header.flags & http::codec::H2_FLAG_ACK) == 0) {
-                if (!co_await send_frame(stream, http::codec::H2FrameType::Ping, http::codec::H2_FLAG_ACK, 0,
-                                         payload)) {
+        case http::h2::H2FrameType::Ping:
+            if ((header.flags & http::h2::H2_FLAG_ACK) == 0) {
+                if (!co_await send_frame(stream, http::h2::H2FrameType::Ping, http::h2::H2_FLAG_ACK, 0, payload)) {
                     co_return false;
                 }
             }
             break;
-        case http::codec::H2FrameType::Headers: {
+        case http::h2::H2FrameType::Headers: {
             if (header.stream_id != wanted) {
                 break;
             }
-            std::vector<http::codec::HpackHeader> fields;
+            std::vector<http::h2::HpackHeader> fields;
             if (!decoder.decode(payload, fields)) {
                 co_return false;
             }
@@ -118,21 +117,21 @@ http::capy::task<bool> read_response(Stream &stream, std::uint32_t wanted, int &
                     status = std::stoi(field.value);
                 }
             }
-            if ((header.flags & http::codec::H2_FLAG_END_STREAM) != 0) {
+            if ((header.flags & http::h2::H2_FLAG_END_STREAM) != 0) {
                 co_return true;
             }
             break;
         }
-        case http::codec::H2FrameType::Data:
+        case http::h2::H2FrameType::Data:
             if (header.stream_id != wanted) {
                 break;
             }
             body.append(payload);
-            if ((header.flags & http::codec::H2_FLAG_END_STREAM) != 0) {
+            if ((header.flags & http::h2::H2_FLAG_END_STREAM) != 0) {
                 co_return true;
             }
             break;
-        case http::codec::H2FrameType::Goaway:
+        case http::h2::H2FrameType::Goaway:
             co_return false;
         default:
             break;
@@ -170,30 +169,30 @@ bool idle_connection_closes(std::uint16_t port) {
 // Reads frames until the server resets `wanted`, answering control frames.
 template <typename Stream> http::capy::task<bool> read_until_reset(Stream &stream, std::uint32_t wanted) {
     for (;;) {
-        http::codec::H2FrameHeader header;
+        http::h2::H2FrameHeader header;
         std::string payload;
         if (!co_await read_frame(stream, header, payload)) {
             co_return false;
         }
-        switch (static_cast<http::codec::H2FrameType>(header.type)) {
-        case http::codec::H2FrameType::Settings:
-            if ((header.flags & http::codec::H2_FLAG_ACK) == 0 &&
-                !co_await send_frame(stream, http::codec::H2FrameType::Settings, http::codec::H2_FLAG_ACK, 0, {})) {
+        switch (static_cast<http::h2::H2FrameType>(header.type)) {
+        case http::h2::H2FrameType::Settings:
+            if ((header.flags & http::h2::H2_FLAG_ACK) == 0 &&
+                !co_await send_frame(stream, http::h2::H2FrameType::Settings, http::h2::H2_FLAG_ACK, 0, {})) {
                 co_return false;
             }
             break;
-        case http::codec::H2FrameType::Ping:
-            if ((header.flags & http::codec::H2_FLAG_ACK) == 0 &&
-                !co_await send_frame(stream, http::codec::H2FrameType::Ping, http::codec::H2_FLAG_ACK, 0, payload)) {
+        case http::h2::H2FrameType::Ping:
+            if ((header.flags & http::h2::H2_FLAG_ACK) == 0 &&
+                !co_await send_frame(stream, http::h2::H2FrameType::Ping, http::h2::H2_FLAG_ACK, 0, payload)) {
                 co_return false;
             }
             break;
-        case http::codec::H2FrameType::RstStream:
+        case http::h2::H2FrameType::RstStream:
             if (header.stream_id == wanted) {
                 co_return true;
             }
             break;
-        case http::codec::H2FrameType::Goaway:
+        case http::h2::H2FrameType::Goaway:
             co_return false;
         default:
             break;
@@ -207,18 +206,18 @@ http::capy::task<> client(corosio::io_context &ioc, std::uint16_t port, bool &ok
         ioc.stop();
         co_return;
     }
-    if (!co_await write_all(socket, http::codec::kH2ClientPreface)) {
+    if (!co_await write_all(socket, http::h2::kH2ClientPreface)) {
         ioc.stop();
         co_return;
     }
-    if (!co_await send_frame(socket, http::codec::H2FrameType::Settings, 0, 0, {})) {
+    if (!co_await send_frame(socket, http::h2::H2FrameType::Settings, 0, 0, {})) {
         ioc.stop();
         co_return;
     }
 
     std::string get_block = request_headers("GET", "/hello");
-    if (!co_await send_frame(socket, http::codec::H2FrameType::Headers,
-                             http::codec::H2_FLAG_END_HEADERS | http::codec::H2_FLAG_END_STREAM, 1, get_block)) {
+    if (!co_await send_frame(socket, http::h2::H2FrameType::Headers,
+                             http::h2::H2_FLAG_END_HEADERS | http::h2::H2_FLAG_END_STREAM, 1, get_block)) {
         ioc.stop();
         co_return;
     }
@@ -227,12 +226,12 @@ http::capy::task<> client(corosio::io_context &ioc, std::uint16_t port, bool &ok
     const bool first = co_await read_response(socket, 1, status1, body1);
 
     std::string post_block = request_headers("POST", "/echo");
-    if (!first || !co_await send_frame(socket, http::codec::H2FrameType::Headers, http::codec::H2_FLAG_END_HEADERS, 3,
-                                       post_block)) {
+    if (!first ||
+        !co_await send_frame(socket, http::h2::H2FrameType::Headers, http::h2::H2_FLAG_END_HEADERS, 3, post_block)) {
         ioc.stop();
         co_return;
     }
-    if (!co_await send_frame(socket, http::codec::H2FrameType::Data, http::codec::H2_FLAG_END_STREAM, 3, "abc")) {
+    if (!co_await send_frame(socket, http::h2::H2FrameType::Data, http::h2::H2_FLAG_END_STREAM, 3, "abc")) {
         ioc.stop();
         co_return;
     }
@@ -244,17 +243,16 @@ http::capy::task<> client(corosio::io_context &ioc, std::uint16_t port, bool &ok
     // stream and keep the connection serving stream 7.
     std::string cancel_block = request_headers("GET", "/cancel");
     if (!first || !second ||
-        !co_await send_frame(socket, http::codec::H2FrameType::Headers,
-                             http::codec::H2_FLAG_END_HEADERS | http::codec::H2_FLAG_END_STREAM, 5, cancel_block)) {
+        !co_await send_frame(socket, http::h2::H2FrameType::Headers,
+                             http::h2::H2_FLAG_END_HEADERS | http::h2::H2_FLAG_END_STREAM, 5, cancel_block)) {
         ioc.stop();
         co_return;
     }
     const bool reset = co_await read_until_reset(socket, 5);
 
     std::string hello_block = request_headers("GET", "/hello");
-    if (!reset ||
-        !co_await send_frame(socket, http::codec::H2FrameType::Headers,
-                             http::codec::H2_FLAG_END_HEADERS | http::codec::H2_FLAG_END_STREAM, 7, hello_block)) {
+    if (!reset || !co_await send_frame(socket, http::h2::H2FrameType::Headers,
+                                       http::h2::H2_FLAG_END_HEADERS | http::h2::H2_FLAG_END_STREAM, 7, hello_block)) {
         ioc.stop();
         co_return;
     }

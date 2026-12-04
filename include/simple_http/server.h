@@ -130,21 +130,21 @@ capy::task<> plain_session(Stream stream, Router &router, const TcpListenerConfi
                            corosio::io_context &context) {
     Result<std::string> head;
     if (config.limits.idle_timeout.count() > 0) {
-        head = co_await corosio::timeout(detail::h2_read_exact(stream, codec::kH2ClientPreface.size()),
+        head = co_await corosio::timeout(h2::detail::h2_read_exact(stream, h2::kH2ClientPreface.size()),
                                          config.limits.idle_timeout);
     } else {
-        head = co_await detail::h2_read_exact(stream, codec::kH2ClientPreface.size());
+        head = co_await h2::detail::h2_read_exact(stream, h2::kH2ClientPreface.size());
     }
     auto [ec, initial] = std::move(head);
     if (ec) {
         co_return;
     }
-    if (initial == codec::kH2ClientPreface) {
-        co_await h2_session(std::move(stream), router, config.h2, std::move(peer), context, std::move(initial));
+    if (initial == h2::kH2ClientPreface) {
+        co_await h2::session(std::move(stream), router, config.h2, std::move(peer), context, std::move(initial));
     } else {
-        H2cUpgradeConfig h2c{config.h2, &context};
-        co_await h1_session(std::move(stream), router, config.limits, std::move(peer), std::move(initial), false, &h2c,
-                            &context);
+        h1::H2cUpgradeConfig h2c{config.h2, &context};
+        co_await h1::session(std::move(stream), router, config.limits, std::move(peer), std::move(initial), false, &h2c,
+                             &context);
     }
 }
 
@@ -157,9 +157,9 @@ inline capy::task<> tls_session(corosio::tcp_socket socket, const corosio::tls_c
     }
     const std::string_view alpn = tls.alpn_protocol();
     if (alpn == "h2" && config.tls.has_value() && config.tls->h2) {
-        co_await h2_session(std::move(tls), router, config.h2, std::move(peer), io_context, {}, true);
+        co_await h2::session(std::move(tls), router, config.h2, std::move(peer), io_context, {}, true);
     } else if (alpn.empty() || alpn == "http/1.1") {
-        co_await h1_session(std::move(tls), router, config.limits, std::move(peer), {}, true, nullptr, &io_context);
+        co_await h1::session(std::move(tls), router, config.limits, std::move(peer), {}, true, nullptr, &io_context);
     }
 }
 
@@ -198,7 +198,7 @@ inline capy::task<> accept_loop(corosio::io_context &context, corosio::tcp_accep
         if (listener.config.socket_setup) {
             listener.config.socket_setup(peer);
         }
-        std::string peer_text = detail::peer_string(peer);
+        std::string peer_text = h1::detail::peer_string(peer);
         runtime.active_connections.fetch_add(1, std::memory_order_relaxed);
         listener.active->fetch_add(1, std::memory_order_relaxed);
 
@@ -212,7 +212,7 @@ inline capy::task<> accept_loop(corosio::io_context &context, corosio::tcp_accep
         switch (listener.config.plaintext) {
         case PlaintextProtocols::Http2:
             capy::run_async(executor)(
-                counted_session(h2_session(std::move(peer), router, listener.config.h2, std::move(peer_text), context),
+                counted_session(h2::session(std::move(peer), router, listener.config.h2, std::move(peer_text), context),
                                 &runtime, listener.active.get()));
             break;
         case PlaintextProtocols::Both:
@@ -221,16 +221,16 @@ inline capy::task<> accept_loop(corosio::io_context &context, corosio::tcp_accep
                                 &runtime, listener.active.get()));
             break;
         case PlaintextProtocols::Http1WithH2cUpgrade: {
-            H2cUpgradeConfig h2c{listener.config.h2, &context};
-            capy::run_async(executor)(counted_session(h1_session(std::move(peer), router, listener.config.limits,
-                                                                 std::move(peer_text), {}, false, &h2c, &context),
+            h1::H2cUpgradeConfig h2c{listener.config.h2, &context};
+            capy::run_async(executor)(counted_session(h1::session(std::move(peer), router, listener.config.limits,
+                                                                  std::move(peer_text), {}, false, &h2c, &context),
                                                       &runtime, listener.active.get()));
             break;
         }
         case PlaintextProtocols::Http1:
         default:
-            capy::run_async(executor)(counted_session(h1_session(std::move(peer), router, listener.config.limits,
-                                                                 std::move(peer_text), {}, false, nullptr, &context),
+            capy::run_async(executor)(counted_session(h1::session(std::move(peer), router, listener.config.limits,
+                                                                  std::move(peer_text), {}, false, nullptr, &context),
                                                       &runtime, listener.active.get()));
             break;
         }

@@ -32,7 +32,7 @@
 #include "simple_http/engine/h2/hpack_huffman.h"      // http_huffman_decode, SIMPLE_HTTP_HUFFMAN_OK
 #include "simple_http/engine/h2/hpack_static_table.h" // http2_header_static_table
 
-namespace simple_http::codec {
+namespace simple_http::h2 {
 
 // A decoded header field. Names are as received (lowercased by the peer for
 // HTTP/2); pseudo-headers keep their leading ':'.
@@ -407,4 +407,4 @@ inline bool HpackDecoder::decode(std::string_view block, std::vector<HpackHeader
     return !m_list_too_large;
 }
 
-} // namespace simple_http::codec
+} // namespace simple_http::h2

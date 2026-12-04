@@ -43,7 +43,7 @@
 #include <boost/corosio/tls_context.hpp>
 #include <boost/corosio/tls_stream.hpp>
 
-namespace simple_http {
+namespace simple_http::h1 {
 
 inline constexpr std::size_t body_read_buffer_size = 8192;
 inline constexpr std::size_t head_read_buffer_size = 4096;
@@ -703,9 +703,9 @@ template <ByteStream Stream> struct H1CancelState {
 };
 
 template <ByteStream Stream>
-capy::task<void> h1_session(Stream stream, Router &router, H1Limits limits, std::string peer, std::string initial = {},
-                            bool secure = false, const H2cUpgradeConfig *h2c = nullptr,
-                            corosio::io_context *context = nullptr) {
+capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::string peer, std::string initial = {},
+                         bool secure = false, const H2cUpgradeConfig *h2c = nullptr,
+                         corosio::io_context *context = nullptr) {
     std::string input = std::move(initial);
     for (;;) {
         auto [head_ec, head] = co_await detail::read_head(stream, input, limits);
@@ -747,7 +747,7 @@ capy::task<void> h1_session(Stream stream, Router &router, H1Limits limits, std:
         // must have been sent before the 101, and this server does not replay
         // bodies across the switch.
         if (h2c != nullptr && h2c->context != nullptr && mode == BodyMode::none && detail::is_h2c_upgrade(head)) {
-            H2UpgradeRequest replay;
+            h2::H2UpgradeRequest replay;
             replay.method = method;
             replay.method_token = head.method_token;
             replay.target = head.target;
@@ -759,8 +759,8 @@ capy::task<void> h1_session(Stream stream, Router &router, H1Limits limits, std:
                     stream, "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: h2c\r\n\r\n")) {
                 break;
             }
-            co_await h2_session(std::move(stream), router, h2c->limits, std::move(peer), *h2c->context,
-                                std::move(input), secure, std::move(replay));
+            co_await h2::session(std::move(stream), router, h2c->limits, std::move(peer), *h2c->context,
+                                 std::move(input), secure, std::move(replay));
             co_return;
         }
 
@@ -954,7 +954,7 @@ inline capy::task<void> tls_h1_session(corosio::tcp_socket socket, const corosio
     if (!alpn.empty() && alpn != "http/1.1") {
         co_return;
     }
-    co_await h1_session(std::move(tls), router, limits, std::move(peer), {}, true, nullptr, io_context);
+    co_await session(std::move(tls), router, limits, std::move(peer), {}, true, nullptr, io_context);
 }
 
-} // namespace simple_http
+} // namespace simple_http::h1

@@ -11,7 +11,7 @@
 #include <string>
 #include <string_view>
 
-namespace simple_http::codec {
+namespace simple_http::h2 {
 
 // Frame types (RFC 7540 §6).
 enum class H2FrameType : uint8_t {
@@ -116,4 +116,4 @@ inline void append_u32(std::string &out, uint32_t v) {
     out.push_back(static_cast<char>(v & 0xFF));
 }
 
-} // namespace simple_http::codec
+} // namespace simple_http::h2

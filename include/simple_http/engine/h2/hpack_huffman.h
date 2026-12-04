@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <string>
 
-namespace simple_http::codec {
+namespace simple_http::h2 {
 #define SIMPLE_HTTP_HUFFMAN_ERROR 1
 #define SIMPLE_HTTP_HUFFMAN_OK 0
 
@@ -4305,4 +4305,4 @@ inline int http_huffman_encode(const unsigned char *src, unsigned int len, std::
     return 0;
 }
 
-} // namespace simple_http::codec
+} // namespace simple_http::h2

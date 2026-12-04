@@ -11,7 +11,7 @@
 
 namespace {
 
-void touch(const simple_http::ParsedHead &head) {
+void touch(const simple_http::h1::ParsedHead &head) {
     volatile std::size_t sink = head.method_token.size() + head.target.size() + head.authority.size();
     for (const auto &[name, value] : head.headers) {
         sink += name.size() + value.size();
@@ -27,11 +27,11 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
     }
 
     // Whole-block parse, then every complete pipelined head.
-    simple_http::H1Parser parser;
+    simple_http::h1::H1Parser parser;
     parser.feed(std::string_view{reinterpret_cast<const char *>(data), size});
     for (int i = 0; i < 64; ++i) {
         const auto state = parser.parse_head();
-        if (state != simple_http::H1Parser::State::Done) {
+        if (state != simple_http::h1::H1Parser::State::Done) {
             break;
         }
         touch(parser.head());
@@ -43,14 +43,14 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
     }
 
     // Byte-at-a-time parse: exercises NeedMore and the rescan cursor.
-    simple_http::H1Parser incremental;
+    simple_http::h1::H1Parser incremental;
     for (std::size_t i = 0; i < size && i < 4096; ++i) {
         incremental.feed(std::string_view{reinterpret_cast<const char *>(data + i), 1});
         const auto state = incremental.parse_head();
-        if (state == simple_http::H1Parser::State::Done) {
+        if (state == simple_http::h1::H1Parser::State::Done) {
             touch(incremental.head());
             incremental.reset_after_head();
-        } else if (state == simple_http::H1Parser::State::Error) {
+        } else if (state == simple_http::h1::H1Parser::State::Error) {
             break;
         }
     }

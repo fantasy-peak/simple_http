@@ -121,36 +121,36 @@ class ClientStream {
 
     // Parses one response head from the stream, seeding the parser with any
     // bytes left over (e.g. the tail of a 100-continue response).
-    capy::task<Result<ParsedResponseHead>> read_one_head() {
-        H1ResponseParser parser{true};
+    capy::task<Result<h1::ParsedResponseHead>> read_one_head() {
+        h1::H1ResponseParser parser{true};
         if (!m_raw.empty()) {
             parser.feed(m_raw);
             m_raw.clear();
         }
         auto state = parser.parse_head();
-        while (state == H1ResponseParser::State::NeedMore) {
+        while (state == h1::H1ResponseParser::State::NeedMore) {
             if (parser.buffered() >= 64 * 1024) {
-                co_return Result<ParsedResponseHead>{make_error_code(std::errc::message_size), {}};
+                co_return Result<h1::ParsedResponseHead>{make_error_code(std::errc::message_size), {}};
             }
             std::array<char, 8192> buffer{};
             auto [ec, n] = co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
             if (ec || n == 0) {
-                co_return Result<ParsedResponseHead>{make_error_code(std::errc::connection_reset), {}};
+                co_return Result<h1::ParsedResponseHead>{make_error_code(std::errc::connection_reset), {}};
             }
             parser.feed(std::string_view(buffer.data(), n));
             state = parser.parse_head();
         }
-        if (state == H1ResponseParser::State::Error) {
-            co_return Result<ParsedResponseHead>{make_error_code(std::errc::protocol_error), {}};
+        if (state == h1::H1ResponseParser::State::Error) {
+            co_return Result<h1::ParsedResponseHead>{make_error_code(std::errc::protocol_error), {}};
         }
-        ParsedResponseHead head = parser.head();
+        h1::ParsedResponseHead head = parser.head();
         m_raw = std::string(parser.remainder());
-        co_return Result<ParsedResponseHead>{Error{}, std::move(head)};
+        co_return Result<h1::ParsedResponseHead>{Error{}, std::move(head)};
     }
 
     // Adopts a final response head: records status/headers and the body framing.
     // On success m_head_read is set, so read()/read_head() use it directly.
-    Error apply_head(const ParsedResponseHead &head) {
+    Error apply_head(const h1::ParsedResponseHead &head) {
         m_head = StreamHead{head.status, head.version, head.headers};
         const bool no_body = m_method == Method::Head || head.status == 204 || head.status == 304;
         if (no_body) {

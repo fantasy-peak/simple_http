@@ -128,6 +128,8 @@ engine（h1 / h2 / h3）
 - 上层不得出现协议版本分支；版本差异放在 `engine/` 或具体的 `ResponseSink`。
 - 服务端只通过 `ByteStream` 概念读写字节；客户端同理。
 - handler、中间件、提取器对 HTTP 版本透明。
+- 协议内部实现用 `simple_http::h1` / `h2` / `h3`，QUIC 传输用
+  `simple_http::quic`；`detail/` 下的头仅供公共头包含，用户代码不应直接包含。
 
 ### 3.2 并发模型 A（必须遵守）
 

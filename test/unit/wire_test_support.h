@@ -338,15 +338,15 @@ class H2Conn {
     [[nodiscard]] bool valid() const noexcept { return m_fd >= 0; }
 
     bool handshake() {
-        return send_all(m_fd, simple_http::codec::kH2ClientPreface) &&
-               send_frame(simple_http::codec::H2FrameType::Settings, 0, 0, {});
+        return send_all(m_fd, simple_http::h2::kH2ClientPreface) &&
+               send_frame(simple_http::h2::H2FrameType::Settings, 0, 0, {});
     }
 
-    bool send_frame(simple_http::codec::H2FrameType type, std::uint8_t flags, std::uint32_t stream_id,
+    bool send_frame(simple_http::h2::H2FrameType type, std::uint8_t flags, std::uint32_t stream_id,
                     std::string_view payload) {
         std::string out;
-        simple_http::codec::serialize_frame_header(out, static_cast<std::uint32_t>(payload.size()),
-                                                   static_cast<std::uint8_t>(type), flags, stream_id);
+        simple_http::h2::serialize_frame_header(out, static_cast<std::uint32_t>(payload.size()),
+                                                static_cast<std::uint8_t>(type), flags, stream_id);
         out.append(payload);
         return send_all(m_fd, out);
     }
@@ -357,9 +357,9 @@ class H2Conn {
                       const std::vector<std::pair<std::string, std::string>> &fields) {
         std::string block;
         for (const auto &[name, value] : fields) {
-            simple_http::codec::hpack_append_literal(block, name, value);
+            simple_http::h2::hpack_append_literal(block, name, value);
         }
-        return send_frame(simple_http::codec::H2FrameType::Headers, flags, stream_id, block);
+        return send_frame(simple_http::h2::H2FrameType::Headers, flags, stream_id, block);
     }
 
     bool read_frame(H2Frame &frame) {
@@ -367,8 +367,8 @@ class H2Conn {
         if (!read_exact(9, head)) {
             return false;
         }
-        simple_http::codec::H2FrameHeader hdr;
-        if (!simple_http::codec::parse_frame_header(head, hdr)) {
+        simple_http::h2::H2FrameHeader hdr;
+        if (!simple_http::h2::parse_frame_header(head, hdr)) {
             return false;
         }
         std::string payload;
@@ -385,7 +385,7 @@ class H2Conn {
     // Reads frames until `stream_id` reaches END_STREAM. HEADERS blocks are
     // decoded into `fields` in wire order. When `frames` is given, the raw
     // stream frames are appended in wire order too.
-    bool read_stream(std::uint32_t stream_id, std::vector<simple_http::codec::HpackHeader> &fields, std::string &data,
+    bool read_stream(std::uint32_t stream_id, std::vector<simple_http::h2::HpackHeader> &fields, std::string &data,
                      std::vector<H2Frame> *frames = nullptr) {
         for (;;) {
             H2Frame frame;
@@ -398,27 +398,27 @@ class H2Conn {
             if (frames != nullptr) {
                 frames->push_back(frame);
             }
-            if (frame.type == static_cast<std::uint8_t>(simple_http::codec::H2FrameType::Headers)) {
+            if (frame.type == static_cast<std::uint8_t>(simple_http::h2::H2FrameType::Headers)) {
                 std::string_view block{frame.payload};
-                if ((frame.flags & simple_http::codec::H2_FLAG_PADDED) != 0) {
+                if ((frame.flags & simple_http::h2::H2_FLAG_PADDED) != 0) {
                     const std::size_t pad = static_cast<unsigned char>(block.front());
                     block.remove_prefix(1);
                     block.remove_suffix(pad);
                 }
-                if ((frame.flags & simple_http::codec::H2_FLAG_PRIORITY) != 0) {
+                if ((frame.flags & simple_http::h2::H2_FLAG_PRIORITY) != 0) {
                     block.remove_prefix(5);
                 }
-                std::vector<simple_http::codec::HpackHeader> decoded;
+                std::vector<simple_http::h2::HpackHeader> decoded;
                 if (!m_decoder.decode(block, decoded)) {
                     return false;
                 }
                 fields.insert(fields.end(), decoded.begin(), decoded.end());
-                if ((frame.flags & simple_http::codec::H2_FLAG_END_STREAM) != 0) {
+                if ((frame.flags & simple_http::h2::H2_FLAG_END_STREAM) != 0) {
                     return true;
                 }
-            } else if (frame.type == static_cast<std::uint8_t>(simple_http::codec::H2FrameType::Data)) {
+            } else if (frame.type == static_cast<std::uint8_t>(simple_http::h2::H2FrameType::Data)) {
                 data += frame.payload;
-                if ((frame.flags & simple_http::codec::H2_FLAG_END_STREAM) != 0) {
+                if ((frame.flags & simple_http::h2::H2_FLAG_END_STREAM) != 0) {
                     return true;
                 }
             }
@@ -451,7 +451,7 @@ class H2Conn {
 
     int m_fd;
     std::string m_pending;
-    simple_http::codec::HpackDecoder m_decoder;
+    simple_http::h2::HpackDecoder m_decoder;
 };
 
 // --- one-shot raw server -----------------------------------------------------

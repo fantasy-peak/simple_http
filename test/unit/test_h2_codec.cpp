@@ -14,7 +14,7 @@
 #include <simple_http/engine/h2/hpack_huffman.h>
 
 using namespace simple_http;
-using namespace simple_http::codec;
+using namespace simple_http::h2;
 
 namespace {
 

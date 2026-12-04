@@ -48,37 +48,7 @@
 #include <boost/corosio/shutdown_type.hpp>
 #include <boost/corosio/timeout.hpp>
 
-namespace simple_http {
-
-using codec::append_u32;
-using codec::H2_CANCEL;
-using codec::H2_COMPRESSION_ERROR;
-using codec::H2_ENHANCE_YOUR_CALM;
-using codec::H2_FLAG_ACK;
-using codec::H2_FLAG_END_HEADERS;
-using codec::H2_FLAG_END_STREAM;
-using codec::H2_FLAG_PADDED;
-using codec::H2_FLAG_PRIORITY;
-using codec::H2_FLOW_CONTROL_ERROR;
-using codec::H2_FRAME_SIZE_ERROR;
-using codec::H2_INTERNAL_ERROR;
-using codec::H2_PROTOCOL_ERROR;
-using codec::H2_REFUSED_STREAM;
-using codec::H2_SETTINGS_ENABLE_CONNECT_PROTOCOL;
-using codec::H2_SETTINGS_ENABLE_PUSH;
-using codec::H2_SETTINGS_INITIAL_WINDOW_SIZE;
-using codec::H2_SETTINGS_MAX_CONCURRENT_STREAMS;
-using codec::H2_SETTINGS_MAX_FRAME_SIZE;
-using codec::H2_SETTINGS_MAX_HEADER_LIST_SIZE;
-using codec::H2_STREAM_CLOSED;
-using codec::H2FrameHeader;
-using codec::H2FrameType;
-using codec::HpackDecoder;
-using codec::kH2ClientPreface;
-using codec::kH2FrameHeaderSize;
-using codec::parse_frame_header;
-using codec::read_u32;
-using codec::serialize_frame_header;
+namespace simple_http::h2 {
 
 inline constexpr std::uint32_t h2_max_frame_size_limit = 16777215;
 inline constexpr std::uint32_t h2_max_window = 0x7FFFFFFFU;
@@ -273,7 +243,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 !detail::h2_valid_header_value(value)) {
                 continue;
             }
-            codec::hpack_append_literal(block, name, value);
+            h2::hpack_append_literal(block, name, value);
         }
         it->second->local_end = true;
         append_headers(id, block, static_cast<std::uint8_t>(H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM));
@@ -665,7 +635,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 (void)co_await reset_stream(frame.stream_id, H2_STREAM_CLOSED);
                 co_return true;
             }
-            std::vector<codec::HpackHeader> trailers;
+            std::vector<h2::HpackHeader> trailers;
             if (!m_decoder.decode(block, trailers)) {
                 co_await send_goaway(H2_COMPRESSION_ERROR);
                 co_return false;
@@ -707,7 +677,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     }
 
     capy::task<bool> finish_headers() {
-        std::vector<codec::HpackHeader> decoded;
+        std::vector<h2::HpackHeader> decoded;
         if (!m_decoder.decode(m_header_block, decoded)) {
             co_await send_goaway(H2_COMPRESSION_ERROR);
             co_return false;
@@ -1264,14 +1234,14 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 
         std::string block;
         block.reserve(128);
-        codec::hpack_append_status(block, status::ok);
-        codec::hpack_append_literal(block, "date", http_date_now());
-        codec::hpack_append_literal(block, "server", server_product);
+        h2::hpack_append_status(block, status::ok);
+        h2::hpack_append_literal(block, "date", http_date_now());
+        h2::hpack_append_literal(block, "server", server_product);
         if (const auto key = request.header("sec-websocket-key")) {
-            codec::hpack_append_literal(block, "sec-websocket-accept", ws_accept_key(*key));
+            h2::hpack_append_literal(block, "sec-websocket-accept", ws_accept_key(*key));
         }
         if (deflate.enabled) {
-            codec::hpack_append_literal(block, "sec-websocket-extensions", ws_deflate_response_value(deflate));
+            h2::hpack_append_literal(block, "sec-websocket-extensions", ws_deflate_response_value(deflate));
         }
         if (const auto ec = co_await send_response_head(stream->id, std::move(block), false)) {
             co_return;
@@ -1448,7 +1418,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     H2Limits m_limits;
     std::string m_peer;
     corosio::io_context &m_context;
-    codec::HpackDecoder m_decoder;
+    h2::HpackDecoder m_decoder;
     std::string m_out;
     std::string m_writing;
     capy::async_event m_out_ready;
@@ -1501,15 +1471,15 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
 
         std::string block;
         block.reserve(64 + headers.size() * 24);
-        codec::hpack_append_status(block, status_code);
+        h2::hpack_append_status(block, status_code);
         if (!headers.contains("date")) {
-            codec::hpack_append_literal(block, "date", http_date_now());
+            h2::hpack_append_literal(block, "date", http_date_now());
         }
         if (!headers.contains("server")) {
-            codec::hpack_append_literal(block, "server", server_product);
+            h2::hpack_append_literal(block, "server", server_product);
         }
         if (content_length.has_value()) {
-            codec::hpack_append_literal(block, "content-length", std::to_string(*content_length));
+            h2::hpack_append_literal(block, "content-length", std::to_string(*content_length));
         }
         for (const auto &header : headers.fields()) {
             if (is_hop_by_hop_field(header.first)) {
@@ -1518,7 +1488,7 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
             if (!detail::h2_valid_header_name(header.first) || !detail::h2_valid_header_value(header.second)) {
                 continue;
             }
-            codec::hpack_append_literal(block, header.first, header.second);
+            h2::hpack_append_literal(block, header.first, header.second);
         }
 
         // Non-bodyless empty responses still send an empty DATA frame so a
@@ -1575,9 +1545,9 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
 };
 
 template <ByteStream Stream>
-capy::task<void> h2_session(Stream stream, Router &router, H2Limits limits, std::string peer,
-                            corosio::io_context &context, std::string initial = {}, bool secure = false,
-                            std::optional<H2UpgradeRequest> upgrade = std::nullopt) {
+capy::task<void> session(Stream stream, Router &router, H2Limits limits, std::string peer, corosio::io_context &context,
+                         std::string initial = {}, bool secure = false,
+                         std::optional<H2UpgradeRequest> upgrade = std::nullopt) {
     auto connection = std::make_shared<H2Connection<Stream>>(stream, router, limits, std::move(peer), context, secure,
                                                              std::move(upgrade));
     co_await connection->run(std::move(initial));
@@ -1589,4 +1559,4 @@ capy::task<void> h2_session(Stream stream, Router &router, H2Limits limits, std:
     }
 }
 
-} // namespace simple_http
+} // namespace simple_http::h2
