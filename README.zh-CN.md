@@ -15,14 +15,16 @@ HTTP/3，以及 WebSocket —— 服务器端与客户端都覆盖。
 - **许可证：** MIT
 - **最低标准：** C++23
 - **伞形头：** `#include <simple_http.h>`
+- **无 glaze 聚合头：** `#include <simple_http/basic.h>`
 - **仅服务端聚合：** `#include <simple_http/server.h>`
 - **仅客户端聚合：** `#include <simple_http/client.h>`
 - **core + proto 聚合：** `#include <simple_http/proto.h>`
 
 **编译开销：** `<simple_http.h>` 会一并拉入 JSON、OpenAPI、JWT（以及 glaze）。
-只需要一侧的翻译单元应包含 `simple_http/server.h` 或 `simple_http/client.h`，
-它们不依赖 glaze 系列头。`config.h` 不再转出 corosio 伞形头，用到哪些类型就
-包含对应的 `boost/corosio/...` 头。
+不需要 typed JSON 时优先用 `<simple_http/basic.h>`：包含 server、client、路由与
+中间件，不拉 glaze（解析开销约低 30%）。只需要一侧的翻译单元应包含
+`simple_http/server.h` 或 `simple_http/client.h`。`config.h` 不再转出 corosio
+伞形头，用到哪些类型就包含对应的 `boost/corosio/...` 头。
 
 ---
 

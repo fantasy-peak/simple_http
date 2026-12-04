@@ -16,15 +16,17 @@ contains no `.cpp` files.
 - **License:** MIT
 - **Minimum standard:** C++23
 - **Umbrella header:** `#include <simple_http.h>`
+- **Glaze-free aggregate:** `#include <simple_http/basic.h>`
 - **Server-only aggregate:** `#include <simple_http/server.h>`
 - **Client-only aggregate:** `#include <simple_http/client.h>`
 - **Core + proto aggregate:** `#include <simple_http/proto.h>`
 
 **Compile time:** `<simple_http.h>` also pulls JSON, OpenAPI and JWT (and with
-them glaze). A translation unit that needs only one side should include
-`simple_http/server.h` or `simple_http/client.h`; those avoid the glaze-based
-headers. `config.h` no longer re-exports the corosio umbrella — include the
-concrete `boost/corosio/...` header you use.
+them glaze). Without typed JSON, prefer `<simple_http/basic.h>`: server, client,
+routing and middleware, no glaze (about 30% cheaper to parse). A translation
+unit that needs only one side should include `simple_http/server.h` or
+`simple_http/client.h`. `config.h` no longer re-exports the corosio umbrella —
+include the concrete `boost/corosio/...` header you use.
 
 ---
 

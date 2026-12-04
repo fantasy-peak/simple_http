@@ -73,6 +73,7 @@ include/
   simple_http/
     server.h                        服务端门面 + ServerConfig/监听
     client.h                        Client / RequestBuilder / ClientResponse
+    basic.h                         无 glaze 聚合头（server + client + 路由/中间件）
     proto.h                         core + proto 聚合头
     body.h  request.h  response.h  websocket.h
     router.h  middleware.h  extract.h  validation.h
@@ -104,8 +105,8 @@ test/
 
 ### 2.1 编译开销
 
-- 伞形头会拉入 glaze（JSON/OpenAPI/JWT）；只用一个方向时用 `server.h` /
-  `client.h`。
+- 伞形头会拉入 glaze（JSON/OpenAPI/JWT）；不需要 typed JSON 时用 `basic.h`，
+  只用一个方向时用 `server.h` / `client.h`。
 - `config.h` 只提供 capy 别名与 `ByteStream`，不再转出 corosio 伞形头；用到
   `corosio::*` 的头必须显式包含具体的 `boost/corosio/...`。
 - `detail/` 是内部实现，公共头可以包含，用户代码不应直接包含。
