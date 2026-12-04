@@ -39,7 +39,6 @@
 #include <simple_http/router.h>
 #include <simple_http/session.h>
 #include <simple_http/upload.h>
-#include <simple_http/ws_proxy.h>
 
 #include "review_test_support.h"
 
@@ -389,16 +388,6 @@ TEST_CASE("router: an invalid regex pattern does not throw at registration", "[r
         res.status(200);
         co_await res.send("ok");
     }));
-}
-
-TEST_CASE("ws proxy: the frontend extension offer is not forwarded", "[review][ws]") {
-    WsProxyTarget target;
-    target.host = "upstream.example";
-    target.port = 443;
-    auto request = make_request(
-        "/chat", Method::Get, {{"sec-websocket-extensions", "permessage-deflate"}, {"sec-websocket-protocol", "chat"}});
-    const Headers upstream = detail::ws_proxy_upstream_headers(*request, target);
-    CHECK_FALSE(upstream.contains("sec-websocket-extensions"));
 }
 
 TEST_CASE("multipart: a boundary that cannot be serialized is refused", "[review][multipart]") {

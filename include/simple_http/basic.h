@@ -27,4 +27,3 @@
 #include "simple_http/upload.h"
 #include "simple_http/validation.h"
 #include "simple_http/websocket.h"
-#include "simple_http/ws_proxy.h"

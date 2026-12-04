@@ -81,7 +81,7 @@ include/
     session.h  csrf.h  jwt.h  jwks.h  jwks_fetch.h
     rate_limit.h  file_response.h  upload.h
     multipart.h  multipart_stream.h  params.h  json.h  error_body.h
-    openapi.h  openapi_doc.h  http_proxy.h  ws_proxy.h  sse.h  sse_writer.h
+    openapi.h  openapi_doc.h  http_proxy.h  sse.h  sse_writer.h
     app_state.h  config.h
     client/                         multipart_stream（客户端流式上传）
     core/                           协议无关基础设施（limits/url_*/logging/压缩）

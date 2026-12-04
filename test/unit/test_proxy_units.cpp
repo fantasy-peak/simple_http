@@ -21,7 +21,6 @@
 #include <simple_http/request.h>
 #include <simple_http/response.h>
 #include <simple_http/router.h>
-#include <simple_http/ws_proxy.h>
 
 using namespace simple_http;
 

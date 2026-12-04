@@ -456,7 +456,6 @@ class Server {
         return *this;
     }
 
-    // Needs simple_http/ws_proxy.h included for the runtime.
     Server &ws_proxy(std::string path, WsProxyTarget target) {
         m_router.ws_proxy(std::move(path), std::move(target));
         return *this;

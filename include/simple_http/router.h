@@ -39,7 +39,6 @@
 #include "simple_http/request.h"
 #include "simple_http/response.h"
 #include "simple_http/websocket.h"
-#include <boost/corosio/io_context.hpp>
 
 namespace simple_http {
 
@@ -103,17 +102,6 @@ struct WsUpgradePlan {
     WsUpgradeKind kind = WsUpgradeKind::None;
     std::optional<WsProxyTarget> proxy;
 };
-
-namespace detail {
-// Defined in ws_proxy.h (pulls in the client stack).
-using WsProxyConnectFn = capy::task<Result<std::unique_ptr<WebSocket>>> (*)(corosio::io_context &, const Request &,
-                                                                            const WsProxyTarget &);
-using WsProxyRelayFn = capy::task<void> (*)(WebSocket &, WebSocket &, std::chrono::milliseconds);
-
-capy::task<Result<std::unique_ptr<WebSocket>>> open_ws_upstream(corosio::io_context &context, const Request &req,
-                                                                const WsProxyTarget &target);
-capy::task<void> run_ws_proxy_relay(WebSocket &client, WebSocket &upstream, std::chrono::milliseconds idle);
-} // namespace detail
 
 namespace detail {
 // Defined in http_proxy.h (pulls in the client stack).
@@ -336,8 +324,7 @@ class Router {
     // group with middleware is refused: ws upgrades never run the HTTP chain,
     // so silently dropping its auth would be fail-open.
     Router &ws_proxy(std::string path, WsProxyTarget target) {
-        m_ws_proxy_connect = &detail::open_ws_upstream;
-        m_ws_proxy_relay = &detail::run_ws_proxy_relay;
+        m_ws_proxy_registered = true;
         auto [full, middleware] = scoped(std::move(path));
         if (!middleware.empty()) {
             SIMPLE_HTTP_ERROR_LOG("ws_proxy [{}] registered inside a group with middleware; refusing", full);
@@ -348,8 +335,7 @@ class Router {
     }
 
     Router &ws_proxy_regex(std::string pattern, WsProxyTarget target) {
-        m_ws_proxy_connect = &detail::open_ws_upstream;
-        m_ws_proxy_relay = &detail::run_ws_proxy_relay;
+        m_ws_proxy_registered = true;
         auto [full, middleware] = scoped(std::move(pattern));
         if (!middleware.empty()) {
             SIMPLE_HTTP_ERROR_LOG("ws_proxy_regex [{}] registered inside a group with middleware; refusing", full);
@@ -390,21 +376,7 @@ class Router {
         return {};
     }
 
-    [[nodiscard]] bool ws_proxy_ready() const noexcept { return m_ws_proxy_connect != nullptr; }
-
-    capy::task<Result<std::unique_ptr<WebSocket>>> open_ws_upstream(corosio::io_context &context, const Request &req,
-                                                                    const WsProxyTarget &target) const {
-        if (m_ws_proxy_connect == nullptr) {
-            co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::not_supported), nullptr};
-        }
-        co_return co_await m_ws_proxy_connect(context, req, target);
-    }
-
-    capy::task<void> relay_ws_proxy(WebSocket &client, WebSocket &upstream, std::chrono::milliseconds idle) const {
-        if (m_ws_proxy_relay != nullptr) {
-            co_await m_ws_proxy_relay(client, upstream, idle);
-        }
-    }
+    [[nodiscard]] bool ws_proxy_ready() const noexcept { return m_ws_proxy_registered; }
 
     // Whether the WebSocket route matching `req.path()` accepts this upgrade.
     [[nodiscard]] bool ws_allowed(const Request &req) const {
@@ -1185,8 +1157,7 @@ class Router {
     std::vector<WsRegexRoute> m_ws_regex;
     std::unordered_map<std::string, WsProxyTarget> m_ws_proxy_exact;
     std::vector<std::pair<std::regex, WsProxyTarget>> m_ws_proxy_regex;
-    detail::WsProxyConnectFn m_ws_proxy_connect{nullptr};
-    detail::WsProxyRelayFn m_ws_proxy_relay{nullptr};
+    bool m_ws_proxy_registered{false};
     std::vector<HostRoute> m_hosts;
     std::vector<Middleware> m_middleware;
     std::vector<Scope> m_scopes;
