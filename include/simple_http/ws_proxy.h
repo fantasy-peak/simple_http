@@ -48,6 +48,9 @@ inline std::string ws_proxy_authority(const WsProxyTarget &target) {
 // with the frontend query replayed verbatim. A target is refused when it would
 // inject a control byte or cannot survive URL parsing.
 inline std::string ws_proxy_request_target(const Request &req, const WsProxyTarget &target) {
+    if (target.rewrite_target) {
+        return target.rewrite_target(req);
+    }
     std::string out = target.rewrite_path.empty() ? std::string(req.path()) : target.rewrite_path;
     if (out.empty()) {
         out = "/";

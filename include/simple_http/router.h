@@ -84,6 +84,10 @@ struct WsProxyTarget {
     std::string ca_file;
     Headers headers;
     ResolveFn resolve;
+    // Per-request upstream request-target (path + query). Empty rewrite_path
+    // means "use the frontend path as-is"; this hook is for a regex proxy that
+    // must strip a prefix, which a fixed rewrite_path cannot express.
+    std::function<std::string(const Request &)> rewrite_target;
     std::chrono::milliseconds connect_timeout{10000};
     // Per-message read budget on both tunnel legs (<= 0 disables it).
     std::chrono::milliseconds idle_timeout{120000};

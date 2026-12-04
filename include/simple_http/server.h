@@ -60,6 +60,10 @@ struct TlsConfig {
     // Mutual TLS: require a client certificate signed by `ca_file`.
     bool mutual = false;
     std::string ca_file;
+    // Last-chance tuning hook (cipher suites, groups, session settings) applied
+    // after the fields above and before the listener starts. Exists so a
+    // consumer can reach tls_context knobs this struct does not model.
+    std::function<void(corosio::tls_context &)> setup;
 };
 
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
@@ -542,6 +546,9 @@ class Server {
         }
         if (auto ec = tls.use_private_key_file(config.private_key_file, corosio::tls_file_format::pem)) {
             return ec;
+        }
+        if (config.setup) {
+            config.setup(tls);
         }
         if (config.mutual) {
             std::ifstream input(config.ca_file, std::ios::binary);
