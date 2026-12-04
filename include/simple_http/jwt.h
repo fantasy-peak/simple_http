@@ -387,10 +387,12 @@ class JwtVerifier {
             return reject(JwtErrc::malformed);
         }
 
-        const std::string header_json = base64_url_decode(parts.header);
-        const std::string payload_json = base64_url_decode(parts.payload);
-        const std::string signature = base64_url_decode(parts.signature);
-        if (header_json.empty() || payload_json.empty()) {
+        // Strict decoding: a token with trailing junk must not verify as the
+        // same compact JWS another implementation would reject.
+        const auto header_json = base64_url_decode_strict(parts.header);
+        const auto payload_json = base64_url_decode_strict(parts.payload);
+        const auto signature = base64_url_decode_strict(parts.signature);
+        if (!header_json || !payload_json || !signature || header_json->empty() || payload_json->empty()) {
             return reject(JwtErrc::malformed);
         }
 
@@ -400,10 +402,10 @@ class JwtVerifier {
         constexpr auto jwt_opts = glz::opts{.error_on_unknown_keys = false};
         jwt_detail::Header header{};
         jwt_detail::Payload payload{};
-        if (glz::read<jwt_opts>(header, header_json)) {
+        if (glz::read<jwt_opts>(header, *header_json)) {
             return reject(JwtErrc::malformed);
         }
-        if (glz::read<jwt_opts>(payload, payload_json)) {
+        if (glz::read<jwt_opts>(payload, *payload_json)) {
             return reject(JwtErrc::malformed);
         }
 
@@ -431,7 +433,7 @@ class JwtVerifier {
             }
         }
         if (!jwt_detail::verify_signature(secret, signing_key, header.alg, token.substr(0, parts.signing_end),
-                                          signature)) {
+                                          *signature)) {
             return reject(JwtErrc::invalid_signature);
         }
 

@@ -163,7 +163,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     H2Connection(Stream &stream, Router &router, H2Limits limits, std::string peer, corosio::io_context &context,
                  bool secure = false, std::optional<H2UpgradeRequest> upgrade = std::nullopt)
         : m_stream(stream), m_router(router), m_limits(limits), m_peer(std::move(peer)), m_context(context),
-          m_secure(secure), m_upgrade(std::move(upgrade)) {}
+          m_secure(secure), m_upgrade(std::move(upgrade)) {
+        // The decoder's default list cap is independent of the configured one;
+        // make SETTINGS_MAX_HEADER_LIST_SIZE the single source of truth.
+        m_decoder.set_max_list_size(m_limits.max_header_list_size);
+    }
 
     H2Connection(const H2Connection &) = delete;
     H2Connection &operator=(const H2Connection &) = delete;
@@ -475,10 +479,23 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 co_return false;
             }
             m_reset_streams.insert(frame.stream_id);
+            // Bytes received but never delivered to a handler are discarded with
+            // the stream; their connection-level credit must still come back.
+            const auto return_unread = [this](const std::shared_ptr<H2Stream> &stream) {
+                if (!stream || stream->recv_unconsumed == 0) {
+                    return;
+                }
+                const auto restore = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(stream->recv_unconsumed, std::numeric_limits<std::uint32_t>::max()));
+                stream->recv_unconsumed = 0;
+                m_recv_window += static_cast<std::int64_t>(restore);
+                append_frame(0, H2FrameType::WindowUpdate, 0, encode_u32(restore));
+            };
             const auto it = m_streams.find(frame.stream_id);
             if (it != m_streams.end()) {
                 it->second->reset = true;
                 it->second->body->fail(make_error_code(std::errc::operation_canceled));
+                return_unread(it->second);
                 // RFC 9113 §5.1: a reset stream is closed and frees its
                 // SETTINGS_MAX_CONCURRENT_STREAMS slot immediately. The
                 // handler that was already running keeps its executing slot;
@@ -492,6 +509,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 std::find_if(m_waiting.begin(), m_waiting.end(),
                              [id = frame.stream_id](const std::shared_ptr<H2Stream> &item) { return item->id == id; });
             if (waiting != m_waiting.end()) {
+                return_unread(*waiting);
                 m_waiting.erase(waiting);
                 if (m_queued > 0) {
                     --m_queued;
@@ -572,6 +590,13 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 co_return false;
             }
             m_header_block.append(payload);
+            // A CONTINUATION run must be bounded just like the initial HEADERS
+            // block; otherwise a peer can append forever without END_HEADERS
+            // (CONTINUATION flood).
+            if (m_header_block.size() > header_block_limit()) {
+                co_await send_goaway(H2_ENHANCE_YOUR_CALM);
+                co_return false;
+            }
             if ((frame.flags & H2_FLAG_END_HEADERS) != 0) {
                 m_expect_continuation = false;
                 if (!co_await finish_headers()) {
@@ -582,6 +607,14 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         }
         }
         co_return true;
+    }
+
+    // Compression means the header block is only loosely related to the decoded
+    // list; this keeps the compressed accumulation bounded (and saturates rather
+    // than overflowing for an extreme configured limit).
+    [[nodiscard]] std::size_t header_block_limit() const noexcept {
+        constexpr std::size_t kMax = std::numeric_limits<std::size_t>::max();
+        return m_limits.max_header_list_size > kMax / 2 ? kMax : m_limits.max_header_list_size * 2;
     }
 
     capy::task<bool> handle_headers(const H2FrameHeader &frame, std::string_view payload) {
@@ -637,6 +670,10 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             }
             std::vector<h2::HpackHeader> trailers;
             if (!m_decoder.decode(block, trailers)) {
+                if (m_decoder.header_list_too_large()) {
+                    (void)co_await reset_stream(frame.stream_id, H2_ENHANCE_YOUR_CALM);
+                    co_return true;
+                }
                 co_await send_goaway(H2_COMPRESSION_ERROR);
                 co_return false;
             }
@@ -665,7 +702,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         m_header_stream = frame.stream_id;
         m_header_flags = frame.flags;
         m_header_block.assign(block);
-        if (m_header_block.size() > m_limits.max_header_list_size * 2) {
+        if (m_header_block.size() > header_block_limit()) {
             co_await send_goaway(H2_ENHANCE_YOUR_CALM);
             co_return false;
         }
@@ -679,12 +716,15 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     capy::task<bool> finish_headers() {
         std::vector<h2::HpackHeader> decoded;
         if (!m_decoder.decode(m_header_block, decoded)) {
+            // A syntactically valid block that decodes to too large a list is a
+            // stream error, not a compression error: the peer's dynamic table is
+            // still in sync, and only this stream has to go.
+            if (m_decoder.header_list_too_large()) {
+                (void)co_await reset_stream(m_header_stream, H2_ENHANCE_YOUR_CALM);
+                co_return true;
+            }
             co_await send_goaway(H2_COMPRESSION_ERROR);
             co_return false;
-        }
-        if (m_decoder.header_list_too_large()) {
-            (void)co_await reset_stream(m_header_stream, H2_ENHANCE_YOUR_CALM);
-            co_return true;
         }
 
         auto stream = std::make_shared<H2Stream>();
@@ -746,7 +786,13 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
                 co_return true;
             }
-            if (is_connection_specific_field(name) || name == "te") {
+            if (is_connection_specific_field(name)) {
+                (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
+                co_return true;
+            }
+            // RFC 9113 §8.2.2: TE is the one connection-specific exception, and
+            // only the value "trailers" is allowed.
+            if (name == "te" && !iequals_ci(trim_ows(value), "trailers")) {
                 (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
                 co_return true;
             }
@@ -763,6 +809,10 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 }
                 stream->has_content_length = true;
                 stream->declared_content_length = length;
+                if (m_limits.max_body_bytes != 0 && length > m_limits.max_body_bytes) {
+                    (void)co_await reset_stream(stream->id, H2_ENHANCE_YOUR_CALM);
+                    co_return true;
+                }
             }
             stream->headers.add(std::string(name), std::string(value));
         }
@@ -886,16 +936,15 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         }
         const auto it = m_streams.find(frame.stream_id);
         if (it == m_streams.end()) {
-            if (m_reset_streams.contains(frame.stream_id)) {
-                (void)co_await send_goaway(H2_STREAM_CLOSED);
-            } else {
-                (void)co_await reset_stream(frame.stream_id, H2_STREAM_CLOSED);
-            }
+            // RFC 9113 §5.1: DATA on a closed stream is a stream error of type
+            // STREAM_CLOSED. Answer with RST_STREAM (not GOAWAY) so a late frame
+            // does not take the connection down.
+            (void)co_await reset_stream(frame.stream_id, H2_STREAM_CLOSED);
             co_return;
         }
         auto &stream = *it->second;
         if (stream.reset) {
-            (void)co_await send_goaway(H2_STREAM_CLOSED);
+            (void)co_await reset_stream(frame.stream_id, H2_STREAM_CLOSED);
             co_return;
         }
         if (stream.remote_end) {
@@ -930,6 +979,43 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             data.remove_suffix(padding);
         }
 
+        // The windows were debited by frame.length, but padding is not body
+        // bytes: nothing will ever consume it, so return that credit now or it
+        // leaks out of both windows.
+        const std::size_t padding_bytes = static_cast<std::size_t>(flow) - data.size();
+        if (padding_bytes != 0) {
+            m_recv_window += static_cast<std::int64_t>(padding_bytes);
+            stream.recv_window += static_cast<std::int64_t>(padding_bytes);
+            append_frame(0, H2FrameType::WindowUpdate, 0, encode_u32(static_cast<std::uint32_t>(padding_bytes)));
+            append_frame(stream.id, H2FrameType::WindowUpdate, 0,
+                         encode_u32(static_cast<std::uint32_t>(padding_bytes)));
+        }
+
+        // Refuse the frame before it reaches the handler. Bytes past
+        // Content-Length violate RFC 9113 §8.1.1; bytes past max_body_bytes
+        // bypass the configured request cap. Comparing this way avoids the
+        // `received + size` overflow for a near-SIZE_MAX declaration.
+        // Discarded data is never consumed, so its connection-level credit is
+        // returned here rather than left to shrink the window.
+        const auto return_dropped = [this](std::size_t bytes) {
+            if (bytes == 0) {
+                return;
+            }
+            m_recv_window += static_cast<std::int64_t>(bytes);
+            append_frame(0, H2FrameType::WindowUpdate, 0, encode_u32(static_cast<std::uint32_t>(bytes)));
+        };
+        if (stream.has_content_length && (stream.received_body > stream.declared_content_length ||
+                                          data.size() > stream.declared_content_length - stream.received_body)) {
+            return_dropped(data.size());
+            (void)co_await reset_stream(stream.id, H2_PROTOCOL_ERROR);
+            co_return;
+        }
+        if (m_limits.max_body_bytes != 0 && (stream.received_body > m_limits.max_body_bytes ||
+                                             data.size() > m_limits.max_body_bytes - stream.received_body)) {
+            return_dropped(data.size());
+            (void)co_await reset_stream(stream.id, H2_ENHANCE_YOUR_CALM);
+            co_return;
+        }
         stream.recv_unconsumed += data.size();
         stream.received_body += data.size();
         if (!stream.body->try_push(std::string(data))) {
@@ -1080,6 +1166,15 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             (void)co_await sink.reset(H2_INTERNAL_ERROR);
         }
         if (!stream->remote_end && !stream->reset) {
+            // The handler answered without reading the rest of the body. Those
+            // bytes are lost with the stream, but the connection window they
+            // consumed is shared: return it before resetting the stream.
+            if (stream->recv_unconsumed != 0) {
+                const auto restore = static_cast<std::size_t>(stream->recv_unconsumed);
+                stream->recv_unconsumed = 0;
+                m_recv_window += static_cast<std::int64_t>(restore);
+                append_frame(0, H2FrameType::WindowUpdate, 0, encode_u32(static_cast<std::uint32_t>(restore)));
+            }
             (void)co_await sink.reset(H2_CANCEL);
         } else if (stream->recv_unconsumed != 0) {
             const std::size_t restore = static_cast<std::size_t>(stream->recv_unconsumed);

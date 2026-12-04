@@ -711,6 +711,30 @@ capy::task<> run_body_group(corosio::io_context &ioc) {
         emit(std::move(obs));
     }
 
+    // 2b. Large h2 upload: exceeds the default 65535-byte flow-control window.
+    {
+        http::ClientConfig cfg;
+        cfg.default_version = http::HttpVersionPolicy::Http2;
+        cfg.auto_decompress = false;
+        http::Client client{ioc, cfg};
+        std::string payload(200000, 'a');
+        for (std::size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<char>('a' + (i % 26));
+        }
+        auto [ec, response] = co_await client.post("http://127.0.0.1:7812/echo")
+                                  .header("user-agent", "diff-probe")
+                                  .body(std::move(payload))
+                                  .send();
+        Observation obs;
+        if (ec) {
+            obs.error = classify(ec);
+        } else {
+            obs = observe(response);
+        }
+        obs.case_id = "body.h2_large_upload";
+        emit(std::move(obs));
+    }
+
     // 3. Expect: 100-continue accepted.
     {
         http::StreamOptions options;

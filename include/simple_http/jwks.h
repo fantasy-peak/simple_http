@@ -93,7 +93,9 @@ class Jwks {
             } else if (jwk.kty == "EC") {
                 key.public_key = make_ec(jwk.crv, jwk.x, jwk.y);
             } else if (jwk.kty == "oct") {
-                key.secret = base64_url_decode(jwk.k);
+                if (auto secret = base64_url_decode_strict(jwk.k)) {
+                    key.secret = std::move(*secret);
+                }
             }
             if (!key.public_key && key.secret.empty()) {
                 continue; // unusable key type or import failure
@@ -134,16 +136,16 @@ class Jwks {
 
   private:
     static std::shared_ptr<EVP_PKEY> make_rsa(std::string_view n, std::string_view e) {
-        const std::string modulus = base64_url_decode(n);
-        const std::string exponent = base64_url_decode(e);
-        if (modulus.empty() || exponent.empty()) {
+        const auto modulus = base64_url_decode_strict(n);
+        const auto exponent = base64_url_decode_strict(e);
+        if (!modulus || !exponent || modulus->empty() || exponent->empty()) {
             return nullptr;
         }
 
-        BIGNUM *bn_n = BN_bin2bn(reinterpret_cast<const unsigned char *>(modulus.data()),
-                                 static_cast<int>(modulus.size()), nullptr);
-        BIGNUM *bn_e = BN_bin2bn(reinterpret_cast<const unsigned char *>(exponent.data()),
-                                 static_cast<int>(exponent.size()), nullptr);
+        BIGNUM *bn_n = BN_bin2bn(reinterpret_cast<const unsigned char *>(modulus->data()),
+                                 static_cast<int>(modulus->size()), nullptr);
+        BIGNUM *bn_e = BN_bin2bn(reinterpret_cast<const unsigned char *>(exponent->data()),
+                                 static_cast<int>(exponent->size()), nullptr);
         if (!bn_n || !bn_e) {
             BN_free(bn_n);
             BN_free(bn_e);
@@ -171,16 +173,16 @@ class Jwks {
         if (crv != "P-256" && crv != "prime256v1") {
             return nullptr;
         }
-        const std::string xb = base64_url_decode(x);
-        const std::string yb = base64_url_decode(y);
-        if (xb.size() != 32 || yb.size() != 32) {
+        const auto xb = base64_url_decode_strict(x);
+        const auto yb = base64_url_decode_strict(y);
+        if (!xb || !yb || xb->size() != 32 || yb->size() != 32) {
             return nullptr;
         }
         std::string point;
         point.reserve(65);
         point.push_back('\x04'); // uncompressed point
-        point += xb;
-        point += yb;
+        point += *xb;
+        point += *yb;
 
         OSSL_PARAM_BLD *builder = OSSL_PARAM_BLD_new();
         if (!builder || OSSL_PARAM_BLD_push_utf8_string(builder, OSSL_PKEY_PARAM_GROUP_NAME, "prime256v1", 0) != 1 ||

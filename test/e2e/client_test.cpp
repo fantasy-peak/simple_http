@@ -85,7 +85,29 @@ http::capy::task<> run_h2_client(corosio::io_context &ioc, std::uint16_t port, b
         ioc.stop();
         co_return;
     }
+    // Larger than the default 65535-byte flow-control window: the client must
+    // read WINDOW_UPDATE frames while uploading.
+    const std::string big(200000, 'u');
+    auto [ec3, r3] = co_await client.post(base + "/echo").body(big).send();
+    if (ec3 || !r3.ok() || r3.body != big) {
+        std::fprintf(stderr, "h2 large post failed: %s body_size=%zu\n", ec3.message().c_str(), r3.body.size());
+        ok = false;
+        ioc.stop();
+        co_return;
+    }
     ok = true;
+    ioc.stop();
+}
+
+http::capy::task<> run_bad_ca(corosio::io_context &ioc, std::uint16_t port, bool &ok) {
+    http::ClientConfig config;
+    config.verify_peer = true;
+    config.ca_file = "test/tls_certificates/does_not_exist.pem";
+    http::Client client(ioc, std::move(config));
+    auto [ec, response] = co_await client.get("https://127.0.0.1:" + std::to_string(port) + "/hello").send();
+    (void)response;
+    // A missing CA file is a configuration error, reported before any handshake.
+    ok = ec == std::errc::no_such_file_or_directory;
     ioc.stop();
 }
 
@@ -117,7 +139,7 @@ int main() {
         .get("/hello", [](http::Request &, http::Response &response) -> http::Task { co_await response.send("hello"); })
         .post("/echo",
               [](http::Request &request, http::Response &response) -> http::Task {
-                  auto [ec, body] = co_await request.body().read_all(4096);
+                  auto [ec, body] = co_await request.body().read_all(1u << 20);
                   if (ec) {
                       response.status(400);
                       co_await response.send("bad");
@@ -180,7 +202,7 @@ int main() {
         .get("/hello", [](http::Request &, http::Response &response) -> http::Task { co_await response.send("hello"); })
         .post("/echo",
               [](http::Request &request, http::Response &response) -> http::Task {
-                  auto [ec, body] = co_await request.body().read_all(4096);
+                  auto [ec, body] = co_await request.body().read_all(1u << 20);
                   if (ec) {
                       response.status(400);
                       co_await response.send("bad");
@@ -219,7 +241,17 @@ int main() {
         http::capy::run_async(ioc.get_executor())(run_client(ioc, tls_server.port(), true, tls_ok));
         ioc.run();
     }
+    bool bad_ca_ok = false;
+    {
+        corosio::io_context ioc(1);
+        http::capy::run_async(ioc.get_executor())(run_bad_ca(ioc, tls_server.port(), bad_ca_ok));
+        ioc.run();
+    }
     tls_server.stop();
+    if (!bad_ca_ok) {
+        std::fprintf(stderr, "TLS bad-ca client test FAILED\n");
+        return 1;
+    }
     if (!tls_ok) {
         std::fprintf(stderr, "TLS client test FAILED\n");
         return 1;
@@ -232,7 +264,7 @@ int main() {
     h2_server.router()
         .get("/hello", [](http::Request &, http::Response &response) -> http::Task { co_await response.send("hello"); })
         .post("/echo", [](http::Request &request, http::Response &response) -> http::Task {
-            auto [ec, body] = co_await request.body().read_all(4096);
+            auto [ec, body] = co_await request.body().read_all(1u << 20);
             if (ec) {
                 response.status(400);
                 co_await response.send("bad");
@@ -268,7 +300,7 @@ int main() {
     h2_tls_server.router()
         .get("/hello", [](http::Request &, http::Response &response) -> http::Task { co_await response.send("hello"); })
         .post("/echo", [](http::Request &request, http::Response &response) -> http::Task {
-            auto [ec, body] = co_await request.body().read_all(4096);
+            auto [ec, body] = co_await request.body().read_all(1u << 20);
             if (ec) {
                 response.status(400);
                 co_await response.send("bad");

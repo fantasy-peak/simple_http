@@ -207,13 +207,17 @@ class Router {
     // the whole path ("/api/.*").
     Router &route_regex(Method method, std::string pattern, Handler handler) {
         auto [full, middleware] = scoped(std::move(pattern));
-        RegexRoute route;
-        route.method = method;
-        route.pattern = std::move(full);
-        route.regex = std::regex(route.pattern);
-        route.handler = std::move(handler);
-        route.middleware = std::move(middleware);
-        m_regex.push_back(std::move(route));
+        try {
+            RegexRoute route;
+            route.method = method;
+            route.pattern = std::move(full);
+            route.regex = std::regex(route.pattern);
+            route.handler = std::move(handler);
+            route.middleware = std::move(middleware);
+            m_regex.push_back(std::move(route));
+        } catch (const std::regex_error &) {
+            SIMPLE_HTTP_ERROR_LOG("invalid route regex [{}]", full);
+        }
         return *this;
     }
 
@@ -228,7 +232,11 @@ class Router {
     Router &http_proxy_regex(std::string pattern, HttpProxyTarget target) {
         m_proxy_runner = &detail::run_http_proxy;
         auto [full, middleware] = scoped(std::move(pattern));
-        m_proxy_regex.emplace_back(std::regex(full), HttpProxyRoute{std::move(target), std::move(middleware)});
+        try {
+            m_proxy_regex.emplace_back(std::regex(full), HttpProxyRoute{std::move(target), std::move(middleware)});
+        } catch (const std::regex_error &) {
+            SIMPLE_HTTP_ERROR_LOG("invalid proxy regex [{}]", full);
+        }
         return *this;
     }
 
@@ -285,11 +293,19 @@ class Router {
 
     // `guard` runs before the HTTP upgrade handshake; false answers 403 without
     // switching protocols (the per-route equivalent of ws_origin middleware).
+    // The group prefix applies like every other route. A group with middleware
+    // is refused, for the same reason ws_proxy refuses one: upgrades never run
+    // the HTTP chain, so silently dropping that middleware would be fail-open.
     Router &ws(std::string pattern, WsHandler handler, std::function<bool(const Request &)> guard) {
+        auto [full, middleware] = scoped(std::move(pattern));
+        if (!middleware.empty()) {
+            SIMPLE_HTTP_ERROR_LOG("ws [{}] registered inside a group with middleware; refusing", full);
+            return *this;
+        }
         WsRoute route;
         route.handler = std::move(handler);
         route.guard = std::move(guard);
-        split_pattern(pattern, route);
+        split_pattern(std::move(full), route);
         (route.templated ? m_ws_templated : m_ws_exact).push_back(std::move(route));
         return *this;
     }
@@ -747,7 +763,9 @@ class Router {
         // A host route owns the request once its Host matches: the parent's
         // remaining stages (including its fallback) do not run.
         if (Router *sub = find_host_router(req)) {
-            co_await sub->dispatch_route(req, res);
+            // Run the child's own middleware chain, not just its routes: a
+            // host-scoped `use()` is how a virtual host installs auth/limits.
+            co_await sub->run_chain(0, req, res);
             co_return;
         }
 
@@ -758,6 +776,10 @@ class Router {
             }
             co_return;
         }
+        // A failed template match may have appended some of its captures before
+        // a later segment failed. They belong to a route that did not match;
+        // regex/static/fallback handlers must not see them.
+        req.clear_params();
         for (const auto &regex_route : m_regex) {
             if (method_matches(regex_route.method, req.method()) &&
                 std::regex_match(req.path().begin(), req.path().end(), regex_route.regex)) {
@@ -872,7 +894,16 @@ class Router {
         }
         const auto root_text = root.string();
         auto file_text = file.string();
-        if (file_text.rfind(root_text, 0) != 0) {
+        // A bare string prefix lets a symlink escape into a sibling whose path
+        // merely starts with the root's text ("/srv/www" vs "/srv/www2"). Require
+        // a path-component boundary (or an already-separated root).
+        const auto is_under_root = [&root_text](const std::string &text) {
+            const auto separator = std::filesystem::path::preferred_separator;
+            return text == root_text ||
+                   (text.size() > root_text.size() && text.compare(0, root_text.size(), root_text) == 0 &&
+                    ((!root_text.empty() && root_text.back() == separator) || text[root_text.size()] == separator));
+        };
+        if (!is_under_root(file_text)) {
             co_return false;
         }
 
@@ -884,9 +915,12 @@ class Router {
             if (base.string().find('.') != std::string::npos) {
                 co_return false;
             }
-            file = root / "index.html";
+            file = std::filesystem::weakly_canonical(root / "index.html", ec);
+            if (ec) {
+                co_return false;
+            }
             file_text = file.string();
-            if (::stat(file_text.c_str(), &original) != 0 || !S_ISREG(original.st_mode)) {
+            if (!is_under_root(file_text) || ::stat(file_text.c_str(), &original) != 0 || !S_ISREG(original.st_mode)) {
                 co_return false;
             }
         }
@@ -901,6 +935,12 @@ class Router {
             const auto try_sibling = [&](std::string_view suffix, std::string_view coding) {
                 std::string sibling_text = file_text;
                 sibling_text.append(suffix);
+                std::error_code sibling_ec;
+                const auto sibling = std::filesystem::weakly_canonical(sibling_text, sibling_ec);
+                if (sibling_ec || !is_under_root(sibling.string())) {
+                    return false;
+                }
+                sibling_text = sibling.string();
                 struct stat st{};
                 if (::stat(sibling_text.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
                     file_text = std::move(sibling_text);

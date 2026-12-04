@@ -952,6 +952,152 @@ func checkRapidReset(addr string) error {
 	return fmt.Errorf("no GOAWAY(ENHANCE_YOUR_CALM)")
 }
 
+// encodeRequest builds one request header block for the raw frames below.
+func encodeRequest(addr, method, path string, extra ...hpack.HeaderField) ([]byte, error) {
+	var buffer bytes.Buffer
+	encoder := hpack.NewEncoder(&buffer)
+	fields := []hpack.HeaderField{
+		{Name: ":method", Value: method},
+		{Name: ":scheme", Value: "http"},
+		{Name: ":authority", Value: addr},
+		{Name: ":path", Value: path},
+	}
+	fields = append(fields, extra...)
+	for _, field := range fields {
+		if err := encoder.WriteField(field); err != nil {
+			return nil, err
+		}
+	}
+	return buffer.Bytes(), nil
+}
+
+// checkContinuationFlood sends HEADERS without END_HEADERS followed by a long
+// run of CONTINUATION frames. The server must bound the accumulated block and
+// reject it (GOAWAY) or close, not read forever.
+func checkContinuationFlood(addr string) error {
+	c, err := dial(addr, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.conn.Close()
+	_ = c.conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := c.writeFrame(frameHeaders, 0, 1, []byte{0x82}); err != nil {
+		return err
+	}
+	block := append([]byte{0x82}, bytes.Repeat([]byte{0x82}, 16000)...)
+	for i := 0; i < 64; i++ {
+		if err := c.writeFrame(frameContinuation, 0, 1, block); err != nil {
+			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+				return err
+			}
+			return nil // the peer stopped reading: rejected
+		}
+	}
+	for {
+		typ, _, _, _, err := c.readFrame()
+		if err != nil {
+			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+				return err
+			}
+			return nil // closed instead of GOAWAY
+		}
+		if typ == frameGoAway {
+			return nil
+		}
+	}
+}
+
+// checkContentLengthExcess declares content-length: 5 and sends 100 bytes.
+func checkContentLengthExcess(addr string) error {
+	c, err := dial(addr, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.conn.Close()
+	_ = c.conn.SetDeadline(time.Now().Add(5 * time.Second))
+	block, err := encodeRequest(addr, "POST", "/echo", hpack.HeaderField{Name: "content-length", Value: "5"})
+	if err != nil {
+		return err
+	}
+	if err := c.writeFrame(frameHeaders, flagEndHeaders, 1, block); err != nil {
+		return err
+	}
+	if err := c.writeFrame(frameData, flagEndStream, 1, bytes.Repeat([]byte("x"), 100)); err != nil {
+		return err
+	}
+	for {
+		typ, _, stream, payload, err := c.readFrame()
+		if err != nil {
+			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+				return err
+			}
+			return nil // closed instead of a stream reset
+		}
+		if typ == frameRSTStream && stream == 1 && len(payload) >= 4 &&
+			binary.BigEndian.Uint32(payload[:4]) == errorProtocol {
+			return nil
+		}
+		if typ == frameGoAway {
+			return nil
+		}
+	}
+}
+
+// checkPaddingCredit sends a DATA frame whose payload is all padding and
+// expects both windows to be credited back with that amount.
+func checkPaddingCredit(addr string) error {
+	c, err := dial(addr, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.conn.Close()
+	_ = c.conn.SetDeadline(time.Now().Add(5 * time.Second))
+	block, err := encodeRequest(addr, "POST", "/echo")
+	if err != nil {
+		return err
+	}
+	if err := c.writeFrame(frameHeaders, flagEndHeaders, 1, block); err != nil {
+		return err
+	}
+	padded := make([]byte, 101)
+	padded[0] = 100 // pad length; the rest is padding
+	if err := c.writeFrame(frameData, 0x8|flagEndStream, 1, padded); err != nil {
+		return err
+	}
+	const want = 101
+	connCredit, streamCredit := false, false
+	for {
+		typ, _, stream, payload, err := c.readFrame()
+		if err != nil {
+			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+				return err
+			}
+			return fmt.Errorf("connection closed before both credits")
+		}
+		switch typ {
+		case frameWindowUpdate:
+			if len(payload) == 4 && binary.BigEndian.Uint32(payload) == want {
+				if stream == 0 {
+					connCredit = true
+				} else if stream == 1 {
+					streamCredit = true
+				}
+			}
+			if connCredit && streamCredit {
+				return nil
+			}
+		case frameGoAway:
+			code := uint32(0)
+			if len(payload) >= 8 {
+				code = binary.BigEndian.Uint32(payload[4:8])
+			}
+			return fmt.Errorf("GOAWAY 0x%x before credit", code)
+		case frameRSTStream:
+			return fmt.Errorf("stream reset before credit")
+		}
+	}
+}
+
 func main() {
 	h2c := flag.String("h2c", "http://127.0.0.1:7821", "plaintext h2c base")
 	sniff := flag.String("sniff", "http://127.0.0.1:7820", "plaintext h1+h2c sniffing base for the upgrade check")
@@ -1005,6 +1151,9 @@ func main() {
 		checkMalformedTrailer(addr, hpack.HeaderField{Name: "x(y", Value: "v"}))
 	check("h2.options_asterisk", checkOptionsAsterisk(addr))
 	check("h2.rapid_reset", checkRapidReset(addr))
+	check("h2.continuation_flood", checkContinuationFlood(addr))
+	check("h2.content_length_excess", checkContentLengthExcess(addr))
+	check("h2.padding_credit", checkPaddingCredit(addr))
 	check("h2.upgrade", checkH2cUpgrade(sniffAddr))
 	if failed != 0 {
 		os.Exit(1)

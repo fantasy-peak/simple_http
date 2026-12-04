@@ -11,6 +11,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -27,6 +28,33 @@
 #include "simple_http/proto/headers.h"
 
 namespace simple_http {
+
+// A chunk-size or trailer line is framing, not body; bound it so a peer that
+// never sends CRLF cannot grow the read buffer.
+inline constexpr std::size_t max_stream_chunk_line_bytes = 8 * 1024;
+
+// True only for a Transfer-Encoding value whose single coding is `chunked`.
+// A substring test would accept `xchunked`, and a different final coding means
+// this client would otherwise frame the body as EOF-delimited.
+inline bool transfer_encoding_is_chunked(std::string_view value) noexcept {
+    bool seen = false;
+    std::size_t pos = 0;
+    for (;;) {
+        const std::size_t comma = value.find(',', pos);
+        const std::string_view token =
+            trim_ows(value.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos));
+        if (!token.empty()) {
+            if (seen || !iequals_ci(token, "chunked")) {
+                return false;
+            }
+            seen = true;
+        }
+        if (comma == std::string_view::npos) {
+            return seen;
+        }
+        pos = comma + 1;
+    }
+}
 
 struct StreamHead {
     int status = 0;
@@ -155,13 +183,23 @@ class ClientStream {
         const bool no_body = m_method == Method::Head || head.status == 204 || head.status == 304;
         if (no_body) {
             m_mode = Mode::none;
-        } else if (const auto te = head.headers.get("transfer-encoding");
-                   te.has_value() && te->find("chunked") != std::string_view::npos) {
+        } else if (head.headers.contains("transfer-encoding")) {
+            const auto te = head.headers.get("transfer-encoding");
+            // Two framings or a coding this client cannot decode make the body
+            // boundary ambiguous; refuse rather than guess.
+            if (head.headers.count("transfer-encoding") != 1 || head.headers.contains("content-length") ||
+                !te.has_value() || !transfer_encoding_is_chunked(*te)) {
+                return make_error_code(std::errc::protocol_error);
+            }
             m_mode = Mode::chunked;
         } else if (const auto cl = head.headers.get("content-length"); cl.has_value()) {
+            if (head.headers.count("content-length") != 1) {
+                return make_error_code(std::errc::protocol_error);
+            }
             std::uint64_t parsed = 0;
             const auto [ptr, ec] = std::from_chars(cl->data(), cl->data() + cl->size(), parsed);
-            if (ec != std::errc{} || ptr != cl->data() + cl->size()) {
+            if (ec != std::errc{} || ptr != cl->data() + cl->size() ||
+                parsed > std::numeric_limits<std::size_t>::max()) {
                 return make_error_code(std::errc::protocol_error);
             }
             m_mode = Mode::length;
@@ -197,11 +235,17 @@ class ClientStream {
         if (m_head_read) {
             co_return Error{};
         }
-        auto [ec, head] = co_await read_one_head();
-        if (ec) {
-            co_return ec;
+        for (;;) {
+            auto [ec, head] = co_await read_one_head();
+            if (ec) {
+                co_return ec;
+            }
+            // 1xx is informational; the final head follows it. A 100 that the
+            // caller explicitly waited for is consumed by await_continue().
+            if (head.status >= 200 || head.status == 101) {
+                co_return apply_head(head);
+            }
         }
-        co_return apply_head(head);
     }
 
     // An empty chunk with eof=false means no body bytes are available yet.
@@ -328,7 +372,10 @@ class ClientStream {
         }
         std::array<char, 8192> buffer{};
         auto [ec, n] = co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
-        if (ec || n == 0) {
+        if (ec) {
+            co_return Result<BodyChunk>{ec, {}};
+        }
+        if (n == 0) {
             co_return Result<BodyChunk>{Error{}, BodyChunk{{}, true}};
         }
         co_return Result<BodyChunk>{Error{}, BodyChunk{std::string(buffer.data(), n), false}};
@@ -341,6 +388,9 @@ class ClientStream {
                 if (line_end == std::string::npos) {
                     if (!co_await fill_raw()) {
                         co_return Result<BodyChunk>{make_error_code(std::errc::connection_reset), {}};
+                    }
+                    if (m_raw.size() > max_stream_chunk_line_bytes) {
+                        co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
                     }
                     continue;
                 }
@@ -389,6 +439,9 @@ class ClientStream {
                 if (line_end == std::string::npos) {
                     if (!co_await fill_raw()) {
                         co_return Result<BodyChunk>{make_error_code(std::errc::connection_reset), {}};
+                    }
+                    if (m_raw.size() > max_stream_chunk_line_bytes) {
+                        co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
                     }
                     continue;
                 }
@@ -466,6 +519,9 @@ capy::task<Result<std::unique_ptr<ClientStream>>> stream_handshake(Stream stream
         if (is_hop_by_hop_field(header.first) || header.first == "host" || header.first == "content-length" ||
             header.first == "transfer-encoding" || header.first == "expect") {
             continue;
+        }
+        if (!is_http_token(header.first) || contains_invalid_field_value(header.second)) {
+            co_return Result<std::unique_ptr<ClientStream>>{make_error_code(std::errc::invalid_argument), nullptr};
         }
         request += header.first;
         request += ": ";

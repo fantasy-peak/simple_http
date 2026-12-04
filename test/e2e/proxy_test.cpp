@@ -41,6 +41,12 @@ capy::task<> run_client(corosio::io_context &ioc, std::uint16_t front_port, bool
         std::fprintf(stderr, "group proxy failed: %s [%s]\n", ec4.message().c_str(), r4.body.c_str());
         ok = false;
     }
+    auto [ec6, r6] = co_await client.get(base + "/dup").send();
+    if (ec6 || r6.status != 200 || r6.headers.get_all("set-cookie").size() != 2) {
+        std::fprintf(stderr, "duplicate set-cookie failed: %s count=%zu\n", ec6.message().c_str(),
+                     r6.headers.get_all("set-cookie").size());
+        ok = false;
+    }
     auto [ec5, r5] = co_await client.get(base + "/mw").send();
     if (ec5 || r5.status != 200 || r5.body != "petshop" || !r5.header("x-route")) {
         std::fprintf(stderr, "route middleware failed: %s [%s]\n", ec5.message().c_str(), r5.body.c_str());
@@ -56,8 +62,14 @@ int main() {
     http::ServerConfig backend_cfg;
     backend_cfg.listen = corosio::endpoint(corosio::ipv4_address::loopback(), 0);
     http::Server backend{backend_cfg};
-    backend.router().get("/hello",
-                         [](http::Request &, http::Response &res) -> http::Task { co_await res.send("backend"); });
+    backend.router()
+        .get("/hello", [](http::Request &, http::Response &res) -> http::Task { co_await res.send("backend"); })
+        .get("/dup-cookie", [](http::Request &, http::Response &res) -> http::Task {
+            // Two identical Set-Cookie fields are both meaningful to a browser.
+            res.header("set-cookie", "sid=abc; Path=/");
+            res.header("set-cookie", "sid=abc; Path=/");
+            co_await res.send("dup");
+        });
     if (auto ec = backend.start()) {
         std::fprintf(stderr, "backend start: %s\n", ec.message().c_str());
         return 1;
@@ -81,7 +93,10 @@ int main() {
     front_cfg.listen = corosio::endpoint(corosio::ipv4_address::loopback(), 0);
     http::Server front{front_cfg};
     const http::HttpProxyTarget target{.host = "backend.invalid", .rewrite_path = "/hello", .resolve = resolve};
+    const http::HttpProxyTarget dup_target{
+        .host = "backend.invalid", .rewrite_path = "/dup-cookie", .resolve = resolve};
     front.router().http_proxy("/up", target);
+    front.router().http_proxy("/dup", dup_target);
     front.router().http_proxy_regex("/api/.*", target);
 
     const http::Middleware tag = [](http::Request &, http::Response &res, http::Next next) -> http::Task {
@@ -114,8 +129,8 @@ int main() {
         capy::run_async(ioc.get_executor())(run_client(ioc, front.port(), ok));
         ioc.run();
     }
-    if (resolve_calls != 3) {
-        std::fprintf(stderr, "ResolveFn calls: %d, want 3\n", resolve_calls.load());
+    if (resolve_calls != 4) {
+        std::fprintf(stderr, "ResolveFn calls: %d, want 4\n", resolve_calls.load());
         ok = false;
     }
 

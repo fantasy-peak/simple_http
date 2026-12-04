@@ -900,7 +900,9 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         bool threw = false;
         try {
             co_await router.dispatch(request, response);
-        } catch (const std::exception &) {
+        } catch (...) {
+            // A handler may throw anything; h2/h3 already use catch-all, and an
+            // exception escaping here would skip finish_stream and terminate.
             threw = true;
         }
         // The token is signalled synchronously even when the transport action

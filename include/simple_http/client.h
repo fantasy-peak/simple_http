@@ -7,12 +7,14 @@
 #include <boost/capy/cond.hpp>
 #include <boost/corosio/timeout.hpp>
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -60,6 +62,9 @@
 namespace simple_http {
 
 inline constexpr std::size_t io_buffer_size = 8192;
+// A chunk-size or trailer line is framing, not a body: bound it so a peer that
+// never sends CRLF cannot grow the read buffer without limit.
+inline constexpr std::size_t max_chunk_line_bytes = 8 * 1024;
 inline constexpr std::uint32_t max_h2_frame_size = 16 * 1024 * 1024;
 
 enum class HttpVersionPolicy {
@@ -243,6 +248,9 @@ capy::task<Result<std::string>> read_body(Stream &stream, std::string initial, s
             if (n == 0) {
                 co_return Result<std::string>{make_error_code(std::errc::connection_reset), {}};
             }
+            if (out.size() - pos > max_chunk_line_bytes) {
+                co_return Result<std::string>{make_error_code(std::errc::protocol_error), {}};
+            }
             line_end = out.find("\r\n", pos);
         }
         const std::string_view line = std::string_view{out}.substr(pos, line_end - pos);
@@ -255,6 +263,15 @@ capy::task<Result<std::string>> read_body(Stream &stream, std::string initial, s
         }
         size = *parsed;
         pos = line_end + 2;
+        // Bound the decoded body before touching the wire again. This also makes
+        // the `pos + size + 2` below overflow-free: a declared size near
+        // SIZE_MAX must not wrap the completeness check and reach
+        // `out[pos + size]` with an out-of-range index.
+        if (decoded.size() > max_bytes || size > max_bytes - decoded.size() ||
+            size > std::numeric_limits<std::size_t>::max() - 2 - pos) {
+            co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
+        }
+        const std::size_t frame_end = pos + size + 2;
         if (size == 0) {
             // Trailers: consume through the blank line.
             for (;;) {
@@ -267,6 +284,9 @@ capy::task<Result<std::string>> read_body(Stream &stream, std::string initial, s
                     if (n == 0) {
                         co_return Result<std::string>{make_error_code(std::errc::connection_reset), {}};
                     }
+                    if (out.size() - pos > max_chunk_line_bytes) {
+                        co_return Result<std::string>{make_error_code(std::errc::protocol_error), {}};
+                    }
                     trailer_end = out.find("\r\n", pos);
                 }
                 const bool empty = trailer_end == pos;
@@ -276,7 +296,7 @@ capy::task<Result<std::string>> read_body(Stream &stream, std::string initial, s
                 }
             }
         }
-        while (out.size() < pos + size + 2) {
+        while (out.size() < frame_end) {
             auto [read_ec, n] = co_await read_some(stream, out, idle_timeout, idle_ec);
             if (read_ec) {
                 co_return Result<std::string>{read_ec, {}};
@@ -289,10 +309,7 @@ capy::task<Result<std::string>> read_body(Stream &stream, std::string initial, s
         if (out[pos + size] != '\r' || out[pos + size + 1] != '\n') {
             co_return Result<std::string>{make_error_code(std::errc::protocol_error), {}};
         }
-        if (decoded.size() > max_bytes) {
-            co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
-        }
-        pos += size + 2;
+        pos = frame_end;
         if (pos > 65536) {
             out.erase(0, pos);
             pos = 0;
@@ -317,16 +334,30 @@ capy::task<Result<ClientResponse>> finish_h1_response(Stream &stream, const h1::
         co_return Result<ClientResponse>{Error{}, std::move(response)};
     }
 
-    const bool is_chunked = response.headers.get("transfer-encoding").has_value() &&
-                            detail::chunked(*response.headers.get("transfer-encoding"));
+    const bool has_te = response.headers.contains("transfer-encoding");
+    // TE and CL together, or a repeated framing field, let two readers disagree
+    // about where the body ends; refuse rather than pick one.
+    if (has_te && response.headers.contains("content-length")) {
+        co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+    }
+    if (has_te && response.headers.count("transfer-encoding") != 1) {
+        co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+    }
+    const bool is_chunked = has_te && detail::chunked(*response.headers.get("transfer-encoding"));
     std::size_t length = 0;
     if (!is_chunked) {
         if (const auto value = response.headers.get("content-length"); value.has_value()) {
-            try {
-                length = std::stoull(std::string(*value));
-            } catch (...) {
+            if (response.headers.count("content-length") != 1) {
                 co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
             }
+            // Full-consumption decimal parse: "5junk" and "-1" are not lengths.
+            std::uint64_t parsed = 0;
+            const auto [ptr, ec] = std::from_chars(value->data(), value->data() + value->size(), parsed);
+            if (ec != std::errc{} || ptr != value->data() + value->size() ||
+                parsed > std::numeric_limits<std::size_t>::max()) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+            }
+            length = static_cast<std::size_t>(parsed);
         }
     }
     if (!is_chunked && !response.headers.contains("content-length")) {
@@ -378,6 +409,9 @@ capy::task<Result<ClientResponse>> exchange(Stream &stream, Method method, const
             header.first == "transfer-encoding") {
             continue;
         }
+        if (!is_http_token(header.first) || contains_invalid_field_value(header.second)) {
+            co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
+        }
         request += header.first;
         request += ": ";
         request += header.second;
@@ -396,45 +430,54 @@ capy::task<Result<ClientResponse>> exchange(Stream &stream, Method method, const
     }
 
     h1::H1ResponseParser parser{true};
-    // parse_head() is only idempotent while it returns NeedMore; parsing a
-    // completed head again re-appends every field. Keep the final state.
-    auto state = parser.parse_head();
     const auto head_deadline = std::chrono::steady_clock::now() + options.head_timeout;
-    while (state == h1::H1ResponseParser::State::NeedMore) {
-        if (parser.buffered() >= config.max_header_bytes) {
-            co_return Result<ClientResponse>{make_error_code(std::errc::message_size), {}};
-        }
-        const std::size_t before = parser.buffered();
-        std::array<char, io_buffer_size> buffer{};
-        std::size_t n = 0;
-        if (options.head_timeout.count() > 0) {
-            auto [ec, got] = co_await corosio::timeout(
-                stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size())), head_deadline);
-            if (ec == capy::cond::timeout) {
-                co_return Result<ClientResponse>{make_client_error(ClientErrc::response_head_timeout), {}};
+    for (;;) {
+        // parse_head() is only idempotent while it returns NeedMore; parsing a
+        // completed head again re-appends every field. Keep the final state.
+        auto state = parser.parse_head();
+        while (state == h1::H1ResponseParser::State::NeedMore) {
+            if (parser.buffered() >= config.max_header_bytes) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::message_size), {}};
             }
-            if (ec) {
-                co_return Result<ClientResponse>{ec, {}};
+            const std::size_t before = parser.buffered();
+            std::array<char, io_buffer_size> buffer{};
+            std::size_t n = 0;
+            if (options.head_timeout.count() > 0) {
+                auto [ec, got] = co_await corosio::timeout(
+                    stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size())), head_deadline);
+                if (ec == capy::cond::timeout) {
+                    co_return Result<ClientResponse>{make_client_error(ClientErrc::response_head_timeout), {}};
+                }
+                if (ec) {
+                    co_return Result<ClientResponse>{ec, {}};
+                }
+                n = got;
+            } else {
+                auto [ec, got] = co_await stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+                if (ec) {
+                    co_return Result<ClientResponse>{ec, {}};
+                }
+                n = got;
             }
-            n = got;
-        } else {
-            auto [ec, got] = co_await stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
-            if (ec) {
-                co_return Result<ClientResponse>{ec, {}};
+            if (n == 0) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
             }
-            n = got;
+            parser.feed(std::string_view(buffer.data(), n));
+            if (parser.buffered() == before) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
+            }
+            state = parser.parse_head();
         }
-        if (n == 0) {
-            co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
+        if (state == h1::H1ResponseParser::State::Error) {
+            co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
         }
-        parser.feed(std::string_view(buffer.data(), n));
-        if (parser.buffered() == before) {
-            co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
+        // 1xx is informational (103 Early Hints, 100 Continue, ...). Consume it
+        // and parse the final head that follows; 101 is left as final for the
+        // WebSocket path, which never reaches here.
+        if (parser.head().status >= 200 || parser.head().status == 101) {
+            break;
         }
-        state = parser.parse_head();
-    }
-    if (state == h1::H1ResponseParser::State::Error) {
-        co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+        parser.reset_after_head();
     }
 
     ClientConfig effective = config;
@@ -498,17 +541,118 @@ template <ByteStream Stream> class H2FrameReader {
     std::string m_buf;
 };
 
-// Reads the response to stream 1. Used by prior-knowledge h2/h2c and by the
-// h2c-Upgrade path (where the request was already sent as HTTP/1.1 and became
-// stream 1, so no HEADERS frame is written here).
+// Accumulates the response to stream 1 from HEADERS/CONTINUATION/DATA frames.
+// Shared by the plain reader below and by the request-sending loop, which may
+// see the response while it is still waiting for window credit.
+class H2ResponseReader {
+  public:
+    explicit H2ResponseReader(const ClientConfig &config)
+        : m_max_header_bytes(config.max_header_bytes), m_max_body_bytes(config.max_body_bytes) {
+        m_response.version = Version::Http2;
+    }
+
+    // 0 = need more, 1 = complete, -1 = error (error()).
+    int on_headers(const h2::H2FrameHeader &frame, std::string_view payload) {
+        if (frame.stream_id != 1) {
+            return 0;
+        }
+        m_header_block.append(payload);
+        // A compressed block is not a body: bound it before the next read so
+        // an endless HEADERS/CONTINUATION run cannot grow the buffer.
+        if (m_max_header_bytes != 0 && m_header_block.size() > m_max_header_bytes) {
+            m_error = make_error_code(std::errc::message_size);
+            return -1;
+        }
+        if ((frame.flags & h2::H2_FLAG_END_HEADERS) == 0) {
+            return 0;
+        }
+        std::vector<h2::HpackHeader> fields;
+        if (!m_decoder.decode(m_header_block, fields)) {
+            m_error = make_error_code(std::errc::protocol_error);
+            return -1;
+        }
+        m_header_block.clear();
+        if (m_headers_done) {
+            return 0; // trailers after the final head are valid but unused
+        }
+        std::optional<int> block_status;
+        for (const auto &field : fields) {
+            if (field.name == ":status") {
+                block_status = parse_int(field.value);
+                if (!block_status.has_value()) {
+                    m_error = make_error_code(std::errc::protocol_error);
+                    return -1;
+                }
+            }
+        }
+        if (!block_status.has_value()) {
+            m_error = make_error_code(std::errc::protocol_error);
+            return -1;
+        }
+        // 1xx (Early Hints, Continue, ...) is informational: discard it and
+        // keep waiting for the final head. 101 is treated as final here; the
+        // WebSocket path has its own handshake.
+        if (*block_status < 200 && *block_status != 101) {
+            return 0;
+        }
+        m_response.status = *block_status;
+        for (const auto &field : fields) {
+            if (field.name.empty() || field.name.front() == ':') {
+                continue;
+            }
+            m_response.headers.add(field.name, field.value);
+        }
+        m_response_headers = true;
+        m_headers_done = true;
+        if ((frame.flags & h2::H2_FLAG_END_STREAM) != 0) {
+            m_complete = true;
+            return 1;
+        }
+        return 0;
+    }
+
+    int on_data(const h2::H2FrameHeader &frame, std::string_view payload) {
+        if (frame.stream_id != 1) {
+            return 0;
+        }
+        if (m_response.body.size() + payload.size() > m_max_body_bytes) {
+            m_error = make_error_code(std::errc::message_size);
+            return -1;
+        }
+        m_response.body.append(payload);
+        if ((frame.flags & h2::H2_FLAG_END_STREAM) != 0) {
+            if (!m_response_headers) {
+                m_error = make_error_code(std::errc::protocol_error);
+                return -1;
+            }
+            m_complete = true;
+            return 1;
+        }
+        return 0;
+    }
+
+    [[nodiscard]] bool complete() const noexcept { return m_complete; }
+    [[nodiscard]] Error error() const noexcept { return m_error; }
+    [[nodiscard]] ClientResponse take() { return std::move(m_response); }
+
+  private:
+    std::size_t m_max_header_bytes;
+    std::size_t m_max_body_bytes;
+    h2::HpackDecoder m_decoder;
+    ClientResponse m_response;
+    std::string m_header_block;
+    bool m_response_headers{false};
+    bool m_headers_done{false};
+    bool m_complete{false};
+    Error m_error{};
+};
+
+// Reads the response to stream 1. Used by the h2c-Upgrade path (where the
+// request was already sent as HTTP/1.1 and became stream 1, so no HEADERS frame
+// is written here).
 template <ByteStream Stream, class Reader>
 capy::task<Result<ClientResponse>> read_h2_stream1(Stream &stream, Reader &reader, const ClientConfig &config) {
-    h2::HpackDecoder decoder;
-    ClientResponse response;
-    response.version = Version::Http2;
-    std::string header_block;
-    bool response_headers = false;
-    bool headers_done = false;
+    H2ResponseReader response(config);
     for (;;) {
         auto [head_ec, head] = co_await reader.read_exact(h2::kH2FrameHeaderSize);
         if (head_ec) {
@@ -536,67 +680,73 @@ capy::task<Result<ClientResponse>> read_h2_stream1(Stream &stream, Reader &reade
         case h2::H2FrameType::WindowUpdate:
             break;
         case h2::H2FrameType::Headers:
-        case h2::H2FrameType::Continuation:
-            if (frame.stream_id != 1) {
-                break;
+        case h2::H2FrameType::Continuation: {
+            const int rc = response.on_headers(frame, payload);
+            if (rc < 0) {
+                co_return Result<ClientResponse>{response.error(), {}};
             }
-            header_block.append(payload);
-            if ((frame.flags & h2::H2_FLAG_END_HEADERS) != 0) {
-                std::vector<h2::HpackHeader> fields;
-                if (!decoder.decode(header_block, fields)) {
-                    co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
-                }
-                header_block.clear();
-                if (!headers_done) {
-                    for (const auto &field : fields) {
-                        if (field.name == ":status") {
-                            const auto status = parse_int(field.value);
-                            if (!status.has_value()) {
-                                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
-                            }
-                            response.status = *status;
-                        } else if (!field.name.empty() && field.name.front() != ':') {
-                            response.headers.add(field.name, field.value);
-                        }
-                    }
-                    response_headers = true;
-                    headers_done = true;
-                }
-            }
-            if (response_headers && (frame.flags & h2::H2_FLAG_END_STREAM) != 0) {
-                co_return Result<ClientResponse>{Error{}, std::move(response)};
+            if (rc > 0) {
+                co_return Result<ClientResponse>{Error{}, response.take()};
             }
             break;
-        case h2::H2FrameType::Data:
-            if (frame.stream_id != 1) {
-                break;
+        }
+        case h2::H2FrameType::Data: {
+            const int rc = response.on_data(frame, payload);
+            if (rc < 0) {
+                co_return Result<ClientResponse>{response.error(), {}};
             }
-            if (response.body.size() + payload.size() > config.max_body_bytes) {
-                co_return Result<ClientResponse>{make_error_code(std::errc::message_size), {}};
-            }
-            response.body.append(payload);
-            if (!payload.empty()) {
+            if (frame.stream_id == 1 && !payload.empty()) {
                 std::string increment;
                 h2::append_u32(increment, static_cast<std::uint32_t>(payload.size()));
                 (void)co_await write_frame(stream, h2::H2FrameType::WindowUpdate, 0, 0, increment);
                 (void)co_await write_frame(stream, h2::H2FrameType::WindowUpdate, 0, 1, increment);
             }
-            if ((frame.flags & h2::H2_FLAG_END_STREAM) != 0) {
-                co_return Result<ClientResponse>{
-                    response_headers ? Error{} : make_error_code(std::errc::protocol_error), std::move(response)};
+            if (rc > 0) {
+                co_return Result<ClientResponse>{Error{}, response.take()};
             }
             break;
+        }
         case h2::H2FrameType::RstStream:
             if (frame.stream_id == 1) {
                 co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
             }
             break;
         case h2::H2FrameType::Goaway:
-            co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), std::move(response)};
+            co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
         default:
             break;
         }
     }
+}
+
+// A peer may advertise a larger SETTINGS_MAX_FRAME_SIZE, but 16384 is the
+// default every peer must accept before its SETTINGS arrive.
+inline constexpr std::size_t h2_default_max_frame_payload = 16384;
+
+// Splits a header block into HEADERS + CONTINUATION frames, none larger than
+// the default frame size. END_STREAM belongs to the first frame only, because a
+// CONTINUATION cannot carry it.
+template <ByteStream Stream>
+capy::task<bool> write_header_block(Stream &stream, std::string_view block, std::uint32_t id, bool end_stream) {
+    std::size_t offset = 0;
+    bool first = true;
+    do {
+        const std::size_t chunk = std::min(h2_default_max_frame_payload, block.size() - offset);
+        std::uint8_t flags = 0;
+        if (first && end_stream) {
+            flags |= h2::H2_FLAG_END_STREAM;
+        }
+        if (offset + chunk == block.size()) {
+            flags |= h2::H2_FLAG_END_HEADERS;
+        }
+        const auto type = first ? h2::H2FrameType::Headers : h2::H2FrameType::Continuation;
+        if (!co_await write_frame(stream, type, flags, id, block.substr(offset, chunk))) {
+            co_return false;
+        }
+        first = false;
+        offset += chunk;
+    } while (offset < block.size());
+    co_return true;
 }
 
 template <ByteStream Stream>
@@ -618,24 +768,166 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
         if (is_hop_by_hop_field(header.first) || header.first == "host" || header.first == "content-length") {
             continue;
         }
+        // HPACK cannot split a field, but an invalid name/value is still a
+        // request the peer would reject; refuse it here instead of emitting it.
+        if (!is_http_token(header.first) || contains_invalid_field_value(header.second)) {
+            co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
+        }
         h2::hpack_append_literal(block, header.first, header.second);
     }
     if (!body.empty()) {
         h2::hpack_append_literal(block, "content-length", std::to_string(body.size()));
     }
-    std::uint8_t flags = h2::H2_FLAG_END_HEADERS;
-    if (body.empty()) {
-        flags |= h2::H2_FLAG_END_STREAM;
-    }
-    if (!co_await write_frame(stream, h2::H2FrameType::Headers, flags, 1, block)) {
-        co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
-    }
-    if (!body.empty() && !co_await write_frame(stream, h2::H2FrameType::Data, h2::H2_FLAG_END_STREAM, 1, body)) {
+    if (!co_await write_header_block(stream, block, 1, body.empty())) {
         co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
     }
 
+    // Send the body within the peer's flow-control windows, reading the frames
+    // that grant more credit. A body larger than the initial 65535-byte window
+    // must not be pushed out in one burst: the peer would answer with
+    // FLOW_CONTROL_ERROR.
     H2FrameReader<Stream> reader(stream, {});
-    co_return co_await read_h2_stream1(stream, reader, config);
+    H2ResponseReader response(config);
+    constexpr std::int64_t kDefaultWindow = 65535;
+    constexpr std::int64_t kMaxWindow = 0x7fffffff;
+    std::int64_t conn_window = kDefaultWindow;
+    std::int64_t stream_window = kDefaultWindow;
+    std::int64_t peer_initial_window = kDefaultWindow;
+    std::uint32_t peer_max_frame = h2_default_max_frame_payload;
+    std::size_t offset = 0;
+    bool body_sent = body.empty();
+    for (;;) {
+        while (!body_sent) {
+            const auto allowed = std::min({conn_window, stream_window, static_cast<std::int64_t>(peer_max_frame)});
+            if (allowed <= 0) {
+                break;
+            }
+            const std::size_t chunk = std::min<std::size_t>(static_cast<std::size_t>(allowed), body.size() - offset);
+            const bool last = offset + chunk == body.size();
+            if (!co_await write_frame(stream, h2::H2FrameType::Data, last ? h2::H2_FLAG_END_STREAM : 0, 1,
+                                      std::string_view{body}.substr(offset, chunk))) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
+            }
+            conn_window -= static_cast<std::int64_t>(chunk);
+            stream_window -= static_cast<std::int64_t>(chunk);
+            offset += chunk;
+            if (last) {
+                body_sent = true;
+            }
+        }
+        if (body_sent && response.complete()) {
+            co_return Result<ClientResponse>{Error{}, response.take()};
+        }
+
+        auto [head_ec, head] = co_await reader.read_exact(h2::kH2FrameHeaderSize);
+        if (head_ec) {
+            co_return Result<ClientResponse>{head_ec, {}};
+        }
+        h2::H2FrameHeader frame;
+        if (!h2::parse_frame_header(head, frame) || frame.length > max_h2_frame_size) {
+            co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+        }
+        auto [payload_ec, payload] = co_await reader.read_exact(frame.length);
+        if (payload_ec) {
+            co_return Result<ClientResponse>{payload_ec, {}};
+        }
+        switch (static_cast<h2::H2FrameType>(frame.type)) {
+        case h2::H2FrameType::Settings:
+            if ((frame.flags & h2::H2_FLAG_ACK) == 0) {
+                if (!co_await write_frame(stream, h2::H2FrameType::Settings, h2::H2_FLAG_ACK, 0, {})) {
+                    co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
+                }
+                if (payload.size() % 6 != 0) {
+                    co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+                }
+                for (std::size_t pos = 0; pos < payload.size(); pos += 6) {
+                    const auto id = static_cast<std::uint16_t>((static_cast<unsigned char>(payload[pos]) << 8) |
+                                                               static_cast<unsigned char>(payload[pos + 1]));
+                    const std::uint32_t value = h2::read_u32(payload, pos + 2);
+                    if (id == h2::H2_SETTINGS_INITIAL_WINDOW_SIZE) {
+                        if (value > kMaxWindow) {
+                            co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+                        }
+                        stream_window += static_cast<std::int64_t>(value) - peer_initial_window;
+                        peer_initial_window = value;
+                        if (stream_window > kMaxWindow) {
+                            co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+                        }
+                    } else if (id == h2::H2_SETTINGS_MAX_FRAME_SIZE) {
+                        if (value < 16384 || value > 16777215) {
+                            co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+                        }
+                        peer_max_frame = value;
+                    }
+                }
+            }
+            break;
+        case h2::H2FrameType::Ping:
+            if ((frame.flags & h2::H2_FLAG_ACK) == 0) {
+                if (!co_await write_frame(stream, h2::H2FrameType::Ping, h2::H2_FLAG_ACK, 0, payload)) {
+                    co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
+                }
+            }
+            break;
+        case h2::H2FrameType::WindowUpdate: {
+            if (frame.length != 4) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+            }
+            const std::uint32_t increment = h2::read_u32(payload, 0) & 0x7fffffffu;
+            if (increment == 0) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+            }
+            if (frame.stream_id == 0) {
+                conn_window += increment;
+                if (conn_window > kMaxWindow) {
+                    co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+                }
+            } else if (frame.stream_id == 1) {
+                stream_window += increment;
+                if (stream_window > kMaxWindow) {
+                    co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+                }
+            }
+            break;
+        }
+        case h2::H2FrameType::Headers:
+        case h2::H2FrameType::Continuation: {
+            const int rc = response.on_headers(frame, payload);
+            if (rc < 0) {
+                co_return Result<ClientResponse>{response.error(), {}};
+            }
+            if (rc > 0) {
+                co_return Result<ClientResponse>{Error{}, response.take()};
+            }
+            break;
+        }
+        case h2::H2FrameType::Data: {
+            const int rc = response.on_data(frame, payload);
+            if (rc < 0) {
+                co_return Result<ClientResponse>{response.error(), {}};
+            }
+            if (frame.stream_id == 1 && !payload.empty()) {
+                std::string increment;
+                h2::append_u32(increment, static_cast<std::uint32_t>(payload.size()));
+                (void)co_await write_frame(stream, h2::H2FrameType::WindowUpdate, 0, 0, increment);
+                (void)co_await write_frame(stream, h2::H2FrameType::WindowUpdate, 0, 1, increment);
+            }
+            if (rc > 0) {
+                co_return Result<ClientResponse>{Error{}, response.take()};
+            }
+            break;
+        }
+        case h2::H2FrameType::RstStream:
+            if (frame.stream_id == 1) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
+            }
+            break;
+        case h2::H2FrameType::Goaway:
+            co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
+        default:
+            break;
+        }
+    }
 }
 
 // RFC 9113 §3.2 h2c Upgrade: send the request as HTTP/1.1 with `Upgrade: h2c`
@@ -659,6 +951,9 @@ capy::task<Result<ClientResponse>> h2c_upgrade_exchange(Stream &stream, Method m
             header.first == "transfer-encoding" || header.first == "http2-settings" || header.first == "connection" ||
             header.first == "upgrade") {
             continue;
+        }
+        if (!is_http_token(header.first) || contains_invalid_field_value(header.second)) {
+            co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
         }
         request += header.first;
         request += ": ";
@@ -756,7 +1051,7 @@ inline std::string accept_encoding_value(const ClientConfig &config) {
 // Decodes a gzip/br response body the client asked for. Unknown or chained
 // codings are left alone (the caller sees the raw bytes), matching Go's
 // transport: it only decodes what it negotiated.
-inline Error decode_response_body(ClientResponse &response, Method method) {
+inline Error decode_response_body(ClientResponse &response, Method method, std::size_t max_body_bytes) {
     if (method == Method::Head || response.status == 204 || response.status == 304) {
         return {};
     }
@@ -772,8 +1067,18 @@ inline Error decode_response_body(ClientResponse &response, Method method) {
     if (!decoder) {
         return {};
     }
-    std::string out = decoder->write(response.body);
-    out += decoder->finish();
+    // The wire body was already bounded by max_body_bytes, but compression
+    // ratios are unbounded: a small gzip stream can expand to gigabytes. Bound
+    // the decoded bytes as well (0 = no extra limit, the library-wide meaning).
+    const std::size_t cap = max_body_bytes == 0 ? std::numeric_limits<std::size_t>::max() : max_body_bytes;
+    bool exceeded = false;
+    std::string out = decoder->write_bounded(response.body, cap, exceeded);
+    if (!exceeded) {
+        out += decoder->finish_bounded(cap - out.size(), exceeded);
+    }
+    if (exceeded) {
+        return make_error_code(std::errc::message_size);
+    }
     if (decoder->failed()) {
         return make_error_code(std::errc::protocol_error);
     }
@@ -784,17 +1089,44 @@ inline Error decode_response_body(ClientResponse &response, Method method) {
     return {};
 }
 
-inline void configure_client_tls(corosio::tls_context &tls, const ClientConfig &config) {
-    (void)tls.set_verify_mode(config.verify_peer ? corosio::tls_verify_mode::peer : corosio::tls_verify_mode::none);
+inline Error configure_client_tls(corosio::tls_context &tls, const ClientConfig &config) {
+    if (auto ec =
+            tls.set_verify_mode(config.verify_peer ? corosio::tls_verify_mode::peer : corosio::tls_verify_mode::none)) {
+        return ec;
+    }
     if (!config.ca_file.empty()) {
-        (void)tls.add_certificate_authority(read_file(config.ca_file));
+        // A configured bundle that cannot be read is a configuration error, not
+        // "fall back to the system roots": silently doing the latter widens what
+        // the caller asked to trust.
+        std::ifstream input(config.ca_file, std::ios::binary);
+        if (!input) {
+            return make_error_code(std::errc::no_such_file_or_directory);
+        }
+        const std::string ca((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        if (ca.empty()) {
+            return make_error_code(std::errc::invalid_argument);
+        }
+        if (auto ec = tls.add_certificate_authority(ca)) {
+            return ec;
+        }
+    } else if (config.verify_peer) {
+        // The corosio default context loads no trust anchors; without this every
+        // public HTTPS connection would fail verification.
+        if (auto ec = tls.set_default_verify_paths()) {
+            return ec;
+        }
     }
     if (!config.cert_chain_file.empty()) {
-        (void)tls.use_certificate_chain_file(config.cert_chain_file);
+        if (auto ec = tls.use_certificate_chain_file(config.cert_chain_file)) {
+            return ec;
+        }
     }
     if (!config.private_key_file.empty()) {
-        (void)tls.use_private_key_file(config.private_key_file, corosio::tls_file_format::pem);
+        if (auto ec = tls.use_private_key_file(config.private_key_file, corosio::tls_file_format::pem)) {
+            return ec;
+        }
     }
+    return Error{};
 }
 
 // Whether `url` bypasses the configured proxy. NO_PROXY entries are compared
@@ -978,6 +1310,9 @@ capy::task<Result<std::unique_ptr<WebSocket>>> websocket_handshake(Stream stream
             header.first == "sec-websocket-key" || header.first == "sec-websocket-version") {
             continue;
         }
+        if (!is_http_token(header.first) || contains_invalid_field_value(header.second)) {
+            co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::invalid_argument), nullptr};
+        }
         request += header.first;
         request += ": ";
         request += header.second;
@@ -1038,6 +1373,9 @@ capy::task<Result<std::unique_ptr<SseStream>>> sse_handshake(Stream stream, cons
             header.first == "last-event-id") {
             continue;
         }
+        if (!is_http_token(header.first) || contains_invalid_field_value(header.second)) {
+            co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::invalid_argument), nullptr};
+        }
         request += header.first;
         request += ": ";
         request += header.second;
@@ -1049,21 +1387,28 @@ capy::task<Result<std::unique_ptr<SseStream>>> sse_handshake(Stream stream, cons
     }
 
     h1::H1ResponseParser parser;
-    auto state = parser.parse_head();
-    while (state == h1::H1ResponseParser::State::NeedMore) {
-        if (parser.buffered() >= 64 * 1024) {
-            co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::message_size), nullptr};
+    for (;;) {
+        auto state = parser.parse_head();
+        while (state == h1::H1ResponseParser::State::NeedMore) {
+            if (parser.buffered() >= 64 * 1024) {
+                co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::message_size), nullptr};
+            }
+            std::array<char, io_buffer_size> buffer{};
+            auto [ec, n] = co_await stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+            if (ec || n == 0) {
+                co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::connection_reset), nullptr};
+            }
+            parser.feed(std::string_view(buffer.data(), n));
+            state = parser.parse_head();
         }
-        std::array<char, io_buffer_size> buffer{};
-        auto [ec, n] = co_await stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
-        if (ec || n == 0) {
-            co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::connection_reset), nullptr};
+        if (state == h1::H1ResponseParser::State::Error) {
+            co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::protocol_error), nullptr};
         }
-        parser.feed(std::string_view(buffer.data(), n));
-        state = parser.parse_head();
-    }
-    if (state == h1::H1ResponseParser::State::Error) {
-        co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::protocol_error), nullptr};
+        // 1xx is informational; the event stream is the final head.
+        if (parser.head().status >= 200 || parser.head().status == 101) {
+            break;
+        }
+        parser.reset_after_head();
     }
     const auto &head = parser.head();
     if (head.status != 200) {
@@ -1198,7 +1543,9 @@ class Client {
         }
 
         corosio::tls_context tls_context;
-        detail::configure_client_tls(tls_context, m_config);
+        if (const auto ec = detail::configure_client_tls(tls_context, m_config)) {
+            co_return WebSocketResult{ec, nullptr};
+        }
         (void)tls_context.set_alpn({"http/1.1"});
         corosio::openssl_stream tls(std::move(socket), tls_context);
         tls.set_hostname(parsed->host);
@@ -1253,7 +1600,9 @@ class Client {
         }
 
         corosio::tls_context tls_context;
-        detail::configure_client_tls(tls_context, m_config);
+        if (const auto ec = detail::configure_client_tls(tls_context, m_config)) {
+            co_return SseResult{ec, nullptr};
+        }
         (void)tls_context.set_alpn({"http/1.1"});
         corosio::openssl_stream tls(std::move(socket), tls_context);
         tls.set_hostname(parsed->host);
@@ -1294,7 +1643,9 @@ class Client {
         }
 
         corosio::tls_context tls_context;
-        detail::configure_client_tls(tls_context, m_config);
+        if (const auto ec = detail::configure_client_tls(tls_context, m_config)) {
+            co_return StreamResult{ec, nullptr};
+        }
         (void)tls_context.set_alpn({"http/1.1"});
         corosio::openssl_stream tls(std::move(socket), tls_context);
         tls.set_hostname(parsed->host);
@@ -1368,7 +1719,9 @@ class Client {
                 }
             }
             if (decode_encoding) {
-                if (const auto ec = detail::decode_response_body(response, method)) {
+                const std::size_t decoded_cap =
+                    options.max_body_bytes != 0 ? options.max_body_bytes : m_config.max_body_bytes;
+                if (const auto ec = detail::decode_response_body(response, method, decoded_cap)) {
                     co_return Result<ClientResponse>{ec, {}};
                 }
             }
@@ -1507,7 +1860,9 @@ class Client {
         }
 
         corosio::tls_context tls_context;
-        detail::configure_client_tls(tls_context, m_config);
+        if (const auto ec = detail::configure_client_tls(tls_context, m_config)) {
+            co_return Result<ClientResponse>{ec, {}};
+        }
         if (h2) {
             (void)tls_context.set_alpn({"h2", "http/1.1"});
         } else {

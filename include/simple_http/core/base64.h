@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -133,6 +134,46 @@ inline std::string base64_decode(std::string_view in) {
 // payload).
 inline std::string base64_url_decode(std::string_view in) {
     return detail::base64_decode_alphabet(detail::base64_url_reverse(), in);
+}
+
+namespace detail {
+
+// Strict counterpart of base64_decode_alphabet: every byte must belong to the
+// alphabet or be trailing '=' padding. The lenient decoder stops at the first
+// stray byte, which lets `token + "!"` verify as the token here while another
+// service reads it as a different string.
+inline std::optional<std::string> base64_decode_strict_alphabet(const std::array<int, 256> &rev, std::string_view in) {
+    std::size_t padding = 0;
+    bool padding_seen = false;
+    for (const unsigned char c : in) {
+        if (c == '=') {
+            padding_seen = true;
+            if (++padding > 2) {
+                return std::nullopt;
+            }
+            continue;
+        }
+        if (padding_seen || rev[c] == -1) {
+            return std::nullopt;
+        }
+    }
+    if (padding != 0 && in.size() % 4 != 0) {
+        return std::nullopt;
+    }
+    return base64_decode_alphabet(rev, in);
+}
+
+} // namespace detail
+
+// Strict decoders: nullopt when the input is not entirely base64/base64url
+// (trailing junk, data after padding, or a stray character). Use these where
+// the value is a credential or a signature.
+inline std::optional<std::string> base64_decode_strict(std::string_view in) {
+    return detail::base64_decode_strict_alphabet(detail::base64_std_reverse(), in);
+}
+
+inline std::optional<std::string> base64_url_decode_strict(std::string_view in) {
+    return detail::base64_decode_strict_alphabet(detail::base64_url_reverse(), in);
 }
 
 } // namespace simple_http

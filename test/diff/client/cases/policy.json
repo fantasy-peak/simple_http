@@ -30,6 +30,18 @@
     }
   },
   {
+    "id": "policy.early_hints",
+    "client": {"version": "h1"},
+    "request": {"method": "GET", "path": "/early-hints"},
+    "expect": {"status": 200, "body_mode": "exact"}
+  },
+  {
+    "id": "policy.h2_early_hints",
+    "client": {"version": "h2"},
+    "request": {"method": "GET", "path": "/early-hints"},
+    "expect": {"status": 200, "body_mode": "exact"}
+  },
+  {
     "id": "policy.compression_auto",
     "client": {
       "version": "h1",

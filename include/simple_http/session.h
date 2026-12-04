@@ -355,11 +355,13 @@ inline Middleware session(std::shared_ptr<SessionStore> store, SessionConfig con
         if (fresh) {
             id = random_token();
         }
+        const bool loaded_existing = !fresh;
         const std::string original_id = id;
 
         auto set_cookie = [&res, &config](std::string_view value) {
-            if (auto field_value = detail::format_cookie(config.cookie_name, value, config.max_age, config.path,
-                                                         config.secure, config.http_only, config.same_site)) {
+            if (auto field_value =
+                    simple_http::detail::format_cookie(config.cookie_name, value, config.max_age, config.path,
+                                                       config.secure, config.http_only, config.same_site)) {
                 res.header(std::string{field::set_cookie}, std::move(*field_value));
             }
         };
@@ -372,7 +374,10 @@ inline Middleware session(std::shared_ptr<SessionStore> store, SessionConfig con
 
         co_await next();
 
-        if (!current->dirty()) {
+        // `rolling` promises that activity extends the session's life. That
+        // means refreshing the server-side expiry, not only the browser cookie,
+        // so a read-only request must still persist the loaded session.
+        if (!current->dirty() && !(config.rolling && loaded_existing)) {
             co_return;
         }
         // A rotated id must not leave the old entry resolvable.

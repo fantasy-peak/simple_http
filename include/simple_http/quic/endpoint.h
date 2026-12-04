@@ -41,6 +41,7 @@
 
 #include <boost/capy/ex/async_event.hpp>
 #include <boost/capy/ex/run_async.hpp>
+#include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
 
 #include "simple_http/config.h"
@@ -587,10 +588,19 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
     // Wait for a connection to finish, then drop its bookkeeping. The old tree
     // used a token-based async_await_closed callback; the coroutine form keeps
     // the same "one waiter per finished connection" accounting.
+    // A peer that has not yet processed our CONNECTION_CLOSE may send one more
+    // packet. If its CIDs were forgotten already, that packet looks like an
+    // unknown short-header packet and gets a stateless reset — which races with
+    // (and at the client can replace) the transport error we just sent. Keep the
+    // CID entries routable briefly after close; late packets reach the closed
+    // connection, whose on_datagram drops them.
+    static constexpr auto kClosedCidHold = std::chrono::seconds(1);
+
     static capy::task<> await_and_forget(std::shared_ptr<QuicEndpoint> self, std::shared_ptr<Connection> conn) {
         co_await conn->await_closed();
-        self->forget_cids(conn.get());
         self->release_connection();
+        co_await corosio::delay(kClosedCidHold);
+        self->forget_cids(conn.get());
     }
 
     void serve(ConnectionPtr conn) {

@@ -470,8 +470,9 @@ inline Middleware basic_auth(std::string username, std::string password) {
         if (const auto auth = req.header(field::authorization)) {
             constexpr std::string_view scheme = "Basic ";
             if (auth->size() > scheme.size() && iequals_ci(auth->substr(0, scheme.size()), scheme)) {
-                const std::string decoded = base64_decode(auth->substr(scheme.size()));
-                ok = constant_time_equal(decoded, expected);
+                // Strict: trailing junk must not decode to the same credential.
+                const auto decoded = base64_decode_strict(auth->substr(scheme.size()));
+                ok = decoded.has_value() && constant_time_equal(*decoded, expected);
             }
         }
         if (!ok) {

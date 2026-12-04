@@ -14,11 +14,19 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+
+#if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "simple_http/config.h"
 #include "simple_http/core/http_field.h"
@@ -89,6 +97,32 @@ inline std::string content_range_value(std::uint64_t first, std::uint64_t last, 
 // end is std::errc::invalid_argument, a read failure is std::errc::io_error.
 inline capy::task<Error> async_send_file(Response &response, std::string path, std::string content_type = {},
                                          std::optional<ByteRange> range = {}) {
+    // Regularity and size come from the same descriptor that is read, so a path
+    // swapped between open and stat cannot announce a Content-Length that the
+    // stream does not have.
+    std::uint64_t total = 0;
+#if !defined(_WIN32)
+    struct FdGuard {
+        int fd{-1};
+        ~FdGuard() {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+    } guard;
+    guard.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (guard.fd < 0) {
+        co_return make_error_code(std::errc::no_such_file_or_directory);
+    }
+    struct stat info{};
+    if (::fstat(guard.fd, &info) != 0) {
+        co_return make_error_code(std::errc::io_error);
+    }
+    if (!S_ISREG(info.st_mode) || info.st_size < 0) {
+        co_return make_error_code(std::errc::no_such_file_or_directory);
+    }
+    total = static_cast<std::uint64_t>(info.st_size);
+#else
     std::ifstream file(path, std::ios::binary);
     if (!file) {
         co_return make_error_code(std::errc::no_such_file_or_directory);
@@ -97,10 +131,11 @@ inline capy::task<Error> async_send_file(Response &response, std::string path, s
     if (!std::filesystem::is_regular_file(path, fs_ec) || fs_ec) {
         co_return make_error_code(std::errc::no_such_file_or_directory);
     }
-    const std::uint64_t total = std::filesystem::file_size(path, fs_ec);
+    total = std::filesystem::file_size(path, fs_ec);
     if (fs_ec) {
         co_return make_error_code(std::errc::io_error);
     }
+#endif
 
     std::uint64_t first = 0;
     std::uint64_t remaining = total;
@@ -111,11 +146,20 @@ inline capy::task<Error> async_send_file(Response &response, std::string path, s
         first = range->first;
         remaining = range->length();
     }
+    if (remaining > std::numeric_limits<std::size_t>::max()) {
+        co_return make_error_code(std::errc::value_too_large);
+    }
     if (first != 0) {
+#if !defined(_WIN32)
+        if (::lseek(guard.fd, static_cast<off_t>(first), SEEK_SET) < 0) {
+            co_return make_error_code(std::errc::io_error);
+        }
+#else
         file.seekg(static_cast<std::streamoff>(first));
         if (!file) {
             co_return make_error_code(std::errc::io_error);
         }
+#endif
     }
 
     if (content_type.empty()) {
@@ -142,15 +186,27 @@ inline capy::task<Error> async_send_file(Response &response, std::string path, s
 
     std::array<char, 64 * 1024> buffer{};
     while (remaining != 0) {
-        const auto want = static_cast<std::streamsize>(std::min<std::uint64_t>(buffer.size(), remaining));
-        file.read(buffer.data(), want);
-        const std::streamsize got = file.gcount();
+        const auto want = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), remaining));
+#if !defined(_WIN32)
+        ssize_t got = ::read(guard.fd, buffer.data(), want);
+        while (got < 0 && errno == EINTR) {
+            got = ::read(guard.fd, buffer.data(), want);
+        }
         if (got <= 0) {
             // The file shrank after its size was announced.
             co_return make_error_code(std::errc::io_error);
         }
-        remaining -= static_cast<std::uint64_t>(got);
-        if (auto ec = co_await response.write(std::string_view(buffer.data(), static_cast<std::size_t>(got)))) {
+        const auto count = static_cast<std::size_t>(got);
+#else
+        file.read(buffer.data(), static_cast<std::streamsize>(want));
+        const std::streamsize got = file.gcount();
+        if (got <= 0) {
+            co_return make_error_code(std::errc::io_error);
+        }
+        const auto count = static_cast<std::size_t>(got);
+#endif
+        remaining -= count;
+        if (auto ec = co_await response.write(std::string_view(buffer.data(), count))) {
             co_return ec;
         }
     }

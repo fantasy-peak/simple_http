@@ -318,61 +318,90 @@ class GzipDecoder final : public ContentDecoder {
         if (m_failed) {
             return {};
         }
-        m_zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(data.data()));
-        m_zs.avail_in = static_cast<uInt>(data.size());
         std::string out;
-        for (;;) {
-            char buf[16 * 1024];
-            m_zs.next_out = reinterpret_cast<Bytef *>(buf);
-            m_zs.avail_out = sizeof(buf);
-            const int rc = ::inflate(&m_zs, Z_NO_FLUSH);
-            const std::size_t produced = sizeof(buf) - m_zs.avail_out;
-            const std::size_t room = max_output > out.size() ? max_output - out.size() : 0;
-            if (produced > room) {
-                out.append(buf, room);
-                limit_exceeded = true;
-                break;
-            }
-            out.append(buf, produced);
-            if (rc == Z_STREAM_END) {
-                m_stream_end = true;
-                if (m_zs.avail_in == 0)
-                    break;
-                // RFC 1952 allows a gzip file to be a series of concatenated
-                // members (`cat a.gz b.gz`). Trailing zero padding is common and
-                // is not another member; anything else starts one, so reset the
-                // inflate state (preserving the input cursor) and continue.
-                bool padding_only = true;
-                for (uInt i = 0; i < m_zs.avail_in; ++i) {
-                    if (m_zs.next_in[i] != 0) {
-                        padding_only = false;
-                        break;
-                    }
-                }
-                if (padding_only)
-                    break;
-                Bytef *next_in = m_zs.next_in;
-                const uInt avail_in = m_zs.avail_in;
+        std::size_t offset = 0;
+        while (offset < data.size()) {
+            // zlib's avail_in is a 32-bit uInt; feeding a longer view in one go
+            // truncates it and decodes only a prefix. Stream in representable
+            // chunks, as the encoder does.
+            if (m_stream_end) {
+                // A member ended exactly at the previous chunk boundary; the
+                // next bytes start another one.
                 if (::inflateReset(&m_zs) != Z_OK) {
                     m_failed = true;
-                    break;
+                    return out;
                 }
-                m_zs.next_in = next_in;
-                m_zs.avail_in = avail_in;
-                m_stream_end = false; // more members still to decode
-                continue;
+                m_stream_end = false;
             }
-            if (rc == Z_OK) {
-                if (m_zs.avail_in == 0 && m_zs.avail_out != 0) {
-                    break; // consumed everything it could; more input will come
+            const std::size_t feed = std::min<std::size_t>(data.size() - offset, std::numeric_limits<uInt>::max());
+            m_zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(data.data() + offset));
+            m_zs.avail_in = static_cast<uInt>(feed);
+            bool padding_tail = false;
+            for (;;) {
+                char buf[16 * 1024];
+                m_zs.next_out = reinterpret_cast<Bytef *>(buf);
+                m_zs.avail_out = sizeof(buf);
+                const int rc = ::inflate(&m_zs, Z_NO_FLUSH);
+                const std::size_t produced = sizeof(buf) - m_zs.avail_out;
+                const std::size_t room = max_output > out.size() ? max_output - out.size() : 0;
+                if (produced > room) {
+                    out.append(buf, room);
+                    limit_exceeded = true;
+                    return out;
                 }
-                continue; // output buffer filled: there is more to collect
+                out.append(buf, produced);
+                if (rc == Z_STREAM_END) {
+                    m_stream_end = true;
+                    if (m_zs.avail_in == 0) {
+                        break;
+                    }
+                    // RFC 1952 allows a gzip file to be a series of concatenated
+                    // members (`cat a.gz b.gz`). Trailing zero padding is common
+                    // and is not another member; anything else starts one, so
+                    // reset the inflate state (preserving the input cursor) and
+                    // continue.
+                    bool padding_only = true;
+                    for (uInt i = 0; i < m_zs.avail_in; ++i) {
+                        if (m_zs.next_in[i] != 0) {
+                            padding_only = false;
+                            break;
+                        }
+                    }
+                    if (padding_only) {
+                        padding_tail = true;
+                        break;
+                    }
+                    Bytef *next_in = m_zs.next_in;
+                    const uInt avail_in = m_zs.avail_in;
+                    if (::inflateReset(&m_zs) != Z_OK) {
+                        m_failed = true;
+                        return out;
+                    }
+                    m_zs.next_in = next_in;
+                    m_zs.avail_in = avail_in;
+                    m_stream_end = false; // more members still to decode
+                    continue;
+                }
+                if (rc == Z_OK) {
+                    if (m_zs.avail_in == 0 && m_zs.avail_out != 0) {
+                        break; // consumed everything it could; more input will come
+                    }
+                    continue; // output buffer filled: there is more to collect
+                }
+                if (rc == Z_BUF_ERROR) {
+                    break; // not enough input to make progress - not an error
+                }
+                m_failed = true;
+                return out;
             }
-            if (rc == Z_BUF_ERROR) {
-                break; // not enough input to make progress - not an error
+            if (padding_tail) {
+                break;
             }
-            m_failed = true;
-            break;
+            const std::size_t consumed = feed - m_zs.avail_in;
+            offset += consumed;
+            if (consumed == 0) {
+                break; // no progress on this chunk; the next write retries
+            }
         }
         return out;
     }

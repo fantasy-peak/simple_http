@@ -79,9 +79,13 @@ inline Headers ws_proxy_upstream_headers(const Request &req, const WsProxyTarget
     out.reserve(req.headers().size() + target.headers.size() + 3);
     const auto nominated = connection_tokens(req.headers());
     for (const auto &[name, value] : req.headers()) {
+        // Extensions are negotiated per leg: the upstream client leg does not
+        // implement permessage-deflate, so forwarding the frontend's offer
+        // would make the upstream compress frames this leg rejects.
         if (is_hop_by_hop_field(name) || name == "host" || name == "content-length" || name == "expect" ||
-            name == "sec-websocket-key" || name == "sec-websocket-version" || name == "forwarded" ||
-            name == "x-forwarded-for" || name == "x-forwarded-host" || name == "x-forwarded-proto") {
+            name == "sec-websocket-key" || name == "sec-websocket-version" || name == "sec-websocket-extensions" ||
+            name == "forwarded" || name == "x-forwarded-for" || name == "x-forwarded-host" ||
+            name == "x-forwarded-proto") {
             continue;
         }
         if (contains_ctl(name) || contains_ctl(value)) {

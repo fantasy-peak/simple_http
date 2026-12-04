@@ -87,8 +87,9 @@ inline Middleware csrf(CsrfConfig config = {}) {
             token.assign(*cookie);
         } else if (safe) {
             token = random_token();
-            if (auto field_value = detail::format_cookie(config.cookie_name, token, config.max_age, config.path,
-                                                         config.secure, /*http_only=*/false, config.same_site)) {
+            if (auto field_value =
+                    simple_http::detail::format_cookie(config.cookie_name, token, config.max_age, config.path,
+                                                       config.secure, /*http_only=*/false, config.same_site)) {
                 res.header(std::string{field::set_cookie}, std::move(*field_value));
             }
         }

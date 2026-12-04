@@ -14,8 +14,15 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
+
+#if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "simple_http/body.h"
 #include "simple_http/config.h"
@@ -32,11 +39,54 @@ inline capy::task<Result<std::size_t>> async_read_body_to_file(Request &request,
                                                                std::size_t max_bytes = 0) {
     std::random_device nonce;
     std::string temp_path = path + ".tmp." + std::to_string(nonce());
+
+#if !defined(_WIN32)
+    // O_EXCL refuses an existing name; O_NOFOLLOW refuses a symlink planted at
+    // that name. Without both, a writer to the target directory could redirect
+    // the upload elsewhere.
+    int fd = ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        const int saved = errno;
+        const auto ec =
+            (saved == ENOENT || saved == ENOTDIR) ? std::errc::no_such_file_or_directory : std::errc::io_error;
+        co_return Result<std::size_t>{make_error_code(ec), 0};
+    }
+    bool fd_open = true;
+    const auto cleanup = [&]() {
+        if (fd_open) {
+            ::close(fd);
+            fd_open = false;
+        }
+        ::unlink(temp_path.c_str());
+    };
+    const auto write_chunk = [&](std::string_view data) {
+        while (!data.empty()) {
+            const ssize_t n = ::write(fd, data.data(), data.size());
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return false;
+            }
+            if (n == 0) {
+                return false;
+            }
+            data.remove_prefix(static_cast<std::size_t>(n));
+        }
+        return true;
+    };
+    const auto close_file = [&]() {
+        if (!fd_open) {
+            return true;
+        }
+        fd_open = false;
+        return ::close(fd) == 0;
+    };
+#else
     std::ofstream file(temp_path, std::ios::binary | std::ios::trunc);
     if (!file) {
         co_return Result<std::size_t>{make_error_code(std::errc::no_such_file_or_directory), 0};
     }
-
     const auto cleanup = [&file, &temp_path]() {
         if (file.is_open()) {
             file.close();
@@ -44,6 +94,15 @@ inline capy::task<Result<std::size_t>> async_read_body_to_file(Request &request,
         std::error_code ignored;
         std::filesystem::remove(temp_path, ignored);
     };
+    const auto write_chunk = [&file](std::string_view data) {
+        file.write(data.data(), static_cast<std::streamsize>(data.size()));
+        return static_cast<bool>(file);
+    };
+    const auto close_file = [&file]() {
+        file.close();
+        return static_cast<bool>(file);
+    };
+#endif
 
     std::size_t written = 0;
     for (;;) {
@@ -59,16 +118,14 @@ inline capy::task<Result<std::size_t>> async_read_body_to_file(Request &request,
             cleanup();
             co_return Result<std::size_t>{make_error_code(std::errc::file_too_large), written};
         }
-        file.write(chunk.data.data(), static_cast<std::streamsize>(chunk.data.size()));
-        if (!file) {
+        if (!write_chunk(chunk.data)) {
             cleanup();
             co_return Result<std::size_t>{make_error_code(std::errc::io_error), written};
         }
         written += chunk.data.size();
     }
 
-    file.close();
-    if (!file) {
+    if (!close_file()) {
         cleanup();
         co_return Result<std::size_t>{make_error_code(std::errc::io_error), written};
     }

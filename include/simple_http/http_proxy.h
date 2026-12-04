@@ -158,11 +158,16 @@ inline capy::task<void> run_http_proxy(Request &req, Response &res, const HttpPr
         if (proxy_drops_response_field(name) || drops_by_token(name, outbound_tokens)) {
             continue;
         }
-        const std::pair<std::string, std::string> field{name, value};
-        if (std::find(seen.begin(), seen.end(), field) != seen.end()) {
-            continue;
+        // Two identical Set-Cookie fields are still two cookies to a browser;
+        // deduplicating them would silently drop one. Dedupe only the rest (a
+        // duplicated singleton field from upstream is not worth forwarding).
+        if (name != "set-cookie") {
+            const std::pair<std::string, std::string> field{name, value};
+            if (std::find(seen.begin(), seen.end(), field) != seen.end()) {
+                continue;
+            }
+            seen.push_back(field);
         }
-        seen.push_back(field);
         res.header(name, value);
     }
     res.status(code);

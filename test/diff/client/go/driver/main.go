@@ -523,6 +523,29 @@ func runBodyGroup() error {
 		emit(obs)
 	}
 
+	// 2b. Large h2 upload: exceeds the default 65535-byte flow-control window.
+	{
+		payload := make([]byte, 200000)
+		for index := range payload {
+			payload[index] = byte('a' + index%26)
+		}
+		request, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1:7812/echo", bytes.NewReader(payload))
+		request.Header.Set("User-Agent", "diff-probe")
+		transport := &http2.Transport{
+			AllowHTTP: true,
+			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				var dialer net.Dialer
+				return dialer.DialContext(ctx, network, addr)
+			},
+		}
+		transport.DisableCompression = true
+		client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+		resp, err := client.Do(request)
+		obs := observeResponse(resp, err, 0)
+		obs.Case = "body.h2_large_upload"
+		emit(obs)
+	}
+
 	// 3. Expect: 100-continue accepted.
 	{
 		request, _ := http.NewRequest(http.MethodPost, base+"/expect-ok", strings.NewReader("hello!"))

@@ -39,6 +39,9 @@ class SseParser {
   public:
     static constexpr std::size_t max_line_bytes = 1u << 20;
     static constexpr std::size_t max_event_bytes = 8u << 20;
+    // Chunk framing is not event data: a size/trailer line is short by
+    // construction and must not grow the read buffer without bound.
+    static constexpr std::size_t max_framing_line_bytes = 8u << 10;
 
     [[nodiscard]] bool overflowed() const noexcept { return m_overflow; }
 
@@ -301,6 +304,9 @@ class SseStream {
                     if (!co_await fill_raw()) {
                         co_return Result<BodyChunk>{make_error_code(std::errc::connection_reset), {}};
                     }
+                    if (m_raw.size() > SseParser::max_framing_line_bytes) {
+                        co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
+                    }
                     continue;
                 }
                 const std::string_view line{m_raw.data(), line_end};
@@ -350,6 +356,9 @@ class SseStream {
                 if (line_end == std::string::npos) {
                     if (!co_await fill_raw()) {
                         co_return Result<BodyChunk>{make_error_code(std::errc::connection_reset), {}};
+                    }
+                    if (m_raw.size() > SseParser::max_framing_line_bytes) {
+                        co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
                     }
                     continue;
                 }

@@ -10,6 +10,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <typeindex>
 #include <unordered_map>
@@ -142,6 +143,7 @@ class Request {
         }
         m_cancel->action = std::move(handler);
         m_cancel->context = m_context;
+        m_cancel->owner_thread = std::this_thread::get_id();
         m_cancel->callback.emplace(m_cancel->source.get_token(), CancelCallback{m_cancel});
     }
 
@@ -216,6 +218,7 @@ class Request {
         std::stop_source source;
         std::function<void()> action;
         corosio::io_context *context = nullptr;
+        std::thread::id owner_thread{};
         std::optional<std::stop_callback<CancelCallback>> callback;
     };
 
@@ -257,7 +260,17 @@ inline void Request::CancelCallback::operator()() const {
     if (!state_ptr || !state_ptr->action) {
         return;
     }
-    if (state_ptr->context != nullptr && !state_ptr->context->get_executor().running_in_this_thread()) {
+    // Without the connection executor there is no thread to marshal to. A
+    // same-thread cancel is the owner thread and may run inline; one from any
+    // other thread must not touch transport state, so only the stop token is
+    // signalled.
+    if (state_ptr->context == nullptr) {
+        if (std::this_thread::get_id() == state_ptr->owner_thread) {
+            state_ptr->action();
+        }
+        return;
+    }
+    if (!state_ptr->context->get_executor().running_in_this_thread()) {
         capy::run_async(state_ptr->context->get_executor())(detail::run_cancel_handler(state_ptr->action));
     } else {
         state_ptr->action();

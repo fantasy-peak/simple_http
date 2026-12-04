@@ -158,47 +158,74 @@ class MultipartStreamParser {
     }
 
     bool pump_body(MultipartStreamCallbacks &cb, bool eof) {
-        const auto at = m_buf.find(m_break);
-        if (at != std::string::npos) {
-            if (at > 0) {
-                m_part_bytes += at;
+        // A boundary token inside part data is only framing when the delimiter
+        // is followed by CRLF or "--" (RFC 2046 §5.1.1). `\r\n--Xworld` is data;
+        // treating it as a delimiter rejected a legal upload.
+        std::size_t search = 0;
+        std::size_t delimiter = std::string::npos;
+        std::size_t safe_end = m_buf.size();
+        for (;;) {
+            const std::size_t at = m_buf.find(m_break, search);
+            if (at == std::string::npos) {
+                break;
+            }
+            if (m_buf.size() - at < m_break.size() + 2) {
+                safe_end = at; // not enough lookahead to classify this occurrence
+                break;
+            }
+            const char c0 = m_buf[at + m_break.size()];
+            const char c1 = m_buf[at + m_break.size() + 1];
+            if ((c0 == '-' && c1 == '-') || (c0 == '\r' && c1 == '\n')) {
+                delimiter = at;
+                safe_end = at;
+                break;
+            }
+            search = at + 1;
+        }
+
+        if (delimiter == std::string::npos) {
+            // No delimiter: emit everything that cannot begin one, and keep the
+            // tail that may be a split break or a pending candidate.
+            if (safe_end == m_buf.size()) {
+                const std::size_t keep = m_break.size() - 1;
+                safe_end = m_buf.size() > keep ? m_buf.size() - keep : 0;
+            }
+            if (safe_end > 0) {
+                m_part_bytes += safe_end;
                 if (m_part_bytes > m_max_part_bytes) {
                     m_phase = Phase::Error;
                     return false;
                 }
-                if (cb.on_part_data && !cb.on_part_data(std::string_view{m_buf}.substr(0, at))) {
+                if (cb.on_part_data && !cb.on_part_data(std::string_view{m_buf}.substr(0, safe_end))) {
                     m_phase = Phase::Error;
                     return false;
                 }
+                m_buf.erase(0, safe_end);
+                return true;
             }
-            m_buf.erase(0, at + m_break.size());
-            if (cb.on_part_end) {
-                cb.on_part_end();
+            if (eof) {
+                m_phase = Phase::Error; // truncated part
             }
-            m_phase = Phase::AfterBody;
-            return true;
+            return false;
         }
-        // No complete boundary: emit everything that cannot be its prefix and
-        // keep the tail (which may be a split "\r\n--boundary").
-        const std::size_t keep = m_break.size() - 1;
-        if (m_buf.size() > keep) {
-            const std::size_t emit = m_buf.size() - keep;
-            m_part_bytes += emit;
+
+        if (delimiter > 0) {
+            m_part_bytes += delimiter;
             if (m_part_bytes > m_max_part_bytes) {
                 m_phase = Phase::Error;
                 return false;
             }
-            if (cb.on_part_data && !cb.on_part_data(std::string_view{m_buf}.substr(0, emit))) {
+            if (cb.on_part_data && !cb.on_part_data(std::string_view{m_buf}.substr(0, delimiter))) {
                 m_phase = Phase::Error;
                 return false;
             }
-            m_buf.erase(0, emit);
-            return true;
         }
-        if (eof) {
-            m_phase = Phase::Error; // truncated part
+        m_buf.erase(0, delimiter + m_break.size());
+        if (cb.on_part_end) {
+            cb.on_part_end();
         }
-        return false;
+        m_phase = Phase::AfterBody;
+        return true;
     }
 
     bool pump_after_body(bool eof) {

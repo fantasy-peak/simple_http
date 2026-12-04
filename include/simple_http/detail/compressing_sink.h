@@ -80,6 +80,12 @@ class CompressingSink final : public ResponseSink {
             co_return co_await m_inner.write_body(data);
         case Mode::Compressing: {
             std::string out = m_encoder->write(data);
+            // An empty string can mean "buffering", but a failed codec also
+            // returns empty. Either way, do not end the response normally with a
+            // truncated Content-Encoding stream.
+            if (!m_encoder->ok()) {
+                co_return make_error_code(std::errc::io_error);
+            }
             if (out.empty()) {
                 co_return Error{}; // codec is buffering, not finished
             }
@@ -98,7 +104,13 @@ class CompressingSink final : public ResponseSink {
             co_return co_await m_inner.finish_body(last, std::move(trailers));
         case Mode::Compressing: {
             std::string out = m_encoder->write(last);
+            if (!m_encoder->ok()) {
+                co_return make_error_code(std::errc::io_error);
+            }
             out += m_encoder->finish();
+            if (!m_encoder->ok()) {
+                co_return make_error_code(std::errc::io_error);
+            }
             // Even an empty tail must reach the sink: HTTP/1.x needs it to
             // write the chunked terminator, HTTP/2 to mark the stream end.
             co_return co_await m_inner.finish_body(out, std::move(trailers));

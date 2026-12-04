@@ -46,7 +46,7 @@ class MultipartStreamWriter {
         std::string boundary = std::move(options.boundary);
         if (boundary.empty()) {
             boundary = MultipartForm{}.boundary();
-        } else if (!multipart_detail::valid_param(boundary)) {
+        } else if (!multipart_detail::valid_param(boundary) || !multipart_detail::valid_boundary_token(boundary)) {
             co_return Result<std::unique_ptr<MultipartStreamWriter>>{make_error_code(std::errc::invalid_argument),
                                                                      nullptr};
         }

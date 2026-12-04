@@ -10,6 +10,7 @@
 // make the parser buffer without limit. Parameters containing CR/LF/NUL are
 // rejected: they would splice a part header or a body delimiter.
 
+#include <cctype>
 #include <cstddef>
 #include <optional>
 #include <random>
@@ -39,6 +40,23 @@ namespace multipart_detail {
 // CR/LF would splice a part header; NUL makes receivers that use c_str() see a
 // shorter name (the classic "evil.php\0.jpg" filter bypass).
 inline bool valid_param(std::string_view value) noexcept { return !contains_ctl(value); }
+
+// The bcharsnospace subset that content_type() can emit unquoted. A boundary
+// containing ';', SP or a DQUOTE would split or change the parameter when the
+// header is parsed, so a caller-supplied one is refused rather than emitted.
+inline bool valid_boundary_token(std::string_view value) noexcept {
+    constexpr std::string_view kAllowedPunctuation = "'()+_,-./:=?";
+    if (value.empty() || value.size() > 70) {
+        return false;
+    }
+    for (const unsigned char c : value) {
+        if (std::isalnum(c) != 0 || kAllowedPunctuation.find(static_cast<char>(c)) != std::string_view::npos) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
 
 inline std::string unquote(std::string_view s) {
     if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
@@ -245,6 +263,9 @@ class MultipartForm {
 
     explicit MultipartForm(std::string boundary) : m_boundary(std::move(boundary)) {
         validate_param(m_boundary, "boundary");
+        if (!multipart_detail::valid_boundary_token(m_boundary)) {
+            throw std::invalid_argument("multipart boundary contains characters that cannot be emitted unquoted");
+        }
     }
 
     MultipartForm &field(std::string name, std::string value) {
