@@ -23,22 +23,22 @@
 #include <utility>
 #include <vector>
 
-#include "app_state.h"
-#include "config.h"
-#include "core/http_date.h"
-#include "core/http_field.h"
-#include "core/http_method.h"
-#include "core/http_status.h"
-#include "core/logging.h"
-#include "core/mime.h"
-#include "core/resolve.h"
-#include "core/types.h"
-#include "core/url_path.h"
-#include "core/validators.h"
-#include "openapi_doc.h"
-#include "request.h"
-#include "response.h"
-#include "websocket.h"
+#include "simple_http/app_state.h"
+#include "simple_http/config.h"
+#include "simple_http/core/http_date.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/http_method.h"
+#include "simple_http/core/http_status.h"
+#include "simple_http/core/logging.h"
+#include "simple_http/core/mime.h"
+#include "simple_http/core/resolve.h"
+#include "simple_http/core/types.h"
+#include "simple_http/core/url_path.h"
+#include "simple_http/core/validators.h"
+#include "simple_http/openapi_doc.h"
+#include "simple_http/request.h"
+#include "simple_http/response.h"
+#include "simple_http/websocket.h"
 
 namespace simple_http {
 

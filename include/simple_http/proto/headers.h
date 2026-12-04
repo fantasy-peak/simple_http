@@ -11,9 +11,9 @@
 #include <utility>
 #include <vector>
 
-#include "../core/http_date.h"  // ensure_date
-#include "../core/http_field.h" // trim_ows / value_has_token
-#include "../core/types.h"      // ascii_lower / iequals_ci: used below, and this header must stand alone
+#include "simple_http/core/http_date.h"  // ensure_date
+#include "simple_http/core/http_field.h" // trim_ows / value_has_token
+#include "simple_http/core/types.h"      // ascii_lower / iequals_ci: used below, and this header must stand alone
 
 namespace simple_http {
 

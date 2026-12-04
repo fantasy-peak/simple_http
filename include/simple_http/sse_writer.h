@@ -7,8 +7,8 @@
 #include <string>
 #include <string_view>
 
-#include "config.h"
-#include "response.h"
+#include "simple_http/config.h"
+#include "simple_http/response.h"
 
 namespace simple_http {
 

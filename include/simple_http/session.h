@@ -46,14 +46,14 @@
 
 #include <openssl/rand.h>
 
-#include "config.h"
-#include "core/base64.h"
-#include "core/http_date.h"
-#include "core/http_field.h"
-#include "core/types.h"
-#include "request.h"
-#include "response.h"
-#include "router.h" // Middleware, Next
+#include "simple_http/config.h"
+#include "simple_http/core/base64.h"
+#include "simple_http/core/http_date.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/types.h"
+#include "simple_http/request.h"
+#include "simple_http/response.h"
+#include "simple_http/router.h" // Middleware, Next
 
 namespace simple_http {
 

@@ -12,9 +12,45 @@
 #include <cstdint>
 #include <string>
 
-#include "compression.h"
+#include "simple_http/core/compression.h"
 
 namespace simple_http {
+
+// HTTP/1.x connection limits.
+struct H1Limits {
+    // Idle read timeout (Slowloris defense); <= 0 disables.
+    std::chrono::milliseconds idle_timeout{120000};
+    std::size_t max_header_bytes = 64 * 1024;
+    std::size_t max_body_bytes = 64 * 1024 * 1024;
+    std::size_t drain_limit_bytes = 256 * 1024;
+    std::size_t ws_max_message_bytes = 16 * 1024 * 1024;
+    // Negotiate permessage-deflate on WebSocket upgrades.
+    bool ws_compression{false};
+};
+
+inline constexpr std::int64_t h2_default_window = 65535;
+inline constexpr std::uint32_t h2_default_max_frame_size = 16384;
+
+// HTTP/2 connection limits.
+struct H2Limits {
+    // Idle timeout in both directions; <= 0 disables.
+    std::chrono::milliseconds idle_timeout{120000};
+    std::int64_t initial_window = h2_default_window;
+    std::uint32_t max_frame_size = h2_default_max_frame_size;
+    std::uint32_t max_concurrent_streams = 200;
+    std::size_t max_header_list_size = 64 * 1024;
+    std::size_t max_body_bytes = 64 * 1024 * 1024;
+    std::size_t body_queue_frames = 16;
+    std::size_t max_queued_streams = 0;
+    bool enable_connect_protocol = true;
+    // Negotiate permessage-deflate on RFC 8441 WebSocket streams.
+    bool ws_compression{false};
+
+    // Rapid Reset defense (CVE-2023-44487); 0 follows max_concurrent_streams.
+    [[nodiscard]] std::size_t effective_max_queued_streams() const noexcept {
+        return max_queued_streams != 0 ? max_queued_streams : max_concurrent_streams;
+    }
+};
 
 struct EngineLimits {
     // --- shared ---

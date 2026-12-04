@@ -33,22 +33,22 @@
 #include <boost/capy/ex/this_coro.hpp>
 #include <boost/corosio/timeout.hpp>
 
-#include "compressing_sink.h"
-#include "config.h"
-#include "core/accept_encoding.h"
-#include "core/base64.h"
-#include "core/compression.h"
-#include "core/content_encoding.h"
-#include "core/http_date.h"
-#include "core/http_field.h"
-#include "core/http_method.h"
-#include "core/http_status.h"
-#include "core/logging.h"
-#include "core/types.h"
-#include "core/validators.h"
-#include "request.h"
-#include "response.h"
-#include "router.h" // Middleware, Next
+#include "simple_http/compressing_sink.h"
+#include "simple_http/config.h"
+#include "simple_http/core/accept_encoding.h"
+#include "simple_http/core/base64.h"
+#include "simple_http/core/compression.h"
+#include "simple_http/core/content_encoding.h"
+#include "simple_http/core/http_date.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/http_method.h"
+#include "simple_http/core/http_status.h"
+#include "simple_http/core/logging.h"
+#include "simple_http/core/types.h"
+#include "simple_http/core/validators.h"
+#include "simple_http/request.h"
+#include "simple_http/response.h"
+#include "simple_http/router.h" // Middleware, Next
 
 namespace simple_http {
 

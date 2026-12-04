@@ -19,11 +19,11 @@
 #include <boost/capy/when_all.hpp>
 #include <boost/corosio/timeout.hpp>
 
-#include "client.h"
-#include "core/http_field.h"
-#include "core/types.h"
-#include "router.h"
-#include "websocket.h"
+#include "simple_http/client.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/types.h"
+#include "simple_http/router.h"
+#include "simple_http/websocket.h"
 
 namespace simple_http {
 namespace detail {

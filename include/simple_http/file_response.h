@@ -20,12 +20,12 @@
 #include <system_error>
 #include <utility>
 
-#include "config.h"
-#include "core/http_field.h"
-#include "core/mime.h"
-#include "core/types.h"
-#include "core/validators.h"
-#include "response.h"
+#include "simple_http/config.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/mime.h"
+#include "simple_http/core/types.h"
+#include "simple_http/core/validators.h"
+#include "simple_http/response.h"
 
 namespace simple_http {
 

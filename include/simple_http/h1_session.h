@@ -19,35 +19,24 @@
 #include <string_view>
 #include <utility>
 
-#include "config.h"
-#include "core/http_date.h"
-#include "core/http_field.h"
-#include "core/http_status.h"
-#include "core/types.h"
-#include "core/version.h"
-#include "engine/h1/h1_parser.h"
-#include "h2_session.h"
-#include "request.h"
-#include "response.h"
-#include "router.h"
-#include "websocket.h"
+#include "simple_http/config.h"
+#include "simple_http/core/http_date.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/http_status.h"
+#include "simple_http/core/limits.h"
+#include "simple_http/core/types.h"
+#include "simple_http/core/version.h"
+#include "simple_http/engine/h1/h1_parser.h"
+#include "simple_http/h2_session.h"
+#include "simple_http/request.h"
+#include "simple_http/response.h"
+#include "simple_http/router.h"
+#include "simple_http/websocket.h"
 
 namespace simple_http {
 
 inline constexpr std::size_t body_read_buffer_size = 8192;
 inline constexpr std::size_t head_read_buffer_size = 4096;
-
-struct H1Limits {
-    // A read that stays silent for this long closes the connection (Slowloris
-    // defense). <= 0 disables the timer, as in the Asio EngineLimits.
-    std::chrono::milliseconds idle_timeout{120000};
-    std::size_t max_header_bytes = 64 * 1024;
-    std::size_t max_body_bytes = 64 * 1024 * 1024;
-    std::size_t drain_limit_bytes = 256 * 1024;
-    std::size_t ws_max_message_bytes = 16 * 1024 * 1024;
-    // Negotiate permessage-deflate on WebSocket upgrades.
-    bool ws_compression{false};
-};
 
 namespace detail {
 

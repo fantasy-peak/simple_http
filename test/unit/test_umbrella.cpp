@@ -1,5 +1,4 @@
-// Keeps the full umbrella header compiled as C++23 (glaze + HTTP/3). The C++17
-// smoke test is otherwise the only TU that includes it.
+// Compiles the full umbrella header as C++23 (glaze + HTTP/3).
 
 #include <simple_http.h>
 

@@ -19,9 +19,9 @@
 #include <utility>
 #include <vector>
 
-#include "core/http_field.h" // trim_ows
-#include "core/mime.h"       // MultipartForm::file() defaults content type by extension
-#include "core/types.h"      // iequals_ci / contains_ctl
+#include "simple_http/core/http_field.h" // trim_ows
+#include "simple_http/core/mime.h"       // MultipartForm::file() defaults content type by extension
+#include "simple_http/core/types.h"      // iequals_ci / contains_ctl
 
 namespace simple_http {
 

@@ -17,16 +17,15 @@
 #include <utility>
 #include <vector>
 
-#include "core/http_method.h"
-#include "core/http_status.h" // reason_phrase for the default response descriptions
+#include "simple_http/core/http_method.h"
+#include "simple_http/core/http_status.h" // reason_phrase for the default response descriptions
 
 namespace simple_http {
 namespace openapi {
 
 // The default "no descriptor": Router::route's trailing parameter type, so a
 // route that passes nothing is not documented. Declared in this glaze-free
-// header so it exists even when the glaze-gated openapi.h is disabled in a
-// C++17 build.
+// header so it exists even when the glaze-gated openapi.h is disabled.
 struct NoDoc {};
 
 // A declared response header (OAS `responses.<code>.headers.<name>`) — the

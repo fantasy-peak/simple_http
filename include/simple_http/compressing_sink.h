@@ -19,13 +19,13 @@
 #include <system_error>
 #include <utility>
 
-#include "config.h"
-#include "core/compression.h"
-#include "core/content_encoding.h"
-#include "core/http_field.h"
-#include "core/http_status.h"
-#include "proto/headers.h"
-#include "response.h"
+#include "simple_http/config.h"
+#include "simple_http/core/compression.h"
+#include "simple_http/core/content_encoding.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/http_status.h"
+#include "simple_http/proto/headers.h"
+#include "simple_http/response.h"
 
 namespace simple_http {
 

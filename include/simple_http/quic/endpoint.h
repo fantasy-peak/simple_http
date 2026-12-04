@@ -43,14 +43,14 @@
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/corosio/io_context.hpp>
 
-#include "../config.h"
-#include "../core/logging.h"
-#include "../core/span.h"
-#include "../core/types.h"
-#include "../quic_udp.h"
-#include "connection.h"
-#include "endpoint_type.h"
-#include "tls.h"
+#include "simple_http/config.h"
+#include "simple_http/core/logging.h"
+#include "simple_http/core/span.h"
+#include "simple_http/core/types.h"
+#include "simple_http/quic/connection.h"
+#include "simple_http/quic/endpoint_type.h"
+#include "simple_http/quic/tls.h"
+#include "simple_http/quic/udp.h"
 
 #include <algorithm>
 #include <array>

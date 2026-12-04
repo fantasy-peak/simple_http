@@ -2,12 +2,6 @@
 
 // Core protocol-agnostic value types. Only the standard library is required.
 
-#if defined(__has_include)
-#if __has_include(<version>)
-#include <version> // __cpp_lib_generic_unordered_lookup
-#endif
-#endif
-
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -214,23 +208,8 @@ struct StringHash {
 
 namespace detail {
 
-// Heterogeneous lookup for a std::unordered_map keyed by std::string. P0919
-// (transparent unordered lookup) only exists in C++20; on the C++17 baseline
-// the key has to be materialized, so that path pays one std::string
-// construction per lookup. Centralised here so callers do not each grow an
-// #if, and so the cost is visible in one place.
-#if defined(__cpp_lib_generic_unordered_lookup) && __cpp_lib_generic_unordered_lookup >= 201911L
+// Heterogeneous lookup; the map must have a transparent hash/equal.
 template <typename Map, typename Key> inline auto unordered_find(Map &map, const Key &key) { return map.find(key); }
-#else
-template <typename Map, typename Key> inline auto unordered_find(Map &map, const Key &key) {
-    // Map & deduces to const Map for const lvalues, so one overload serves both.
-    if constexpr (std::is_same_v<Key, typename Map::key_type>) {
-        return map.find(key);
-    } else {
-        return map.find(typename Map::key_type(key));
-    }
-}
-#endif
 
 } // namespace detail
 

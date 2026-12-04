@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "../config.h"
+#include "simple_http/config.h"
 
 namespace simple_http {
 

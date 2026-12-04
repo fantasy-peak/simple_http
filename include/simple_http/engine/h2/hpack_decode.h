@@ -29,8 +29,8 @@
 #include <utility>
 #include <vector>
 
-#include "hpack_huffman.h"      // http_huffman_decode, SIMPLE_HTTP_HUFFMAN_OK
-#include "hpack_static_table.h" // http2_header_static_table
+#include "simple_http/engine/h2/hpack_huffman.h"      // http_huffman_decode, SIMPLE_HTTP_HUFFMAN_OK
+#include "simple_http/engine/h2/hpack_static_table.h" // http2_header_static_table
 
 namespace simple_http::codec {
 

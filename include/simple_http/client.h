@@ -24,28 +24,28 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
-#include "client_errors.h"
-#include "client_stream.h"
-#include "config.h"
-#include "cookie_jar.h"
-#include "core/base64.h"
-#include "core/content_encoding.h"
-#include "core/http_field.h"
-#include "core/http_method.h"
-#include "core/http_status.h"
-#include "core/resolve.h"
-#include "core/types.h"
-#include "engine/h1/h1_parser.h"
-#include "engine/h2/h2_frame.h"
-#include "engine/h2/hpack_decode.h"
-#include "engine/h2/hpack_encoder.h"
-#include "proto/headers.h"
-#include "sse.h"
-#include "url_parse.h"
-#include "websocket.h"
+#include "simple_http/client_errors.h"
+#include "simple_http/client_stream.h"
+#include "simple_http/config.h"
+#include "simple_http/cookie_jar.h"
+#include "simple_http/core/base64.h"
+#include "simple_http/core/content_encoding.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/http_method.h"
+#include "simple_http/core/http_status.h"
+#include "simple_http/core/resolve.h"
+#include "simple_http/core/types.h"
+#include "simple_http/core/url_parse.h"
+#include "simple_http/engine/h1/h1_parser.h"
+#include "simple_http/engine/h2/h2_frame.h"
+#include "simple_http/engine/h2/hpack_decode.h"
+#include "simple_http/engine/h2/hpack_encoder.h"
+#include "simple_http/proto/headers.h"
+#include "simple_http/sse.h"
+#include "simple_http/websocket.h"
 
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3) && defined(__linux__)
-#include "h3_client.h"
+#include "simple_http/h3_client.h"
 #endif
 
 namespace simple_http {

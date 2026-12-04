@@ -15,7 +15,7 @@
 #include <nghttp3/nghttp3.h>
 #include <openssl/rand.h>
 
-#include "../../core/span.h"
+#include "simple_http/core/span.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>

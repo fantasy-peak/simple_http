@@ -11,15 +11,15 @@
 #include <utility>
 #include <vector>
 
-#include "config.h"
-#include "core/http_field.h"
-#include "core/logging.h"
-#include "core/source_location.h"
-#include "core/span.h"
-#include "core/types.h"
-#include "request.h"
-#include "response.h"
-#include "router.h"
+#include "simple_http/config.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/logging.h"
+#include "simple_http/core/source_location.h"
+#include "simple_http/core/span.h"
+#include "simple_http/core/types.h"
+#include "simple_http/request.h"
+#include "simple_http/response.h"
+#include "simple_http/router.h"
 
 namespace simple_http {
 

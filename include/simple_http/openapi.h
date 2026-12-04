@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/glaze_support.h"
+#include "simple_http/core/glaze_support.h"
 
 #if SIMPLE_HTTP_HAS_GLAZE
 
@@ -33,9 +33,9 @@
 #include <variant>
 #include <vector>
 
-#include "openapi_doc.h" // OpenApiSpec / OperationInfo, the model schema_json feeds
-#include "params.h"      // simple_http::path_params (openapi:: aliases it)
-#include "request.h"     // Request::param / Request::body for read_body
+#include "simple_http/openapi_doc.h" // OpenApiSpec / OperationInfo, the model schema_json feeds
+#include "simple_http/params.h"      // simple_http::path_params (openapi:: aliases it)
+#include "simple_http/request.h"     // Request::param / Request::body for read_body
 
 namespace simple_http {
 namespace openapi {

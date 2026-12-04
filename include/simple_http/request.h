@@ -16,13 +16,13 @@
 #include <utility>
 #include <vector>
 
-#include "app_state.h"
-#include "body.h"
-#include "config.h"
-#include "core/http_field.h"
-#include "core/http_method.h"
-#include "core/types.h"
-#include "proto/headers.h"
+#include "simple_http/app_state.h"
+#include "simple_http/body.h"
+#include "simple_http/config.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/http_method.h"
+#include "simple_http/core/types.h"
+#include "simple_http/proto/headers.h"
 
 namespace simple_http {
 

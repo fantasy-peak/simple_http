@@ -25,16 +25,16 @@
 #include <openssl/rand.h>
 #include <utility>
 
-#include "config.h"
-#include "h1_session.h"
-#include "h2_session.h"
-#include "middleware.h"
-#include "router.h"
+#include "simple_http/config.h"
+#include "simple_http/h1_session.h"
+#include "simple_http/h2_session.h"
+#include "simple_http/middleware.h"
+#include "simple_http/router.h"
 
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
-#include "engine/h3/h3_engine.h"
-#include "quic/endpoint.h"
-#include "quic/tls.h"
+#include "simple_http/engine/h3/h3_engine.h"
+#include "simple_http/quic/endpoint.h"
+#include "simple_http/quic/tls.h"
 #endif
 
 namespace simple_http {

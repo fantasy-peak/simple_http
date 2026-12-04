@@ -1,6 +1,6 @@
 // corosio native-fd UDP batch/GSO data plane smoke test.
 
-#include <simple_http/quic_udp.h>
+#include <simple_http/quic/udp.h>
 
 #include <arpa/inet.h>
 

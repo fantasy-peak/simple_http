@@ -73,22 +73,23 @@ include/
   simple_http/
     server.h                        服务端门面 + ServerConfig/监听
     client.h                        Client / RequestBuilder / ClientResponse
-    proto.h                         Request/Response/Headers 等模型
+    proto.h                         core + proto 聚合头
     body.h  request.h  response.h  websocket.h
     router.h  middleware.h  extract.h  validation.h
     h1_session.h                    HTTP/1.x 服务端会话
     h2_session.h                    HTTP/2 服务端会话（帧层 + HPACK）
     h3_client.h                     HTTP/3 客户端适配
+    client_errors.h  client_stream.h
     session.h  csrf.h  jwt.h  jwks.h  jwks_fetch.h
-    rate_limit.h  static_files.h  file_response.h  upload.h
+    rate_limit.h  file_response.h  upload.h
     multipart.h  multipart_stream.h  params.h  json.h  error_body.h
     openapi.h  openapi_doc.h  http_proxy.h  ws_proxy.h  sse.h  sse_writer.h
     app_state.h  async_queue.h  compressing_sink.h  config.h
     client/                         multipart_stream（客户端流式上传）
-    core/                           协议无关基础设施（limits/logging/http_*/url_*/压缩）
+    core/                           协议无关基础设施（limits/url_*/logging/压缩）
     proto/                          Headers、WebSocket 帧、deflate 等值类型
     engine/h1/  engine/h2/  engine/h3/   解析器与协议引擎
-    quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（宏门控）
+    quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（udp.h，宏门控）
 test/
   unit/                             Catch2 单测（372 个 TEST_CASE）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）

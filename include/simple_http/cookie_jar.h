@@ -26,11 +26,11 @@
 #include <string_view>
 #include <vector>
 
-#include "core/http_date.h" // parse_http_date
-#include "core/http_field.h"
-#include "core/types.h" // iequals_ci (Domain matching)
-#include "proto/headers.h"
-#include "url_parse.h" // parse_url
+#include "simple_http/core/http_date.h" // parse_http_date
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/types.h"     // iequals_ci (Domain matching)
+#include "simple_http/core/url_parse.h" // parse_url
+#include "simple_http/proto/headers.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 

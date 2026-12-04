@@ -30,7 +30,7 @@
 // Gated on glaze (core/glaze_support.h): the header/payload parser uses glaze
 // reflection.
 
-#include "core/glaze_support.h"
+#include "simple_http/core/glaze_support.h"
 
 #if SIMPLE_HTTP_HAS_GLAZE
 
@@ -52,16 +52,16 @@
 #include <openssl/hmac.h>
 #include <openssl/pem.h>
 
-#include "config.h"
-#include "core/base64.h"
-#include "core/http_date.h"
-#include "core/http_field.h"
-#include "core/http_status.h"
-#include "core/types.h"
-#include "jwks.h"
-#include "request.h"
-#include "response.h"
-#include "router.h" // Middleware, Next
+#include "simple_http/config.h"
+#include "simple_http/core/base64.h"
+#include "simple_http/core/http_date.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/http_status.h"
+#include "simple_http/core/types.h"
+#include "simple_http/jwks.h"
+#include "simple_http/request.h"
+#include "simple_http/response.h"
+#include "simple_http/router.h" // Middleware, Next
 
 namespace simple_http {
 

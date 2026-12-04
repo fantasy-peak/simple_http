@@ -23,8 +23,8 @@
 
 #include <zlib.h>
 
-#include "../core/http_field.h" // trim_ows
-#include "../core/types.h"      // iequals_ci
+#include "simple_http/core/http_field.h" // trim_ows
+#include "simple_http/core/types.h"      // iequals_ci
 
 namespace simple_http {
 

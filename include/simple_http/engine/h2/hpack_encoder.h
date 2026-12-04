@@ -26,8 +26,8 @@
 #include <string_view>
 #include <utility>
 
-#include "hpack_huffman.h"
-#include "hpack_static_table.h"
+#include "simple_http/engine/h2/hpack_huffman.h"
+#include "simple_http/engine/h2/hpack_static_table.h"
 
 namespace simple_http::codec {
 

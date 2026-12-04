@@ -30,9 +30,9 @@
 #include <string_view>
 #include <utility>
 
-#include "../../core/http_method.h"
-#include "../../core/types.h"
-#include "../../proto/headers.h"
+#include "simple_http/core/http_method.h"
+#include "simple_http/core/types.h"
+#include "simple_http/proto/headers.h"
 
 namespace simple_http {
 

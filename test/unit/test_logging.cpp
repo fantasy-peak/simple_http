@@ -1,7 +1,6 @@
 // core/logging: the structured record path. Fields are typed attributes on the
 // record (Go log/slog / Rust tracing shape); the sink owns the encoding, which
-// a capturing sink stands in for here. (The JSON sink module was dropped from
-// this port; test/cpp17 covers the remaining log surface.)
+// a capturing sink stands in for here.
 
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>

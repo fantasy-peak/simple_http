@@ -17,7 +17,7 @@
 // here is gated on SIMPLE_HTTP_HAS_GLAZE (core/glaze_support.h); a build without
 // glaze does not see these helpers.
 
-#include "core/glaze_support.h"
+#include "simple_http/core/glaze_support.h"
 
 #if SIMPLE_HTTP_HAS_GLAZE
 
@@ -25,13 +25,13 @@
 #include <string>
 #include <utility>
 
-#include "body.h"
-#include "config.h"
-#include "core/http_status.h"
-#include "core/mime.h"
-#include "core/types.h"
-#include "request.h"
-#include "response.h"
+#include "simple_http/body.h"
+#include "simple_http/config.h"
+#include "simple_http/core/http_status.h"
+#include "simple_http/core/mime.h"
+#include "simple_http/core/types.h"
+#include "simple_http/request.h"
+#include "simple_http/response.h"
 
 namespace simple_http {
 

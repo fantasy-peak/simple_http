@@ -18,7 +18,7 @@
 // reflection, so a translation unit without glaze on its include path does not
 // see this header.
 
-#include "core/glaze_support.h"
+#include "simple_http/core/glaze_support.h"
 
 #if SIMPLE_HTTP_HAS_GLAZE
 
@@ -35,7 +35,7 @@
 #include <openssl/evp.h>
 #include <openssl/param_build.h>
 
-#include "core/base64.h"
+#include "simple_http/core/base64.h"
 
 namespace simple_http {
 

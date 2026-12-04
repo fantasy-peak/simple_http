@@ -13,8 +13,8 @@
 #include <string>
 #include <utility>
 
-#include "body.h"
-#include "config.h"
+#include "simple_http/body.h"
+#include "simple_http/config.h"
 
 namespace simple_http {
 

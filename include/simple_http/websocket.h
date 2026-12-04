@@ -17,9 +17,9 @@
 #include <string_view>
 #include <utility>
 
-#include "config.h"
-#include "proto/ws_deflate.h"
-#include "proto/ws_frame.h"
+#include "simple_http/config.h"
+#include "simple_http/proto/ws_deflate.h"
+#include "simple_http/proto/ws_frame.h"
 
 namespace simple_http {
 

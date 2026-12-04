@@ -10,8 +10,8 @@
 #include <system_error>
 #include <utility>
 
-#include "config.h"
-#include "proto/headers.h"
+#include "simple_http/config.h"
+#include "simple_http/proto/headers.h"
 
 namespace simple_http {
 

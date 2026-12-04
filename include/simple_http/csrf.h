@@ -32,15 +32,15 @@
 #include <utility>
 #include <vector>
 
-#include "config.h"
-#include "core/http_field.h"
-#include "core/http_method.h"
-#include "core/http_status.h"
-#include "core/types.h" // constant_time_equal
-#include "request.h"
-#include "response.h"
-#include "router.h"
-#include "session.h" // random_token / detail::format_cookie
+#include "simple_http/config.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/http_method.h"
+#include "simple_http/core/http_status.h"
+#include "simple_http/core/types.h" // constant_time_equal
+#include "simple_http/request.h"
+#include "simple_http/response.h"
+#include "simple_http/router.h"
+#include "simple_http/session.h" // random_token / detail::format_cookie
 
 namespace simple_http {
 

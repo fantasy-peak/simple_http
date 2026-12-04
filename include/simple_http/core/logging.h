@@ -1,6 +1,6 @@
 #pragma once
 
-// Logging facade (C++17 port).
+// Logging facade.
 //
 // The library never writes to a stream itself. It formats a record and hands it
 // to whatever LogSink is installed, so a deployment can route records into
@@ -11,14 +11,8 @@
 // a set of typed `attrs` (key + value), the shape Go's `log/slog` and Rust's
 // `tracing` settled on.
 //
-// C++17 substitutions relative to the C++23 implementation:
-//   * std::format / std::format_string -> core/format.h's `{}` subset;
-//   * std::source_location              -> core/source_location.h;
-//   * std::span<const Attr>             -> simple_http::span<const Attr>;
-//   * std::atomic<std::shared_ptr<>>    -> gated on __cpp_lib_atomic_shared_ptr:
-//     std::atomic<std::shared_ptr<LogSink>> when available, otherwise the
-//     atomic_load/atomic_store free functions (the C++17 spelling of the same
-//     guarantee: a reader inside a sink keeps that sink alive across a swap).
+// core/format.h supplies the small `{}` formatter; source_location and span
+// alias the std types.
 //
 // Logging can be compiled out entirely with SIMPLE_HTTP_ENABLE_LOG=0, or
 // compiled down to a minimum level with SIMPLE_HTTP_LOG_ACTIVE_LEVEL.
@@ -38,10 +32,10 @@
 #include <variant>
 #include <vector>
 
-#include "format.h"
-#include "source_location.h"
-#include "span.h"
-#include "types.h"
+#include "simple_http/core/format.h"
+#include "simple_http/core/source_location.h"
+#include "simple_http/core/span.h"
+#include "simple_http/core/types.h"
 
 namespace simple_http {
 
@@ -144,15 +138,8 @@ class LogSink {
 
 namespace detail {
 
-// The installed sink. std::atomic<std::shared_ptr<>> where the standard library
-// provides it (C++20+), with the C++17 free functions as the fallback. Either
-// spelling gives a reader a single atomic load, a writer a safe swap, and a
-// thread inside a sink its own shared_ptr, so a swap cannot pull the sink out
-// from under it. The feature test keeps the headers parsing under -std=c++17
-// (test_cpp17_smoke) without tripping the C++20 deprecation warning on C++23
-// builds.
-#if defined(__cpp_lib_atomic_shared_ptr) && __cpp_lib_atomic_shared_ptr >= 201711L
-
+// The installed sink. Atomic swap: a reader keeps its own shared_ptr, so a
+// concurrent set_log_sink cannot free the sink under it.
 inline std::atomic<std::shared_ptr<LogSink>> &sink_slot() noexcept {
     static std::atomic<std::shared_ptr<LogSink>> slot;
     return slot;
@@ -163,19 +150,6 @@ inline std::shared_ptr<LogSink> load_sink() noexcept { return sink_slot().load(s
 inline void store_sink(std::shared_ptr<LogSink> sink) noexcept {
     sink_slot().store(std::move(sink), std::memory_order_release);
 }
-
-#else
-
-inline std::shared_ptr<LogSink> &sink_slot() noexcept {
-    static std::shared_ptr<LogSink> slot;
-    return slot;
-}
-
-inline std::shared_ptr<LogSink> load_sink() noexcept { return std::atomic_load(&sink_slot()); }
-
-inline void store_sink(std::shared_ptr<LogSink> sink) noexcept { std::atomic_store(&sink_slot(), std::move(sink)); }
-
-#endif
 
 // Appends an attr's rendered value directly to the log line, avoiding a
 // temporary string per attribute.

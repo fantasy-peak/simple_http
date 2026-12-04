@@ -2,7 +2,7 @@
 
 // HTTP/3 client for the coroutine backend: one QUIC connection per exchange,
 // buffered request and response. nghttp3 owns framing/QPACK; ngtcp2 owns QUIC.
-// Linux only, like the QUIC data plane in quic_udp.h.
+// Linux only, like the QUIC data plane in quic/udp.h.
 //
 // Requests are limited to an up-front body and a buffered response. 0-RTT early
 // data is supported when the caller opts in and a ticket is cached; there is no
@@ -43,18 +43,18 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 
-#include "client_errors.h"
-#include "config.h"
-#include "core/http_field.h"
-#include "core/http_method.h"
-#include "core/resolve.h"
-#include "core/span.h"
-#include "core/types.h"
-#include "engine/h3/h3_callbacks.h"
-#include "proto/headers.h"
-#include "quic/connection.h"
-#include "quic/tls.h"
-#include "quic_udp.h"
+#include "simple_http/client_errors.h"
+#include "simple_http/config.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/http_method.h"
+#include "simple_http/core/resolve.h"
+#include "simple_http/core/span.h"
+#include "simple_http/core/types.h"
+#include "simple_http/engine/h3/h3_callbacks.h"
+#include "simple_http/proto/headers.h"
+#include "simple_http/quic/connection.h"
+#include "simple_http/quic/tls.h"
+#include "simple_http/quic/udp.h"
 
 namespace simple_http::h3 {
 

@@ -28,8 +28,8 @@
 #include <cstdint>
 #include <functional>
 
-#include "../core/logging.h"
-#include "../core/types.h"
+#include "simple_http/core/logging.h"
+#include "simple_http/core/types.h"
 
 namespace simple_http::quic {
 

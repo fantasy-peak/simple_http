@@ -9,14 +9,14 @@
 #include <utility>
 #include <vector>
 
-#include "client.h"
-#include "core/http_field.h"
-#include "core/http_status.h"
-#include "core/types.h"
-#include "request.h"
-#include "response.h"
-#include "router.h"
-#include "url_parse.h"
+#include "simple_http/client.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/http_status.h"
+#include "simple_http/core/types.h"
+#include "simple_http/core/url_parse.h"
+#include "simple_http/request.h"
+#include "simple_http/response.h"
+#include "simple_http/router.h"
 
 namespace simple_http {
 

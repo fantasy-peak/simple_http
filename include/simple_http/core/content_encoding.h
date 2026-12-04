@@ -27,10 +27,10 @@
 #include <string>
 #include <string_view>
 
-#include "accept_encoding.h" // parse_accept_encoding / coding_q
-#include "compression.h"
-#include "http_field.h" // trim_ows / value_has_token
-#include "qvalue.h"     // parse_qvalue
+#include "simple_http/core/accept_encoding.h" // parse_accept_encoding / coding_q
+#include "simple_http/core/compression.h"
+#include "simple_http/core/http_field.h" // trim_ows / value_has_token
+#include "simple_http/core/qvalue.h"     // parse_qvalue
 
 #include <brotli/decode.h>
 #include <brotli/encode.h>

@@ -17,10 +17,10 @@
 #include <system_error>
 #include <utility>
 
-#include "body.h"
-#include "config.h"
-#include "core/types.h"
-#include "request.h"
+#include "simple_http/body.h"
+#include "simple_http/config.h"
+#include "simple_http/core/types.h"
+#include "simple_http/request.h"
 
 namespace simple_http {
 

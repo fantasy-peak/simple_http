@@ -8,11 +8,6 @@
 // host-order port with no native storage. This wrapper keeps one
 // zero-initialised sockaddr_storage and exposes the few operations the endpoint
 // and connection need, with lossless conversion in both directions.
-//
-// It replaces asio::ip::udp::endpoint one-for-one. The old connection also used
-// asio::ip::tcp::endpoint for `peer()` (the rest of the library models a peer
-// as a TCP endpoint); QUIC has no port of its own to report, so the same type
-// carries the UDP address there too.
 
 #include <boost/corosio/endpoint.hpp>
 #include <boost/corosio/ip_address.hpp>
@@ -28,6 +23,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "simple_http/config.h"
+
 namespace simple_http::quic {
 
 class Endpoint {
@@ -39,8 +36,7 @@ class Endpoint {
     [[nodiscard]] void *data() noexcept { return &m_storage; }
     [[nodiscard]] const void *data() const noexcept { return &m_storage; }
 
-    // How many bytes data() can hold. Matches the old asio endpoint's
-    // capacity(), which the receive setup used to bound msg_namelen.
+    // How many bytes data() can hold; bounds msg_namelen on receive.
     [[nodiscard]] std::size_t capacity() const noexcept { return sizeof(m_storage); }
 
     // Set the length of the address actually stored in data(). Values past

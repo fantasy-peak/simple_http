@@ -15,7 +15,7 @@
 //
 // Everything here is gated on SIMPLE_HTTP_HAS_GLAZE (core/glaze_support.h).
 
-#include "core/glaze_support.h"
+#include "simple_http/core/glaze_support.h"
 
 #if SIMPLE_HTTP_HAS_GLAZE
 
@@ -27,8 +27,8 @@
 #include <utility>
 #include <vector>
 
-#include "core/types.h"
-#include "request.h"
+#include "simple_http/core/types.h"
+#include "simple_http/request.h"
 
 namespace simple_http {
 

@@ -37,15 +37,15 @@
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
 
-#include "../config.h"
-#include "../core/logging.h"
-#include "../core/span.h"
-#include "../core/types.h"
-#include "endpoint_type.h"
-#include "ngtcp2_config.h"
-#include "ngtcp2_crypto.h"
-#include "protocol.h"
-#include "tls.h"
+#include "simple_http/config.h"
+#include "simple_http/core/logging.h"
+#include "simple_http/core/span.h"
+#include "simple_http/core/types.h"
+#include "simple_http/quic/endpoint_type.h"
+#include "simple_http/quic/ngtcp2_config.h"
+#include "simple_http/quic/ngtcp2_crypto.h"
+#include "simple_http/quic/protocol.h"
+#include "simple_http/quic/tls.h"
 
 #include <algorithm>
 #include <array>
@@ -72,7 +72,7 @@
 #if defined(__linux__)
 // The GSO knobs (SOL_UDP, UDP_SEGMENT) have to be visible before the
 // `kPacketsPerFlush` probe below evaluates. The corosio data plane
-// (quic_udp.h) already includes the kernel header, and the libc <netinet/udp.h>
+// (quic/udp.h) already includes the kernel header, and the libc <netinet/udp.h>
 // must not be mixed with it: both declare `struct udphdr`, and the redefinition
 // is a compile error. Include the same header here so raw_send_datagram keeps
 // UDP_SEGMENT when it is used on its own (the old client sink and the

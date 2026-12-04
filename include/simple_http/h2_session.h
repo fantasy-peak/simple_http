@@ -22,22 +22,23 @@
 #include <utility>
 #include <vector>
 
-#include "async_queue.h"
-#include "body.h"
-#include "config.h"
-#include "core/http_date.h"
-#include "core/http_field.h"
-#include "core/http_method.h"
-#include "core/http_status.h"
-#include "core/types.h"
-#include "core/version.h"
-#include "engine/h2/h2_frame.h"
-#include "engine/h2/hpack_decode.h"
-#include "engine/h2/hpack_encoder.h"
-#include "request.h"
-#include "response.h"
-#include "router.h"
-#include "websocket.h"
+#include "simple_http/async_queue.h"
+#include "simple_http/body.h"
+#include "simple_http/config.h"
+#include "simple_http/core/http_date.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/http_method.h"
+#include "simple_http/core/http_status.h"
+#include "simple_http/core/limits.h"
+#include "simple_http/core/types.h"
+#include "simple_http/core/version.h"
+#include "simple_http/engine/h2/h2_frame.h"
+#include "simple_http/engine/h2/hpack_decode.h"
+#include "simple_http/engine/h2/hpack_encoder.h"
+#include "simple_http/request.h"
+#include "simple_http/response.h"
+#include "simple_http/router.h"
+#include "simple_http/websocket.h"
 
 namespace simple_http {
 
@@ -71,34 +72,8 @@ using codec::parse_frame_header;
 using codec::read_u32;
 using codec::serialize_frame_header;
 
-inline constexpr std::int64_t h2_default_window = 65535;
-inline constexpr std::uint32_t h2_default_max_frame_size = 16384;
 inline constexpr std::uint32_t h2_max_frame_size_limit = 16777215;
 inline constexpr std::uint32_t h2_max_window = 0x7FFFFFFFU;
-
-struct H2Limits {
-    // A connection with no bytes in either direction for this long is closed.
-    // <= 0 disables the timer. Writes count as activity, so a handler streaming
-    // to a silent-but-reading peer is not mistaken for an idle connection.
-    std::chrono::milliseconds idle_timeout{120000};
-    std::int64_t initial_window = h2_default_window;
-    std::uint32_t max_frame_size = h2_default_max_frame_size;
-    std::uint32_t max_concurrent_streams = 200;
-    std::size_t max_header_list_size = 64 * 1024;
-    std::size_t max_body_bytes = 64 * 1024 * 1024;
-    std::size_t body_queue_frames = 16;
-    std::size_t max_queued_streams = 0;
-    bool enable_connect_protocol = true;
-    // Negotiate permessage-deflate on RFC 8441 WebSocket streams.
-    bool ws_compression{false};
-
-    // Rapid Reset (CVE-2023-44487) defense: how many streams may wait for a
-    // handler slot on top of max_concurrent_streams. 0 follows the concurrent
-    // cap, matching the Asio implementation's EngineLimits.
-    [[nodiscard]] std::size_t effective_max_queued_streams() const noexcept {
-        return max_queued_streams != 0 ? max_queued_streams : max_concurrent_streams;
-    }
-};
 
 // RFC 8441 upstream request replayed as stream 1 after an HTTP/1.1 h2c upgrade
 // (RFC 9113 §3.2). The original request is not sent again over HTTP/2.

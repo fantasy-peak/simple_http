@@ -33,13 +33,13 @@
 #include <unordered_map>
 #include <utility>
 
-#include "config.h"
-#include "core/http_field.h"
-#include "core/http_status.h"
-#include "core/types.h" // StringHash / detail::unordered_find
-#include "request.h"
-#include "response.h"
-#include "router.h"
+#include "simple_http/config.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/http_status.h"
+#include "simple_http/core/types.h" // StringHash / detail::unordered_find
+#include "simple_http/request.h"
+#include "simple_http/response.h"
+#include "simple_http/router.h"
 
 namespace simple_http {
 namespace middleware {

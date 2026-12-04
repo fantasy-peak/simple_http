@@ -30,7 +30,7 @@
 #include <string_view>
 #include <vector>
 
-#include "types.h" // hex_digit_value
+#include "simple_http/core/types.h" // hex_digit_value
 
 namespace simple_http {
 

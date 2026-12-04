@@ -23,13 +23,13 @@
 #include <utility>
 #include <vector>
 
-#include "../client.h"
-#include "../client_stream.h"
-#include "../config.h"
-#include "../core/http_field.h"
-#include "../core/mime.h"
-#include "../core/types.h"
-#include "../multipart.h"
+#include "simple_http/client.h"
+#include "simple_http/client_stream.h"
+#include "simple_http/config.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/mime.h"
+#include "simple_http/core/types.h"
+#include "simple_http/multipart.h"
 
 namespace simple_http {
 

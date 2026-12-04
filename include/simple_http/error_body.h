@@ -18,9 +18,9 @@
 #include <string_view>
 #include <utility>
 
-#include "config.h"
-#include "core/http_status.h"
-#include "response.h"
+#include "simple_http/config.h"
+#include "simple_http/core/http_status.h"
+#include "simple_http/response.h"
 
 namespace simple_http {
 

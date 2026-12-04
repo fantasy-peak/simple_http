@@ -18,8 +18,8 @@
 #include <string>
 #include <string_view>
 
-#include "compat.h"     // starts_with
-#include "http_field.h" // trim_ows
+#include "simple_http/core/compat.h"     // starts_with
+#include "simple_http/core/http_field.h" // trim_ows
 
 namespace simple_http {
 

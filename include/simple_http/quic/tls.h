@@ -18,9 +18,9 @@
 #include <string_view>
 #include <utility>
 
-#include "../core/logging.h"
-#include "../core/types.h"
-#include "ngtcp2_crypto.h"
+#include "simple_http/core/logging.h"
+#include "simple_http/core/types.h"
+#include "simple_http/quic/ngtcp2_crypto.h"
 
 namespace simple_http::quic {
 

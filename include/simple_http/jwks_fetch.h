@@ -4,7 +4,7 @@
 // cap the body, and return the raw JSON. Parsing/validation lives in jwks.h;
 // callers decide when to refresh (there is no background cache).
 
-#include "client.h"
+#include "simple_http/client.h"
 
 #include <cstddef>
 #include <string>

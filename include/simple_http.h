@@ -11,8 +11,6 @@
 #include "simple_http/error_body.h"
 #include "simple_http/extract.h"
 #include "simple_http/file_response.h"
-#include "simple_http/h1_session.h"
-#include "simple_http/h2_session.h"
 #include "simple_http/http_proxy.h"
 #include "simple_http/json.h"
 #include "simple_http/jwks.h"
@@ -35,6 +33,4 @@
 #include "simple_http/websocket.h"
 #include "simple_http/ws_proxy.h"
 
-#if defined(__linux__)
-#include "simple_http/quic_udp.h"
-#endif
+#include "simple_http/quic/udp.h"

@@ -2,9 +2,8 @@
 
 #if defined(__linux__)
 
-// QUIC UDP data plane on corosio: readiness comes from udp_socket::wait(),
-// batching and GSO stay raw (sendmmsg + UDP_SEGMENT, recvmmsg). This mirrors
-// the Asio path's syscall pattern; see MIGRATION.md (POSIX only).
+// QUIC UDP data plane on corosio: readiness from udp_socket::wait(), with raw
+// batching and GSO (sendmmsg + UDP_SEGMENT, recvmmsg). POSIX only.
 
 #include <array>
 #include <cerrno>
@@ -22,7 +21,7 @@
 #include <linux/udp.h>
 #endif
 
-#include "config.h"
+#include "simple_http/config.h"
 
 namespace simple_http {
 

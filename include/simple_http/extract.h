@@ -36,17 +36,17 @@
 #include <type_traits>
 #include <utility>
 
-#include "config.h"
-#include "core/glaze_support.h"
-#include "core/http_status.h"
-#include "core/types.h"
-#include "error_body.h"
-#include "json.h"
-#include "params.h"
-#include "request.h"
-#include "response.h"
-#include "router.h" // Handler
-#include "validation.h"
+#include "simple_http/config.h"
+#include "simple_http/core/glaze_support.h"
+#include "simple_http/core/http_status.h"
+#include "simple_http/core/types.h"
+#include "simple_http/error_body.h"
+#include "simple_http/json.h"
+#include "simple_http/params.h"
+#include "simple_http/request.h"
+#include "simple_http/response.h"
+#include "simple_http/router.h" // Handler
+#include "simple_http/validation.h"
 
 namespace simple_http {
 
