@@ -1,10 +1,17 @@
 #pragma once
 
-// WebSocket reverse proxy. The upstream leg is opened with
-// Client::open_websocket; both legs then relay messages, preserving text/binary
-// and letting each WebSocket instance handle Ping/Pong and the Close handshake.
-// This is a message-level proxy, so each leg negotiates permessage-deflate
-// independently and the frontend is never re-framed from a byte tunnel.
+// WebSocket reverse proxy helpers.
+//
+// The server's ws proxy routes now use the byte-level tunnel in
+// detail/ws_tunnel.h, the same shape as Go's httputil.ReverseProxy: forward the
+// upgrade handshake, relay a non-101 response verbatim, and after 101 splice the
+// two byte streams without decoding a single frame. Fragmentation, masking,
+// permessage-deflate and protocol extensions therefore pass through untouched.
+//
+// The message-level helpers below remain public API for callers that need to
+// re-frame each leg independently (for example to translate extensions);
+// open_ws_upstream and relay_ws_proxy open the upstream leg with
+// Client::open_websocket and relay whole messages.
 
 #include <algorithm>
 #include <array>

@@ -66,6 +66,10 @@ struct HttpProxyTarget {
     bool verify_peer{true};
     std::string ca_file;
     ResolveFn resolve;
+    // Whole-request deadline for the upstream hop (0 = no deadline). Without
+    // one an unresponsive backend parks the inbound request forever and the
+    // failure surfaces as whatever an outer proxy decides, not as a logged 502.
+    std::chrono::milliseconds request_timeout{0};
     HttpProxyHooks hooks;
 };
 

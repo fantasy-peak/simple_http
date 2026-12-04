@@ -127,6 +127,7 @@ inline capy::task<void> run_http_proxy(Request &req, Response &res, const HttpPr
     config.cookies = false;
     config.max_redirects = 0;
     config.max_body_bytes = http_proxy_max_response_body;
+    config.request_timeout = target.request_timeout;
 
     const std::uint16_t port = target.port == 0 ? (target.tls ? https_port : http_port) : target.port;
     std::string url = target.tls ? "https://" : "http://";

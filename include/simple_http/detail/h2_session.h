@@ -32,6 +32,7 @@
 #include "simple_http/core/types.h"
 #include "simple_http/core/version.h"
 #include "simple_http/detail/async_queue.h"
+#include "simple_http/detail/ws_tunnel.h"
 #include "simple_http/engine/h2/h2_frame.h"
 #include "simple_http/engine/h2/hpack_decode.h"
 #include "simple_http/engine/h2/hpack_encoder.h"
@@ -1318,24 +1319,68 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             co_return;
         }
 
-        // Connect the backend before the 200 so an upstream failure is a 502
-        // on the extended-CONNECT stream, not a tunnel that immediately dies.
-        std::unique_ptr<WebSocket> upstream;
+        // Proxy leg: byte-level tunnel, the RFC 8441 counterpart of the h1
+        // Upgrade path (Go's httputil.ReverseProxy shape). Upstream negotiation
+        // happens before the 200, so a failed handshake is a 502 rather than a
+        // tunnel that immediately dies.
         if (plan.kind == WsUpgradeKind::Proxy) {
             if (!m_router.ws_proxy_ready()) {
                 co_await send_status(status::bad_gateway, "bad gateway\n");
                 co_return;
             }
-            auto [up_ec, connected] = co_await m_router.open_ws_upstream(m_context, request, *plan.proxy);
-            if (up_ec || !connected) {
-                if (up_ec == std::errc::invalid_argument) {
-                    co_await send_status(status::bad_request, "bad request\n");
-                } else {
-                    co_await send_status(status::bad_gateway, "bad gateway\n");
-                }
+            auto tunnel = co_await ::simple_http::detail::open_ws_tunnel(m_context, request, *plan.proxy);
+            if (tunnel.ec) {
+                SIMPLE_HTTP_ERROR_LOG("ws proxy {} -> {}:{} failed: {}", request.path(), plan.proxy->host,
+                                      plan.proxy->port, tunnel.ec.message());
+                const bool bad_request = tunnel.ec == std::errc::invalid_argument;
+                co_await send_status(bad_request ? status::bad_request : status::bad_gateway,
+                                     bad_request ? "bad request\n" : "bad gateway\n");
                 co_return;
             }
-            upstream = std::move(connected);
+            if (tunnel.status != status::switching_protocols) {
+                // Relay the backend's refusal (401/403/302/...) instead of
+                // inventing a 502; the browser then fails the handshake for the
+                // same reason a direct connection would.
+                std::string block;
+                h2::hpack_append_status(block, tunnel.status);
+                for (const auto &[name, value] : tunnel.headers) {
+                    if (is_hop_by_hop_field(name) || contains_ctl(name) || contains_ctl(value)) {
+                        continue;
+                    }
+                    if (iequals_ci(name, "content-length") || iequals_ci(name, "transfer-encoding")) {
+                        continue;
+                    }
+                    h2::hpack_append_literal(block, name, value);
+                }
+                if (co_await send_response_head(stream->id, std::move(block), false) != Error{}) {
+                    co_return;
+                }
+                (void)co_await send_response_data(stream->id, tunnel.body, true);
+                co_return;
+            }
+
+            std::string block;
+            block.reserve(128);
+            h2::hpack_append_status(block, status::ok);
+            h2::hpack_append_literal(block, "date", http_date_now());
+            h2::hpack_append_literal(block, "server", server_product);
+            if (const auto protocol = tunnel.headers.get("sec-websocket-protocol"); protocol.has_value()) {
+                h2::hpack_append_literal(block, "sec-websocket-protocol", *protocol);
+            }
+            if (const auto extensions = tunnel.headers.get("sec-websocket-extensions"); extensions.has_value()) {
+                h2::hpack_append_literal(block, "sec-websocket-extensions", *extensions);
+            }
+            if (co_await send_response_head(stream->id, std::move(block), false) != Error{}) {
+                co_return;
+            }
+
+            WsH2Stream ws_stream(*this, stream->id, queue);
+            co_await ::simple_http::detail::run_ws_tunnel(ws_stream, *tunnel.backend, {}, std::move(tunnel.initial),
+                                                          plan.proxy->idle_timeout);
+            if (!stream->reset && !stream->local_end && !m_closing) {
+                (void)co_await send_response_data(stream->id, {}, true);
+            }
+            co_return;
         }
 
         WsDeflateConfig deflate;
@@ -1368,11 +1413,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         WebSocket ws(capy::any_stream(&tunnel), std::move(ws_options));
         bool threw = false;
         try {
-            if (upstream) {
-                co_await m_router.relay_ws_proxy(ws, *upstream, plan.proxy->idle_timeout);
-            } else {
-                co_await m_router.dispatch_ws(request, ws);
-            }
+            co_await m_router.dispatch_ws(request, ws);
         } catch (...) {
             threw = true;
         }

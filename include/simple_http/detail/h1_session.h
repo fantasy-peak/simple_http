@@ -24,9 +24,11 @@
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/limits.h"
+#include "simple_http/core/logging.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/version.h"
 #include "simple_http/detail/h2_session.h"
+#include "simple_http/detail/ws_tunnel.h"
 #include "simple_http/engine/h1/h1_parser.h"
 #include "simple_http/request.h"
 #include "simple_http/response.h"
@@ -787,23 +789,40 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                     break;
                 }
 
-                // Connect the backend before the 101 so a failed upstream
-                // handshake is reported as 502 instead of a tunnel that closes.
-                std::unique_ptr<WebSocket> upstream;
+                // Proxy leg: byte-level tunnel, exactly like Go's
+                // httputil.ReverseProxy. The backend's 101 head is relayed
+                // verbatim; a non-101 is relayed as the response the backend
+                // actually produced (401/403/302), not replaced by a 502.
                 if (plan.kind == WsUpgradeKind::Proxy) {
                     if (!router.ws_proxy_ready() || context == nullptr) {
                         co_await detail::send_plain(stream, status::bad_gateway, "bad gateway\n");
                         break;
                     }
-                    auto [up_ec, connected] = co_await router.open_ws_upstream(*context, ws_request, *plan.proxy);
-                    if (up_ec || !connected) {
+                    auto tunnel = co_await ::simple_http::detail::open_ws_tunnel(*context, ws_request, *plan.proxy);
+                    if (tunnel.ec) {
+                        SIMPLE_HTTP_ERROR_LOG("ws proxy {} -> {}:{} failed: {}", ws_request.path(), plan.proxy->host,
+                                              plan.proxy->port, tunnel.ec.message());
                         const int code =
-                            up_ec == std::errc::invalid_argument ? status::bad_request : status::bad_gateway;
+                            tunnel.ec == std::errc::invalid_argument ? status::bad_request : status::bad_gateway;
                         co_await detail::send_plain(stream, code,
                                                     code == status::bad_request ? "bad request\n" : "bad gateway\n");
                         break;
                     }
-                    upstream = std::move(connected);
+                    if (tunnel.status != status::switching_protocols) {
+                        if (auto ec = co_await detail::write_all_raw(stream, tunnel.head); ec) {
+                            break;
+                        }
+                        if (!tunnel.body.empty()) {
+                            (void)co_await detail::write_all_raw(stream, tunnel.body);
+                        }
+                        break;
+                    }
+                    if (auto ec = co_await detail::write_all_raw(stream, tunnel.head); ec) {
+                        break;
+                    }
+                    co_await ::simple_http::detail::run_ws_tunnel(stream, *tunnel.backend, std::move(input),
+                                                                  std::move(tunnel.initial), plan.proxy->idle_timeout);
+                    break;
                 }
 
                 WsDeflateConfig deflate;
@@ -836,11 +855,6 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                 WsOptions ws_options;
                 ws_options.max_message_bytes = limits.ws_max_message_bytes;
                 ws_options.deflate = deflate;
-                if (upstream) {
-                    WebSocket ws(capy::any_stream(&stream), std::move(ws_options), std::move(input));
-                    co_await router.relay_ws_proxy(ws, *upstream, plan.proxy->idle_timeout);
-                    break;
-                }
                 WebSocket ws(capy::any_stream(&stream), std::move(ws_options));
                 bool ws_threw = false;
                 try {
