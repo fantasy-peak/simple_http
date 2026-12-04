@@ -5,8 +5,8 @@ Go 探针由各差分 runner 自行 `go build`。
 
 ```sh
 test/run.sh fast        # unit
-test/run.sh standard    # unit + openapi
-test/run.sh full        # + client-diff + server-diff + conformance + stress
+test/run.sh standard    # unit + e2e + openapi
+test/run.sh full        # + client-diff + server-diff + 0rtt + conformance + stress
 test/run.sh list
 test/run.sh doctor
 test/run.sh <suite> [...]          # 单套件，例如 unit / client-diff
@@ -17,7 +17,8 @@ test/run.sh unit '[h2]'            # Catch2 过滤参数跟在套件名后
 
 | 目录 | 职责 |
 |---|---|
-| `unit/` | Catch2 纯逻辑测试（保留原有 401 个用例） |
+| `unit/` | Catch2 纯逻辑测试（372 个用例） |
+| `e2e/` | 运行级端到端测试（h1/h2/ws/tls/client/h3/…） |
 | `fixtures/conformance_server.cpp` | 压力/合规脚本专用的极简 server |
 | `external/conformance/` | h2spec / h1spec / Autobahn / h3spec |
 | `external/stress/` | h2load / k6 负载与连接复用门线 |
@@ -32,13 +33,14 @@ test/run.sh unit '[h2]'            # Catch2 过滤参数跟在套件名后
 | suite | tier | 被测对象 | 依赖 |
 |---|---|---|---|
 | `unit` | fast | Catch2 纯逻辑 | xmake |
+| `e2e` | standard | 端到端切片（运行真实 server/client） | xmake、aioquic（仅 h3_server） |
 | `openapi` | standard | petshop 文档 + 真实 HTTP 契约 | httpx、jsonschema |
 | `client-diff` | full | C++ / Go 客户端 → 同一个 Go server | go |
 | `server-diff` | full | Go client → C++ server / Go server | go |
 | `conformance` | full | h2spec / h1spec / Autobahn / h3spec | h2spec、h3spec、docker、curl |
 | `stress` | full | h2load / k6 | h2load、k6 |
 
-`fast` = `unit`；`standard` = `fast` + `openapi`；`full` = 全部。缺失依赖默认
+`fast` = `unit`；`standard` = `fast` + `e2e` + `openapi`；`full` = 全部。缺失依赖默认
 打印 `SKIP`，`--strict-deps` 会把 SKIP 当作失败。
 
 并行执行：`--parallel N`（默认 3）。`conformance` 与 `stress` 共用 7788–7792，
@@ -137,9 +139,10 @@ FUZZ_ITERATIONS=100000 test/fuzz/run.sh
 test/fuzz/run.sh --libfuzzer --time 60   # clang-24 + libFuzzer
 ```
 
-目标：`fuzz_h1`（请求头）、`fuzz_h1_body`（chunked 请求体）、`fuzz_h2`
-（帧头/HPACK）、`fuzz_ws`（帧解析）、`fuzz_ws_deflate`（permessage-deflate
-解压）、`fuzz_multipart`（增量 multipart）。默认模式不需要 clang；`--libfuzzer` 使用
+目标：`fuzz_h1`（请求头）、`fuzz_h2`（帧头/HPACK）、`fuzz_ws`（帧解析）、
+`fuzz_ws_deflate`（permessage-deflate 解压）、`fuzz_multipart`（增量
+multipart）。`fuzz_h1_body` 随旧 `Http1Engine` 退役。默认模式不需要 clang；
+`--libfuzzer` 使用
 `/usr/lib/llvm-24`（回退 `clang++`），以 `-fsanitize=fuzzer,address,undefined`
 构建。种子语料在 `test/fuzz/corpus/`，libFuzzer 的变异语料写到 `.cache/fuzz/`。
 

@@ -1,0 +1,240 @@
+#pragma once
+
+// CompressingSink: a ResponseSink decorator installed by middleware::compress.
+// It sits between Response and the engine's framing sink, so it sees the whole
+// response regardless of protocol.
+//
+// Two body shapes:
+//   * a fixed-length response is buffered until finish_body(), which keeps the
+//     "did compression actually help" check possible before any header goes
+//     out (min_bytes and the incompressible pass-through);
+//   * an unknown-length response (begin/write/finish) is compressed as it
+//     streams, because its length is only known at the end.
+
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+
+#include "config.h"
+#include "core/compression.h"
+#include "core/content_encoding.h"
+#include "core/http_field.h"
+#include "core/http_status.h"
+#include "proto/headers.h"
+#include "response.h"
+
+namespace simple_http {
+
+class CompressingSink final : public ResponseSink {
+  public:
+    CompressingSink(ResponseSink &inner, CompressionConfig config, std::string encoding)
+        : m_inner(inner), m_config(std::move(config)), m_encoding(std::move(encoding)) {}
+
+    capy::task<Error> send_head(int status, Headers headers, std::optional<std::size_t> content_length, bool bodyless,
+                                const Headers &trailers) override {
+        if (bodyless) {
+            m_mode = Mode::Passthrough;
+            co_return co_await m_inner.send_head(status, std::move(headers), content_length, bodyless, trailers);
+        }
+
+        if (!content_length.has_value()) {
+            if (m_config.compress_streamed && eligible(status, headers)) {
+                if (auto encoder = make_encoder(m_encoding, m_config)) {
+                    m_encoder = std::move(encoder);
+                    m_mode = Mode::Compressing;
+                    decorate(headers);
+                    headers.erase(field::content_length);
+                    co_return co_await m_inner.send_head(status, std::move(headers), std::nullopt, bodyless, trailers);
+                }
+            }
+            m_mode = Mode::Passthrough;
+            co_return co_await m_inner.send_head(status, std::move(headers), content_length, bodyless, trailers);
+        }
+
+        if (*content_length < m_config.min_bytes || !eligible(status, headers)) {
+            m_mode = Mode::Passthrough;
+            co_return co_await m_inner.send_head(status, std::move(headers), content_length, bodyless, trailers);
+        }
+
+        // Buffered: the header is held back until finish_body() so an
+        // incompressible body can still go out untouched.
+        m_mode = Mode::Buffering;
+        m_status = status;
+        m_headers = std::move(headers);
+        m_content_length = content_length;
+        m_bodyless = bodyless;
+        m_trailers = trailers;
+        co_return Error{};
+    }
+
+    capy::task<Error> write_body(std::string_view data) override {
+        switch (m_mode) {
+        case Mode::Passthrough:
+            if (data.empty()) {
+                co_return Error{}; // h1 would treat an empty chunk as the terminator
+            }
+            co_return co_await m_inner.write_body(data);
+        case Mode::Compressing: {
+            std::string out = m_encoder->write(data);
+            if (out.empty()) {
+                co_return Error{}; // codec is buffering, not finished
+            }
+            co_return co_await m_inner.write_body(out);
+        }
+        case Mode::Buffering:
+            m_buffer.append(data);
+            co_return Error{};
+        }
+        co_return Error{};
+    }
+
+    capy::task<Error> finish_body(std::string_view last, Headers trailers) override {
+        switch (m_mode) {
+        case Mode::Passthrough:
+            co_return co_await m_inner.finish_body(last, std::move(trailers));
+        case Mode::Compressing: {
+            std::string out = m_encoder->write(last);
+            out += m_encoder->finish();
+            // Even an empty tail must reach the sink: HTTP/1.x needs it to
+            // write the chunked terminator, HTTP/2 to mark the stream end.
+            co_return co_await m_inner.finish_body(out, std::move(trailers));
+        }
+        case Mode::Buffering:
+            co_return co_await finish_buffered(last, std::move(trailers));
+        }
+        co_return Error{};
+    }
+
+    [[nodiscard]] bool supports_trailers() const noexcept override { return m_inner.supports_trailers(); }
+    [[nodiscard]] bool head_request() const noexcept override { return m_inner.head_request(); }
+    [[nodiscard]] bool keep_alive() const noexcept override { return m_inner.keep_alive(); }
+    void close_after() noexcept override { m_inner.close_after(); }
+
+  private:
+    enum class Mode { Passthrough, Buffering, Compressing };
+
+    bool eligible(int status_code, const Headers &headers) const {
+        if (status_code == status::no_content || status_code == status::not_modified ||
+            status_code == status::partial_content) {
+            return false;
+        }
+        if (headers.contains(field::content_encoding) || headers.contains(field::content_range)) {
+            return false;
+        }
+        if (m_config.respect_no_transform) {
+            const auto cache_control = headers.get(field::cache_control);
+            if (cache_control && value_has_token(*cache_control, "no-transform")) {
+                return false;
+            }
+        }
+        const auto content_type = headers.get(field::content_type);
+        return content_type.has_value() && is_compressible_type(*content_type, m_config);
+    }
+
+    capy::task<Error> finish_buffered(std::string_view last, Headers trailers) {
+        m_buffer.append(last);
+        if (m_buffer.size() >= m_config.min_bytes) {
+            if (auto encoder = make_encoder(m_encoding, m_config)) {
+                std::string packed = encoder->write(m_buffer);
+                packed += encoder->finish();
+                if (encoder->ok() && packed.size() < m_buffer.size()) {
+                    decorate(m_headers);
+                    if (auto ec = co_await m_inner.send_head(m_status, std::move(m_headers), packed.size(), false,
+                                                             m_trailers)) {
+                        co_return ec;
+                    }
+                    if (!packed.empty()) {
+                        if (auto ec = co_await m_inner.write_body(packed)) {
+                            co_return ec;
+                        }
+                    }
+                    co_return co_await m_inner.finish_body({}, std::move(trailers));
+                }
+            }
+        }
+
+        if (auto ec =
+                co_await m_inner.send_head(m_status, std::move(m_headers), m_content_length, m_bodyless, m_trailers)) {
+            co_return ec;
+        }
+        if (!m_buffer.empty()) {
+            if (auto ec = co_await m_inner.write_body(m_buffer)) {
+                co_return ec;
+            }
+        }
+        co_return co_await m_inner.finish_body({}, std::move(trailers));
+    }
+
+    void decorate(Headers &headers) const {
+        headers.erase(field::content_encoding);
+        headers.add_lower(std::string{field::content_encoding}, m_encoding);
+        if (m_config.vary) {
+            merge_vary(headers);
+        }
+        if (m_config.weaken_etag) {
+            weaken_etag(headers);
+        }
+    }
+
+    // Vary is list-valued and may be split over several fields; merge into one
+    // so a cache sees every dimension.
+    static void merge_vary(Headers &headers) {
+        bool seen = false;
+        bool has_star = false;
+        bool has_accept_encoding = false;
+        std::string merged;
+        headers.for_each(field::vary, [&](std::string_view value) {
+            seen = true;
+            if (value_has_token(value, "*")) {
+                has_star = true;
+            }
+            if (value_has_token(value, "accept-encoding")) {
+                has_accept_encoding = true;
+            }
+            if (!merged.empty()) {
+                merged += ", ";
+            }
+            merged += value;
+        });
+        if (!seen) {
+            headers.add_lower(std::string{field::vary}, "Accept-Encoding");
+        } else if (!has_star && !has_accept_encoding) {
+            merged += ", Accept-Encoding";
+            headers.erase(field::vary);
+            headers.add_lower(std::string{field::vary}, std::move(merged));
+        }
+    }
+
+    // The compressed body is a different representation, so the strong
+    // validator no longer identifies it.
+    static void weaken_etag(Headers &headers) {
+        const auto etag = headers.get(field::etag);
+        if (!etag || etag->empty() || *etag == "*" || starts_with_ci(*etag, "W/")) {
+            return;
+        }
+        std::string weak = "W/";
+        weak += *etag;
+        headers.erase(field::etag);
+        headers.add_lower(std::string{field::etag}, std::move(weak));
+    }
+
+    ResponseSink &m_inner;
+    CompressionConfig m_config;
+    std::string m_encoding;
+    Mode m_mode{Mode::Passthrough};
+
+    // Buffering state (fixed-length response held until finish_body).
+    int m_status{0};
+    Headers m_headers;
+    std::optional<std::size_t> m_content_length;
+    bool m_bodyless{false};
+    Headers m_trailers;
+    std::string m_buffer;
+    std::unique_ptr<ContentEncoder> m_encoder;
+};
+
+} // namespace simple_http

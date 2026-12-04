@@ -38,10 +38,10 @@
 #include <variant>
 #include <vector>
 
-#include "asio_compat.h"
 #include "format.h"
 #include "source_location.h"
 #include "span.h"
+#include "types.h"
 
 namespace simple_http {
 
@@ -347,10 +347,10 @@ inline void log_with_attrs(LogLevel level, std::string_view category, source_loc
 namespace simple_http {
 
 // Model A has no runtime enforcement: connection-owned objects (Request,
-// Body, ResponseWriter, WebSocket) are used only from the thread running the
+// Body, Response, WebSocket) are used only from the thread running the
 // connection's single-threaded io_context, and the caller is responsible for
-// hopping explicitly (e.g. asio::post(req->executor(), ...)) when it needs to
-// move work between threads. Observability APIs such as
+// hopping explicitly (e.g. capy::run_async(target.get_executor())(...)) when
+// it needs to move work between threads. Observability APIs such as
 // Server::active_connections() synchronize themselves and are exempt.
 
 } // namespace simple_http

@@ -1,0 +1,375 @@
+#pragma once
+
+// multipart/form-data (RFC 7578): split a buffered body into parts by the
+// boundary carried in its Content-Type, each part carrying its
+// Content-Disposition name/filename and its own Content-Type. Also provides
+// MultipartForm, the in-memory encoder used by the client streaming builder.
+//
+// Framing is strict (a missing boundary or an unterminated body is rejected);
+// per-part fields are bounded by max_part_bytes / max_parts so a peer cannot
+// make the parser buffer without limit. Parameters containing CR/LF/NUL are
+// rejected: they would splice a part header or a body delimiter.
+
+#include <cstddef>
+#include <optional>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "core/http_field.h" // trim_ows
+#include "core/mime.h"       // MultipartForm::file() defaults content type by extension
+#include "core/types.h"      // iequals_ci / contains_ctl
+
+namespace simple_http {
+
+// One parsed part. A plain text field has an empty `filename`; a file upload
+// has `filename` set.
+struct MultipartPart {
+    std::string name;         // Content-Disposition: form-data; name="..."
+    std::string filename;     // ...; filename="..." — empty for a plain field
+    std::string content_type; // the part's own Content-Type, "" = none
+    std::string data;         // the decoded part body
+};
+
+namespace multipart_detail {
+
+// CR/LF would splice a part header; NUL makes receivers that use c_str() see a
+// shorter name (the classic "evil.php\0.jpg" filter bypass).
+inline bool valid_param(std::string_view value) noexcept { return !contains_ctl(value); }
+
+inline std::string unquote(std::string_view s) {
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
+        // A quoted-string may escape the quote and the backslash itself.
+        std::string out;
+        out.reserve(s.size() - 2);
+        for (std::size_t i = 1; i + 1 < s.size(); ++i) {
+            if (s[i] == '\\' && i + 2 < s.size()) {
+                ++i;
+                out.push_back(s[i]);
+            } else {
+                out.push_back(s[i]);
+            }
+        }
+        return out;
+    }
+    return std::string{s};
+}
+
+// Fills `part` from the header block of one part. Lines are separated by CRLF.
+inline void parse_part_head(std::string_view head, MultipartPart &part) {
+    std::size_t pos = 0;
+    for (;;) {
+        const std::size_t nl = head.find('\n', pos);
+        std::string_view line = head.substr(pos, nl == std::string_view::npos ? std::string_view::npos : nl - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        const std::size_t colon = line.find(':');
+        if (colon != std::string_view::npos) {
+            const std::string_view name = trim_ows(line.substr(0, colon));
+            std::string_view value = trim_ows(line.substr(colon + 1));
+            if (iequals_ci(name, "content-disposition")) {
+                // form-data; name="field"; filename="f.txt" — split on
+                // semicolons *outside* quoted strings, since a legal filename
+                // may contain ';'.
+                std::size_t p = 0;
+                while (p < value.size()) {
+                    while (p < value.size() && (value[p] == ';' || value[p] == ' ' || value[p] == '\t')) {
+                        ++p;
+                    }
+                    if (p >= value.size()) {
+                        break;
+                    }
+                    const std::size_t start = p;
+                    bool quoted = false;
+                    for (; p < value.size(); ++p) {
+                        const char c = value[p];
+                        if (quoted) {
+                            if (c == '\\' && p + 1 < value.size()) {
+                                ++p;
+                            } else if (c == '"') {
+                                quoted = false;
+                            }
+                        } else if (c == '"') {
+                            quoted = true;
+                        } else if (c == ';') {
+                            break;
+                        }
+                    }
+                    const std::string_view param = trim_ows(value.substr(start, p - start));
+                    const std::size_t peq = param.find('=');
+                    if (!param.empty() && peq != std::string_view::npos) {
+                        std::string pvalue = unquote(trim_ows(param.substr(peq + 1)));
+                        const std::string_view pname = trim_ows(param.substr(0, peq));
+                        if (iequals_ci(pname, "name")) {
+                            part.name = std::move(pvalue);
+                        } else if (iequals_ci(pname, "filename")) {
+                            part.filename = std::move(pvalue);
+                        }
+                    }
+                }
+            } else if (iequals_ci(name, "content-type")) {
+                part.content_type = std::string{trim_ows(value)};
+            }
+        }
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+}
+
+} // namespace multipart_detail
+
+// Extracts `boundary="..."` from "multipart/form-data; boundary=...". A missing,
+// empty or control-byte-containing boundary is rejected (RFC 7578 §4.1).
+inline std::optional<std::string> multipart_boundary(std::string_view content_type) {
+    std::size_t pos = 0;
+    for (;;) {
+        const std::size_t eq = content_type.find('=', pos);
+        if (eq == std::string_view::npos) {
+            return std::nullopt;
+        }
+        std::size_t name_start = eq;
+        while (name_start > pos && content_type[name_start - 1] != ';' && content_type[name_start - 1] != ' ' &&
+               content_type[name_start - 1] != '\t') {
+            --name_start;
+        }
+        std::string_view name = content_type.substr(name_start, eq - name_start);
+        while (!name.empty() && (name.front() == ' ' || name.front() == '\t' || name.front() == ';')) {
+            name.remove_prefix(1);
+        }
+        std::string_view value = content_type.substr(eq + 1);
+        while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+            value.remove_prefix(1);
+        }
+        if (iequals_ci(name, "boundary")) {
+            std::string out;
+            if (!value.empty() && value.front() == '"') {
+                value.remove_prefix(1);
+                const std::size_t quote = value.find('"');
+                out.append(value.substr(0, quote == std::string_view::npos ? value.size() : quote));
+            } else {
+                const std::size_t semi = value.find(';');
+                const std::string_view raw = value.substr(0, semi == std::string_view::npos ? value.size() : semi);
+                const std::string_view trimmed = trim_ows(raw);
+                out.append(trimmed.data(), trimmed.size());
+            }
+            if (out.empty() || !multipart_detail::valid_param(out)) {
+                return std::nullopt;
+            }
+            return std::optional<std::string>{std::move(out)};
+        }
+        pos = eq + 1;
+    }
+}
+
+// Parses `body` as multipart/form-data with `boundary` (raw token, no leading
+// "--"). Returns nullopt for malformed framing, a parameter containing
+// CR/LF/NUL, or a part/count exceeding the caps.
+inline std::optional<std::vector<MultipartPart>> parse_multipart(std::string_view body, std::string_view boundary,
+                                                                 std::size_t max_part_bytes = 16 * 1024 * 1024,
+                                                                 std::size_t max_parts = 100) {
+    if (boundary.empty() || !multipart_detail::valid_param(boundary)) {
+        return std::nullopt;
+    }
+    const std::string delim = "--" + std::string{boundary};
+    std::vector<MultipartPart> parts;
+    std::size_t pos = 0;
+    // RFC 7578 §4.1: an optional CRLF precedes the first boundary.
+    if (body.substr(0, 2) == "\r\n") {
+        pos = 2;
+    }
+    const std::string break_delim = "\r\n" + delim;
+
+    for (;;) {
+        if (body.substr(pos, delim.size()) != delim) {
+            return std::nullopt;
+        }
+        pos += delim.size();
+        if (body.substr(pos, 2) == "--") {
+            break; // closing delimiter
+        }
+        if (body.substr(pos, 2) != "\r\n") {
+            return std::nullopt;
+        }
+        pos += 2;
+
+        const std::size_t head_end = body.find("\r\n\r\n", pos);
+        if (head_end == std::string_view::npos) {
+            return std::nullopt;
+        }
+        const std::string_view head = body.substr(pos, head_end - pos);
+        pos = head_end + 4;
+
+        // The break prefix is shared with the closing delimiter.
+        const std::size_t body_end = body.find(break_delim, pos);
+        if (body_end == std::string_view::npos) {
+            return std::nullopt;
+        }
+        const std::string_view data = body.substr(pos, body_end - pos);
+        if (data.size() > max_part_bytes) {
+            return std::nullopt;
+        }
+
+        MultipartPart part;
+        multipart_detail::parse_part_head(head, part);
+        if (!multipart_detail::valid_param(part.name) || !multipart_detail::valid_param(part.filename) ||
+            !multipart_detail::valid_param(part.content_type)) {
+            return std::nullopt;
+        }
+        part.data.assign(data);
+        parts.push_back(std::move(part));
+        if (parts.size() > max_parts) {
+            return std::nullopt;
+        }
+        // `body_end` points at the framing CRLF; skip it so the next iteration
+        // starts at "--boundary".
+        pos = body_end + 2;
+    }
+    return parts;
+}
+
+// --- in-memory encoder -------------------------------------------------------
+//
+// MultipartForm turns padding-free fields/files into a Content-Length-known
+// multipart/form-data body (Go's mime/multipart.Writer shape). Names and
+// filenames are backslash-escaped on the wire, and a parameter containing
+// CR/LF/NUL is a programming error (throws std::invalid_argument).
+class MultipartForm {
+  public:
+    MultipartForm() : m_boundary(make_boundary()) {}
+
+    explicit MultipartForm(std::string boundary) : m_boundary(std::move(boundary)) {
+        validate_param(m_boundary, "boundary");
+    }
+
+    MultipartForm &field(std::string name, std::string value) {
+        validate_param(name, "field name");
+        m_parts.push_back(Part{std::move(name), {}, {}, std::move(value)});
+        m_built = false;
+        return *this;
+    }
+
+    MultipartForm &file(std::string name, std::string filename, std::string data) {
+        validate_param(name, "field name");
+        validate_param(filename, "filename");
+        std::string content_type{mime::by_extension(filename)};
+        m_parts.push_back(Part{std::move(name), std::move(filename), std::move(content_type), std::move(data)});
+        m_built = false;
+        return *this;
+    }
+
+    MultipartForm &file(std::string name, std::string filename, std::string content_type, std::string data) {
+        validate_param(name, "field name");
+        validate_param(filename, "filename");
+        validate_param(content_type, "content type");
+        m_parts.push_back(Part{std::move(name), std::move(filename), std::move(content_type), std::move(data)});
+        m_built = false;
+        return *this;
+    }
+
+    [[nodiscard]] bool empty() const { return m_parts.empty(); }
+    [[nodiscard]] std::size_t part_count() const { return m_parts.size(); }
+    [[nodiscard]] const std::string &boundary() const { return m_boundary; }
+
+    [[nodiscard]] std::string content_type() const { return "multipart/form-data; boundary=" + m_boundary; }
+
+    const std::string &body() const {
+        if (!m_built) {
+            m_body = build();
+            m_built = true;
+        }
+        return m_body;
+    }
+
+    std::string release_body() {
+        body();
+        std::string out = std::move(m_body);
+        m_built = false;
+        return out;
+    }
+
+    [[nodiscard]] std::size_t content_length() const { return body().size(); }
+
+  private:
+    static void validate_param(std::string_view value, const char *what) {
+        if (!multipart_detail::valid_param(value)) {
+            throw std::invalid_argument(std::string{"multipart "} + what + " contains CR/LF/NUL");
+        }
+    }
+
+    struct Part {
+        std::string name;
+        std::string filename;
+        std::string content_type; // "" => no per-part Content-Type header
+        std::string data;
+    };
+
+    static std::string make_boundary() {
+        std::random_device rd;
+        std::mt19937 gen(rd());
+        std::uniform_int_distribution<int> pick(0, 15);
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string out = "----simple_http_";
+        for (int i = 0; i < 16; ++i) {
+            out.push_back(kHex[pick(gen)]);
+        }
+        return out;
+    }
+
+    // Go's escapeQuotes: backslash-escape `"` and `\` (RFC 7578 §4.2).
+    static std::string quote(std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        for (const char c : s) {
+            if (c == '\\' || c == '"') {
+                out.push_back('\\');
+            }
+            out.push_back(c);
+        }
+        return out;
+    }
+
+    std::string build() const {
+        std::string out;
+        const std::string delim = "--" + m_boundary;
+        std::size_t expected = delim.size() + 4;
+        for (const Part &p : m_parts) {
+            expected += p.data.size() + p.name.size() + p.filename.size() + p.content_type.size() + 64;
+        }
+        out.reserve(expected);
+        for (const Part &p : m_parts) {
+            out += delim;
+            out += "\r\nContent-Disposition: form-data; name=\"";
+            out += quote(p.name);
+            out.push_back('"');
+            if (!p.filename.empty()) {
+                out += "; filename=\"";
+                out += quote(p.filename);
+                out.push_back('"');
+            }
+            out += "\r\n";
+            if (!p.content_type.empty()) {
+                out += "Content-Type: ";
+                out += p.content_type;
+                out += "\r\n";
+            }
+            out += "\r\n";
+            out += p.data;
+            out += "\r\n";
+        }
+        out += delim + "--\r\n";
+        return out;
+    }
+
+    std::string m_boundary;
+    std::vector<Part> m_parts;
+    mutable std::string m_body;
+    mutable bool m_built{false};
+};
+
+} // namespace simple_http

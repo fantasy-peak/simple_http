@@ -1,23 +1,40 @@
 #pragma once
 
-// simple_http umbrella: the whole library.
-//
-// Layer aggregates:
-//   <simple_http/server.h>   core/proto/transport + engine + handler + net
-//   <simple_http/client.h>   HTTP/1.1, HTTP/2, HTTP/3 clients and helpers
-// Optional bridges kept out of the aggregates:
-//   <simple_http/proxy.h>              server-side HTTP reverse proxy
-//   <simple_http/handler/jwt.h>        JWT/JWKS verification
-//   <simple_http/handler/jwks_fetch.h> JWKS fetching over the client
-//   <simple_http/openapi/openapi.h>    glaze-backed schema generation
+// Umbrella header: the full public API (server, client, OpenAPI, JWT).
 
-#include "simple_http/server.h"
-
+#include "simple_http/access_log.h"
+#include "simple_http/body.h"
 #include "simple_http/client.h"
+#include "simple_http/client/multipart_stream.h"
+#include "simple_http/config.h"
+#include "simple_http/csrf.h"
+#include "simple_http/error_body.h"
+#include "simple_http/extract.h"
+#include "simple_http/file_response.h"
+#include "simple_http/h1_session.h"
+#include "simple_http/h2_session.h"
+#include "simple_http/http_proxy.h"
+#include "simple_http/json.h"
+#include "simple_http/jwks.h"
+#include "simple_http/jwks_fetch.h"
+#include "simple_http/jwt.h"
+#include "simple_http/middleware.h"
+#include "simple_http/multipart.h"
+#include "simple_http/multipart_stream.h"
+#include "simple_http/openapi.h"
+#include "simple_http/params.h"
+#include "simple_http/rate_limit.h"
+#include "simple_http/request.h"
+#include "simple_http/response.h"
+#include "simple_http/router.h"
+#include "simple_http/server.h"
+#include "simple_http/session.h"
+#include "simple_http/sse_writer.h"
+#include "simple_http/upload.h"
+#include "simple_http/validation.h"
+#include "simple_http/websocket.h"
+#include "simple_http/ws_proxy.h"
 
-#include "simple_http/proxy.h"
-
-#include "simple_http/handler/jwks_fetch.h"
-#include "simple_http/handler/jwt.h"
-
-#include "simple_http/openapi/openapi.h"
+#if defined(__linux__)
+#include "simple_http/quic_udp.h"
+#endif

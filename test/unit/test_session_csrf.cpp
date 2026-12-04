@@ -1,0 +1,114 @@
+// session and CSRF middleware, ported from the framework half of
+// test/unit/test_framework.cpp. Driven through a real Router so the cookie,
+// request-state and save ordering are exercised together.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <memory>
+#include <string>
+#include <utility>
+
+#include <simple_http/config.h>
+#include <simple_http/core/http_field.h>
+#include <simple_http/core/http_status.h>
+#include <simple_http/csrf.h>
+#include <simple_http/request.h>
+#include <simple_http/response.h>
+#include <simple_http/router.h>
+#include <simple_http/session.h>
+
+#include "coro_test_support.h"
+
+using namespace simple_http;
+using namespace simple_http::coro_test;
+
+TEST_CASE("framework: session creates, loads and persists server-side data", "[framework][session]") {
+    auto store = std::make_shared<MemorySessionStore>();
+    Router router;
+    router.use(middleware::session(store, SessionConfig{.cookie_name = "sid", .secure = false}));
+    router.post("/set", [](Request &req, Response &res) -> Task {
+        auto *state = session(req);
+        if (state == nullptr) {
+            co_await res.status(status::internal_server_error).send("no session");
+            co_return;
+        }
+        state->set("uid", "42");
+        co_await res.status(status::no_content).send("");
+    });
+    router.get("/get", [](Request &req, Response &res) -> Task {
+        auto *state = session(req);
+        const auto uid = state != nullptr ? state->get("uid") : std::nullopt;
+        co_await res.status(status::ok).send(uid ? std::string{*uid} : std::string{"none"});
+    });
+    router.get("/rotate", [](Request &req, Response &res) -> Task {
+        auto *state = session(req);
+        if (state != nullptr) {
+            state->regenerate_id();
+            state->set("uid", "99");
+        }
+        co_await res.status(status::ok).send("rotated");
+    });
+
+    auto first = make_request("/set", Method::Post);
+    auto first_sink = dispatch(router, first);
+    REQUIRE(first_sink->has_header(field::set_cookie));
+    const std::string id = cookie_value(first_sink->header(field::set_cookie));
+    REQUIRE_FALSE(id.empty());
+    CHECK(store->size() == 1);
+
+    auto second = make_request("/get", Method::Get, {{"cookie", "sid=" + id}});
+    CHECK(dispatch(router, second)->last_body == "42");
+
+    auto rotate = make_request("/rotate", Method::Get, {{"cookie", "sid=" + id}});
+    auto rotate_sink = dispatch(router, rotate);
+    const std::string rotated = last_cookie_value(*rotate_sink);
+    REQUIRE_FALSE(rotated.empty());
+    CHECK(rotated != id);
+    // Rotation replaces the old entry instead of leaving both resolvable.
+    CHECK(store->size() == 1);
+
+    auto stale = make_request("/get", Method::Get, {{"cookie", "sid=" + id}});
+    CHECK(dispatch(router, stale)->last_body == "none");
+
+    auto fresh = make_request("/get", Method::Get, {{"cookie", "sid=" + rotated}});
+    CHECK(dispatch(router, fresh)->last_body == "99");
+}
+
+TEST_CASE("framework: CSRF is a double-submit check for unsafe methods", "[framework][csrf]") {
+    Router router;
+    router.use(middleware::csrf(CsrfConfig{.cookie_name = "csrf", .secure = false}));
+    bool submitted = false;
+    router.get("/token", [](Request &req, Response &res) -> Task {
+        co_await res.status(status::ok).send(std::string{csrf_token(req)});
+    });
+    router.post("/submit", [&submitted](Request &, Response &res) -> Task {
+        submitted = true;
+        co_await res.status(status::no_content).send("");
+    });
+
+    auto token_sink = dispatch(router, make_request("/token"));
+    REQUIRE(token_sink->has_header(field::set_cookie));
+    const std::string token = cookie_value(token_sink->header(field::set_cookie));
+    REQUIRE_FALSE(token.empty());
+    CHECK(token_sink->last_body == token);
+
+    auto good = make_request("/submit", Method::Post, {{"cookie", "csrf=" + token}, {"x-csrf-token", token}});
+    CHECK(dispatch(router, good)->last_status == status::no_content);
+    CHECK(submitted);
+
+    submitted = false;
+    auto missing = make_request("/submit", Method::Post, {{"cookie", "csrf=" + token}});
+    CHECK(dispatch(router, missing)->last_status == status::forbidden);
+    CHECK_FALSE(submitted);
+
+    auto wrong = make_request("/submit", Method::Post, {{"cookie", "csrf=" + token}, {"x-csrf-token", "wrong"}});
+    CHECK(dispatch(router, wrong)->last_status == status::forbidden);
+    CHECK_FALSE(submitted);
+}
+
+TEST_CASE("framework: CSRF exempts configured paths", "[framework][csrf]") {
+    Router router;
+    router.use(middleware::csrf(CsrfConfig{.exempt_paths = {"/webhook"}}));
+    router.post("/webhook", [](Request &, Response &res) -> Task { co_await res.status(status::ok).send("ok"); });
+    CHECK(dispatch(router, make_request("/webhook", Method::Post))->last_body == "ok");
+}

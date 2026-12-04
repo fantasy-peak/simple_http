@@ -4,10 +4,9 @@
 #include <string>
 #include <vector>
 
-#include "test_support.h"
+#include <simple_http/proto.h>
 
 using namespace simple_http;
-using namespace simple_http::test;
 
 TEST_CASE("core/types: control-byte detection", "[core]") {
     using simple_http::contains_ctl;
@@ -149,31 +148,6 @@ TEST_CASE("core/limits: h2 SETTINGS parameters are range-checked", "[core]") {
     CHECK(limits.h2_settings_valid());
 }
 
-TEST_CASE("core/logging: level filter, formatting and source location", "[core]") {
-    ScopedLog capture{LogLevel::Info}; // note: `log` is also the library's logging function
-
-    SIMPLE_HTTP_DEBUG_LOG("dropped {}", 1); // below the sink's threshold
-    CHECK(capture.records.empty());
-
-    // The recorded location is the real call site. std::source_location has no
-    // public constructor, so unlike a __FILE__/__LINE__ pair it cannot be faked —
-    // asserting against __LINE__ is asserting that the facade reports the truth.
-    const int expected_line = __LINE__ + 1;
-    SIMPLE_HTTP_ERROR_LOG("code {} message {}", 404, "nope");
-    REQUIRE(capture.records.size() == 1);
-    CHECK(capture.records[0].level == LogLevel::Error);
-    CHECK(simple_http::basename(capture.records[0].file) == "test_core.cpp");
-    CHECK(capture.records[0].line == expected_line);
-    CHECK(capture.records[0].message == "code 404 message nope");
-
-    CHECK(to_string(LogLevel::Trace) == "trace");
-    CHECK(to_string(LogLevel::Debug) == "debug");
-    CHECK(to_string(LogLevel::Info) == "info");
-    CHECK(to_string(LogLevel::Warn) == "warn");
-    CHECK(to_string(LogLevel::Error) == "error");
-    CHECK(to_string(LogLevel::Critical) == "critical");
-}
-
 TEST_CASE("core/compression: server-sent events are never compressed", "[core]") {
     // A compressed SSE stream delivers nothing until the codec has buffered
     // enough to emit a block, and the streaming path has no flush to force it —
@@ -202,18 +176,4 @@ TEST_CASE("core/method: idempotence decides whether a request may be replayed", 
     CHECK_FALSE(is_idempotent(Method::Patch));
     CHECK_FALSE(is_idempotent(Method::Connect));
     CHECK_FALSE(is_idempotent(Method::Unknown));
-}
-
-TEST_CASE("core/io_pool: one context per worker and clean shutdown", "[core]") {
-    CHECK_THROWS_AS(IoCtxPool{0}, std::runtime_error);
-
-    IoCtxPool pool{2};
-    CHECK(pool.size() == 2);
-    auto &first = pool.at(0);
-    auto &second = pool.at(1);
-    CHECK(&first != &second);
-    // A worker keeps its identity: Server pins one acceptor and its accepted
-    // connections to each index for the listener's lifetime.
-    CHECK(&pool.at(0) == &first);
-    CHECK(&pool.at(1) == &second);
 }

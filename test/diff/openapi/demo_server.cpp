@@ -20,11 +20,11 @@
 #include <thread>
 #include <vector>
 
-#include <simple_http/core/asio_compat.h>
-#include <simple_http/openapi/openapi.h>
-#include <simple_http/server.h>
+#include <simple_http.h>
 
-namespace asio = simple_http::asio;
+namespace http = simple_http;
+namespace capy = boost::capy;
+namespace corosio = boost::corosio;
 using namespace simple_http;
 
 // --- domain types: glass can reflect these with zero metadata, so each one's
@@ -125,25 +125,23 @@ template <typename T> std::string to_json(const T &value) {
 // answers 400/422 with the API's ErrorBody shape on failure (returning nullopt
 // so the handler returns). Validation itself is the library's read_body — the
 // runtime half of the document's requestBody schema.
-template <typename TReq> asio::awaitable<std::optional<TReq>> read_body_api(RequestPtr req, ResponsePtr res) {
+template <typename TReq> capy::task<std::optional<TReq>> read_body_api(http::Request &req, http::Response &res) {
     openapi::BodyError err;
-    auto in = co_await openapi::async_read_body<TReq>(*req, err, asio::use_awaitable);
+    auto in = co_await openapi::async_read_body<TReq>(req, err);
     if (!in) {
-        co_await res->status(err.status)
-            .content_type(mime::app_json)
-            .async_send(to_json(ErrorBody{.error = err.message}), asio::use_awaitable);
+        co_await res.status(err.status).content_type(mime::app_json).send(to_json(ErrorBody{.error = err.message}));
     }
     co_return in;
 }
 
 // Demo "database": path params and bodies resolve against fixed records.
-std::int64_t parse_id(RequestPtr req, std::string_view name, std::int64_t fallback) {
-    const auto v = req->param(name);
-    return v ? std::strtoll(std::string{*v}.c_str(), nullptr, 10) : fallback;
+std::int64_t parse_id(const http::Request &req, std::string_view name, std::int64_t fallback) {
+    const std::string_view v = req.param(name);
+    return v.empty() ? fallback : std::strtoll(std::string{v}.c_str(), nullptr, 10);
 }
 
-bool authorized(RequestPtr req) {
-    const auto auth = req->header("authorization");
+bool authorized(http::Request &req) {
+    const auto auth = req.header("authorization");
     return auth.has_value() && auth->starts_with("Bearer ");
 }
 
@@ -157,17 +155,17 @@ void request_stop(int) { g_stop = 1; }
 
 // A bearer challenge the demo write endpoints answer when the header is wrong,
 // so the security declaration in the document matches what the server does.
-asio::awaitable<void> unauthorized(ResponsePtr res) {
-    co_await res->status(status::unauthorized)
+http::Task unauthorized(http::Response &res) {
+    co_await res.status(status::unauthorized)
         .header("www-authenticate", "Bearer realm=\"petshop\"")
         .content_type(mime::app_json)
-        .async_send(to_json(ErrorBody{.error = "missing or invalid bearer token"}), asio::use_awaitable);
+        .send(to_json(ErrorBody{.error = "missing or invalid bearer token"}));
     co_return;
 }
 
 int main() {
     ServerConfig cfg;
-    cfg.listen = InetAddress{"127.0.0.1", 7795, false};
+    cfg.listen = corosio::endpoint(corosio::ipv4_address::loopback(), 7795);
     cfg.worker_threads = 4;
     Server server{cfg};
 
@@ -181,12 +179,10 @@ int main() {
     // --- GET /pets?status=&limit= — bodyless, query-parameterized ------------
     server.route(
         {Method::Get}, "/pets",
-        [](RequestPtr, ResponsePtr res) -> asio::awaitable<void> {
+        [](http::Request &, http::Response &res) -> http::Task {
             PetList list;
             list.items.emplace_back(Pet{.id = 10, .name = "rex", .status = "available"});
-            co_await res->status(status::ok)
-                .content_type(mime::app_json)
-                .async_send(to_json(list), asio::use_awaitable);
+            co_await res.status(status::ok).content_type(mime::app_json).send(to_json(list));
         },
         openapi::doc()
             .response<PetList>()
@@ -200,24 +196,23 @@ int main() {
     // --- GET /pets/{id} — the template becomes a path parameter ---------------
     server.route(
         {Method::Get}, "/pets/{id}",
-        [](RequestPtr req, ResponsePtr res) -> asio::awaitable<void> {
-            const auto p = openapi::path_params<PetParams>(*req);
+        [](http::Request &req, http::Response &res) -> http::Task {
+            const auto p = openapi::path_params<PetParams>(req);
             if (!p || p->id <= 0) {
-                co_await res->status(status::not_found)
+                co_await res.status(status::not_found)
                     .content_type(mime::app_json)
-                    .async_send(to_json(ErrorBody{.error = "no such pet"}), asio::use_awaitable);
+                    .send(to_json(ErrorBody{.error = "no such pet"}));
                 co_return;
             }
             // The declared request header, read for real: a
             // correlation id that is also echoed back as a
             // response header, so the round trip is visible.
-            const auto trace = req->header("x-trace-id");
-            res->status(status::ok).content_type(mime::app_json);
+            const auto trace = req.header("x-trace-id");
+            res.status(status::ok).content_type(mime::app_json);
             if (trace) {
-                res->header("x-trace-id", std::string{*trace});
+                res.header("x-trace-id", std::string{*trace});
             }
-            co_await res->async_send(to_json(Pet{.id = p->id, .name = "rex", .status = "available"}),
-                                     asio::use_awaitable);
+            co_await res.send(to_json(Pet{.id = p->id, .name = "rex", .status = "available"}));
         },
         // The `id` path parameter comes from PetParams: name from
         // the field, schema from its type, required. Nothing to
@@ -238,19 +233,17 @@ int main() {
     // document's path-parameter schema.
     server.route(
         {Method::Get}, "/owners/{owner}/pets/{pet_id}",
-        [](RequestPtr req, ResponsePtr res) -> asio::awaitable<void> {
-            const auto p = openapi::path_params<OwnerPetParams>(*req);
+        [](http::Request &req, http::Response &res) -> http::Task {
+            const auto p = openapi::path_params<OwnerPetParams>(req);
             if (!p || p->owner.empty() || p->pet_id == 0) {
-                co_await res->status(status::not_found)
+                co_await res.status(status::not_found)
                     .content_type(mime::app_json)
-                    .async_send(to_json(ErrorBody{.error = "no such pet"}), asio::use_awaitable);
+                    .send(to_json(ErrorBody{.error = "no such pet"}));
                 co_return;
             }
-            co_await res->status(status::ok)
+            co_await res.status(status::ok)
                 .content_type(mime::app_json)
-                .async_send(
-                    to_json(Pet{.id = static_cast<std::int64_t>(p->pet_id), .name = "rex", .status = "available"}),
-                    asio::use_awaitable);
+                .send(to_json(Pet{.id = static_cast<std::int64_t>(p->pet_id), .name = "rex", .status = "available"}));
         },
         openapi::doc()
             .path_params<OwnerPetParams>()
@@ -263,25 +256,24 @@ int main() {
     // --- GET /orders/{order_id}/items/{item_id} — the axum example, verbatim ---
     // The exact shape from the reference: a Params struct the route template is
     // bound to, parsed values delivered to the handler. Here via
-    // req->path_params<OrderItemParams>(); the route types derive both the
+    // req.path_params<OrderItemParams>(); the route types derive both the
     // document parameters and the handler's inputs from the same struct.
     server.route(
         {Method::Get}, "/orders/{order_id}/items/{item_id}",
-        [](RequestPtr req, ResponsePtr res) -> asio::awaitable<void> {
-            const auto p = openapi::path_params<OrderItemParams>(*req);
+        [](http::Request &req, http::Response &res) -> http::Task {
+            const auto p = openapi::path_params<OrderItemParams>(req);
             if (!p) {
-                co_await res->status(status::not_found)
+                co_await res.status(status::not_found)
                     .content_type(mime::app_json)
-                    .async_send(to_json(ErrorBody{.error = "no such item"}), asio::use_awaitable);
+                    .send(to_json(ErrorBody{.error = "no such item"}));
                 co_return;
             }
-            co_await res->status(status::ok)
+            co_await res.status(status::ok)
                 .content_type(mime::app_json)
-                .async_send(to_json(Order{.id = static_cast<std::int64_t>(p->item_id),
-                                          .pet_id = static_cast<std::int64_t>(p->order_id),
-                                          .quantity = 1,
-                                          .status = "placed"}),
-                            asio::use_awaitable);
+                .send(to_json(Order{.id = static_cast<std::int64_t>(p->item_id),
+                                    .pet_id = static_cast<std::int64_t>(p->order_id),
+                                    .quantity = 1,
+                                    .status = "placed"}));
         },
         openapi::doc()
             .path_params<OrderItemParams>()
@@ -295,7 +287,7 @@ int main() {
     // --- POST /pets — request body + 201 + two error responses + security ----
     server.route(
         {Method::Post}, "/pets",
-        [](RequestPtr req, ResponsePtr res) -> asio::awaitable<void> {
+        [](http::Request &req, http::Response &res) -> http::Task {
             if (!authorized(req)) {
                 co_await unauthorized(res);
                 co_return;
@@ -305,18 +297,17 @@ int main() {
                 co_return;
             }
             if (in->name == "taken") {
-                co_await res->status(status::conflict)
+                co_await res.status(status::conflict)
                     .content_type(mime::app_json)
-                    .async_send(to_json(ErrorBody{.error = "name already taken"}), asio::use_awaitable);
+                    .send(to_json(ErrorBody{.error = "name already taken"}));
                 co_return;
             }
             // The declared response header, set for
             // real: doc and wire agree on X-Request-Id.
-            (void)co_await res->status(status::created)
+            (void)co_await res.status(status::created)
                 .header("x-request-id", "req-42")
                 .content_type(mime::app_json)
-                .async_send(to_json(Pet{.id = 100, .name = in->name, .status = in->status.value_or("available")}),
-                            asio::use_awaitable);
+                .send(to_json(Pet{.id = 100, .name = in->name, .status = in->status.value_or("available")}));
         },
         openapi::doc()
             .request_body<CreatePetReq>()
@@ -335,17 +326,17 @@ int main() {
     // --- GET /orders/{id} — a second resource ---------------------------------
     server.route(
         {Method::Get}, "/orders/{id}",
-        [](const RequestPtr req, ResponsePtr res) -> asio::awaitable<void> {
+        [](const http::Request &req, http::Response &res) -> http::Task {
             const auto id = parse_id(req, "id", 0);
             if (id <= 0) {
-                co_await res->status(status::not_found)
+                co_await res.status(status::not_found)
                     .content_type(mime::app_json)
-                    .async_send(to_json(ErrorBody{.error = "no such order"}), asio::use_awaitable);
+                    .send(to_json(ErrorBody{.error = "no such order"}));
                 co_return;
             }
-            co_await res->status(status::ok)
+            co_await res.status(status::ok)
                 .content_type(mime::app_json)
-                .async_send(to_json(Order{.id = id, .pet_id = 10, .quantity = 2}), asio::use_awaitable);
+                .send(to_json(Order{.id = id, .pet_id = 10, .quantity = 2}));
         },
         openapi::doc()
             .response<Order>()
@@ -357,7 +348,7 @@ int main() {
     // --- POST /orders — writes require the bearer token too -------------------
     server.route(
         {Method::Post}, "/orders",
-        [](RequestPtr req, ResponsePtr res) -> asio::awaitable<void> {
+        [](http::Request &req, http::Response &res) -> http::Task {
             if (!authorized(req)) {
                 co_await unauthorized(res);
                 co_return;
@@ -366,10 +357,9 @@ int main() {
             if (!in) {
                 co_return;
             }
-            co_await res->status(status::created)
+            co_await res.status(status::created)
                 .content_type(mime::app_json)
-                .async_send(to_json(Order{.id = 7, .pet_id = in->pet_id, .quantity = in->quantity.value_or(1)}),
-                            asio::use_awaitable);
+                .send(to_json(Order{.id = 7, .pet_id = in->pet_id, .quantity = in->quantity.value_or(1)}));
         },
         openapi::doc()
             .request_body<CreateOrderReq>()
@@ -389,18 +379,17 @@ int main() {
     // trip (39.9 must come back as 39.9, not a string, not truncated).
     server.route(
         {Method::Get}, "/geo/{city}/points/{lat}/{lng}/{precision}",
-        [](RequestPtr req, ResponsePtr res) -> asio::awaitable<void> {
-            const auto p = openapi::path_params<GeoParams>(*req);
+        [](http::Request &req, http::Response &res) -> http::Task {
+            const auto p = openapi::path_params<GeoParams>(req);
             if (!p) {
-                co_await res->status(status::not_found)
+                co_await res.status(status::not_found)
                     .content_type(mime::app_json)
-                    .async_send(to_json(ErrorBody{.error = "malformed geo coordinate"}), asio::use_awaitable);
+                    .send(to_json(ErrorBody{.error = "malformed geo coordinate"}));
                 co_return;
             }
-            co_await res->status(status::ok)
+            co_await res.status(status::ok)
                 .content_type(mime::app_json)
-                .async_send(to_json(GeoReply{.city = p->city, .lat = p->lat, .lng = p->lng, .precision = p->precision}),
-                            asio::use_awaitable);
+                .send(to_json(GeoReply{.city = p->city, .lat = p->lat, .lng = p->lng, .precision = p->precision}));
         },
         openapi::doc()
             .path_params<GeoParams>()
@@ -417,18 +406,17 @@ int main() {
     // the documented values, exactly like axum's typed params.
     server.route(
         {Method::Get}, "/lab/{experiment}/{run}/{fast}",
-        [](RequestPtr req, ResponsePtr res) -> asio::awaitable<void> {
-            const auto p = openapi::path_params<LabParams>(*req);
+        [](http::Request &req, http::Response &res) -> http::Task {
+            const auto p = openapi::path_params<LabParams>(req);
             if (!p) {
-                co_await res->status(status::not_found)
+                co_await res.status(status::not_found)
                     .content_type(mime::app_json)
-                    .async_send(to_json(ErrorBody{.error = "malformed lab run"}), asio::use_awaitable);
+                    .send(to_json(ErrorBody{.error = "malformed lab run"}));
                 co_return;
             }
-            co_await res->status(status::ok)
+            co_await res.status(status::ok)
                 .content_type(mime::app_json)
-                .async_send(to_json(LabReply{.experiment = p->experiment, .run = p->run, .fast = p->fast}),
-                            asio::use_awaitable);
+                .send(to_json(LabReply{.experiment = p->experiment, .run = p->run, .fast = p->fast}));
         },
         openapi::doc()
             .path_params<LabParams>()
@@ -444,12 +432,10 @@ int main() {
     // the search endpoint wins and /pets/{id} never sees "search" as an id.
     server.route(
         {Method::Get}, "/pets/search",
-        [](RequestPtr, ResponsePtr res) -> asio::awaitable<void> {
+        [](http::Request &, http::Response &res) -> http::Task {
             PetList found;
             found.items.emplace_back(Pet{.id = 1, .name = "search-hit", .status = "available"});
-            co_await res->status(status::ok)
-                .content_type(mime::app_json)
-                .async_send(to_json(found), asio::use_awaitable);
+            co_await res.status(status::ok).content_type(mime::app_json).send(to_json(found));
         },
         openapi::doc()
             .response<PetList>()
@@ -467,35 +453,34 @@ int main() {
     rate_limited.headers = {{"Retry-After", openapi::response_header<std::uint64_t>("seconds until you may retry")}};
     server.route(
         {Method::Post}, "/owners/{owner_id}/pets",
-        [](RequestPtr req, ResponsePtr res) -> asio::awaitable<void> {
+        [](http::Request &req, http::Response &res) -> http::Task {
             if (!authorized(req)) {
                 co_await unauthorized(res);
                 co_return;
             }
-            const auto p = openapi::path_params<OwnerParams>(*req);
+            const auto p = openapi::path_params<OwnerParams>(req);
             if (!p || p->owner_id == 0) {
-                co_await res->status(status::not_found)
+                co_await res.status(status::not_found)
                     .content_type(mime::app_json)
-                    .async_send(to_json(ErrorBody{.error = "no such owner"}), asio::use_awaitable);
+                    .send(to_json(ErrorBody{.error = "no such owner"}));
                 co_return;
             }
-            if (req->header("x-rate-limited")) {
-                co_await res->status(status::too_many_requests)
+            if (req.header("x-rate-limited")) {
+                co_await res.status(status::too_many_requests)
                     .header("retry-after", "0")
                     .content_type(mime::app_json)
-                    .async_send(to_json(ErrorBody{.error = "rate limited"}), asio::use_awaitable);
+                    .send(to_json(ErrorBody{.error = "rate limited"}));
                 co_return;
             }
             auto in = co_await read_body_api<CreatePetReq>(req, res);
             if (!in) {
                 co_return;
             }
-            co_await res->status(status::created)
+            co_await res.status(status::created)
                 .content_type(mime::app_json)
-                .async_send(to_json(Pet{.id = static_cast<std::int64_t>(p->owner_id),
-                                        .name = in->name,
-                                        .status = in->status.value_or("available")}),
-                            asio::use_awaitable);
+                .send(to_json(Pet{.id = static_cast<std::int64_t>(p->owner_id),
+                                  .name = in->name,
+                                  .status = in->status.value_or("available")}));
         },
         openapi::doc()
             .path_params<OwnerParams>()
@@ -514,24 +499,22 @@ int main() {
 
     // --- a *plain* route with template captures ---------------------------------
     // No typed Params, no document entry: the base route() still treats a `{x}`
-    // path as a template and the handler reads the captures with req->param.
-    server.route({Method::Get}, "/echo/{what}/times/{n}", [](RequestPtr req, ResponsePtr res) -> asio::awaitable<void> {
-        const auto what = req->param("what").value_or("");
-        const auto n = req->param("n").value_or("");
-        co_await res->status(status::ok)
-            .content_type(mime::text_plain)
-            .async_send(std::string{"what="} + std::string{what} + " n=" + std::string{n}, asio::use_awaitable);
+    // path as a template and the handler reads the captures with req.param.
+    server.route({Method::Get}, "/echo/{what}/times/{n}", [](http::Request &req, http::Response &res) -> http::Task {
+        const std::string what{req.param("what")};
+        const std::string n{req.param("n")};
+        co_await res.status(status::ok).content_type(mime::text_plain).send(std::string{"what="} + what + " n=" + n);
     });
 
     // Serve the collected document and a CDN-backed Swagger UI pointing at it.
     server.serve_openapi("/openapi.json");
     server.serve_swagger_ui("/swagger", "/openapi.json");
-    server.fallback([](RequestPtr, ResponsePtr res) -> asio::awaitable<void> {
-        co_await res->status(status::not_found).async_send("not found", asio::use_awaitable);
+    server.router().fallback([](http::Request &, http::Response &res) -> http::Task {
+        co_await res.status(status::not_found).send("not found");
     });
 
-    if (!server.start()) {
-        std::cerr << "bind 127.0.0.1:7795 failed\n";
+    if (auto ec = server.start()) {
+        std::cerr << "bind 127.0.0.1:7795 failed: " << ec.message() << '\n';
         return 1;
     }
     std::cout << "petshop OpenAPI demo: http://127.0.0.1:7795\n";

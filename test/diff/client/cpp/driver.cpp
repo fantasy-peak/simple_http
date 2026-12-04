@@ -1,18 +1,18 @@
-// C++ client driver for the client differential.
+// Coroutine-native C++ client driver for the client differential.
 //
-// Reads the same JSON case files as the Go driver and prints one JSON
-// observation per case. Both drivers talk to the same Go reference server
-// (test/diff/client/go/refserver); the Python runner compares the two outputs.
+// Mirrors test/diff/client/cpp/driver.cpp but uses the `next` coroutine Client.
+// The Python runner starts one reference server and builds one Go probe per
+// group; both probes read the same case files and the runner compares their
+// JSONL observations.
 //
-// Groups are separate binaries built from this one file:
+// Groups are separate binaries built from this file (DIFF_GROUP_* defines), the
+// same scheme the Asio driver uses.
+//
 //   DIFF_GROUP_BASIC   methods / query / headers / auth / HEAD / versions
-//   DIFF_GROUP_BODY    JSON, multipart, streaming upload, 100-continue,
-//                      request/response trailers, SSE, max_body_bytes
-//   DIFF_GROUP_POLICY  redirects, cookies, compression, retries, timeouts, JWKS
+//   DIFF_GROUP_BODY    multipart / file upload / Expect / trailers / SSE / limits
+//   DIFF_GROUP_POLICY  redirects / compression / cookies / timeouts / proxies
 //   DIFF_GROUP_WS      WebSocket text/binary/large
-//   DIFF_GROUP_H3      the basic cases over QUIC
-//
-// The JSONL observation format is in test/diff/support/harness.py.
+//   DIFF_GROUP_H3      declarative cases over QUIC (TLS, ALPN h3)
 
 #include <algorithm>
 #include <chrono>
@@ -28,23 +28,17 @@
 #include <utility>
 #include <vector>
 
+#include <boost/capy/cond.hpp>
 #include <glaze/glaze.hpp>
+#include <simple_http.h>
+#include <simple_http/client_errors.h>
+#include <simple_http/core/url_encoding.h>
 
-#include <simple_http/client.h>
-#include <simple_http/core/asio_compat.h>
+namespace http = simple_http;
+namespace capy = boost::capy;
+namespace corosio = boost::corosio;
 
-#include "../../../support/coro_compat.h"
-
-namespace asio = simple_http::asio;
-using namespace simple_http;
-using namespace simple_http::test;
-using namespace std::chrono_literals;
-
-namespace {
-
-// ---------------------------------------------------------------------------
-// case model (mirrors test/diff/client/go/driver/main.go)
-// ---------------------------------------------------------------------------
+namespace diff_client {
 
 struct HeaderKV {
     std::string name;
@@ -111,8 +105,16 @@ struct TestCase {
     ExpectSpec expect;
 };
 
+} // namespace diff_client
+
+namespace {
+
+using diff_client::TestCase;
+
+constexpr std::string_view kBoundary = "DIFFBOUNDARY";
+
 // ---------------------------------------------------------------------------
-// observation and JSON output
+// observation / JSON output (same shape as the Asio driver)
 // ---------------------------------------------------------------------------
 
 struct Observation {
@@ -271,76 +273,52 @@ void set_body(Observation &obs, std::string body) {
         obs.body = std::move(body);
         obs.body_encoding = "utf8";
     } else {
-        obs.body = base64_encode(body);
+        obs.body = http::base64_encode(body);
         obs.body_encoding = "base64";
     }
 }
 
-// Every library error gets its own slug so an error-path differential cannot
-// pass as `other == other`. The four timeout kinds stay collapsed: Go net/http
-// reports them all as a context deadline, so a finer split would create noise,
-// not information.
-std::string classify(error_code ec) {
+// The coroutine client reports standard/capy errors plus its own client
+// category. Map them onto the stable slugs the Go probe uses.
+std::string classify(std::error_code ec) {
     if (!ec) {
         return {};
     }
-    if (ec.category() == client_category()) {
-        switch (static_cast<client_errc>(ec.value())) {
-        case client_errc::bad_url:
-            return "bad_url";
-        case client_errc::unsupported_scheme:
-            return "unsupported_scheme";
-        case client_errc::protocol_error:
-            return "protocol_error";
-        case client_errc::version_not_negotiated:
-            return "version_not_negotiated";
-        case client_errc::header_too_large:
-            return "header_too_large";
-        case client_errc::body_too_large:
-            return "body_too_large";
-        case client_errc::body_decode_failed:
-            return "body_decode_failed";
-        case client_errc::session_busy:
-            return "session_busy";
-        case client_errc::session_closed:
-            return "session_closed";
-        case client_errc::body_not_streaming:
-            return "body_not_streaming";
-        case client_errc::half_duplex:
-            return "half_duplex";
-        case client_errc::too_many_streams:
-            return "too_many_streams";
-        case client_errc::stream_reset:
-            return "stream_reset";
-        case client_errc::stream_refused:
-            return "stream_refused";
-        case client_errc::goaway:
-            return "goaway";
-        case client_errc::connect_timeout:
-        case client_errc::request_timeout:
-        case client_errc::response_head_timeout:
-        case client_errc::body_idle_timeout:
-            return "timeout";
-        case client_errc::invalid_spec:
-            return "invalid_spec";
-        case client_errc::redirect_to_insecure:
-            return "redirect_to_insecure";
-        case client_errc::too_many_redirects:
+    if (ec.category() == http::client_category()) {
+        switch (static_cast<http::ClientErrc>(ec.value())) {
+        case http::ClientErrc::too_many_redirects:
             return "too_many_redirects";
-        case client_errc::http_status:
-            return "http_status";
-        case client_errc::expectation_failed:
+        case http::ClientErrc::expectation_failed:
             return "expectation_failed";
-        case client_errc::trailers_not_supported:
-            return "trailers_not_supported";
-        case client_errc::proxy_error:
+        case http::ClientErrc::response_head_timeout:
+            return "response_head_timeout";
+        case http::ClientErrc::body_idle_timeout:
+            return "body_idle_timeout";
+        case http::ClientErrc::proxy_error:
             return "proxy_error";
-        case client_errc::proxy_auth_failed:
-            return "proxy_auth_failed";
+        case http::ClientErrc::bad_url:
+            return "bad_url";
+        case http::ClientErrc::zero_rtt_rejected:
+            return "zero_rtt_rejected";
         }
     }
-    if (ec == asio::error::connection_refused) {
+    if (ec == std::errc::invalid_argument) {
+        return "bad_url";
+    }
+    if (ec == std::errc::protocol_error) {
+        return "protocol_error";
+    }
+    if (ec == std::errc::message_size) {
+        return "body_too_large";
+    }
+    if (ec == std::errc::host_unreachable || ec == std::errc::connection_refused) {
         return "connect";
+    }
+    if (ec == capy::cond::timeout || ec == std::errc::timed_out) {
+        return "timeout";
+    }
+    if (ec == std::errc::connection_reset || ec == std::errc::broken_pipe) {
+        return "connection_reset";
     }
     return "other";
 }
@@ -359,18 +337,19 @@ std::string framing(const std::map<std::string, std::vector<std::string>> &heade
     return "none";
 }
 
-Method method_for(std::string_view name) {
-    const auto method = method_from_string(name);
-    return method == Method::Unknown ? Method::Get : method;
+http::Method method_for(std::string_view name) {
+    const auto method = http::method_from_string(name);
+    return method == http::Method::Unknown ? http::Method::Get : method;
 }
 
 struct Endpoint {
     std::string base;
-    HttpVersionPolicy policy{HttpVersionPolicy::Http11};
+    http::HttpVersionPolicy policy{http::HttpVersionPolicy::Http11};
     bool tls{};
 };
 
 Endpoint endpoint_for(std::string_view version) {
+    using http::HttpVersionPolicy;
     if (version == "h2") {
         return {"https://127.0.0.1:7811", HttpVersionPolicy::Http2, true};
     }
@@ -384,8 +363,6 @@ Endpoint endpoint_for(std::string_view version) {
         return {"http://127.0.0.1:7812", HttpVersionPolicy::Http2Upgrade, false};
     }
     if (version == "h2c-upgrade-fallback") {
-        // 7810 is a plain HTTP/1.1 server: it ignores Upgrade, so this pins the
-        // non-101 path (return the HTTP/1.1 response and keep the connection).
         return {"http://127.0.0.1:7810", HttpVersionPolicy::Http2Upgrade, false};
     }
     if (version == "h3") {
@@ -397,7 +374,7 @@ Endpoint endpoint_for(std::string_view version) {
     return {"http://127.0.0.1:7810", HttpVersionPolicy::Http11, false};
 }
 
-std::string append_query(std::string path, const std::vector<HeaderKV> &query) {
+std::string append_query(std::string path, const std::vector<diff_client::HeaderKV> &query) {
     if (query.empty()) {
         return path;
     }
@@ -408,42 +385,42 @@ std::string append_query(std::string path, const std::vector<HeaderKV> &query) {
             path.push_back('&');
         }
         first = false;
-        path += query_escape(pair.name);
+        path += http::query_escape(pair.name);
         path.push_back('=');
-        path += query_escape(pair.value);
+        path += http::query_escape(pair.value);
     }
     return path;
 }
 
-ClientConfig make_config(const ClientSpec &spec) {
+http::ClientConfig make_config(const diff_client::ClientSpec &spec) {
     const auto endpoint = endpoint_for(spec.version);
-    ClientConfig cfg;
+    http::ClientConfig cfg;
     cfg.default_version = endpoint.policy;
-    cfg.max_redirects = static_cast<std::size_t>(std::max(0, spec.max_redirects));
+    cfg.max_redirects = std::max(0, spec.max_redirects);
     cfg.auto_decompress = spec.auto_decompress.value_or(true);
     if (!spec.accept_encodings.empty()) {
         cfg.accept_encodings = spec.accept_encodings;
     }
+    cfg.cookies = spec.cookie_jar;
+    if (spec.retry) {
+        cfg.max_retries = std::max(0, spec.retry->max_retries);
+        cfg.retry_statuses = spec.retry->retry_statuses;
+        cfg.retry_initial_backoff = std::chrono::milliseconds{1};
+    }
     if (spec.request_timeout_ms > 0) {
         cfg.request_timeout = std::chrono::milliseconds{spec.request_timeout_ms};
     }
-    if (spec.cookie_jar) {
-        cfg.cookie_jar = std::make_shared<CookieJar>();
-    }
-    if (spec.retry) {
-        cfg.retry.max_retries = static_cast<unsigned>(std::max(0, spec.retry->max_retries));
-        cfg.retry.retry_statuses = spec.retry->retry_statuses;
-        cfg.retry.initial_backoff = 1ms;
-    }
     if (endpoint.tls) {
         const bool verify = spec.tls_verify.value_or(false);
-        cfg.tls.verify_peer = verify;
-        cfg.tls.verify_host = verify;
+        cfg.verify_peer = verify;
         if (!spec.ca_file.empty()) {
-            cfg.tls.ca_file = spec.ca_file;
+            cfg.ca_file = spec.ca_file;
         }
-        cfg.tls.cert_chain_file = spec.cert_chain_file;
-        cfg.tls.private_key_file = spec.private_key_file;
+        cfg.cert_chain_file = spec.cert_chain_file;
+        cfg.private_key_file = spec.private_key_file;
+    }
+    if (spec.max_body_bytes != 0) {
+        cfg.max_body_bytes = spec.max_body_bytes;
     }
     return cfg;
 }
@@ -455,157 +432,150 @@ Observation base_observation(const TestCase &c) {
     return obs;
 }
 
-Observation observe_headers(const Headers &headers, int status, Version version) {
+Observation observe(const http::ClientResponse &response) {
     Observation obs;
-    obs.status = status;
-    obs.version = std::string{to_string(version)};
-    for (const auto &[name, value] : headers) {
+    obs.status = response.status;
+    obs.version = std::string{http::to_string(response.version)};
+    for (const auto &[name, value] : response.headers) {
+        obs.headers[name].push_back(value);
+    }
+    obs.framing = framing(obs.headers);
+    set_body(obs, response.body);
+    return obs;
+}
+
+Observation observe_head(const http::StreamHead &head) {
+    Observation obs;
+    obs.status = head.status;
+    obs.version = std::string{http::to_string(head.version)};
+    for (const auto &[name, value] : head.headers) {
         obs.headers[name].push_back(value);
     }
     obs.framing = framing(obs.headers);
     return obs;
 }
 
-asio::awaitable<Observation> observe_response(Response &response) {
-    Observation obs = observe_headers(response.headers(), response.status(), response.version());
-    set_body(obs, response.text());
+// The exact multipart/form-data encoding Go's multipart.Writer produces for
+// the case model: field parts carry only Content-Disposition, file parts add
+// their Content-Type.
+std::string build_multipart(const diff_client::BodySpec &spec) {
+    std::string out;
+    for (const auto &part : spec.parts) {
+        out += "--";
+        out += kBoundary;
+        out += "\r\nContent-Disposition: form-data; name=\"";
+        out += part.name;
+        out += "\"";
+        if (!part.filename.empty()) {
+            out += "; filename=\"";
+            out += part.filename;
+            out += "\"";
+        }
+        out += "\r\n";
+        if (!part.content_type.empty()) {
+            out += "Content-Type: ";
+            out += part.content_type;
+            out += "\r\n";
+        }
+        out += "\r\n";
+        out += part.data;
+        out += "\r\n";
+    }
+    out += "--";
+    out += kBoundary;
+    out += "--\r\n";
+    return out;
+}
+
+std::string multipart_content_type() { return "multipart/form-data; boundary=" + std::string(kBoundary); }
+
+// ---------------------------------------------------------------------------
+// declarative cases (basic + policy)
+// ---------------------------------------------------------------------------
+
+capy::task<Observation> run_stream_trailers(corosio::io_context &ioc, const TestCase &c, std::string url) {
+    Observation obs = base_observation(c);
+    http::Client client{ioc, make_config(c.client)};
+    http::StreamOptions options;
+    options.method = method_for(c.request.method);
+    bool has_user_agent = false;
+    for (const auto &header : c.request.headers) {
+        options.headers.add(header.name, header.value);
+        has_user_agent = has_user_agent || http::iequals_ci(header.name, "user-agent");
+    }
+    if (!has_user_agent) {
+        options.headers.add("user-agent", "diff-probe");
+    }
+    auto [open_ec, stream] = co_await client.open_stream(url, std::move(options));
+    if (open_ec || !stream) {
+        obs.error = classify(open_ec ? open_ec : std::make_error_code(std::errc::connection_reset));
+        co_return obs;
+    }
+    (void)co_await stream->finish();
+    if (auto ec = co_await stream->read_head()) {
+        obs.error = classify(ec);
+        co_return obs;
+    }
+    obs = observe_head(stream->head());
+    obs.case_id = c.id;
+    obs.mode = c.mode;
+    auto [body_ec, body] = co_await stream->read_all();
+    if (body_ec) {
+        obs.error = classify(body_ec);
+        co_return obs;
+    }
+    set_body(obs, std::move(body));
+    for (const auto &[name, value] : stream->trailers()) {
+        obs.notes["trailer." + name] = value;
+    }
     co_return obs;
 }
 
-// ---------------------------------------------------------------------------
-// declarative engine
-// ---------------------------------------------------------------------------
-
-asio::awaitable<Observation> run_case(const TestCase &c) {
-    Observation obs = base_observation(c);
+capy::task<Observation> run_case(corosio::io_context &ioc, const TestCase &c) {
     const auto endpoint = endpoint_for(c.client.version);
-
-    if (c.request.body && c.request.body->kind == "multipart") {
-        Client client{co_await asio::this_coro::executor, make_config(c.client)};
-        const std::string url = endpoint.base + append_query(c.request.path, c.request.query);
-        MultipartStreamOptions multipart_options;
-        multipart_options.boundary = "DIFFBOUNDARY";
-        multipart_options.spec.headers.add("user-agent", "diff-probe");
-        for (const auto &header : c.request.headers) {
-            multipart_options.spec.headers.add(header.name, header.value);
-        }
-        auto opened = co_await client_open_multipart(client, url, std::move(multipart_options));
-        if (!opened) {
-            obs.error = classify(opened.error());
-            co_return obs;
-        }
-        for (const auto &part : c.request.body->parts) {
-            if (part.filename.empty()) {
-                if (auto ec = co_await mp_field(**opened, part.name, part.data)) {
-                    obs.error = classify(ec);
-                    co_return obs;
-                }
-            } else {
-                if (auto ec = co_await mp_file_data(**opened, part.name, part.filename, part.content_type, part.data)) {
-                    obs.error = classify(ec);
-                    co_return obs;
-                }
-            }
-        }
-        if (auto ec = co_await finish_any(**opened)) {
-            obs.error = classify(ec);
-            co_return obs;
-        }
-        auto head = co_await stream_read_head(*(*opened)->stream());
-        if (!head) {
-            obs.error = classify(head.error());
-            co_return obs;
-        }
-        obs = observe_headers(head->headers, head->status, head->version);
-        obs.case_id = c.id;
-        obs.mode = c.mode;
-        auto body = co_await stream_read_all(*(*opened)->stream());
-        if (!body) {
-            obs.error = classify(body.error());
-            co_return obs;
-        }
-        set_body(obs, std::move(*body));
-        co_return obs;
-    }
-
-    Client client{co_await asio::this_coro::executor, make_config(c.client)};
     const std::string url = endpoint.base + append_query(c.request.path, c.request.query);
 
     if (c.expect.capture_trailers) {
-        StreamSpec spec;
-        spec.method = method_for(c.request.method);
-        bool saw_agent = false;
-        for (const auto &header : c.request.headers) {
-            spec.headers.add(header.name, header.value);
-            saw_agent = saw_agent || iequals_ci(header.name, "user-agent");
-        }
-        if (!saw_agent) {
-            spec.headers.add("user-agent", "diff-probe");
-        }
-        auto opened = co_await client_open_stream(client, url, std::move(spec));
-        if (!opened) {
-            obs.error = classify(opened.error());
-            co_return obs;
-        }
-        (void)co_await finish_any(**opened);
-        auto head = co_await stream_read_head(**opened);
-        if (!head) {
-            obs.error = classify(head.error());
-            co_return obs;
-        }
-        obs = observe_headers(head->headers, head->status, head->version);
-        obs.case_id = c.id;
-        obs.mode = c.mode;
-        auto body = co_await stream_read_all(**opened);
-        if (!body) {
-            obs.error = classify(body.error());
-            co_return obs;
-        }
-        set_body(obs, std::move(*body));
-        for (const auto &[name, value] : (*opened)->trailers()) {
-            obs.notes["trailer." + name] = value;
-        }
-        co_return obs;
+        co_return co_await run_stream_trailers(ioc, c, url);
     }
 
+    Observation obs = base_observation(c);
+    http::Client client{ioc, make_config(c.client)};
+
     auto builder = client.request(method_for(c.request.method), url);
-    for (const auto &header : c.request.headers) {
-        builder.header(header.name, header.value);
-    }
     bool has_content_type = false;
     bool has_user_agent = false;
     for (const auto &header : c.request.headers) {
-        if (iequals_ci(header.name, "content-type")) {
-            has_content_type = true;
-        }
-        if (iequals_ci(header.name, "user-agent")) {
-            has_user_agent = true;
-        }
+        builder.header(header.name, header.value);
+        has_content_type = has_content_type || http::iequals_ci(header.name, "content-type");
+        has_user_agent = has_user_agent || http::iequals_ci(header.name, "user-agent");
     }
     if (!has_user_agent) {
         builder.header("user-agent", "diff-probe");
     }
-    if (c.request.body && c.request.body->kind != "none") {
+    if (c.request.body && c.request.body->kind == "multipart") {
+        builder.body(build_multipart(*c.request.body));
+        if (!has_content_type) {
+            builder.content_type(multipart_content_type());
+        }
+    } else if (c.request.body && c.request.body->kind != "none") {
         builder.body(c.request.body->value);
         if (c.request.body->kind == "json" && !has_content_type) {
-            builder.content_type(mime::app_json);
+            builder.content_type(http::mime::app_json);
         }
     }
-    if (c.client.max_body_bytes != 0) {
-        builder.max_body_bytes(c.client.max_body_bytes);
-    }
-    auto response = co_await client_send(builder);
-    if (!response) {
-        obs.error = classify(response.error());
+    auto [ec, response] = co_await builder.send();
+    if (ec) {
+        obs.error = classify(ec);
         co_return obs;
     }
-    auto observed = co_await observe_response(*response);
-    observed.case_id = c.id;
-    observed.mode = c.mode;
-    co_return observed;
+    obs = observe(response);
+    obs.case_id = c.id;
+    obs.mode = c.mode;
+    co_return obs;
 }
 
-asio::awaitable<void> run_declarative(const std::string &path) {
+capy::task<> run_declarative(corosio::io_context &ioc, const std::string &path) {
     std::ifstream input{path, std::ios::binary};
     if (!input) {
         std::cerr << "cannot open cases file: " << path << '\n';
@@ -621,9 +591,7 @@ asio::awaitable<void> run_declarative(const std::string &path) {
         if (c.mode == "go-only") {
             continue;
         }
-        auto obs = co_await run_case(c);
-        // A cpp-only case has no Go counterpart to diff against, so assert the
-        // parts of `expect` the single-side runner can check here.
+        auto obs = co_await run_case(ioc, c);
         if (c.mode == "cpp-only" && !obs.error && c.expect.status != 0 && obs.status != c.expect.status) {
             obs.error = "assert_failed";
         }
@@ -632,247 +600,182 @@ asio::awaitable<void> run_declarative(const std::string &path) {
 }
 
 // ---------------------------------------------------------------------------
-// streaming body group
+// body group
 // ---------------------------------------------------------------------------
 
-asio::awaitable<void> run_body_group() {
+capy::task<Observation> body_request(corosio::io_context &ioc, std::string url, http::StreamOptions options,
+                                     std::string_view payload, bool trailers) {
+    Observation obs;
+    http::ClientConfig cfg;
+    cfg.default_version = http::HttpVersionPolicy::Http11;
+    http::Client client{ioc, cfg};
+    auto [open_ec, stream] = co_await client.open_stream(std::move(url), std::move(options));
+    if (open_ec || !stream) {
+        obs.error = classify(open_ec ? open_ec : std::make_error_code(std::errc::connection_reset));
+        co_return obs;
+    }
+    if (!payload.empty()) {
+        if (auto ec = co_await stream->write(payload)) {
+            if (!http::is_client_error(ec, http::ClientErrc::expectation_failed)) {
+                obs.error = classify(ec);
+                co_return obs;
+            }
+        }
+    }
+    if (trailers) {
+        http::Headers fields;
+        fields.add("x-check", "yes");
+        (void)co_await stream->finish_trailers(std::move(fields));
+    } else {
+        auto ec = co_await stream->finish();
+        if (ec && !http::is_client_error(ec, http::ClientErrc::expectation_failed)) {
+            obs.error = classify(ec);
+            co_return obs;
+        }
+    }
+    if (auto ec = co_await stream->read_head()) {
+        obs.error = classify(ec);
+        co_return obs;
+    }
+    obs = observe_head(stream->head());
+    auto [body_ec, body] = co_await stream->read_all();
+    if (body_ec) {
+        obs.error = classify(body_ec);
+        co_return obs;
+    }
+    set_body(obs, std::move(body));
+    for (const auto &[name, value] : stream->trailers()) {
+        obs.notes["trailer." + name] = value;
+    }
+    co_return obs;
+}
+
+capy::task<> run_body_group(corosio::io_context &ioc) {
     const std::string base = "http://127.0.0.1:7810";
-    ClientConfig cfg;
-    cfg.default_version = HttpVersionPolicy::Http11;
-    Client client{co_await asio::this_coro::executor, cfg};
 
     // 1. Streaming multipart: field + in-memory file part.
     {
         Observation obs;
         obs.case_id = "body.streaming_multipart";
-        auto opened = co_await client_open_multipart(client, base + "/multipart", {.boundary = "DIFFBOUNDARY"});
-        if (!opened) {
-            obs.error = classify(opened.error());
+        http::ClientConfig cfg;
+        cfg.default_version = http::HttpVersionPolicy::Http11;
+        http::Client client{ioc, cfg};
+        http::StreamOptions options;
+        options.method = http::Method::Post;
+        options.headers.add("content-type", multipart_content_type());
+        options.headers.add("user-agent", "diff-probe");
+        auto [open_ec, stream] = co_await client.open_stream(base + "/multipart", std::move(options));
+        if (open_ec || !stream) {
+            obs.error = classify(open_ec ? open_ec : std::make_error_code(std::errc::connection_reset));
         } else {
-            (void)co_await mp_field(**opened, "title", "hello");
-            (void)co_await mp_file_data(**opened, "upload", "notes.txt", "text/plain", "file data");
-            (void)co_await finish_any(**opened);
-            auto head = co_await stream_read_head(*(*opened)->stream());
-            if (!head) {
-                obs.error = classify(head.error());
+            std::string part = "--";
+            part += kBoundary;
+            part += "\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n";
+            part += "--";
+            part += kBoundary;
+            part += "\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"notes.txt\"\r\n"
+                    "Content-Type: text/plain\r\n\r\nfile data\r\n--";
+            part += kBoundary;
+            part += "--\r\n";
+            if (auto ec = co_await stream->write(part)) {
+                obs.error = classify(ec);
+            } else if (auto ec = co_await stream->finish()) {
+                obs.error = classify(ec);
+            } else if (auto ec = co_await stream->read_head()) {
+                obs.error = classify(ec);
             } else {
-                obs = observe_headers(head->headers, head->status, head->version);
+                obs = observe_head(stream->head());
                 obs.case_id = "body.streaming_multipart";
-                auto body = co_await stream_read_all(*(*opened)->stream());
-                if (!body) {
-                    obs.error = classify(body.error());
+                auto [body_ec, body] = co_await stream->read_all();
+                if (body_ec) {
+                    obs.error = classify(body_ec);
                 } else {
-                    set_body(obs, std::move(*body));
+                    set_body(obs, std::move(body));
                 }
             }
         }
         emit(std::move(obs));
     }
 
-    // 2. Raw file-body upload.
+    // 2. Raw file-body upload (200000 deterministic bytes, chunked).
     {
-        Observation obs;
-        obs.case_id = "body.file_upload";
-        const auto path = std::filesystem::temp_directory_path() / "simple_http_diff_upload.bin";
         std::string payload(200000, 'a');
         for (std::size_t i = 0; i < payload.size(); ++i) {
             payload[i] = static_cast<char>('a' + (i % 26));
         }
-        {
-            std::ofstream out{path, std::ios::binary};
-            out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
-        }
-        StreamSpec upload_spec;
-        upload_spec.method = Method::Put;
-        upload_spec.headers.add("user-agent", "diff-probe");
-        auto opened = co_await client_open_stream(client, base + "/echo", std::move(upload_spec));
-        if (!opened) {
-            obs.error = classify(opened.error());
-        } else {
-            (void)co_await as_ec(
-                async_stream_file_body(*opened, path.string(), 0, asio::as_tuple(asio::use_awaitable)));
-            (void)co_await finish_any(**opened);
-            auto head = co_await stream_read_head(**opened);
-            if (!head) {
-                obs.error = classify(head.error());
-            } else {
-                obs = observe_headers(head->headers, head->status, head->version);
-                obs.case_id = "body.file_upload";
-                auto body = co_await stream_read_all(**opened);
-                if (!body) {
-                    obs.error = classify(body.error());
-                } else {
-                    set_body(obs, std::move(*body));
-                }
-            }
-        }
-        std::error_code ignored;
-        std::filesystem::remove(path, ignored);
+        http::StreamOptions options;
+        options.method = http::Method::Put;
+        options.headers.add("user-agent", "diff-probe");
+        auto obs = co_await body_request(ioc, base + "/echo", std::move(options), payload, false);
+        obs.case_id = "body.file_upload";
         emit(std::move(obs));
     }
 
     // 3. Expect: 100-continue accepted.
     {
-        Observation obs;
+        http::StreamOptions options;
+        options.method = http::Method::Post;
+        options.auto_expect_continue = true;
+        options.headers.add("user-agent", "diff-probe");
+        auto obs = co_await body_request(ioc, base + "/expect-ok", std::move(options), "hello!", false);
         obs.case_id = "body.expect_ok";
-        auto opened = co_await client_open_stream(client, base + "/expect-ok",
-                                                  {.method = Method::Post, .auto_expect_continue = true});
-        if (!opened) {
-            obs.error = classify(opened.error());
-        } else {
-            (void)co_await stream_write(**opened, "hello!");
-            (void)co_await finish_any(**opened);
-            auto head = co_await stream_read_head(**opened);
-            if (!head) {
-                obs.error = classify(head.error());
-            } else {
-                obs = observe_headers(head->headers, head->status, head->version);
-                obs.case_id = "body.expect_ok";
-                auto body = co_await stream_read_all(**opened);
-                if (!body) {
-                    obs.error = classify(body.error());
-                } else {
-                    set_body(obs, std::move(*body));
-                }
-            }
-        }
         emit(std::move(obs));
     }
 
     // 4. Expect rejected by a final response.
     {
-        Observation obs;
+        http::StreamOptions options;
+        options.method = http::Method::Post;
+        options.auto_expect_continue = true;
+        options.headers.add("user-agent", "diff-probe");
+        auto obs = co_await body_request(ioc, base + "/expect-reject", std::move(options), "body", false);
         obs.case_id = "body.expect_reject";
-        auto opened = co_await client_open_stream(client, base + "/expect-reject",
-                                                  {.method = Method::Post, .auto_expect_continue = true});
-        if (!opened) {
-            obs.error = classify(opened.error());
-        } else {
-            const auto ec = co_await stream_write(**opened, "body");
-            if (ec && ec != make_error_code(client_errc::expectation_failed)) {
-                obs.error = classify(ec);
-            } else {
-                auto head = co_await stream_read_head(**opened);
-                if (!head) {
-                    obs.error = classify(head.error());
-                } else {
-                    obs = observe_headers(head->headers, head->status, head->version);
-                    obs.case_id = "body.expect_reject";
-                    auto body = co_await stream_read_all(**opened);
-                    if (!body) {
-                        obs.error = classify(body.error());
-                    } else {
-                        set_body(obs, std::move(*body));
-                    }
-                }
-            }
-        }
         emit(std::move(obs));
     }
 
     // 5. Request trailers.
     {
-        Observation obs;
+        http::StreamOptions options;
+        options.method = http::Method::Post;
+        options.headers.add("trailer", "x-check");
+        options.headers.add("user-agent", "diff-probe");
+        auto obs = co_await body_request(ioc, base + "/request-trailer", std::move(options), "body", true);
         obs.case_id = "body.request_trailers";
-        StreamSpec spec;
-        spec.method = Method::Post;
-        spec.headers.add("trailer", "x-check");
-        auto opened = co_await client_open_stream(client, base + "/request-trailer", std::move(spec));
-        if (!opened) {
-            obs.error = classify(opened.error());
-        } else {
-            (void)co_await stream_write(**opened, "body");
-            Headers trailers;
-            trailers.add("x-check", "yes");
-            (void)co_await stream_finish_trailers(**opened, std::move(trailers));
-            auto head = co_await stream_read_head(**opened);
-            if (!head) {
-                obs.error = classify(head.error());
-            } else {
-                obs = observe_headers(head->headers, head->status, head->version);
-                obs.case_id = "body.request_trailers";
-                auto body = co_await stream_read_all(**opened);
-                if (!body) {
-                    obs.error = classify(body.error());
-                } else {
-                    set_body(obs, std::move(*body));
-                }
-            }
-        }
         emit(std::move(obs));
     }
 
     // 6. Response trailers.
     {
-        Observation obs;
+        http::StreamOptions options;
+        options.headers.add("user-agent", "diff-probe");
+        auto obs = co_await body_request(ioc, base + "/trailers", std::move(options), {}, false);
         obs.case_id = "body.response_trailers";
-        auto opened = co_await client_open_stream(client, base + "/trailers");
-        if (!opened) {
-            obs.error = classify(opened.error());
-        } else {
-            (void)co_await finish_any(**opened);
-            auto head = co_await stream_read_head(**opened);
-            if (!head) {
-                obs.error = classify(head.error());
-            } else {
-                obs = observe_headers(head->headers, head->status, head->version);
-                obs.case_id = "body.response_trailers";
-                auto body = co_await stream_read_all(**opened);
-                if (!body) {
-                    obs.error = classify(body.error());
-                } else {
-                    set_body(obs, std::move(*body));
-                    if (const auto value = (*opened)->trailers().get("x-checksum")) {
-                        obs.notes["trailer.x-checksum"] = std::string{*value};
-                    }
-                }
-            }
-        }
         emit(std::move(obs));
     }
 
     // 7. SSE.
-    {
+    for (const bool resume : {false, true}) {
         Observation obs;
-        obs.case_id = "body.sse";
-        auto sse = co_await client_open_sse(client, base + "/sse");
-        if (!sse) {
-            obs.error = classify(sse.error());
-        } else {
-            std::string data;
-            for (;;) {
-                auto event = co_await sse_next(**sse);
-                if (!event) {
-                    break;
-                }
-                if (!data.empty()) {
-                    data.push_back('|');
-                }
-                std::string value = event->data;
-                while (!value.empty() && value.back() == '\n') {
-                    value.pop_back();
-                }
-                data += value;
-            }
-            obs.status = status::ok;
-            set_body(obs, std::move(data));
+        obs.case_id = resume ? "body.sse_resume" : "body.sse";
+        http::ClientConfig cfg;
+        cfg.default_version = http::HttpVersionPolicy::Http11;
+        http::Client client{ioc, cfg};
+        http::SseOptions options;
+        options.headers.add("user-agent", "diff-probe");
+        if (resume) {
+            options.last_event_id = "2";
         }
-        emit(std::move(obs));
-    }
-
-    // 8. SSE reconnect: Last-Event-ID resumes after the previous id.
-    {
-        Observation obs;
-        obs.case_id = "body.sse_resume";
-        SseOptions options;
-        options.last_event_id = "2";
-        auto sse = co_await client_open_sse(client, base + "/sse-resume", options);
-        if (!sse) {
-            obs.error = classify(sse.error());
+        auto [open_ec, sse] = co_await client.open_sse(base + (resume ? "/sse-resume" : "/sse"), std::move(options));
+        if (open_ec || !sse) {
+            obs.error = classify(open_ec ? open_ec : std::make_error_code(std::errc::connection_reset));
         } else {
             std::string data;
             for (;;) {
-                auto event = co_await sse_next(**sse);
+                auto [read_ec, event] = co_await sse->read();
+                if (read_ec) {
+                    obs.error = classify(read_ec);
+                    break;
+                }
                 if (!event) {
                     break;
                 }
@@ -885,8 +788,10 @@ asio::awaitable<void> run_body_group() {
                 }
                 data += value;
             }
-            obs.status = status::ok;
-            set_body(obs, std::move(data));
+            if (!obs.error) {
+                obs.status = sse->status();
+                set_body(obs, std::move(data));
+            }
         }
         emit(std::move(obs));
     }
@@ -897,7 +802,7 @@ asio::awaitable<void> run_body_group() {
         c.id = "body.max_body_bytes";
         c.client.max_body_bytes = 1024;
         c.request.path = "/large?n=100000";
-        emit(co_await run_case(c));
+        emit(co_await run_case(ioc, c));
     }
 }
 
@@ -905,37 +810,37 @@ asio::awaitable<void> run_body_group() {
 // policy group (redirects / compression / JWKS are declarative; the rest here)
 // ---------------------------------------------------------------------------
 
-asio::awaitable<Observation> get_observation(Client &client, const std::string &url, const std::string &case_id) {
-    auto response = co_await client_send(client.get(url).header("user-agent", "diff-probe"));
+capy::task<Observation> get_observation(corosio::io_context &ioc, http::Client &client, const std::string &url,
+                                        const std::string &case_id) {
     Observation obs;
     obs.case_id = case_id;
-    if (!response) {
-        obs.error = classify(response.error());
+    auto [ec, response] = co_await client.get(url).header("user-agent", "diff-probe").send();
+    if (ec) {
+        obs.error = classify(ec);
         co_return obs;
     }
-    obs = co_await observe_response(*response);
+    obs = observe(response);
     obs.case_id = case_id;
     co_return obs;
 }
 
-asio::awaitable<void> run_policy_group() {
+capy::task<> run_policy_group(corosio::io_context &ioc) {
     const std::string base = "http://127.0.0.1:7810";
 
     // CookieJar across requests.
     {
-        ClientConfig cfg;
-        cfg.default_version = HttpVersionPolicy::Http11;
-        cfg.cookie_jar = std::make_shared<CookieJar>();
-        Client client{co_await asio::this_coro::executor, cfg};
-        (void)co_await client_send(client.get(base + "/cookies/set"));
-        emit(co_await get_observation(client, base + "/cookies", "policy.cookies"));
+        http::ClientConfig cfg;
+        cfg.default_version = http::HttpVersionPolicy::Http11;
+        cfg.cookies = true;
+        http::Client client{ioc, cfg};
+        (void)co_await client.get(base + "/cookies/set").header("user-agent", "diff-probe").send();
+        emit(co_await get_observation(ioc, client, base + "/cookies", "policy.cookies"));
     }
 
-    // RFC 6265 §5.1.4: a cookie-path ending in "/" matches descendants. Go's
-    // jar already implements this; the C++ jar did not, so pin it directly.
+    // RFC 6265 §5.1.4: a cookie-path ending in "/" matches descendants.
     {
-        CookieJar jar;
-        Headers headers;
+        http::CookieJar jar;
+        http::Headers headers;
         headers.add("set-cookie", std::string{"g=1; Path=/deep/"});
         jar.store("http://example.com/deep/set", headers);
         Observation obs;
@@ -947,11 +852,10 @@ asio::awaitable<void> run_policy_group() {
         emit(std::move(obs));
     }
 
-    // A Secure cookie received over plaintext http is discarded (browser /
-    // RFC 6265bis hardening; RFC 6265 itself only restricts sending).
+    // A Secure cookie received over plaintext http is discarded.
     {
-        CookieJar jar;
-        Headers headers;
+        http::CookieJar jar;
+        http::Headers headers;
         headers.add("set-cookie", std::string{"s=1; Secure; Path=/"});
         jar.store("http://example.com/", headers);
         Observation obs;
@@ -965,37 +869,39 @@ asio::awaitable<void> run_policy_group() {
 
     // RFC 3986: SP/TAB/DEL and a raw backslash are not URI bytes.
     {
-        ClientConfig cfg;
-        cfg.default_version = HttpVersionPolicy::Http11;
-        Client client{co_await asio::this_coro::executor, cfg};
-        auto response = co_await client_send(client.get("http://127.0.0.1:7810/a\tb"));
+        http::ClientConfig cfg;
+        cfg.default_version = http::HttpVersionPolicy::Http11;
+        http::Client client{ioc, cfg};
+        auto [ec, response] = co_await client.get("http://127.0.0.1:7810/a\tb").send();
+        (void)response;
         Observation obs;
         obs.case_id = "policy.url_control_byte";
         obs.mode = "cpp-only";
-        if (response) {
+        if (!ec) {
             obs.error = "URL with a TAB in the target was accepted";
-        } else if (response.error() != make_error_code(client_errc::bad_url)) {
-            obs.error = std::string{"wrong_error: "} + response.error().message();
+        } else if (ec != std::errc::invalid_argument) {
+            obs.error = std::string{"wrong_error: "} + ec.message();
         }
         emit(std::move(obs));
     }
 
-    // The injected Accept-Encoding is normalised, but the user's list need not
-    // be; the buffered decode path must compare case-insensitively.
+    // The injected Accept-Encoding is normalised; the decode path compares the
+    // response coding case-insensitively.
     {
-        ClientConfig cfg;
-        cfg.default_version = HttpVersionPolicy::Http11;
+        http::ClientConfig cfg;
+        cfg.default_version = http::HttpVersionPolicy::Http11;
         cfg.auto_decompress = true;
         cfg.accept_encodings = {"GZIP"};
-        Client client{co_await asio::this_coro::executor, cfg};
-        auto response = co_await client_send(
-            client.get(base + "/compress/gzip?body=hello-compressed").header("user-agent", "diff-probe"));
+        http::Client client{ioc, cfg};
+        auto [ec, response] = co_await client.get(base + "/compress/gzip?body=hello-compressed")
+                                  .header("user-agent", "diff-probe")
+                                  .send();
         Observation obs;
         obs.case_id = "policy.accept_encoding_case";
         obs.mode = "cpp-only";
-        if (!response) {
-            obs.error = std::string{"request failed: "} + response.error().message();
-        } else if (!response->uncompressed() || response->text() != "hello-compressed") {
+        if (ec) {
+            obs.error = std::string{"request failed: "} + ec.message();
+        } else if (!response.uncompressed || response.body != "hello-compressed") {
             obs.error = "response was not decompressed";
         }
         emit(std::move(obs));
@@ -1003,104 +909,117 @@ asio::awaitable<void> run_policy_group() {
 
     // Request timeout.
     {
-        ClientConfig cfg;
-        cfg.default_version = HttpVersionPolicy::Http11;
-        cfg.request_timeout = 200ms;
-        Client client{co_await asio::this_coro::executor, cfg};
-        emit(co_await get_observation(client, base + "/slow?ms=2000", "policy.timeout"));
+        http::ClientConfig cfg;
+        cfg.default_version = http::HttpVersionPolicy::Http11;
+        cfg.request_timeout = std::chrono::milliseconds{200};
+        http::Client client{ioc, cfg};
+        emit(co_await get_observation(ioc, client, base + "/slow?ms=2000", "policy.timeout"));
     }
 
-    // RequestBuilder::timeout(head, idle) is layered: head bounds the wait for
-    // the response head, idle bounds silence between body chunks. Go has no
-    // body-idle knob, so these are C++-only assertions on the exact error.
-    auto builder_timeout_case = [&](std::string case_id, std::string path, std::chrono::milliseconds head,
-                                    std::chrono::milliseconds idle, client_errc want) -> asio::awaitable<void> {
-        ClientConfig cfg;
-        cfg.default_version = HttpVersionPolicy::Http11;
-        Client client{co_await asio::this_coro::executor, cfg};
-        auto response =
-            co_await client_send(client.get(base + path).header("user-agent", "diff-probe").timeout(head, idle));
+    // RequestBuilder::timeout(head, idle).
+    {
+        http::ClientConfig cfg;
+        cfg.default_version = http::HttpVersionPolicy::Http11;
+        http::Client client{ioc, cfg};
+        auto [ec, response] = co_await client.get(base + "/slow?ms=2000")
+                                  .header("user-agent", "diff-probe")
+                                  .timeout(std::chrono::milliseconds{100}, {})
+                                  .send();
+        (void)response;
         Observation obs;
-        obs.case_id = case_id;
+        obs.case_id = "policy.builder_head_timeout";
         obs.mode = "cpp-only";
-        if (response) {
+        if (!ec) {
             obs.error = "expected_timeout_response_succeeded";
-        } else if (response.error() != make_error_code(want)) {
-            obs.error = std::string{"wrong_error: "} + response.error().message();
+        } else if (!http::is_client_error(ec, http::ClientErrc::response_head_timeout)) {
+            obs.error = std::string{"wrong_error: "} + ec.message();
         }
         emit(std::move(obs));
-    };
-    co_await builder_timeout_case("policy.builder_head_timeout", "/slow?ms=2000", 100ms, {},
-                                  client_errc::response_head_timeout);
-    co_await builder_timeout_case("policy.builder_body_idle_timeout", "/stall?ms=2000", {}, 100ms,
-                                  client_errc::body_idle_timeout);
+    }
+    {
+        http::ClientConfig cfg;
+        cfg.default_version = http::HttpVersionPolicy::Http11;
+        http::Client client{ioc, cfg};
+        auto [ec, response] = co_await client.get(base + "/stall?ms=2000")
+                                  .header("user-agent", "diff-probe")
+                                  .timeout({}, std::chrono::milliseconds{100})
+                                  .send();
+        (void)response;
+        Observation obs;
+        obs.case_id = "policy.builder_body_idle_timeout";
+        obs.mode = "cpp-only";
+        if (!ec) {
+            obs.error = "expected_timeout_response_succeeded";
+        } else if (!http::is_client_error(ec, http::ClientErrc::body_idle_timeout)) {
+            obs.error = std::string{"wrong_error: "} + ec.message();
+        }
+        emit(std::move(obs));
+    }
 
-    // Outbound proxies: a CONNECT proxy, a SOCKS5 proxy, and a proxy that is
-    // bypassed by NO_PROXY. The origin is the TLS reference listener.
-    auto proxy_case = [&](std::string case_id, ProxyKind kind, std::uint16_t proxy_port,
-                          std::vector<std::string> no_proxy) -> asio::awaitable<void> {
-        ClientConfig cfg;
-        cfg.default_version = HttpVersionPolicy::Http11;
-        cfg.proxy_from_env = false;
-        cfg.proxy = ProxyConfig{.kind = kind, .host = "127.0.0.1", .port = proxy_port};
+    // Outbound proxies: CONNECT, SOCKS5, and a NO_PROXY bypass. The origin is
+    // the TLS reference listener.
+    auto proxy_case = [&](std::string case_id, http::ProxyKind kind, std::uint16_t proxy_port,
+                          std::vector<std::string> no_proxy) -> capy::task<> {
+        http::ClientConfig cfg;
+        cfg.default_version = http::HttpVersionPolicy::Http11;
+        cfg.proxy.kind = kind;
+        cfg.proxy.host = "127.0.0.1";
+        cfg.proxy.port = proxy_port;
         cfg.no_proxy = std::move(no_proxy);
-        cfg.tls.verify_peer = false;
-        cfg.tls.verify_host = false;
-        Client client{co_await asio::this_coro::executor, cfg};
-        emit(co_await get_observation(client, "https://127.0.0.1:7811/echo", case_id));
+        cfg.verify_peer = false;
+        http::Client client{ioc, cfg};
+        emit(co_await get_observation(ioc, client, "https://127.0.0.1:7811/echo", case_id));
     };
-    co_await proxy_case("policy.proxy_connect", ProxyKind::Http, 7816, {});
-    co_await proxy_case("policy.proxy_socks5", ProxyKind::Socks5, 7817, {});
-    co_await proxy_case("policy.no_proxy", ProxyKind::Http, 7816, {"127.0.0.1"});
+    co_await proxy_case("policy.proxy_connect", http::ProxyKind::Http, 7816, {});
+    co_await proxy_case("policy.proxy_socks5", http::ProxyKind::Socks5, 7817, {});
+    co_await proxy_case("policy.no_proxy", http::ProxyKind::Http, 7816, {"127.0.0.1"});
 
     // Default: no retry; the 429 reaches the caller.
     {
-        ClientConfig cfg;
-        cfg.default_version = HttpVersionPolicy::Http11;
-        Client client{co_await asio::this_coro::executor, cfg};
-        (void)co_await client_send(client.get(base + "/retry/reset"));
-        emit(co_await get_observation(client, base + "/retry/2", "policy.retry_default_off"));
+        http::ClientConfig cfg;
+        cfg.default_version = http::HttpVersionPolicy::Http11;
+        http::Client client{ioc, cfg};
+        (void)co_await client.get(base + "/retry/reset").send();
+        emit(co_await get_observation(ioc, client, base + "/retry/2", "policy.retry_default_off"));
     }
 
     // C++ extension: opt-in status retries (Go net/http has no equivalent).
     {
-        ClientConfig cfg;
-        cfg.default_version = HttpVersionPolicy::Http11;
-        cfg.retry.max_retries = 2;
-        cfg.retry.retry_statuses = {status::too_many_requests};
-        cfg.retry.initial_backoff = 1ms;
-        Client client{co_await asio::this_coro::executor, cfg};
-        (void)co_await client_send(client.get(base + "/retry/reset"));
-        auto obs = co_await get_observation(client, base + "/retry/2", "policy.retry_opt_in");
+        http::ClientConfig cfg;
+        cfg.default_version = http::HttpVersionPolicy::Http11;
+        cfg.max_retries = 2;
+        cfg.retry_statuses = {429};
+        cfg.retry_initial_backoff = std::chrono::milliseconds{1};
+        http::Client client{ioc, cfg};
+        (void)co_await client.get(base + "/retry/reset").send();
+        auto obs = co_await get_observation(ioc, client, base + "/retry/2", "policy.retry_opt_in");
         obs.mode = "cpp-only";
-        if (!obs.error && (obs.status != status::ok || obs.body != "ok")) {
+        if (!obs.error && (obs.status != 200 || obs.body != "ok")) {
             obs.error = "assert_failed";
         }
         emit(std::move(obs));
     }
 
     // A connection built for the h2c upgrade must not be reused for a request
-    // that did not ask for it. 7810 ignores Upgrade, so the first request falls
-    // back to HTTP/1.1 and leaves an upgrade-capable h1 session cached; the
-    // plain Auto request that follows must dial fresh, not send Upgrade: h2c on
-    // it. The Go server strips the hop-by-hop Upgrade/Connection fields from the
-    // echo, but keeps HTTP2-Settings, so that header is the probe.
+    // that did not ask for it (this client dials per request, so the second
+    // call simply must not carry HTTP2-Settings).
     {
-        ClientConfig cfg;
-        cfg.default_version = HttpVersionPolicy::Auto;
-        Client client{co_await asio::this_coro::executor, cfg};
+        http::ClientConfig cfg;
+        cfg.default_version = http::HttpVersionPolicy::Auto;
+        http::Client client{ioc, cfg};
         Observation obs;
         obs.case_id = "policy.h2c_upgrade_not_reused";
         obs.mode = "cpp-only";
-        auto first = co_await client_send(client.get(base + "/echo").version(HttpVersionPolicy::Http2Upgrade));
-        auto second = co_await client_send(client.get(base + "/echo"));
-        if (!first) {
-            obs.error = classify(first.error());
-        } else if (!second) {
-            obs.error = classify(second.error());
-        } else if (first->text().find("\"http2-settings\":") == std::string::npos) {
+        auto [first_ec, first] =
+            co_await client.get(base + "/echo").version(http::HttpVersionPolicy::Http2Upgrade).send();
+        auto [second_ec, second] = co_await client.get(base + "/echo").send();
+        if (first_ec) {
+            obs.error = classify(first_ec);
+        } else if (second_ec) {
+            obs.error = classify(second_ec);
+        } else if (first.body.find("\"http2-settings\":") == std::string::npos) {
             obs.error = "the h2c-upgrade request did not carry HTTP2-Settings";
-        } else if (second->text().find("\"http2-settings\":") != std::string::npos) {
+        } else if (second.body.find("\"http2-settings\":") != std::string::npos) {
             obs.error = "a plain request reused the cached upgrade connection and sent Upgrade: h2c";
         }
         emit(std::move(obs));
@@ -1111,71 +1030,46 @@ asio::awaitable<void> run_policy_group() {
 // WebSocket group
 // ---------------------------------------------------------------------------
 
-asio::awaitable<void> run_ws_group() {
-    ClientConfig cfg;
-    cfg.default_version = HttpVersionPolicy::Http11;
-    Client client{co_await asio::this_coro::executor, cfg};
-    auto opened = co_await client_open_websocket(client, "ws://127.0.0.1:7810/ws");
-    if (!opened) {
+capy::task<> run_ws_group(corosio::io_context &ioc) {
+    http::ClientConfig cfg;
+    cfg.default_version = http::HttpVersionPolicy::Http11;
+    http::Client client{ioc, cfg};
+    auto [open_ec, ws_ptr] = co_await client.open_websocket("ws://127.0.0.1:7810/ws");
+    if (open_ec || !ws_ptr) {
+        const auto error = open_ec ? open_ec : std::make_error_code(std::errc::connection_reset);
         for (const char *name : {"ws.text", "ws.binary", "ws.large"}) {
             Observation obs;
             obs.case_id = name;
-            obs.error = classify(opened.error());
+            obs.error = classify(error);
             emit(std::move(obs));
         }
         co_return;
     }
-    auto &ws = *opened;
+    auto &ws = *ws_ptr;
 
-    // text
-    {
+    auto round_trip = [&](std::string_view case_id, auto &&write) -> capy::task<> {
         Observation obs;
-        obs.case_id = "ws.text";
-        if (auto ec = co_await ws_write_text(*ws, "hello")) {
+        obs.case_id = std::string(case_id);
+        if (auto ec = co_await write()) {
             obs.error = classify(ec);
         } else {
-            auto message = co_await ws_read(*ws);
-            if (!message) {
-                obs.error = classify(message.error());
+            auto [read_ec, message] = co_await ws.read();
+            if (read_ec || !message) {
+                obs.error = classify(read_ec ? read_ec : std::make_error_code(std::errc::connection_reset));
             } else {
                 set_body(obs, message->data);
             }
         }
         emit(std::move(obs));
-    }
-    // binary
-    {
-        Observation obs;
-        obs.case_id = "ws.binary";
-        const std::string binary{"\x00\x01\xff\xfe", 4};
-        if (auto ec = co_await ws_write_binary(*ws, binary)) {
-            obs.error = classify(ec);
-        } else {
-            auto message = co_await ws_read(*ws);
-            if (!message) {
-                obs.error = classify(message.error());
-            } else {
-                set_body(obs, message->data);
-            }
-        }
-        emit(std::move(obs));
-    }
-    // large
-    {
-        Observation obs;
-        obs.case_id = "ws.large";
-        if (auto ec = co_await ws_write_text(*ws, std::string(64 * 1024, 'x'))) {
-            obs.error = classify(ec);
-        } else {
-            auto message = co_await ws_read(*ws);
-            if (!message) {
-                obs.error = classify(message.error());
-            } else {
-                set_body(obs, message->data);
-            }
-        }
-        emit(std::move(obs));
-    }
+        co_return;
+    };
+
+    co_await round_trip("ws.text", [&ws]() -> capy::task<http::Error> { return ws.write_text("hello"); });
+    co_await round_trip("ws.binary", [&ws]() -> capy::task<http::Error> {
+        return ws.write_binary(std::string{"\x00\x01\xff\xfe", 4});
+    });
+    co_await round_trip("ws.large",
+                        [&ws]() -> capy::task<http::Error> { return ws.write_text(std::string(64 * 1024, 'x')); });
 }
 
 // ---------------------------------------------------------------------------
@@ -1196,25 +1090,24 @@ constexpr std::string_view kGroup = "h3";
 constexpr std::string_view kGroup = "basic";
 #endif
 
-asio::awaitable<void> run_group(std::string cases_path) {
+capy::task<> run_group(corosio::io_context &ioc, std::string cases_path) {
     if (kGroup == "body") {
-        co_await run_body_group();
+        co_await run_body_group(ioc);
     } else if (kGroup == "ws") {
-        co_await run_ws_group();
+        co_await run_ws_group(ioc);
     } else if (kGroup == "policy") {
         if (!cases_path.empty()) {
-            co_await run_declarative(cases_path);
+            co_await run_declarative(ioc, cases_path);
         }
-        co_await run_policy_group();
+        co_await run_policy_group(ioc);
     } else {
-        co_await run_declarative(cases_path);
+        co_await run_declarative(ioc, cases_path);
     }
 }
 
 } // namespace
 
 int main(int argc, char **argv) {
-    set_log_sink(make_stderr_sink(LogLevel::Error));
     std::string cases_path;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -1222,8 +1115,8 @@ int main(int argc, char **argv) {
             cases_path = argv[++i];
         }
     }
-    asio::io_context io;
-    asio::co_spawn(io, run_group(cases_path), asio::detached);
-    io.run();
+    corosio::io_context ioc(1);
+    capy::run_async(ioc.get_executor())(run_group(ioc, std::move(cases_path)));
+    ioc.run();
     return 0;
 }

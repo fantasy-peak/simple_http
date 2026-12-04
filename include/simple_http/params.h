@@ -1,0 +1,198 @@
+#pragma once
+
+// Typed request-parameter extraction for the coroutine-native backend: turn a
+// struct's field names into the template route's `{name}` captures (Path) or the
+// query-string keys (Query), parsing each value into its field's type with glaze
+// reflection.
+//
+//     struct Params { std::string id; std::int64_t page; };
+//     const auto p = simple_http::path_params<Params>(req);
+//     const auto q = simple_http::query_params<Params>(req);
+//
+// A missing or unparsable value yields nullopt; the caller decides the status.
+// Names are read as JSON scalars, so numeric and boolean fields parse exactly
+// like their JSON spellings and std::string fields take the raw text.
+//
+// Everything here is gated on SIMPLE_HTTP_HAS_GLAZE (core/glaze_support.h).
+
+#include "core/glaze_support.h"
+
+#if SIMPLE_HTTP_HAS_GLAZE
+
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include "core/types.h"
+#include "request.h"
+
+namespace simple_http {
+
+// Parsed query-string / urlencoded-form parameters, kept in appearance order.
+// Values are decoded (`+` -> space, `%XX` -> byte) and owned; getters return
+// views into this object, so it must outlive them.
+class QueryParams {
+  public:
+    // Parses `raw` ("a=1&b=2&a=3&flag"). An empty string is no pairs; a segment
+    // with no '=' is a flag with an empty value. A malformed escape is kept
+    // verbatim rather than refused: one bad byte should not turn a request into
+    // a 400.
+    static QueryParams parse(std::string_view raw) {
+        QueryParams out;
+        std::size_t pos = 0;
+        for (;;) {
+            const std::size_t amp = raw.find('&', pos);
+            const std::size_t end = amp == std::string_view::npos ? raw.size() : amp;
+            if (end > pos) {
+                const std::size_t eq = raw.find('=', pos);
+                if (eq == std::string_view::npos || eq > end) {
+                    out.m_items.emplace_back(decode(raw.substr(pos, end - pos)), std::string{});
+                } else {
+                    out.m_items.emplace_back(decode(raw.substr(pos, eq - pos)),
+                                             decode(raw.substr(eq + 1, end - eq - 1)));
+                }
+            }
+            if (amp == std::string_view::npos) {
+                break;
+            }
+            pos = amp + 1;
+        }
+        return out;
+    }
+
+    // The first value for `name`, or nullopt. Comparison is exact.
+    [[nodiscard]] std::optional<std::string_view> get(std::string_view name) const {
+        for (const auto &[key, value] : m_items) {
+            if (key == name) {
+                return value;
+            }
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] bool contains(std::string_view name) const { return get(name).has_value(); }
+
+    // Every value for a repeated name, in order of appearance.
+    [[nodiscard]] std::vector<std::string_view> get_all(std::string_view name) const {
+        std::vector<std::string_view> out;
+        for (const auto &[key, value] : m_items) {
+            if (key == name) {
+                out.push_back(value);
+            }
+        }
+        return out;
+    }
+
+    [[nodiscard]] bool empty() const { return m_items.empty(); }
+
+    using Item = std::pair<std::string, std::string>;
+    [[nodiscard]] const std::vector<Item> &items() const { return m_items; }
+
+  private:
+    // '+' is a space under form encoding; '%XX' decodes a byte. A '%' that is
+    // not a valid escape is kept verbatim (advisory data, not framing).
+    static std::string decode(std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        for (std::size_t i = 0; i < s.size(); ++i) {
+            const char c = s[i];
+            if (c == '+') {
+                out.push_back(' ');
+                continue;
+            }
+            if (c == '%' && i + 2 < s.size()) {
+                const int hi = hex_digit_value(s[i + 1]);
+                const int lo = hex_digit_value(s[i + 2]);
+                if (hi >= 0 && lo >= 0) {
+                    out.push_back(static_cast<char>((hi << 4) | lo));
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push_back(c);
+        }
+        return out;
+    }
+
+    std::vector<Item> m_items;
+};
+
+namespace params_detail {
+
+// Fills `out` field by field from `get(name)`: glaze reflection names the
+// fields, the getter supplies the values. Any missing or unparsable field marks
+// the parse incomplete (nullopt upstream).
+template <typename T, typename Getter> bool params_from(T &out, const Getter &get) {
+    bool complete = true;
+    std::size_t i = 0;
+    glz::for_each_field(out, [&](auto &field) {
+        const std::string_view name = glz::reflect<T>::keys[i++];
+        const auto value = get(name);
+        if (!value) {
+            complete = false;
+            return;
+        }
+        using Field = std::remove_cvref_t<decltype(field)>;
+        if constexpr (std::is_same_v<Field, std::string>) {
+            field = std::string{*value}; // a segment / query value is a bare string
+        } else {
+            // Numbers and booleans arrive bare on the wire, which is valid JSON
+            // scalar input; any read error marks the parse incomplete.
+            if (glz::read_json(field, *value)) {
+                complete = false;
+            }
+        }
+    });
+    return complete;
+}
+
+} // namespace params_detail
+
+// Parses any QueryParams into T -- the shared engine behind query_params, so an
+// application/x-www-form-urlencoded form body parses the same way.
+template <typename T> std::optional<T> parse_params(const QueryParams &query) {
+    T out{};
+    if (!params_detail::params_from<T>(out, [&](std::string_view name) { return query.get(name); })) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+// The captures of a template route, parsed into T by field name (the axum
+// Path<T> contract: field name == `{name}`). Presence is checked against the
+// parameter list so an empty capture is still a present (empty) value.
+template <typename T> std::optional<T> path_params(const Request &req) {
+    const auto get = [&req](std::string_view name) -> std::optional<std::string_view> {
+        for (const auto &[key, value] : req.params()) {
+            if (key == name) {
+                return std::string_view{value};
+            }
+        }
+        return std::nullopt;
+    };
+    T out{};
+    if (!params_detail::params_from<T>(out, get)) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+// The URL query, parsed into T by field name (the axum Query<T> contract).
+template <typename T> std::optional<T> query_params(const Request &req) {
+    const QueryParams query = QueryParams::parse(req.query());
+    return parse_params<T>(query);
+}
+
+// Parses a raw application/x-www-form-urlencoded payload into T.
+template <typename T> std::optional<T> form_params(std::string_view raw) {
+    const QueryParams form = QueryParams::parse(raw);
+    return parse_params<T>(form);
+}
+
+} // namespace simple_http
+
+#endif // SIMPLE_HTTP_HAS_GLAZE

@@ -9,11 +9,11 @@
 #include <utility>
 #include <vector>
 
-#include "test_support.h"
-#include <simple_http/core/asio_compat.h>
+#include <simple_http/core/http_status.h>
+#include <simple_http/core/logging.h>
+#include <simple_http/request.h>
 
 using namespace simple_http;
-using namespace simple_http::test;
 
 namespace {
 
@@ -77,14 +77,15 @@ TEST_CASE("core/logging: log_with_attrs reaches the sink with its fields", "[cor
 }
 
 TEST_CASE("core/logging: request LogFields accumulate for the access log", "[core][logging]") {
-    asio::io_context ctx;
-    Request req{Version::Http11, ctx.get_executor(), asio::ip::tcp::endpoint{}};
+    Request req(Method::Get, "GET", Version::Http11, "/", Headers{}, Body(Body::Reader{}), "", false);
 
     CHECK(req.get_state<LogFields>() == nullptr);
-    req.log_fields().add("user_id", "u1");
-    req.log_fields().add("tenant", "acme");
+    auto fields_value = std::make_shared<LogFields>();
+    fields_value->add("user_id", "u1");
+    fields_value->add("tenant", "acme");
+    req.set_state(fields_value);
 
-    const auto *fields = req.get_state<LogFields>();
+    const auto fields = req.get_state<LogFields>();
     REQUIRE(fields != nullptr);
     REQUIRE(fields->kv.size() == 2);
     CHECK(fields->kv[0].first == "user_id");

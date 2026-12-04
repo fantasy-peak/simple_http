@@ -3,14 +3,6 @@
         version = "1.0"
     },
     ["linux|x86_64"] = {
-        ["boost#b7c83bea"] = {
-            repo = {
-                branch = "master",
-                commit = "7060d07c57346764f3f7dfd8311ea2a885b51161",
-                url = "https://gitee.com/tboox/xmake-repo.git"
-            },
-            version = "1.92.0"
-        },
         ["brotli#f56260b5"] = {
             repo = {
                 branch = "master",
@@ -18,6 +10,12 @@
                 url = "https://gitee.com/tboox/xmake-repo.git"
             },
             version = "v1.2.0"
+        },
+        ["capy#f56260b5"] = {
+            repo = {
+                url = "xmake-repo"
+            },
+            version = "2026.12.03"
         },
         ["catch2#f56260b5"] = {
             repo = {
@@ -34,6 +32,12 @@
                 url = "https://gitee.com/tboox/xmake-repo.git"
             },
             version = "4.3.4"
+        },
+        ["corosio#f56260b5"] = {
+            repo = {
+                url = "xmake-repo"
+            },
+            version = "2026.12.03"
         },
         ["glaze#f56260b5"] = {
             repo = {

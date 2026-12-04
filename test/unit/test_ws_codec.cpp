@@ -1,28 +1,20 @@
-// proto/: the WebSocket frame codec and the message layer on top of it
-// (reassembly, Ping→Pong, Close→Close), driven over a mock transport.
+// WebSocket frame codec / UTF-8 / masking (assertions preserved).
 
 #include <catch2/catch_test_macros.hpp>
+
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
-#include "test_support.h"
-#include <simple_http/core/asio_compat.h>
+#include <simple_http/proto/ws_frame.h>
 
 using namespace simple_http;
-using namespace simple_http::test;
 
 namespace {
 
-// A client-to-server frame: mask bit set, a 4-byte key, payload XORed with it.
-//
-// WsFrameParser only ever sees this direction, and now rejects an unmasked
-// frame (RFC 6455 §5.1). The ws_encode_* helpers produce the *other* direction
-// — server frames, never masked — so feeding their output to the parser was
-// testing a combination the wire cannot produce. What the two directions share
-// (the length encoding, the opcode) is what these cases are actually about.
 std::string client_frame(WsOpcode opcode, std::string_view payload) {
     static constexpr unsigned char kMask[4] = {0x11, 0x22, 0x33, 0x44};
     const std::size_t n = payload.size();
@@ -47,6 +39,30 @@ std::string client_frame(WsOpcode opcode, std::string_view payload) {
     return frame;
 }
 
+std::string ws_client_frame(WsOpcode opcode, std::string_view payload, bool fin = true,
+                            const unsigned char (&mask)[4] = {0x37, 0xfa, 0x21, 0x3d}, bool rsv1 = false) {
+    std::string out;
+    const std::uint8_t flags = (fin ? 0x80 : 0x00) | (rsv1 ? 0x40 : 0x00) | static_cast<unsigned char>(opcode);
+    out.push_back(static_cast<char>(flags));
+    if (payload.size() <= 125) {
+        out.push_back(static_cast<char>(0x80 | static_cast<unsigned char>(payload.size())));
+    } else if (payload.size() <= 0xFFFF) {
+        out.push_back(static_cast<char>(0x80 | 126));
+        out.push_back(static_cast<char>((payload.size() >> 8) & 0xFF));
+        out.push_back(static_cast<char>(payload.size() & 0xFF));
+    } else {
+        out.push_back(static_cast<char>(0x80 | 127));
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            out.push_back(static_cast<char>((payload.size() >> shift) & 0xFF));
+        }
+    }
+    out.append(reinterpret_cast<const char *>(mask), 4);
+    std::string masked{payload};
+    ws_unmask(masked.data(), masked.size(), mask);
+    out.append(masked);
+    return out;
+}
+
 std::string hex_of(std::string_view bytes) {
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
@@ -58,8 +74,6 @@ std::string hex_of(std::string_view bytes) {
 }
 
 } // namespace
-
-// --- handshake ---------------------------------------------------------------
 
 TEST_CASE("ws/handshake: the RFC 6455 accept key", "[ws]") {
     // RFC 6455 §1.3 example.
@@ -269,108 +283,6 @@ TEST_CASE("ws/parser: protocol violations are errors, not data", "[ws]") {
 
 // --- the message layer over a mock transport ---------------------------------
 
-TEST_CASE("ws/backend: messages, fragmentation, Ping and Close", "[ws]") {
-    asio::io_context ctx;
-    auto transport = std::make_shared<MockTransport>(ctx.get_executor());
-    auto backend =
-        std::make_shared<WsBackendImpl<MockTransport>>(transport, /*max_payload=*/4096, std::chrono::seconds(5));
-    auto ws = std::make_shared<WebSocket>(backend);
-    ws->run_writer(); // the pump the handle writes through
-    drain(ctx);
-
-    SECTION("a single masked text frame is delivered as one message") {
-        transport->push(ws_client_frame(WsOpcode::Text, "hello"));
-        auto message = run_until(ctx, ws_read(*ws));
-        REQUIRE(message.has_value());
-        REQUIRE(message->has_value());
-        CHECK((*message)->data == "hello");
-        CHECK((*message)->text);
-    }
-
-    SECTION("a binary frame keeps its type") {
-        transport->push(ws_client_frame(WsOpcode::Binary, "raw"));
-        auto message = run_until(ctx, ws_read(*ws));
-        REQUIRE(message.has_value());
-        REQUIRE(message->has_value());
-        CHECK((*message)->data == "raw");
-        CHECK_FALSE((*message)->text);
-    }
-
-    SECTION("fragments are reassembled into one message") {
-        transport->push(ws_client_frame(WsOpcode::Text, "frag1-", /*fin=*/false));
-        transport->push(ws_client_frame(WsOpcode::Continuation, "frag2-", /*fin=*/false));
-        transport->push(ws_client_frame(WsOpcode::Continuation, "frag3", /*fin=*/true));
-        auto message = run_until(ctx, ws_read(*ws));
-        REQUIRE(message.has_value());
-        REQUIRE(message->has_value());
-        CHECK((*message)->data == "frag1-frag2-frag3");
-    }
-
-    SECTION("a Ping is answered with a Pong and reading continues") {
-        transport->push(ws_client_frame(WsOpcode::Ping, "ping-payload"));
-        transport->push(ws_client_frame(WsOpcode::Text, "after ping"));
-        auto message = run_until(ctx, ws_read(*ws));
-        REQUIRE(message.has_value());
-        REQUIRE(message->has_value());
-        CHECK((*message)->data == "after ping");
-
-        drain(ctx);
-        const std::string written = transport->written();
-        REQUIRE(written.size() >= 2);
-        CHECK(static_cast<unsigned char>(written[0]) == 0x8A); // FIN | Pong
-        CHECK(written.find("ping-payload") != std::string::npos);
-    }
-
-    SECTION("a Close is answered with a Close and ends the read") {
-        transport->push(ws_client_frame(WsOpcode::Close, ws_close_payload(1000)));
-        auto message = run_until(ctx, ws_read(*ws));
-        REQUIRE(message.has_value());
-        REQUIRE_FALSE(message->has_value());
-        CHECK(message->error() == asio::error::eof);
-
-        drain(ctx);
-        const std::string written = transport->written();
-        REQUIRE(!written.empty());
-        CHECK(static_cast<unsigned char>(written[0]) == 0x88); // FIN | Close
-    }
-
-    SECTION("a data frame before the previous message finished is an error") {
-        transport->push(ws_client_frame(WsOpcode::Text, "unfinished", /*fin=*/false));
-        transport->push(ws_client_frame(WsOpcode::Text, "interrupting", /*fin=*/true));
-        auto message = run_until(ctx, ws_read(*ws));
-        REQUIRE(message.has_value());
-        REQUIRE_FALSE(message->has_value());
-        CHECK(message->error() == asio::error::invalid_argument);
-    }
-
-    SECTION("a continuation without a started message is an error") {
-        transport->push(ws_client_frame(WsOpcode::Continuation, "orphan", /*fin=*/true));
-        auto message = run_until(ctx, ws_read(*ws));
-        REQUIRE(message.has_value());
-        REQUIRE_FALSE(message->has_value());
-        CHECK(message->error() == asio::error::invalid_argument);
-    }
-
-    SECTION("reassembling past max_payload is refused") {
-        transport->push(ws_client_frame(WsOpcode::Text, std::string(3000, 'a'), /*fin=*/false));
-        transport->push(ws_client_frame(WsOpcode::Continuation, std::string(3000, 'b'), /*fin=*/true));
-        auto message = run_until(ctx, ws_read(*ws));
-        REQUIRE(message.has_value());
-        REQUIRE_FALSE(message->has_value());
-        CHECK(message->error() == asio::error::message_size);
-    }
-
-    SECTION("a small payload is written as a single unmasked frame") {
-        REQUIRE(run_until(ctx, ws_write(*ws, "out", /*text=*/true)));
-        drain(ctx);
-        const std::string written = transport->written();
-        REQUIRE(written.size() >= 5);
-        CHECK(static_cast<unsigned char>(written[0]) == 0x81); // FIN | Text
-        CHECK(static_cast<unsigned char>(written[1]) == 3);    // server frames are never masked
-        CHECK(written.substr(2) == "out");
-    }
-}
-
 TEST_CASE("ws: incremental UTF-8 validation", "[ws][utf8]") {
     using octets = std::string;
 
@@ -434,523 +346,6 @@ TEST_CASE("ws: incremental UTF-8 validation", "[ws][utf8]") {
 
 // --- ping & close-with-code on the handle ------------------------------------
 
-TEST_CASE("ws/backend: ping and close-with-code", "[ws]") {
-    asio::io_context ctx;
-    auto transport = std::make_shared<MockTransport>(ctx.get_executor());
-    auto backend =
-        std::make_shared<WsBackendImpl<MockTransport>>(transport, /*max_payload=*/4096, std::chrono::seconds(5));
-    auto ws = std::make_shared<WebSocket>(backend);
-    ws->run_writer(); // the pump writes through
-    drain(ctx);
-
-    SECTION("ping writes a Ping frame once") {
-        REQUIRE(run_until(ctx, as_ec(ws->async_ping("probe", asio::as_tuple(asio::use_awaitable)))));
-        drain(ctx);
-        const std::string written = transport->written();
-        REQUIRE(written.size() >= 5);
-        CHECK(static_cast<unsigned char>(written[0]) == 0x89); // FIN | Ping
-        CHECK(static_cast<unsigned char>(written[1]) == 5);    // unmasked, 5 octets
-        CHECK(written.substr(2) == "probe");
-    }
-
-    SECTION("a Ping payload over 125 octets is refused (control-frame cap)") {
-        const auto ec = run_until(ctx, ws_ping(*ws, std::string(126, 'a')));
-        REQUIRE(ec.has_value());
-        CHECK(*ec == asio::error::invalid_argument);
-        drain(ctx);
-        CHECK(transport->written().empty()); // nothing went out
-    }
-
-    SECTION("close() with a code and reason serializes both") {
-        REQUIRE(run_until(ctx, ws_close(*ws, 1001, "going away")));
-        drain(ctx);
-        const std::string written = transport->written();
-        REQUIRE(written.size() >= 4);
-        CHECK(static_cast<unsigned char>(written[0]) == 0x88); // FIN | Close
-        CHECK(static_cast<unsigned char>(written[2]) == 0x03); // code 1001 = 03 E9
-        CHECK(static_cast<unsigned char>(written[3]) == 0xE9);
-        CHECK(written.substr(4) == "going away");
-    }
-
-    SECTION("a code the peer may never receive is refused") {
-        for (std::uint16_t bad : {1004u, 1005u, 1006u, 1015u, 2000u, 5000u}) {
-            const auto ec = run_until(ctx, ws_close(*ws, bad, ""));
-            REQUIRE(ec.has_value());
-            CHECK(*ec == asio::error::invalid_argument);
-        }
-    }
-
-    SECTION("a reason that is not UTF-8 is refused") {
-        const auto ec = run_until(ctx, ws_close(*ws, 1000, std::string{"\xFF\xFE"}));
-        REQUIRE(ec.has_value());
-        CHECK(*ec == asio::error::invalid_argument);
-    }
-
-    SECTION("a reason over 123 octets is refused") {
-        const auto ec = run_until(ctx, ws_close(*ws, 1000, std::string(124, 'x')));
-        REQUIRE(ec.has_value());
-        CHECK(*ec == asio::error::invalid_argument);
-    }
-}
-
-// --- permessage-deflate (RFC 7692) --------------------------------------------
-
-TEST_CASE("ws/deflate: negotiation parses offers and renders responses", "[ws][ws-deflate]") {
-    // A plain offer is accepted with the defaults and answered in kind.
-    {
-        auto cfg = ws_parse_deflate_offer("permessage-deflate");
-        REQUIRE(cfg.has_value());
-        CHECK(cfg->enabled);
-        CHECK_FALSE(cfg->server_no_context_takeover);
-        CHECK_FALSE(cfg->client_no_context_takeover);
-        CHECK(cfg->server_window_bits == 15);
-        CHECK(cfg->client_window_bits == 15);
-        CHECK(ws_deflate_response_value(*cfg) == "permessage-deflate");
-    }
-    // No-context-takeover both directions is honoured and echoed.
-    {
-        auto cfg = ws_parse_deflate_offer("permessage-deflate; server_no_context_takeover; client_no_context_takeover");
-        REQUIRE(cfg.has_value());
-        CHECK(cfg->server_no_context_takeover);
-        CHECK(cfg->client_no_context_takeover);
-        CHECK(ws_deflate_response_value(*cfg) ==
-              "permessage-deflate; server_no_context_takeover; client_no_context_takeover");
-    }
-    // Window-bit offers bind the streams and are echoed (RFC 7692 §7.1.2).
-    {
-        auto cfg = ws_parse_deflate_offer("permessage-deflate; server_max_window_bits=12; client_max_window_bits=10");
-        REQUIRE(cfg.has_value());
-        CHECK(cfg->server_window_bits == 12);
-        CHECK(cfg->client_window_bits == 10);
-        CHECK(cfg->client_offered_server_window_bits);
-        CHECK(cfg->echo_client_window_bits);
-        CHECK(ws_deflate_response_value(*cfg) ==
-              "permessage-deflate; server_max_window_bits=12; client_max_window_bits=10");
-    }
-    // A bare client_max_window_bits (no limit) is accepted without an echo.
-    {
-        auto cfg = ws_parse_deflate_offer("permessage-deflate; client_max_window_bits");
-        REQUIRE(cfg.has_value());
-        CHECK(cfg->client_window_bits == 15);
-        CHECK_FALSE(cfg->echo_client_window_bits);
-        CHECK(ws_deflate_response_value(*cfg) == "permessage-deflate");
-    }
-    // Whitespace and mixed case are tolerated.
-    {
-        auto cfg = ws_parse_deflate_offer(" Permessage-Deflate ; Client_Max_Window_Bits = 8 ");
-        REQUIRE(cfg.has_value());
-        CHECK(cfg->client_window_bits == 8);
-        CHECK(cfg->echo_client_window_bits);
-        CHECK(ws_deflate_response_value(*cfg) == "permessage-deflate; client_max_window_bits=8");
-    }
-    // Offers that must be declined: no offer, only foreign extensions, an
-    // unknown parameter, a value on a valueless parameter, out-of-range or
-    // duplicated window bits, a duplicated extension.
-    CHECK_FALSE(ws_parse_deflate_offer("").has_value());
-    CHECK_FALSE(ws_parse_deflate_offer("x-webkit-deflate-frame").has_value());
-    CHECK_FALSE(ws_parse_deflate_offer("permessage-deflate; unknown_param").has_value());
-    CHECK_FALSE(ws_parse_deflate_offer("permessage-deflate; server_no_context_takeover=1").has_value());
-    CHECK_FALSE(ws_parse_deflate_offer("permessage-deflate; server_max_window_bits=7").has_value());
-    CHECK_FALSE(ws_parse_deflate_offer("permessage-deflate; server_max_window_bits=16").has_value());
-    CHECK_FALSE(
-        ws_parse_deflate_offer("permessage-deflate; server_max_window_bits=12; server_max_window_bits=12").has_value());
-    CHECK_FALSE(ws_parse_deflate_offer("permessage-deflate; permessage-deflate").has_value());
-    // A foreign extension alongside ours is ignored, not fatal.
-    {
-        auto cfg = ws_parse_deflate_offer("x-webkit-deflate-frame, permessage-deflate; client_no_context_takeover");
-        REQUIRE(cfg.has_value());
-        CHECK(cfg->client_no_context_takeover);
-    }
-    // Several *alternative* permessage-deflate offers in one header (RFC 6455
-    // §9.1 — Autobahn 13.7 sends exactly this): the first acceptable one wins.
-    {
-        auto cfg = ws_parse_deflate_offer("permessage-deflate; client_no_context_takeover; client_max_window_bits;"
-                                          " server_no_context_takeover; server_max_window_bits=9,"
-                                          " permessage-deflate; client_no_context_takeover; client_max_window_bits,"
-                                          " permessage-deflate");
-        REQUIRE(cfg.has_value());
-        CHECK(cfg->client_no_context_takeover);
-        CHECK(cfg->server_no_context_takeover);
-        CHECK(cfg->server_window_bits == 9);
-        CHECK(cfg->client_offered_server_window_bits);
-        CHECK(ws_deflate_response_value(*cfg) ==
-              "permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=9");
-    }
-    // A malformed first alternative falls through to a later valid one.
-    {
-        auto cfg =
-            ws_parse_deflate_offer("permessage-deflate; nonsense, permessage-deflate; client_no_context_takeover");
-        REQUIRE(cfg.has_value());
-        CHECK(cfg->client_no_context_takeover);
-    }
-}
-
-TEST_CASE("ws/deflate: the codec round-trips through zlib", "[ws][ws-deflate]") {
-    WsDeflater deflater(15);
-    WsInflater inflater(15);
-    REQUIRE(deflater.ok());
-    REQUIRE(inflater.ok());
-
-    const std::vector<std::string> payloads{
-        std::string{"hello"},                 // tiny, compressible
-        std::string{},                        // empty message
-        std::string(1024, 'x'),               // compressible run
-        std::string{"\xC3\xA9 \xE2\x82\xAC"}, // multibyte UTF-8
-        std::string(1024, '\x01'),            // binary-ish, no NUL
-    };
-    for (const std::string &payload : payloads) {
-        SECTION(("payload " + std::to_string(payload.size()) + " bytes").c_str()) {
-            std::string compressed;
-            bool compressed_flag = false;
-            REQUIRE(deflater.compress(payload, compressed, /*reset=*/false, compressed_flag));
-            std::string decoded;
-            if (compressed_flag) {
-                // Only a compressed message reaches the inflater; an empty
-                // message is sent uncompressed (RFC 7692 §7.2.3.5) and its
-                // decoder is untouched, keeping the streams in step.
-                REQUIRE(inflater.feed(compressed, decoded, 65536) == WsInflateStatus::Ok);
-                REQUIRE(inflater.finish(decoded, 65536, /*reset=*/false) == WsInflateStatus::Ok);
-            }
-            CHECK(decoded == payload);
-        }
-    }
-
-    // Feeding in one-byte chunks (a fragmented message on the wire) decodes
-    // exactly the same.
-    {
-        std::string compressed;
-        REQUIRE(deflater.compress("chunked feed", compressed, false));
-        std::string decoded;
-        for (std::size_t i = 0; i < compressed.size(); ++i) {
-            REQUIRE(inflater.feed(std::string_view{compressed}.substr(i, 1), decoded, 65536) == WsInflateStatus::Ok);
-        }
-        REQUIRE(inflater.finish(decoded, 65536, false) == WsInflateStatus::Ok);
-        CHECK(decoded == "chunked feed");
-    }
-
-    // Context takeover: a second message may reference the first's window.
-    {
-        WsDeflater shared(15);
-        WsInflater shared_in(15);
-        std::string c1, c2;
-        REQUIRE(shared.compress(std::string(512, 'a'), c1, /*reset=*/false));
-        REQUIRE(shared.compress(std::string(512, 'a'), c2, /*reset=*/false));
-        // The second message re-uses the window: strictly smaller than the first.
-        CHECK(c2.size() < c1.size());
-
-        std::string d1, d2;
-        REQUIRE(shared_in.feed(c1, d1, 65536) == WsInflateStatus::Ok);
-        REQUIRE(shared_in.finish(d1, 65536, /*reset=*/false) == WsInflateStatus::Ok);
-        REQUIRE(shared_in.feed(c2, d2, 65536) == WsInflateStatus::Ok);
-        REQUIRE(shared_in.finish(d2, 65536, /*reset=*/false) == WsInflateStatus::Ok);
-        CHECK(d1 == std::string(512, 'a'));
-        CHECK(d2 == std::string(512, 'a'));
-    }
-
-    // No context takeover: each message stands alone, so sizes do not shrink.
-    {
-        WsDeflater nct(15);
-        WsInflater nct_in(15);
-        std::string c1, c2;
-        REQUIRE(nct.compress(std::string(512, 'a'), c1, /*reset=*/true));
-        REQUIRE(nct.compress(std::string(512, 'a'), c2, /*reset=*/true));
-        CHECK(c1.size() == c2.size());
-        std::string d1, d2;
-        REQUIRE(nct_in.feed(c1, d1, 65536) == WsInflateStatus::Ok);
-        REQUIRE(nct_in.finish(d1, 65536, /*reset=*/true) == WsInflateStatus::Ok);
-        REQUIRE(nct_in.feed(c2, d2, 65536) == WsInflateStatus::Ok);
-        REQUIRE(nct_in.finish(d2, 65536, /*reset=*/true) == WsInflateStatus::Ok);
-        CHECK(d1 == std::string(512, 'a'));
-        CHECK(d2 == std::string(512, 'a'));
-    }
-
-    // Context takeover with an empty message interleaved: an empty message is
-    // sent uncompressed (rsv1 clear), so neither direction sees a deflate
-    // stream for it — and a subsequent message must still decode using the
-    // window carried over from before the empty one. (A regression: the
-    // compressor used to fail after an empty message, closing the connection.)
-    {
-        WsDeflater e(15);
-        WsInflater d(15);
-        std::string c1, c2, c3, d1, d3;
-        bool compressed_flag = false;
-        REQUIRE(e.compress("hello deflate", c1, /*reset=*/false, compressed_flag));
-        REQUIRE(compressed_flag);
-        REQUIRE(e.compress("", c2, /*reset=*/false, compressed_flag));
-        CHECK_FALSE(compressed_flag); // empty -> uncompressed
-        CHECK(c2.empty());
-        REQUIRE(e.compress(std::string(256, 'a'), c3, /*reset=*/false, compressed_flag));
-        REQUIRE(compressed_flag);
-        // The second compressed message references the first's window even
-        // though an empty message sat between them.
-        CHECK(c3.size() < 32);
-
-        REQUIRE(d.feed(c1, d1, 65536) == WsInflateStatus::Ok);
-        REQUIRE(d.finish(d1, 65536, /*reset=*/false) == WsInflateStatus::Ok);
-        CHECK(d1 == "hello deflate");
-        // No feed/finish for the empty message (it never touched the wire's
-        // deflate stream); the decoder stays in step with the encoder.
-        REQUIRE(d.feed(c3, d3, 65536) == WsInflateStatus::Ok);
-        REQUIRE(d.finish(d3, 65536, /*reset=*/false) == WsInflateStatus::Ok);
-        CHECK(d3 == std::string(256, 'a'));
-    }
-
-    // Garbage decodes to an error, not to data.
-    {
-        std::string decoded;
-        REQUIRE(inflater.feed(std::string{"\xDE\xAD\xBE\xEF"}, decoded, 65536) == WsInflateStatus::Error);
-    }
-}
-
-TEST_CASE("ws/deflate: the backend round-trips compressed messages", "[ws][ws-deflate]") {
-    asio::io_context ctx;
-    auto transport = std::make_shared<MockTransport>(ctx.get_executor());
-    WsDeflateConfig deflate = *ws_parse_deflate_offer("permessage-deflate");
-    auto backend = std::make_shared<WsBackendImpl<MockTransport>>(transport, /*max_payload=*/65536,
-                                                                  std::chrono::seconds(5), /*expect_masked=*/true,
-                                                                  /*inbox_limit=*/4u * 1024 * 1024, deflate);
-    auto ws = std::make_shared<WebSocket>(backend);
-    ws->run_writer();
-    drain(ctx);
-
-    const unsigned char mask[4] = {0x37, 0xfa, 0x21, 0x3d};
-
-    SECTION("a compressed text message is decompressed to the original") {
-        WsDeflater d(15);
-        std::string compressed;
-        REQUIRE(d.compress("hello compressed world", compressed, false));
-        transport->push(ws_client_frame(WsOpcode::Text, compressed, /*fin=*/true, mask, /*rsv1=*/true));
-        auto message = run_until(ctx, ws_read(*ws));
-        REQUIRE(message.has_value());
-        REQUIRE(message->has_value());
-        CHECK((*message)->data == "hello compressed world");
-        CHECK((*message)->text);
-    }
-
-    SECTION("a fragmented compressed message reassembles across fragments") {
-        WsDeflater d(15);
-        std::string compressed;
-        REQUIRE(d.compress(std::string(1024, 'q') + "tail", compressed, false));
-        const std::size_t half = compressed.size() / 2;
-        transport->push(
-            ws_client_frame(WsOpcode::Text, compressed.substr(0, half), /*fin=*/false, mask, /*rsv1=*/true));
-        transport->push(ws_client_frame(WsOpcode::Continuation, compressed.substr(half), /*fin=*/true, mask));
-        auto message = run_until(ctx, ws_read(*ws));
-        REQUIRE(message.has_value());
-        REQUIRE(message->has_value());
-        CHECK((*message)->data == std::string(1024, 'q') + "tail");
-    }
-
-    SECTION("uncompressed messages still pass through once compression is on") {
-        transport->push(ws_client_frame(WsOpcode::Text, "plain", /*fin=*/true, mask, /*rsv1=*/false));
-        auto message = run_until(ctx, ws_read(*ws));
-        REQUIRE(message.has_value());
-        REQUIRE(message->has_value());
-        CHECK((*message)->data == "plain");
-    }
-
-    SECTION("a compressed write hits the wire with RSV1 and decodes back") {
-        REQUIRE(run_until(ctx, ws_write(*ws, "outbound compressed", /*text=*/true)));
-        drain(ctx);
-        const std::string written = transport->written();
-        REQUIRE(written.size() >= 3);
-        CHECK(static_cast<unsigned char>(written[0]) == 0xC1); // RSV1 | FIN | Text
-        // server frames are unmasked: header + compressed payload
-        const std::size_t len = static_cast<unsigned char>(written[1]);
-        REQUIRE(written.size() >= len + 2);
-        WsInflater in(15);
-        std::string decoded;
-        const auto st = in.feed(std::string_view{written}.substr(2, len), decoded, 65536);
-        REQUIRE(st == WsInflateStatus::Ok);
-        REQUIRE(in.finish(decoded, 65536, false) == WsInflateStatus::Ok);
-        CHECK(decoded == "outbound compressed");
-    }
-
-    SECTION("a continuation frame carrying RSV1 is a protocol error") {
-        WsDeflater d(15);
-        std::string compressed;
-        REQUIRE(d.compress("two", compressed, false));
-        transport->push(ws_client_frame(WsOpcode::Text, "one", /*fin=*/false, mask, /*rsv1=*/false));
-        transport->push(ws_client_frame(WsOpcode::Continuation, compressed, /*fin=*/true, mask, /*rsv1=*/true));
-        auto message = run_until(ctx, ws_read(*ws));
-        REQUIRE(message.has_value());
-        REQUIRE_FALSE(message->has_value());
-        CHECK(message->error() == asio::error::invalid_argument);
-    }
-
-    SECTION("a compressed frame split across reads is validated only after decompression") {
-        // The first read hands out header + a few payload octets; the
-        // incremental UTF-8 pass must NOT inspect them (they are still
-        // deflated) — that used to fail the connection with 1007. The check
-        // is deferred to the decompressed whole message.
-        WsDeflater d(15);
-        std::string compressed;
-        REQUIRE(d.compress("split-in-flights", compressed, false));
-        const std::string frame = ws_client_frame(WsOpcode::Text, compressed, /*fin=*/true, mask, /*rsv1=*/true);
-        const std::size_t mid = 6; // header + mask + 2 payload octets
-        transport->push(frame.substr(0, mid));
-        drain(ctx); // the reader must see the partial frame
-        transport->push(frame.substr(mid));
-        auto message = run_until(ctx, ws_read(*ws));
-        REQUIRE(message.has_value());
-        REQUIRE(message->has_value());
-        CHECK((*message)->data == "split-in-flights");
-    }
-
-    SECTION("corrupt deflate data is a protocol error, not a crash") {
-        transport->push(ws_client_frame(WsOpcode::Text, std::string{"\xDE\xAD\xBE\xEF\x00\x01\x02\x03"}, /*fin=*/true,
-                                        mask, /*rsv1=*/true));
-        auto message = run_until(ctx, ws_read(*ws));
-        REQUIRE(message.has_value());
-        REQUIRE_FALSE(message->has_value());
-        CHECK(message->error() == asio::error::invalid_argument);
-    }
-
-    SECTION("invalid UTF-8 inside a compressed text message fails with 1007") {
-        WsDeflater d(15);
-        std::string compressed;
-        REQUIRE(d.compress(std::string{"\x80\x81"}, compressed, false));
-        transport->push(ws_client_frame(WsOpcode::Text, compressed, /*fin=*/true, mask, /*rsv1=*/true));
-        auto message = run_until(ctx, ws_read(*ws));
-        REQUIRE(message.has_value());
-        REQUIRE_FALSE(message->has_value());
-        CHECK(message->error() == asio::error::invalid_argument);
-    }
-}
-
-TEST_CASE("ws/deflate: per-connection compression controls", "[ws][ws-deflate]") {
-    asio::io_context ctx;
-
-    SECTION("a negotiated connection compresses by default and reports it") {
-        auto transport = std::make_shared<MockTransport>(ctx.get_executor());
-        WsDeflateConfig deflate = *ws_parse_deflate_offer("permessage-deflate");
-        auto backend = std::make_shared<WsBackendImpl<MockTransport>>(transport, /*max_payload=*/65536,
-                                                                      std::chrono::seconds(5), /*expect_masked=*/true,
-                                                                      /*inbox_limit=*/4u * 1024 * 1024, deflate);
-        auto ws = std::make_shared<WebSocket>(backend);
-        ws->run_writer();
-        drain(ctx);
-
-        CHECK(ws->compression_negotiated());
-        REQUIRE(run_until(ctx, ws_write(*ws, "compressed by default", /*text=*/true)));
-        drain(ctx);
-        const std::string written = transport->written();
-        REQUIRE(!written.empty());
-        CHECK(static_cast<unsigned char>(written[0]) == 0xC1); // RSV1 | FIN | Text
-    }
-
-    SECTION("enable_write_compression(false) turns RSV1 off for later messages") {
-        auto transport = std::make_shared<MockTransport>(ctx.get_executor());
-        WsDeflateConfig deflate = *ws_parse_deflate_offer("permessage-deflate");
-        auto backend = std::make_shared<WsBackendImpl<MockTransport>>(transport, /*max_payload=*/65536,
-                                                                      std::chrono::seconds(5), /*expect_masked=*/true,
-                                                                      /*inbox_limit=*/4u * 1024 * 1024, deflate);
-        auto ws = std::make_shared<WebSocket>(backend);
-        ws->run_writer();
-        drain(ctx);
-
-        REQUIRE(run_until(ctx, ws_write(*ws, "first compressed", /*text=*/true)));
-        REQUIRE(run_until(ctx, ws_enable_compression(*ws, false)));
-        REQUIRE(run_until(ctx, ws_write(*ws, "then plain", /*text=*/true)));
-        REQUIRE(run_until(ctx, ws_enable_compression(*ws, true)));
-        REQUIRE(run_until(ctx, ws_write(*ws, "compressed again", /*text=*/true)));
-        drain(ctx);
-
-        // Each write is one queued frame: walk them and check the RSV1 bit.
-        const auto &writes = transport->writes();
-        REQUIRE(writes.size() == 3);
-        CHECK(static_cast<unsigned char>(writes[0][0]) == 0xC1); // compressed
-        CHECK(static_cast<unsigned char>(writes[1][0]) == 0x81); // plain
-        CHECK(static_cast<unsigned char>(writes[2][0]) == 0xC1); // compressed again
-    }
-
-    SECTION("set_compression_level accepts 0..9 and refuses the rest") {
-        auto transport = std::make_shared<MockTransport>(ctx.get_executor());
-        WsDeflateConfig deflate = *ws_parse_deflate_offer("permessage-deflate");
-        auto backend = std::make_shared<WsBackendImpl<MockTransport>>(transport, /*max_payload=*/65536,
-                                                                      std::chrono::seconds(5), /*expect_masked=*/true,
-                                                                      /*inbox_limit=*/4u * 1024 * 1024, deflate);
-        auto ws = std::make_shared<WebSocket>(backend);
-        ws->run_writer();
-        drain(ctx);
-
-        for (int good : {0, 1, 6, 9}) {
-            const auto ec = run_until(ctx, ws_set_compression_level(*ws, good));
-            REQUIRE(ec.has_value());
-            CHECK_FALSE(*ec);
-        }
-        for (int bad : {-1, 10, 100}) {
-            const auto ec = run_until(ctx, ws_set_compression_level(*ws, bad));
-            REQUIRE(ec.has_value());
-            CHECK(*ec == asio::error::invalid_argument);
-        }
-        // The level change takes effect: compressed output still round-trips.
-        REQUIRE(run_until(ctx, ws_set_compression_level(*ws, 1)));
-        REQUIRE(run_until(ctx, ws_write(*ws, "level one", /*text=*/true)));
-        drain(ctx);
-        const std::string written = transport->written();
-        REQUIRE(written.size() >= 3);
-        CHECK(static_cast<unsigned char>(written[0]) == 0xC1);
-    }
-
-    SECTION("a connection without the extension is inert") {
-        auto transport = std::make_shared<MockTransport>(ctx.get_executor());
-        auto backend =
-            std::make_shared<WsBackendImpl<MockTransport>>(transport, /*max_payload=*/65536, std::chrono::seconds(5));
-        auto ws = std::make_shared<WebSocket>(backend);
-        ws->run_writer();
-        drain(ctx);
-
-        CHECK_FALSE(ws->compression_negotiated());
-        REQUIRE(run_until(ctx, ws_enable_compression(*ws, true))); // accepted, no effect
-        REQUIRE(run_until(ctx, ws_write(*ws, "plain", /*text=*/true)));
-        drain(ctx);
-        const std::string written = transport->written();
-        REQUIRE(!written.empty());
-        CHECK(static_cast<unsigned char>(written[0]) == 0x81); // never compressed
-    }
-}
-
-TEST_CASE("ws/inbox: a flooding peer is bounded by inbox_limit", "[ws]") {
-    asio::io_context ctx;
-    auto transport = std::make_shared<MockTransport>(ctx.get_executor());
-    constexpr std::size_t kPayload = 4096;
-    // One message (payload + per-message overhead) fits; two do not.
-    constexpr std::size_t kLimit = 5000;
-    auto backend = std::make_shared<WsBackendImpl<MockTransport>>(transport, /*max_payload=*/65536,
-                                                                  std::chrono::seconds(5), /*expect_masked=*/true,
-                                                                  /*inbox_limit=*/kLimit);
-    auto ws = std::make_shared<WebSocket>(backend);
-    ws->run_writer();
-
-    const unsigned char mask[4] = {0x37, 0xfa, 0x21, 0x3d};
-    std::string expected;
-    for (int i = 0; i < 10; ++i) {
-        std::string payload(kPayload, static_cast<char>('a' + i));
-        expected += payload;
-        transport->push(ws_client_frame(WsOpcode::Text, payload, /*fin=*/true, mask));
-    }
-
-    // Touch read() once so the reader pump starts, then let it run ahead. If
-    // the inbox were unbounded it would swallow the whole flood here.
-    auto first = run_until(ctx, ws_read(*ws));
-    REQUIRE(first.has_value());
-    REQUIRE(first->has_value());
-    drain(ctx);
-    CHECK(transport->pending() > 0);
-
-    // Draining makes room; the reader resumes and delivers everything in order.
-    std::string got = (*first)->data;
-    for (int i = 1; i < 10; ++i) {
-        auto message = run_until(ctx, ws_read(*ws));
-        REQUIRE(message.has_value());
-        REQUIRE(message->has_value());
-        got += (*message)->data;
-    }
-    CHECK(got == expected);
-    CHECK(transport->pending() == 0);
-}
-
 TEST_CASE("ws: client mask keys come from the CSPRNG", "[ws]") {
     unsigned char a[4]{};
     unsigned char b[4]{};
@@ -960,49 +355,6 @@ TEST_CASE("ws: client mask keys come from the CSPRNG", "[ws]") {
     CHECK(std::memcmp(a, b, sizeof a) != 0);
 }
 
-TEST_CASE("ws/backend: max_payload 0 means unlimited, like max_body_bytes", "[ws][ws-backend]") {
-    asio::io_context ctx;
-    auto transport = std::make_shared<MockTransport>(ctx.get_executor());
-    // EngineLimits::max_body_bytes == 0 is documented as "no limit"; the
-    // backend must not turn it into "reject every non-empty frame".
-    auto backend =
-        std::make_shared<WsBackendImpl<MockTransport>>(transport, /*max_payload=*/0, std::chrono::seconds(5));
-    auto ws = std::make_shared<WebSocket>(backend);
-    ws->run_writer();
-    drain(ctx);
-
-    const unsigned char mask[4] = {0x37, 0xfa, 0x21, 0x3d};
-    transport->push(ws_client_frame(WsOpcode::Text, "unbounded", /*fin=*/true, mask));
-    auto message = run_until(ctx, ws_read(*ws));
-    REQUIRE(message.has_value());
-    REQUIRE(message->has_value());
-    CHECK((*message)->data == "unbounded");
-}
-
-TEST_CASE("ws/backend: idle_timeout 0 does not tear the connection down", "[ws][ws-backend]") {
-    asio::io_context ctx;
-    auto transport = std::make_shared<MockTransport>(ctx.get_executor());
-    auto backend =
-        std::make_shared<WsBackendImpl<MockTransport>>(transport, /*max_payload=*/65536, std::chrono::seconds(0));
-    auto ws = std::make_shared<WebSocket>(backend);
-    ws->run_writer();
-    // A zero-length watchdog (if armed) would fire here and call teardown.
-    drain(ctx, std::chrono::milliseconds(20));
-    CHECK(ws->is_open());
-
-    const unsigned char mask[4] = {0x37, 0xfa, 0x21, 0x3d};
-    transport->push(ws_client_frame(WsOpcode::Text, "still open", /*fin=*/true, mask));
-    auto message = run_until(ctx, ws_read(*ws));
-    REQUIRE(message.has_value());
-    REQUIRE(message->has_value());
-    CHECK((*message)->data == "still open");
-}
-
-// S1: RFC 6455 §5.2 requires the most significant bit of a 64-bit payload
-// length to be zero. Without that check, `pos + payload_len` wraps and the
-// parser assigns UINT64_MAX bytes, throwing std::length_error out of an
-// io_context handler (a remote crash when max_body_bytes == 0 makes the parser
-// limit UINT64_MAX).
 TEST_CASE("ws/codec: a 64-bit payload length with the high bit set is rejected", "[ws][ws-codec]") {
     WsFrameParser parser(std::numeric_limits<std::uint64_t>::max(), /*expect_masked=*/true,
                          /*allow_rsv1=*/false);

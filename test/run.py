@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Unified test runner for simple_http.
 
-    test/run.sh fast        # unit + C++17 compile/run smoke
-    test/run.sh standard    # + OpenAPI
-    test/run.sh full        # + client/server differential + conformance + stress
+    test/run.sh fast        # Catch2 unit suite
+    test/run.sh standard    # + end-to-end slices + OpenAPI
+    test/run.sh full        # + client/server/0-RTT differential + conformance + stress
 
     test/run.sh list
     test/run.sh doctor
-    test/run.sh <suite> [...]           # e.g. unit, client-diff, server-diff
+    test/run.sh <suite> [...]           # e.g. unit, e2e, client-diff, server-diff
     test/run.sh unit '[h2]'             # Catch2 filter after the suite name
 
 Exit codes: 0 pass (skips allowed), 1 failure, 2 usage, 3 environment.
@@ -46,11 +46,38 @@ class Suite:
     timeout: int = 900
 
 
+E2E_TARGETS = (
+    "test_smoke",
+    "test_e2e_h1",
+    "test_e2e_tls",
+    "test_e2e_middleware",
+    "test_e2e_session",
+    "test_e2e_ws",
+    "test_e2e_h2",
+    "test_e2e_static",
+    "test_e2e_client",
+    "test_e2e_extract",
+    "test_e2e_jwt",
+    "test_e2e_quic_udp",
+    "test_e2e_access_log",
+    "test_e2e_h3_tls",
+    "test_e2e_h3_quic",
+    "test_e2e_h3_server",
+    "test_e2e_h3_client",
+    "test_e2e_ws_client",
+    "test_e2e_sse_client",
+    "test_e2e_client_stream",
+    "test_e2e_proxy",
+    "test_e2e_ws_proxy",
+    "test_e2e_listeners",
+    "test_e2e_helpers",
+    "test_e2e_ws_deflate",
+    "test_e2e_jwks_fetch",
+)
+
 SUITES = (
     Suite("unit", "fast", ("test_unit",), "binary", "test_unit", timeout=300),
-    # Compiles and runs the public headers as C++17: the library interface is
-    # C++23, but downstream projects may still be on an older standard.
-    Suite("cpp17", "fast", ("test_cpp17_smoke",), "binary", "test_cpp17_smoke", timeout=120),
+    Suite("e2e", "standard", E2E_TARGETS, "bash", "e2e/run.sh", timeout=1800),
     Suite("openapi", "standard", ("diff_openapi_server",), "python",
           "diff/openapi/run.py", packages=("httpx", "jsonschema")),
     Suite("client-diff", "full",
@@ -158,6 +185,15 @@ def tail(path: Path, lines: int = 40) -> str:
     return "\n".join(data[-lines:])
 
 
+def prepare_report_dir(args: argparse.Namespace) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    report_dir = (Path(args.report_dir) if args.report_dir else (
+        ROOT / ".cache" / "test-run" / f"{stamp}-{os.getpid()}")).resolve()
+    report_dir.mkdir(parents=True, exist_ok=True)
+    return report_dir
+
+
+
 def selected_suites(args: argparse.Namespace) -> list[Suite]:
     wanted = args.suite
     if args.suites:
@@ -223,10 +259,7 @@ def main() -> int:
         print("no matching suite", file=sys.stderr)
         return 2
 
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    report_dir = (Path(args.report_dir) if args.report_dir else (
-        ROOT / ".cache" / "test-run" / f"{stamp}-{os.getpid()}")).resolve()
-    report_dir.mkdir(parents=True, exist_ok=True)
+    report_dir = prepare_report_dir(args)
     build_log = report_dir / "build.log"
 
     targets: list[str] = []

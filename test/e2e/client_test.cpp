@@ -1,0 +1,297 @@
+// HTTP/1.1 client tests against the coroutine server (plaintext + TLS).
+
+#include <simple_http.h>
+
+#include <atomic>
+#include <cstdio>
+#include <string>
+#include <string_view>
+
+namespace http = simple_http;
+namespace corosio = boost::corosio;
+
+namespace {
+
+http::capy::task<> run_client(corosio::io_context &ioc, std::uint16_t port, bool use_tls, bool &ok) {
+    http::ClientConfig client_config;
+    client_config.verify_peer = false;
+    http::Client client(ioc, std::move(client_config));
+    const std::string base = (use_tls ? "https://" : "http://") + std::string("127.0.0.1:") + std::to_string(port);
+
+    auto [ec1, r1] = co_await client.get(base + "/hello").send();
+    if (ec1 || !r1.ok() || r1.body != "hello") {
+        std::fprintf(stderr, "get failed: %s body=[%s]\n", ec1.message().c_str(), r1.body.c_str());
+        ok = false;
+        ioc.stop();
+        co_return;
+    }
+
+    auto [ec2, r2] = co_await client.post(base + "/echo").content_type("text/plain").body("abc").send();
+    if (ec2 || !r2.ok() || r2.body != "abc") {
+        std::fprintf(stderr, "post failed: %s body=[%s]\n", ec2.message().c_str(), r2.body.c_str());
+        ok = false;
+        ioc.stop();
+        co_return;
+    }
+
+    auto [ec3, r3] = co_await client.get(base + "/stream").send();
+    if (ec3 || !r3.ok() || r3.body != "ab") {
+        std::fprintf(stderr, "stream failed: %s body=[%s]\n", ec3.message().c_str(), r3.body.c_str());
+        ok = false;
+        ioc.stop();
+        co_return;
+    }
+
+    auto [ec5, r5] = co_await client.get(base + "/cookie/set").send();
+    auto [ec6, r6] = co_await client.get(base + "/cookie/check").send();
+    if (ec5 || ec6 || r6.body != "yes") {
+        std::fprintf(stderr, "cookie failed: %s/%s body=[%s]\n", ec5.message().c_str(), ec6.message().c_str(),
+                     r6.body.c_str());
+        ok = false;
+        ioc.stop();
+        co_return;
+    }
+
+    auto [ec4, r4] = co_await client.get(base + "/redirect").send();
+    if (ec4 || !r4.ok() || r4.body != "hello") {
+        std::fprintf(stderr, "redirect failed: %s body=[%s]\n", ec4.message().c_str(), r4.body.c_str());
+        ok = false;
+        ioc.stop();
+        co_return;
+    }
+
+    ok = true;
+    ioc.stop();
+}
+
+http::capy::task<> run_h2_client(corosio::io_context &ioc, std::uint16_t port, bool use_tls, bool &ok) {
+    http::ClientConfig config;
+    config.http2 = true;
+    config.verify_peer = false;
+    http::Client client(ioc, std::move(config));
+    const std::string base = (use_tls ? "https://" : "http://") + std::string("127.0.0.1:") + std::to_string(port);
+
+    auto [ec1, r1] = co_await client.get(base + "/hello").send();
+    if (ec1 || !r1.ok() || r1.body != "hello") {
+        std::fprintf(stderr, "h2 get failed: %s body=[%s]\n", ec1.message().c_str(), r1.body.c_str());
+        ok = false;
+        ioc.stop();
+        co_return;
+    }
+    auto [ec2, r2] = co_await client.post(base + "/echo").body("abc").send();
+    if (ec2 || !r2.ok() || r2.body != "abc") {
+        std::fprintf(stderr, "h2 post failed: %s body=[%s]\n", ec2.message().c_str(), r2.body.c_str());
+        ok = false;
+        ioc.stop();
+        co_return;
+    }
+    ok = true;
+    ioc.stop();
+}
+
+http::capy::task<> run_retry(corosio::io_context &ioc, std::uint16_t port, bool &ok) {
+    http::ClientConfig config;
+    config.retry_statuses = {503};
+    http::Client client(ioc, std::move(config));
+    auto [ec, response] = co_await client.get("http://127.0.0.1:" + std::to_string(port) + "/retry").send();
+    ok = !ec && response.ok() && response.body == "ok";
+    ioc.stop();
+}
+
+} // namespace
+
+int main() {
+    http::ServerConfig config;
+    http::Server server(std::move(config));
+    std::atomic<int> retry_count{0};
+    server.router()
+        .get("/retry",
+             [&retry_count](http::Request &, http::Response &response) -> http::Task {
+                 if (retry_count.fetch_add(1) == 0) {
+                     response.status(503).header("retry-after", "0");
+                     co_await response.send("busy");
+                     co_return;
+                 }
+                 co_await response.send("ok");
+             })
+        .get("/hello", [](http::Request &, http::Response &response) -> http::Task { co_await response.send("hello"); })
+        .post("/echo",
+              [](http::Request &request, http::Response &response) -> http::Task {
+                  auto [ec, body] = co_await request.body().read_all(4096);
+                  if (ec) {
+                      response.status(400);
+                      co_await response.send("bad");
+                      co_return;
+                  }
+                  co_await response.send(std::move(body));
+              })
+        .get("/stream",
+             [](http::Request &, http::Response &response) -> http::Task {
+                 co_await response.begin();
+                 co_await response.write("a");
+                 co_await response.finish("b");
+             })
+        .get("/redirect",
+             [](http::Request &, http::Response &response) -> http::Task {
+                 response.status(302).header("location", "/hello");
+                 co_await response.send("");
+             })
+        .get("/cookie/set",
+             [](http::Request &, http::Response &response) -> http::Task {
+                 response.header("set-cookie", "sid=abc; Path=/");
+                 co_await response.send("set");
+             })
+        .get("/cookie/check", [](http::Request &request, http::Response &response) -> http::Task {
+            const auto cookie = request.header("cookie");
+            co_await response.send(cookie.has_value() && cookie->find("sid=abc") != std::string_view::npos ? "yes"
+                                                                                                           : "no");
+        });
+
+    if (auto ec = server.start()) {
+        std::fprintf(stderr, "server: %s\n", ec.message().c_str());
+        return 1;
+    }
+
+    bool plain_ok = false;
+    {
+        corosio::io_context ioc(1);
+        http::capy::run_async(ioc.get_executor())(run_client(ioc, server.port(), false, plain_ok));
+        ioc.run();
+    }
+    bool retry_ok = false;
+    {
+        corosio::io_context ioc(1);
+        http::capy::run_async(ioc.get_executor())(run_retry(ioc, server.port(), retry_ok));
+        ioc.run();
+    }
+    server.stop();
+    if (!plain_ok || !retry_ok) {
+        std::fprintf(stderr, "plaintext client test FAILED\n");
+        return 1;
+    }
+
+    http::ServerConfig tls_config;
+    tls_config.tls = http::TlsConfig{
+        .certificate_chain_file = "test/tls_certificates/server_cert.pem",
+        .private_key_file = "test/tls_certificates/server_key.pem",
+    };
+    http::Server tls_server(std::move(tls_config));
+    tls_server.router()
+        .get("/hello", [](http::Request &, http::Response &response) -> http::Task { co_await response.send("hello"); })
+        .post("/echo",
+              [](http::Request &request, http::Response &response) -> http::Task {
+                  auto [ec, body] = co_await request.body().read_all(4096);
+                  if (ec) {
+                      response.status(400);
+                      co_await response.send("bad");
+                      co_return;
+                  }
+                  co_await response.send(std::move(body));
+              })
+        .get("/stream",
+             [](http::Request &, http::Response &response) -> http::Task {
+                 co_await response.begin();
+                 co_await response.write("a");
+                 co_await response.finish("b");
+             })
+        .get("/redirect",
+             [](http::Request &, http::Response &response) -> http::Task {
+                 response.status(302).header("location", "/hello");
+                 co_await response.send("");
+             })
+        .get("/cookie/set",
+             [](http::Request &, http::Response &response) -> http::Task {
+                 response.header("set-cookie", "sid=abc; Path=/");
+                 co_await response.send("set");
+             })
+        .get("/cookie/check", [](http::Request &request, http::Response &response) -> http::Task {
+            const auto cookie = request.header("cookie");
+            co_await response.send(cookie.has_value() && cookie->find("sid=abc") != std::string_view::npos ? "yes"
+                                                                                                           : "no");
+        });
+    if (auto ec = tls_server.start()) {
+        std::fprintf(stderr, "tls server: %s\n", ec.message().c_str());
+        return 1;
+    }
+    bool tls_ok = false;
+    {
+        corosio::io_context ioc(1);
+        http::capy::run_async(ioc.get_executor())(run_client(ioc, tls_server.port(), true, tls_ok));
+        ioc.run();
+    }
+    tls_server.stop();
+    if (!tls_ok) {
+        std::fprintf(stderr, "TLS client test FAILED\n");
+        return 1;
+    }
+
+    // h2c prior knowledge.
+    http::ServerConfig h2_config;
+    h2_config.h2c = true;
+    http::Server h2_server(std::move(h2_config));
+    h2_server.router()
+        .get("/hello", [](http::Request &, http::Response &response) -> http::Task { co_await response.send("hello"); })
+        .post("/echo", [](http::Request &request, http::Response &response) -> http::Task {
+            auto [ec, body] = co_await request.body().read_all(4096);
+            if (ec) {
+                response.status(400);
+                co_await response.send("bad");
+                co_return;
+            }
+            co_await response.send(std::move(body));
+        });
+    if (auto ec = h2_server.start()) {
+        std::fprintf(stderr, "h2 server: %s\n", ec.message().c_str());
+        return 1;
+    }
+    bool h2_ok = false;
+    {
+        corosio::io_context ioc(1);
+        http::capy::run_async(ioc.get_executor())(run_h2_client(ioc, h2_server.port(), false, h2_ok));
+        ioc.run();
+    }
+    h2_server.stop();
+    if (!h2_ok) {
+        std::fprintf(stderr, "h2c client test FAILED\n");
+        return 1;
+    }
+
+    // TLS + ALPN h2.
+    http::ServerConfig h2_tls_config;
+    h2_tls_config.h2c = true;
+    h2_tls_config.tls = http::TlsConfig{
+        .certificate_chain_file = "test/tls_certificates/server_cert.pem",
+        .private_key_file = "test/tls_certificates/server_key.pem",
+        .h2 = true,
+    };
+    http::Server h2_tls_server(std::move(h2_tls_config));
+    h2_tls_server.router()
+        .get("/hello", [](http::Request &, http::Response &response) -> http::Task { co_await response.send("hello"); })
+        .post("/echo", [](http::Request &request, http::Response &response) -> http::Task {
+            auto [ec, body] = co_await request.body().read_all(4096);
+            if (ec) {
+                response.status(400);
+                co_await response.send("bad");
+                co_return;
+            }
+            co_await response.send(std::move(body));
+        });
+    if (auto ec = h2_tls_server.start()) {
+        std::fprintf(stderr, "h2 tls server: %s\n", ec.message().c_str());
+        return 1;
+    }
+    bool h2_tls_ok = false;
+    {
+        corosio::io_context ioc(1);
+        http::capy::run_async(ioc.get_executor())(run_h2_client(ioc, h2_tls_server.port(), true, h2_tls_ok));
+        ioc.run();
+    }
+    h2_tls_server.stop();
+    if (!h2_tls_ok) {
+        std::fprintf(stderr, "h2 TLS client test FAILED\n");
+        return 1;
+    }
+
+    std::printf("client tests PASSED\n");
+    return 0;
+}

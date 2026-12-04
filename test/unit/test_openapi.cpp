@@ -1,26 +1,31 @@
-// openapi/: the OAS document model, the JSON emitter, and the collection of
-// per-route operation descriptors (openapi::doc() -> OpenApiSpec) plus the
-// served endpoints.
+// openapi: the document model + JSON emitter, per-route operation collection,
+// schema generation, and the served document/Swagger UI.
+//
+// Ported from test/unit/test_openapi.cpp. The new renderer uses OAS 3.1.0 and
+// hoists object schemas into components.schemas, so the structural assertions
+// are kept and the full-document cases assert the new (deterministic) bytes.
+
+#include <catch2/catch_test_macros.hpp>
 
 #include <array>
-#include <catch2/catch_test_macros.hpp>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
 
-#include "test_support.h"
-#include <simple_http/core/asio_compat.h>
-#include <simple_http/openapi/openapi.h>
+#include <simple_http/config.h>
+#include <simple_http/core/http_status.h>
+#include <simple_http/openapi.h>
+#include <simple_http/request.h>
+#include <simple_http/response.h>
+#include <simple_http/router.h>
 
 using namespace simple_http;
-using namespace simple_http::test;
 
-// Reflected by glaze (openapi::doc() request_body / response / error): the
-// types must have external linkage — see test_params.cpp for why. Named
-// namespace, then pulled in for unqualified use.
+// Reflected by glaze: the types need external linkage.
 namespace openapi_types {
 
 struct UserProfile {
@@ -37,7 +42,7 @@ struct ErrorBody {
     std::string error;
 };
 
-// Self-referential: documenting this used to recurse until the stack died.
+// Self-referential: documenting this must not recurse until the stack dies.
 struct RecursiveNode {
     int value{};
     std::vector<RecursiveNode> children;
@@ -45,8 +50,7 @@ struct RecursiveNode {
 
 enum class Color { red, green, blue };
 
-// The common shapes the schema emitter used to fall through to aggregate
-// reflection, which either failed to compile or produced the wrong JSON type.
+// The common shapes the schema emitter must map to a real JSON type.
 struct CommonTypes {
     Color color{};
     std::map<std::string, std::int64_t> counts;
@@ -64,20 +68,56 @@ using openapi_types::CreateUserReq;
 using openapi_types::ErrorBody;
 using openapi_types::UserProfile;
 
-RequestPtr make_request(asio::io_context &ctx, std::string path, Method method = Method::Get) {
-    auto req = std::make_shared<Request>(Version::Http11, ctx.get_executor(), asio::ip::tcp::endpoint{});
-    req->set_target(std::move(path));
-    req->set_method(method);
-    req->body().finish();
-    return req;
+class CaptureSink final : public ResponseSink {
+  public:
+    int last_status = 0;
+    Headers last_headers;
+    std::string last_body;
+    bool sent_bodyless = false;
+
+    capy::task<Error> send_head(int status_code, Headers headers, std::optional<std::size_t> content_length,
+                                bool bodyless) override {
+        last_status = status_code;
+        last_headers = std::move(headers);
+        sent_bodyless = bodyless;
+        if (content_length.has_value()) {
+            last_headers.add_lower("content-length", std::to_string(*content_length));
+        }
+        co_return Error{};
+    }
+    capy::task<Error> write_body(std::string_view data) override {
+        last_body.append(data);
+        co_return Error{};
+    }
+    capy::task<Error> finish_body(std::string_view last) override {
+        last_body.append(last);
+        co_return Error{};
+    }
+    [[nodiscard]] bool head_request() const noexcept override { return false; }
+    [[nodiscard]] bool keep_alive() const noexcept override { return true; }
+    void close_after() noexcept override {}
+
+    std::string header(std::string_view name) const {
+        const auto value = last_headers.get(name);
+        return value.has_value() ? std::string(*value) : std::string{};
+    }
+};
+
+std::shared_ptr<Request> make_request(std::string path, Method method = Method::Get) {
+    return std::make_shared<Request>(method, std::string(to_string(method)), Version::Http11, std::move(path),
+                                     Headers{}, Body(Body::Reader{}), "", true);
 }
 
-std::shared_ptr<FakeResponseSink> dispatch(asio::io_context &ctx, Router &router, const std::string &path,
-                                           Method method = Method::Get) {
-    auto writer = std::make_shared<FakeResponseSink>(ctx.get_executor());
-    auto res = std::make_shared<ResponseWriter>(writer);
-    REQUIRE(run_on(ctx, await_dispatch(router, make_request(ctx, path, method), res)));
-    return writer;
+capy::task<> run_dispatch(Router &router, Request &req, Response &res) { co_await router.dispatch(req, res); }
+
+std::shared_ptr<CaptureSink> dispatch(Router &router, std::string path, Method method = Method::Get) {
+    auto sink = std::make_shared<CaptureSink>();
+    Response res(*sink, false);
+    auto req = make_request(std::move(path), method);
+    corosio::io_context context(1);
+    capy::run_async(context.get_executor())(run_dispatch(router, *req, res));
+    context.run();
+    return sink;
 }
 
 } // namespace
@@ -107,12 +147,12 @@ TEST_CASE("openapi: the JSON emitter renders a fixed shape", "[openapi]") {
           R"({"openapi":"3.0.3","info":{"title":"API"},"tags":["a","b"],"body":{"type":"object"},"on":true})");
 }
 
-TEST_CASE("openapi: OpenApiSpec renders an OAS 3.0 document", "[openapi]") {
+TEST_CASE("openapi: OpenApiSpec renders an OAS 3.1 document", "[openapi]") {
     openapi::OpenApiSpec spec;
     spec.title("petshop").version("1.0.0").server("https://api.example");
-    spec.add_operation({Method::Get}, "/pets", openapi::OperationInfo{}, "", R"({"type":"object"})");
-    spec.add_operation({Method::Post}, "/pets", openapi::OperationInfo{"create a pet", "pets"}, R"({"type":"object"})",
-                       R"({"type":"object"})");
+    spec.add_operation(std::vector<Method>{Method::Get}, "/pets", openapi::OperationInfo{}, "", R"({"type":"object"})");
+    spec.add_operation(std::vector<Method>{Method::Post}, "/pets", openapi::OperationInfo{"create a pet", "pets"},
+                       R"({"type":"object"})", R"({"type":"object"})");
 
     const std::string doc = spec.render_json();
     const std::string expected =
@@ -128,15 +168,17 @@ TEST_CASE("openapi: OpenApiSpec renders an OAS 3.0 document", "[openapi]") {
 TEST_CASE("openapi: routes carrying operation descriptors register and collect schemas", "[openapi]") {
     Router router;
     router.route(
-        {Method::Get}, "/users/{id}",
-        [](RequestPtr, ResponsePtr res) -> asio::awaitable<void> {
-            co_await res->status(status::ok).async_send("user", asio::use_awaitable);
+        Method::Get, "/users/{id}",
+        [](Request &, Response &res) -> Task {
+            res.status(status::ok);
+            co_await res.send("user");
         },
         openapi::doc().response<UserProfile>());
     router.route(
-        {Method::Post}, "/users",
-        [](RequestPtr, ResponsePtr res) -> asio::awaitable<void> {
-            co_await res->status(status::created).async_send("created", asio::use_awaitable);
+        Method::Post, "/users",
+        [](Request &, Response &res) -> Task {
+            res.status(status::created);
+            co_await res.send("created");
         },
         openapi::doc()
             .request_body<CreateUserReq>()
@@ -147,29 +189,24 @@ TEST_CASE("openapi: routes carrying operation descriptors register and collect s
             .error<ErrorBody>(status::bad_request, "invalid request body")
             .error<ErrorBody>(status::conflict, "name already taken"));
 
-    // The registration is a normal route: dispatch works exactly as untyped.
-    asio::io_context ctx;
-    CHECK(dispatch(ctx, router, "/users/{id}", Method::Get)->last_body == "user");
-    CHECK(dispatch(ctx, router, "/users", Method::Post)->last_status == status::created);
-    CHECK(dispatch(ctx, router, "/users", Method::Post)->last_body == "created");
-    // A wrong method is still the router's 405.
-    CHECK(dispatch(ctx, router, "/users", Method::Get)->last_status == status::method_not_allowed);
+    // The registration is a normal route.
+    CHECK(dispatch(router, "/users/{id}", Method::Get)->last_body == "user");
+    CHECK(dispatch(router, "/users", Method::Post)->last_status == status::created);
+    CHECK(dispatch(router, "/users", Method::Post)->last_body == "created");
+    CHECK(dispatch(router, "/users", Method::Get)->last_status == status::method_not_allowed);
 
-    // The document collected the operations and their glaze schemas.
     const std::string doc = router.openapi().render_json();
     CHECK(doc.find(R"("/users/{id}")") != std::string::npos);
     CHECK(doc.find(R"("get")") != std::string::npos);
     CHECK(doc.find(R"("post")") != std::string::npos);
     CHECK(doc.find(R"("summary":"create a user")") != std::string::npos);
     CHECK(doc.find(R"("requestBody")") != std::string::npos);
-    // The utoipa-style trailing annotations: the query parameter and the two
-    // error responses all reached the document.
     CHECK(doc.find(R"("parameters":[{"name":"origin","in":"query","description":"where from","schema":)") !=
           std::string::npos);
     CHECK(doc.find(R"("400":{"description":"invalid request body")") != std::string::npos);
     CHECK(doc.find(R"("409":{"description":"name already taken")") != std::string::npos);
-    // A glaze schema with the reflected fields is embedded (raw, unescaped).
-    CHECK(doc.find("\"properties\"") != std::string::npos);
+    // Reflected object schemas are hoisted into components.schemas.
+    CHECK(doc.find(R"("properties")") != std::string::npos);
     CHECK(doc.find(R"("name")") != std::string::npos);
     CHECK(doc.find(R"("age")") != std::string::npos);
 }
@@ -197,15 +234,12 @@ TEST_CASE("openapi: enum, map, array, variant, shared_ptr and char get real sche
 
 TEST_CASE("openapi: success status and multiple error responses render", "[openapi]") {
     openapi::OpenApiSpec spec;
-    spec.add_operation({Method::Post}, "/users", openapi::OperationInfo{"create", "users", 201}, R"({"type":"object"})",
-                       R"({"type":"object"})", {},
+    spec.add_operation(std::vector<Method>{Method::Post}, "/users", openapi::OperationInfo{"create", "users", 201},
+                       R"({"type":"object"})", R"({"type":"object"})", {},
                        {openapi::Response{400, "invalid request body", "application/json", R"({"type":"object"})"},
                         openapi::Response{409, "name already taken", "application/json", R"({"type":"object"})"}});
 
     const std::string doc = spec.render_json();
-    // The success response uses the declared 201 (with the library's reason
-    // phrase for it), and every error response gets its own entry, in
-    // registration order.
     const std::string expected =
         R"({"openapi":"3.1.0","info":{"title":"API","version":"0.0.0"},"paths":{"/users":{)"
         R"("post":{"tags":["users"],"summary":"create",)"
@@ -219,7 +253,7 @@ TEST_CASE("openapi: success status and multiple error responses render", "[opena
 TEST_CASE("openapi: parameters and security render utoipa-style", "[openapi]") {
     openapi::OpenApiSpec spec;
     spec.security_scheme("bearer", openapi::bearer());
-    spec.add_operation({Method::Get}, "/users",
+    spec.add_operation(std::vector<Method>{Method::Get}, "/users",
                        openapi::OperationInfo{.summary = "list users",
                                               .tag = "user",
                                               .description = "page through users",
@@ -231,8 +265,6 @@ TEST_CASE("openapi: parameters and security render utoipa-style", "[openapi]") {
                        {openapi::resp<ErrorBody>(400, "bad request")});
 
     const std::string doc = spec.render_json();
-    // The security scheme is declared in components and referenced by the
-    // operation; parameters render name/in/required/description/schema.
     CHECK(doc.find(R"("components":{"securitySchemes":{"bearer":{"type":"http","scheme":"bearer"}}})") !=
           std::string::npos);
     CHECK(doc.find(R"("security":[{"bearer":[]}])") != std::string::npos);
@@ -245,28 +277,32 @@ TEST_CASE("openapi: parameters and security render utoipa-style", "[openapi]") {
 TEST_CASE("openapi: document and Swagger UI are served", "[openapi]") {
     Router router;
     router.route(
-        {Method::Get}, "/users/{id}",
-        [](RequestPtr, ResponsePtr res) -> asio::awaitable<void> {
-            co_await res->status(status::ok).async_send("user", asio::use_awaitable);
+        Method::Get, "/users/{id}",
+        [](Request &, Response &res) -> Task {
+            res.status(status::ok);
+            co_await res.send("user");
         },
         openapi::doc().response<UserProfile>());
     router.serve_openapi("/openapi.json");
     router.serve_swagger_ui("/swagger", "/openapi.json");
 
-    asio::io_context ctx;
     {
-        auto writer = dispatch(ctx, router, "/openapi.json");
+        auto writer = dispatch(router, "/openapi.json");
         CHECK(writer->last_status == status::ok);
         CHECK(writer->last_body.rfind(R"({"openapi":"3.1.0")", 0) == 0);
         CHECK(writer->last_body.find(R"("/users/{id}")") != std::string::npos);
-        CHECK(writer->last_body.find(R"("properties")") != std::string::npos); // a reflected glaze schema
+        CHECK(writer->last_body.find(R"("properties")") != std::string::npos);
     }
     {
-        auto writer = dispatch(ctx, router, "/swagger");
+        auto writer = dispatch(router, "/swagger");
         CHECK(writer->last_status == status::ok);
         CHECK(writer->last_body.find("SwaggerUIBundle") != std::string::npos);
         CHECK(writer->last_body.find("/openapi.json") != std::string::npos);
     }
     // Missing on the quiet paths: nothing else was registered, so 404.
-    CHECK(dispatch(ctx, router, "/other")->last_status == status::not_found);
+    CHECK(dispatch(router, "/other")->last_status == status::not_found);
+
+    // The reconciliation pass runs over the collected operations.
+    CHECK(router.openapi().operations().size() == 1);
+    router.verify_openapi();
 }

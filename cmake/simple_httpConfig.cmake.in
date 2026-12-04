@@ -4,9 +4,17 @@
 # those imported targets must exist before simple_httpTargets.cmake is included.
 include(CMakeFindDependencyMacro)
 
-find_dependency(Boost CONFIG)
+find_dependency(boost_capy CONFIG)
+find_dependency(boost_corosio CONFIG)
+find_dependency(Threads)
 find_dependency(OpenSSL)
+find_dependency(glaze CONFIG)
 find_dependency(ZLIB)
 find_dependency(Brotli)
+
+if(@SIMPLE_HTTP_ENABLE_HTTP3@)
+    find_dependency(ngtcp2 CONFIG)
+    find_dependency(nghttp3 CONFIG)
+endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/simple_httpTargets.cmake")

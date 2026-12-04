@@ -1,0 +1,90 @@
+#pragma once
+
+// Request body reader. The connection coroutine owns framing; a Body forwards
+// reads to a provider (HTTP/1.x pulls from the socket on demand).
+
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <string>
+#include <utility>
+
+#include "config.h"
+#include "proto/headers.h"
+
+namespace simple_http {
+
+struct ReadResult {
+    std::string data;
+    bool eof = false;
+
+    static ReadResult chunk(std::string data) { return ReadResult{std::move(data), false}; }
+    static ReadResult end() { return ReadResult{{}, true}; }
+};
+
+class Body {
+  public:
+    using Reader = std::function<capy::task<Result<ReadResult>>()>;
+
+    explicit Body(Reader reader) : m_reader(std::move(reader)) {}
+    // `trailers` is shared with the framing pump: trailer fields decoded after
+    // the body has been consumed land in the same map Request::trailers()
+    // exposes (h1 chunked trailer section, h2 trailing HEADERS).
+    Body(Reader reader, std::shared_ptr<Headers> trailers)
+        : m_reader(std::move(reader)), m_trailers(std::move(trailers)) {}
+
+    Body(Body &&) noexcept = default;
+    Body &operator=(Body &&) noexcept = default;
+    Body(const Body &) = delete;
+    Body &operator=(const Body &) = delete;
+
+    // Trailer fields decoded so far. Empty until the terminating section has
+    // been read; the reference stays valid for the Body's lifetime.
+    [[nodiscard]] Headers &trailers() noexcept {
+        if (!m_trailers) {
+            m_trailers = std::make_shared<Headers>();
+        }
+        return *m_trailers;
+    }
+    [[nodiscard]] const Headers &trailers() const noexcept {
+        static const Headers kEmpty;
+        return m_trailers ? *m_trailers : kEmpty;
+    }
+
+    // A Body without a provider reports end-of-body.
+    [[nodiscard]] capy::task<Result<ReadResult>> read() {
+        if (!m_reader) {
+            co_return Result<ReadResult>{Error{}, ReadResult::end()};
+        }
+        co_return co_await m_reader();
+    }
+
+    // `max_bytes == 0` means no extra limit.
+    [[nodiscard]] capy::task<Result<std::string>> read_all(std::size_t max_bytes = 0) {
+        std::string out;
+        bool first = true;
+        for (;;) {
+            auto [ec, result] = co_await read();
+            if (ec)
+                co_return Result<std::string>{ec, std::string{}};
+            if (result.eof)
+                co_return Result<std::string>{Error{}, std::move(out)};
+            if (max_bytes != 0 && (out.size() > max_bytes || result.data.size() > max_bytes - out.size()))
+                co_return Result<std::string>{make_error_code(std::errc::message_size), std::string{}};
+            if (first) {
+                out = std::move(result.data);
+                first = false;
+            } else {
+                out.append(result.data);
+            }
+        }
+    }
+
+    [[nodiscard]] bool valid() const noexcept { return static_cast<bool>(m_reader); }
+
+  private:
+    Reader m_reader;
+    mutable std::shared_ptr<Headers> m_trailers;
+};
+
+} // namespace simple_http

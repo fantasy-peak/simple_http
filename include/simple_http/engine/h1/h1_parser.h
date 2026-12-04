@@ -544,6 +544,12 @@ class H1ResponseParser {
   public:
     enum class State { NeedMore, Done, Error };
 
+    // `accept_any_status` widens the status-code range from RFC 9112's
+    // 100..599 to any 3-digit code. The client uses it: Go's net/http (and the
+    // reference server's /status/600 route) surfaces an out-of-range code
+    // verbatim, while the server-side parser keeps the strict range.
+    explicit H1ResponseParser(bool accept_any_status = false) : m_accept_any_status(accept_any_status) {}
+
     // Appends freshly-read bytes to the internal buffer.
     void feed(std::string_view bytes) { m_buf.append(bytes); }
     void feed(const std::byte *data, std::size_t n) { m_buf.append(reinterpret_cast<const char *>(data), n); }
@@ -640,7 +646,7 @@ class H1ResponseParser {
                 return false;
             status = status * 10 + (c - '0');
         }
-        if (status < 100 || status > 599)
+        if (status < 100 || status > (m_accept_any_status ? 999 : 599))
             return false;
         m_head.status = status;
         return true;
@@ -650,6 +656,7 @@ class H1ResponseParser {
     std::size_t m_consumed = 0;
     std::size_t m_scan_from = 0; // where parse_head resumes its terminator search
     ParsedResponseHead m_head;
+    bool m_accept_any_status = false;
 };
 
 } // namespace simple_http
