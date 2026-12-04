@@ -682,6 +682,88 @@ TEST_CASE("upload: the temporary file is created and renamed", "[review][upload]
     (void)ignored;
 }
 
+TEST_CASE("h2: a reset wakes a writer parked on flow control", "[review][h2][server]") {
+    ScriptedStream stream;
+    stream.hold_reads->store(true);
+
+    std::string block;
+    h2::hpack_append_literal(block, ":method", "POST");
+    h2::hpack_append_literal(block, ":scheme", "http");
+    h2::hpack_append_literal(block, ":path", "/big");
+    h2::hpack_append_literal(block, ":authority", "example.com");
+    const std::string settings = h2_frame(4, 0, 0, {});
+    const std::string headers = h2_frame(1, 0x4, 1, block);
+    std::string reset_payload(4, '\0');
+    reset_payload[3] = 8; // CANCEL
+    const std::string reset = h2_frame(3, 0, 1, reset_payload);
+
+    stream.in = std::string(h2::kH2ClientPreface) + settings + headers + reset;
+    // Deliver the head in the first read; gate the RST until the handler has
+    // written a full send window (65535) and is parked.
+    stream.max_read = h2::kH2ClientPreface.size() + settings.size() + headers.size();
+    stream.read_gate_after_bytes = std::make_shared<std::size_t>(stream.max_read);
+    stream.read_after_out_bytes = std::make_shared<std::size_t>(65535);
+
+    std::atomic<bool> handler_done{false};
+    Router router;
+    router.post("/big", [&handler_done](Request &, Response &res) -> capy::task<void> {
+        res.status(200);
+        res.header("content-type", "text/plain");
+        co_await res.begin();
+        co_await res.write(std::string(200000, 'x'));
+        handler_done.store(true);
+    });
+
+    H2Limits limits;
+    limits.idle_timeout = std::chrono::milliseconds{300};
+    bool woke_early = false;
+    corosio::io_context context{1};
+    auto observer = [&]() -> capy::task<> {
+        co_await corosio::delay(std::chrono::milliseconds{100});
+        woke_early = handler_done.load();
+    };
+    auto session_task = h2::session(std::move(stream), router, limits, "peer", context);
+    auto observer_task = observer();
+    capy::run_async(context.get_executor())(std::move(session_task));
+    capy::run_async(context.get_executor())(std::move(observer_task));
+    context.run();
+
+    CHECK(woke_early);
+}
+
+TEST_CASE("h2: outbound buffering pauses reads at the high-water mark", "[review][h2][server]") {
+    ScriptedStream stream;
+    stream.write_gate = std::make_shared<std::atomic<bool>>(false);
+
+    const std::string settings = h2_frame(4, 0, 0, {});
+    std::string input = std::string(h2::kH2ClientPreface) + settings;
+    const std::size_t ping_count = (3u << 20) / 17 + 1; // ~3 MiB of PINGs
+    for (std::size_t i = 0; i < ping_count; ++i) {
+        input += h2_frame(6, 0, 0, std::string(8, 'p'));
+    }
+    stream.in = std::move(input);
+
+    const auto gate = stream.write_gate;
+    const auto bytes = stream.bytes_read;
+    Router router;
+    H2Limits limits;
+    limits.idle_timeout = std::chrono::milliseconds{0};
+    std::size_t sampled = 0;
+    corosio::io_context context{1};
+    auto observer = [&]() -> capy::task<> {
+        co_await corosio::delay(std::chrono::seconds{1});
+        sampled = *bytes;
+        gate->store(true);
+    };
+    auto session_task = h2::session(std::move(stream), router, limits, "peer", context);
+    auto observer_task = observer();
+    capy::run_async(context.get_executor())(std::move(session_task));
+    capy::run_async(context.get_executor())(std::move(observer_task));
+    context.run();
+
+    CHECK(sampled <= (2u << 20) + (256u << 10));
+}
+
 // --- HTTP/2 server ---------------------------------------------------------
 
 TEST_CASE("h2: CONTINUATION frames are bounded by the header limit", "[review][h2][server]") {

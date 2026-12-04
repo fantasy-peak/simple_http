@@ -261,6 +261,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             it->second->reset = true;
         }
         append_frame(id, H2FrameType::RstStream, 0, encode_u32(code));
+        // A handler may be parked waiting for send-window credit. The reset is
+        // the last thing that stream will ever see, so wake it to unwind.
+        m_send_ready.set();
         co_return Error{};
     }
 
@@ -346,6 +349,21 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             m_upgrade.reset();
         }
         while (!m_closing) {
+            // Control frames (PING/HEADERS/RST/...) are not flow controlled. A
+            // peer that stops reading must not make the unsent queue grow
+            // without bound; pause the read loop until the writer drains.
+            if (out_buffered() >= h2_outbound_high_water) {
+                while (!m_closing && out_buffered() > h2_outbound_low_water) {
+                    m_out_drained.clear();
+                    if (out_buffered() <= h2_outbound_low_water) {
+                        break;
+                    }
+                    (void)co_await m_out_drained.wait();
+                }
+                if (m_closing) {
+                    break;
+                }
+            }
             if (!co_await fill_at_least(kH2FrameHeaderSize)) {
                 break;
             }
@@ -369,6 +387,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 
         m_closing = true;
         m_send_ready.set();
+        m_out_drained.set();
         if (!m_dispatch.empty()) {
             m_active -= m_dispatch.size();
             m_dispatch.clear();
@@ -495,6 +514,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             if (it != m_streams.end()) {
                 it->second->reset = true;
                 it->second->body->fail(make_error_code(std::errc::operation_canceled));
+                m_send_ready.set(); // wake a handler parked on flow control
                 return_unread(it->second);
                 // RFC 9113 §5.1: a reset stream is closed and frees its
                 // SETTINGS_MAX_CONCURRENT_STREAMS slot immediately. The
@@ -1450,6 +1470,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 m_writing.swap(m_out);
                 const auto ec = co_await detail::h2_write_all(m_stream, m_writing);
                 std::string().swap(m_writing);
+                if (out_buffered() <= h2_outbound_low_water) {
+                    m_out_drained.set();
+                }
                 if (!ec) {
                     touch_activity();
                 }
@@ -1477,6 +1500,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             }
         }
     }
+
+    [[nodiscard]] std::size_t out_buffered() const noexcept { return m_out.size() + m_writing.size(); }
 
     static capy::task<void> run_writer(std::shared_ptr<H2Connection> self) { co_await self->write_loop(); }
 
@@ -1520,6 +1545,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     capy::async_event m_writer_done;
     bool m_write_failed = false;
     capy::async_event m_send_ready;
+    capy::async_event m_out_drained;
     capy::async_event m_idle;
     std::unordered_map<std::uint32_t, std::shared_ptr<H2Stream>> m_streams;
     std::unordered_set<std::uint32_t> m_reset_streams;

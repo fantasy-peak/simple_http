@@ -31,6 +31,13 @@ struct H1Limits {
 inline constexpr std::int64_t h2_default_window = 65535;
 inline constexpr std::uint32_t h2_default_max_frame_size = 16384;
 
+// Per-connection outbound buffering bounds. The HTTP/2 read loop pauses when the
+// unsent bytes exceed the high-water mark and resumes once they fall to the low
+// mark; control frames have no flow control, so this is what keeps a peer that
+// stops reading from growing the queue without bound.
+inline constexpr std::size_t h2_outbound_high_water = 2 * 1024 * 1024;
+inline constexpr std::size_t h2_outbound_low_water = 512 * 1024;
+
 // HTTP/2 connection limits.
 struct H2Limits {
     // Idle timeout in both directions; <= 0 disables.

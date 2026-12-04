@@ -5,6 +5,8 @@
 // so it is compiled only where included.
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <coroutine>
 #include <cstddef>
 #include <cstring>
@@ -24,6 +26,8 @@
 #include <boost/capy/continuation.hpp>
 #include <boost/capy/ex/await_context.hpp>
 #include <boost/capy/ex/run_async.hpp>
+#include <boost/capy/ex/this_coro.hpp>
+#include <boost/corosio/delay.hpp>
 
 #include <boost/corosio/io_context.hpp>
 #include <simple_http/body.h>
@@ -51,59 +55,19 @@ class ScriptedStream {
     // whole upload is pushed out).
     std::shared_ptr<std::size_t> read_calls = std::make_shared<std::size_t>(0);
     std::shared_ptr<std::size_t> bytes_before_first_read = std::make_shared<std::size_t>(0);
+    std::shared_ptr<std::size_t> bytes_read = std::make_shared<std::size_t>(0);
 
-    struct ReadOp {
-        ScriptedStream *self;
-        std::vector<capy::mutable_buffer> bufs;
-        capy::continuation cont{};
-
-        bool await_ready() const noexcept { return false; }
-        void await_suspend(std::coroutine_handle<> handle, capy::await_context const *env) {
-            if (env == nullptr) {
-                handle.resume();
-                return;
-            }
-            cont.h = handle;
-            cont.owner = env->owner;
-            env->executor.post(cont);
-        }
-        std::tuple<std::error_code, std::size_t> await_resume() {
-            if (self->in.empty()) {
-                if (self->eof_is_clean) {
-                    return {std::error_code{}, 0};
-                }
-                return {make_error_code(std::errc::connection_reset), 0};
-            }
-            std::size_t total = 0;
-            for (const auto buf : bufs) {
-                const std::size_t budget = self->max_read - std::min(self->max_read, total);
-                const std::size_t n = std::min({buf.size(), self->in.size(), budget});
-                if (n == 0) {
-                    break;
-                }
-                std::memcpy(buf.data(), self->in.data(), n);
-                self->in.erase(0, n);
-                total += n;
-            }
-            return {std::error_code{}, total};
-        }
-    };
-
-    struct WriteOp {
-        ScriptedStream *self;
-        std::vector<capy::const_buffer> bufs;
-
-        bool await_ready() const noexcept { return true; }
-        void await_suspend(std::coroutine_handle<>, capy::await_context const * = nullptr) const noexcept {}
-        std::tuple<std::error_code, std::size_t> await_resume() {
-            std::size_t total = 0;
-            for (const auto buf : bufs) {
-                self->out->append(static_cast<const char *>(buf.data()), buf.size());
-                total += buf.size();
-            }
-            return {std::error_code{}, total};
-        }
-    };
+    // Reads with an empty input park (without EOF) while this is true. Used to
+    // keep a connection alive while a handler is parked.
+    std::shared_ptr<std::atomic<bool>> hold_reads = std::make_shared<std::atomic<bool>>(false);
+    // Once this many bytes have been read, reads wait until `out` reaches
+    // `read_after_out_bytes`. Lets a test deliver a request head first, then
+    // hold the next frame (e.g. RST_STREAM) until the handler parks on flow
+    // control.
+    std::shared_ptr<std::size_t> read_gate_after_bytes;
+    std::shared_ptr<std::size_t> read_after_out_bytes;
+    // When non-null and false, writes park until it becomes true.
+    std::shared_ptr<std::atomic<bool>> write_gate;
 
     struct ShutdownOp {
         bool await_ready() const noexcept { return true; }
@@ -111,19 +75,17 @@ class ScriptedStream {
         std::error_code await_resume() const noexcept { return {}; }
     };
 
-    ReadOp read_some(capy::mutable_buffer buf) {
-        note_read();
-        return {this, {buf}};
+    capy::task<std::tuple<std::error_code, std::size_t>> read_some(capy::mutable_buffer buf) {
+        return read_impl({buf});
     }
-    ReadOp read_some(std::span<capy::mutable_buffer const> bufs) {
-        note_read();
-        return {this, std::vector<capy::mutable_buffer>(bufs.begin(), bufs.end())};
+    capy::task<std::tuple<std::error_code, std::size_t>> read_some(std::span<capy::mutable_buffer const> bufs) {
+        return read_impl(std::vector<capy::mutable_buffer>(bufs.begin(), bufs.end()));
     }
-    WriteOp write_some(capy::const_buffer buf) {
-        return {this, {buf}};
+    capy::task<std::tuple<std::error_code, std::size_t>> write_some(capy::const_buffer buf) {
+        return write_impl({buf});
     }
-    WriteOp write_some(std::span<capy::const_buffer const> bufs) {
-        return {this, std::vector<capy::const_buffer>(bufs.begin(), bufs.end())};
+    capy::task<std::tuple<std::error_code, std::size_t>> write_some(std::span<capy::const_buffer const> bufs) {
+        return write_impl(std::vector<capy::const_buffer>(bufs.begin(), bufs.end()));
     }
     ShutdownOp shutdown() { return {}; }
 
@@ -132,6 +94,56 @@ class ScriptedStream {
         if ((*read_calls)++ == 0) {
             *bytes_before_first_read = out->size();
         }
+    }
+
+    capy::task<std::tuple<std::error_code, std::size_t>> read_impl(std::vector<capy::mutable_buffer> bufs) {
+        note_read();
+        for (;;) {
+            const bool hold = hold_reads && hold_reads->load() && in.empty();
+            const bool gate = read_after_out_bytes && read_gate_after_bytes && *bytes_read >= *read_gate_after_bytes &&
+                              out->size() < *read_after_out_bytes;
+            if (!hold && !gate) {
+                break;
+            }
+            if ((co_await capy::this_coro::stop_token).stop_requested()) {
+                co_return std::tuple<std::error_code, std::size_t>{make_error_code(std::errc::operation_canceled), 0};
+            }
+            co_await corosio::delay(std::chrono::milliseconds{1});
+        }
+        // One executor turn per read: the old awaitable always posted, which is
+        // what lets dispatch/writer coroutines interleave with a preloaded stream.
+        co_await corosio::delay(std::chrono::milliseconds{1});
+        if (in.empty()) {
+            if (eof_is_clean) {
+                co_return std::tuple<std::error_code, std::size_t>{std::error_code{}, 0};
+            }
+            co_return std::tuple<std::error_code, std::size_t>{make_error_code(std::errc::connection_reset), 0};
+        }
+        std::size_t total = 0;
+        for (const auto buf : bufs) {
+            const std::size_t budget = max_read - std::min(max_read, total);
+            const std::size_t n = std::min({buf.size(), in.size(), budget});
+            if (n == 0) {
+                break;
+            }
+            std::memcpy(buf.data(), in.data(), n);
+            in.erase(0, n);
+            total += n;
+        }
+        *bytes_read += total;
+        co_return std::tuple<std::error_code, std::size_t>{std::error_code{}, total};
+    }
+
+    capy::task<std::tuple<std::error_code, std::size_t>> write_impl(std::vector<capy::const_buffer> bufs) {
+        while (write_gate && !write_gate->load()) {
+            co_await corosio::delay(std::chrono::milliseconds{1});
+        }
+        std::size_t total = 0;
+        for (const auto buf : bufs) {
+            out->append(static_cast<const char *>(buf.data()), buf.size());
+            total += buf.size();
+        }
+        co_return std::tuple<std::error_code, std::size_t>{std::error_code{}, total};
     }
 };
 
