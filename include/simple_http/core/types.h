@@ -180,25 +180,6 @@ inline bool constant_time_equal(std::string_view a, std::string_view b) noexcept
     return diff == 0;
 }
 
-// ASCII case-insensitive substring test (allocation-free).
-inline bool icontains_ci(std::string_view haystack, std::string_view needle) noexcept {
-    if (needle.empty())
-        return true;
-    if (needle.size() > haystack.size())
-        return false;
-    const std::size_t last = haystack.size() - needle.size();
-    for (std::size_t i = 0; i <= last; ++i) {
-        std::size_t j = 0;
-        for (; j < needle.size(); ++j) {
-            if (ascii_lower(haystack[i + j]) != ascii_lower(needle[j]))
-                break;
-        }
-        if (j == needle.size())
-            return true;
-    }
-    return false;
-}
-
 // Transparent string hashing, so a lookup by std::string_view never has to
 // build a std::string key. Used by the router and the static-file table.
 struct StringHash {
@@ -235,24 +216,5 @@ inline constexpr std::string_view to_string(Version v) noexcept {
         return "Unknown";
     }
 }
-
-// Whether a body write is the final piece of the response body.
-enum class WriteMode : std::int8_t {
-    More, // more body chunks will follow
-    Last, // this is the last chunk; the response body is complete
-};
-
-// Outcome of reading from a request body stream.
-enum class StreamStatus : std::int8_t {
-    Ok,         // data read successfully, more may follow
-    Eof,        // the peer finished the request body normally
-    Rst,        // the stream was reset by the peer
-    Disconnect, // the underlying connection was lost
-};
-
-// Tag types used as sentinel values on the body/stream channels.
-struct Eof {};
-struct Rst {};
-struct Disconnect {};
 
 } // namespace simple_http

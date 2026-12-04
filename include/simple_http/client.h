@@ -1282,11 +1282,6 @@ capy::task<Error> socks5_tunnel(Stream &stream, const ParsedUrl &url, const Prox
     co_return Error{};
 }
 
-inline bool wants_h2(const ClientConfig &config) {
-    return config.default_version == HttpVersionPolicy::Http2 ||
-           (config.default_version == HttpVersionPolicy::Auto && config.http2);
-}
-
 template <ByteStream Stream>
 capy::task<Result<std::unique_ptr<WebSocket>>> websocket_handshake(Stream stream, const ParsedUrl &url,
                                                                    Headers headers) {

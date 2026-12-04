@@ -312,10 +312,6 @@ inline bool params_match_template_names(const std::vector<std::string> &fields_i
     return fields == template_names;
 }
 
-template <typename T> bool params_match_template(const std::vector<std::string> &names) {
-    return params_match_template_names(param_field_names<T>(), names);
-}
-
 // The path-parameter declarations for a `Params`-typed route: one per field,
 // name + the field's own schema + required, in field order. utoipa/axum derive
 // path parameters from the struct; this is that derivation.

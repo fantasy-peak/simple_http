@@ -38,12 +38,9 @@
 #include <boost/capy/io/any_stream.hpp>
 #include <boost/corosio/endpoint.hpp>
 #include <boost/corosio/io_context.hpp>
-#include <boost/corosio/openssl_stream.hpp>
 #include <boost/corosio/shutdown_type.hpp>
 #include <boost/corosio/tcp_socket.hpp>
 #include <boost/corosio/timeout.hpp>
-#include <boost/corosio/tls_context.hpp>
-#include <boost/corosio/tls_stream.hpp>
 
 namespace simple_http::h1 {
 
@@ -957,20 +954,6 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
     }
 
     co_await detail::finish_stream(stream);
-}
-
-inline capy::task<void> tls_h1_session(corosio::tcp_socket socket, const corosio::tls_context &context, Router &router,
-                                       H1Limits limits, std::string peer, corosio::io_context *io_context = nullptr) {
-    corosio::openssl_stream tls(std::move(socket), context);
-    auto [ec] = co_await tls.handshake(corosio::tls_role::server);
-    if (ec) {
-        co_return;
-    }
-    const std::string_view alpn = tls.alpn_protocol();
-    if (!alpn.empty() && alpn != "http/1.1") {
-        co_return;
-    }
-    co_await session(std::move(tls), router, limits, std::move(peer), {}, true, nullptr, io_context);
 }
 
 } // namespace simple_http::h1

@@ -78,16 +78,6 @@ struct EngineLimits {
     std::size_t max_body_bytes{64ull * 1024 * 1024};
 
     // --- WebSocket ---
-    // Per-connection cap on inbound messages the engine read-aheads while the
-    // handler is busy (typically blocked writing because the peer stopped
-    // reading). The reader keeps draining the socket into a bounded queue up to
-    // this many bytes — payload plus a per-message overhead — then stops; read()
-    // making room resumes it. This is what keeps a peer that pipelines a burst
-    // without reading from deadlocking the connection, so it should comfortably
-    // exceed the largest burst a client sends while it is not reading. 0 keeps
-    // the library default (4 MiB). Memory cost is bounded at roughly this per
-    // connection only while the application is not consuming.
-    std::size_t ws_read_ahead_bytes{4 * 1024 * 1024};
     // Negotiate permessage-deflate (RFC 7692) for WebSocket, compressing frames
     // in both directions. Off by default: it adds per-connection CPU cost, so a
     // server opts in. A WebSocket handle can further tune a single connection

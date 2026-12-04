@@ -117,8 +117,6 @@ inline bool h2_valid_header_value(std::string_view value) {
     return !contains_ctl(value) && !contains_invalid_field_value(value) && !has_leading_or_trailing_ws(value);
 }
 
-inline std::string_view trim_h2_field(std::string_view value) { return trim_ows(value); }
-
 } // namespace detail
 
 struct H2Stream {

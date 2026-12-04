@@ -3,11 +3,9 @@
 // Cache validators and byte ranges: the two halves of RFC 9110 §13, which HTTP
 // conditional and partial responses are built from.
 //
-// They travel together because they share one input. `etag_matches` serves both
-// `If-None-Match` (was this representation already delivered?) and `If-Range`
-// (is this resumption still describing the same bytes?), and `parse_range` is
-// only ever reached from the same request that produced the validator being
-// compared. Splitting them would put the two halves of one decision in two
+// They travel together because they share one input: a conditional or range
+// request names the representation it saw, and both answers must describe the
+// same bytes. Splitting them would put the two halves of one decision in two
 // files.
 
 #include <algorithm>
@@ -28,9 +26,8 @@ namespace simple_http {
 // without it, a client that saw the gzip form would revalidate the identity one
 // as unchanged.
 //
-// Strong (no W/) on purpose. `If-Range` only honours a strong validator, so a
-// weak ETag would silently disable range resumption — the request would still
-// succeed, just as a full 200 every time.
+// Strong (no W/) on purpose: the stat-derived tag is exact, and a weak
+// validator could never be used for range resumption.
 //
 // Built from stat metadata rather than a content hash: that keeps startup free
 // of file reads and lets a 304 be answered without opening anything. The cost
@@ -85,21 +82,6 @@ inline bool etag_matches(std::string_view header_value, std::string_view etag) {
         pos = comma + 1;
     }
     return false;
-}
-
-// Strong comparison (RFC 9110 §8.8.3.2): neither side may be a weak validator,
-// and the opaque tags must match exactly. This is the comparison `If-Range`
-// requires; a weak validator must be treated as not matching, so the caller
-// falls back to a full response rather than serving a range that may describe
-// different bytes.
-inline bool etag_strong_match(std::string_view header_value, std::string_view etag) {
-    auto strong = [](std::string_view v) {
-        v = trim_ows(v);
-        return !starts_with(v, "W/") ? v : std::string_view{};
-    };
-    const auto expected = strong(etag);
-    const auto supplied = strong(header_value);
-    return !expected.empty() && !supplied.empty() && supplied == expected;
 }
 
 // An inclusive byte range.

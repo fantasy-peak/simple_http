@@ -51,8 +51,8 @@ HTTP/3，以及 WebSocket —— 服务器端与客户端都覆盖。
   使用同一个 `Response` 门面。handler 不需要按 HTTP 版本分支。
 - **原生协程。** 从 handler、中间件到 WebSocket 与流式 body，全部是
   `capy::task<T>`。服务器拥有 reactor 与 worker 线程，应用代码只需 `co_await`。
-- **有界与反压。** 请求头/体上限、HTTP/2 每流流控、有界 WebSocket 预读队列、
-  响应输出水位线都是设计的一部分。
+- **有界与反压。** 请求头/体上限、HTTP/2 每流流控、响应输出水位线都是设计的
+  一部分。
 - **单线程连接亲和。** 每个 worker 拥有一个单线程 `corosio::io_context` 与一个
   acceptor（`SO_REUSEPORT` 共享监听端口）；连接在该线程上被接受并服务。引擎、
   sink 与 handler 都在这一线程运行，因此协议路径不需要 mutex。`Request`、
@@ -349,7 +349,7 @@ test/run.sh doctor
 
 | suite | 内容 |
 |---|---|
-| `unit` | Catch2 单测（372 个用例） |
+| `unit` | Catch2 单测（412 个用例） |
 | `e2e` | HTTP/1、h2、WebSocket、TLS、客户端、h3、代理、静态、helper |
 | `openapi` | OAS 3.1 文档与路由契约、Swagger UI |
 | `client-diff` / `server-diff` | 与 Go `net/http` 的差分测试 |
@@ -378,8 +378,7 @@ test/run.sh doctor
 - 请求解压默认关闭，只支持单个 gzip/br coding；客户端自动解压默认只 gzip。
 - `async_send_file`、`async_read_body_to_file` 与 streaming multipart 文件读取
   使用同步 I/O。
-- 反向代理是缓冲式（响应上限 64 MiB）；`HttpProxyTarget` 的 h2c/max_attempts
-  字段未使用。
+- 反向代理是缓冲式（响应上限 64 MiB）。
 - 不支持 UNIX-domain 服务端监听。
 
 ## 许可证

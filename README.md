@@ -57,8 +57,8 @@ include the concrete `boost/corosio/...` header you use.
   WebSocket and streaming bodies. The server owns the reactor and worker
   threads; application code just `co_await`s.
 - **Bounded and backpressured.** Header/body limits, per-stream HTTP/2 flow
-  control, a bounded WebSocket read-ahead queue, and output watermarks are part
-  of the design rather than an afterthought.
+  control, and output watermarks are part of the design rather than an
+  afterthought.
 - **Single-threaded connection affinity.** Each worker owns one single-threaded
   `corosio::io_context` and one acceptor (`SO_REUSEPORT` shares the listen
   port); a connection is accepted and served on that same thread. Engines,
@@ -368,7 +368,7 @@ test/run.sh doctor
 
 | Suite | Covers |
 |---|---|
-| `unit` | Catch2 suite (372 cases) |
+| `unit` | Catch2 suite (412 cases) |
 | `e2e` | HTTP/1, h2, WebSocket, TLS, client, h3, proxy, static, helpers |
 | `openapi` | OAS 3.1 document and route contract, Swagger UI |
 | `client-diff` / `server-diff` | Differential tests against Go `net/http` |
@@ -403,8 +403,7 @@ Also: `test/run.sh sanitize asan|tsan|ubsan`, `test/coverage.sh`,
   auto-decompress advertises gzip by default.
 - `async_send_file`, `async_read_body_to_file` and streaming multipart file
   reads use synchronous I/O.
-- The reverse proxy is buffered (response cap 64 MiB); `HttpProxyTarget`'s
-  h2c/max_attempts fields are unused.
+- The reverse proxy is buffered (response cap 64 MiB).
 - No UNIX-domain server listener.
 
 ## License

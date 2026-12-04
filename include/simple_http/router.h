@@ -61,7 +61,6 @@ struct HttpProxyTarget {
     bool preserve_host{false};
     std::string host_header;
     bool preserve_inbound_forwarding{false};
-    bool use_env_proxy{false};
     bool verify_peer{true};
     std::string ca_file;
     ResolveFn resolve;
@@ -72,9 +71,9 @@ struct HttpProxyTarget {
     HttpProxyHooks hooks;
 };
 
-// WebSocket reverse-proxy route: the frontend leg keeps its own handshake, the
-// upstream leg is opened with Client::open_websocket. Headers are forwarded
-// with the same policy as the HTTP proxy; the fields below select the backend.
+// WebSocket reverse-proxy route. Both legs are spliced at the byte level by
+// detail/ws_tunnel.h, which forwards the upgrade handshake and relays the
+// backend's 101 (or its refusal) verbatim. The fields below select the backend.
 struct WsProxyTarget {
     std::string host;
     std::uint16_t port{0};

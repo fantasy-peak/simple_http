@@ -90,7 +90,7 @@ include/
     engine/h1/  engine/h2/  engine/h3/   解析器与协议引擎
     quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（udp.h，宏门控）
 test/
-  unit/                             Catch2 单测（372 个 TEST_CASE）
+  unit/                             Catch2 单测（412 个 TEST_CASE）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/…）
   fixtures/conformance_server.cpp   外部合规/压力夹具
@@ -155,8 +155,8 @@ engine（h1 / h2 / h3）
 - h2 请求体按流停放：某条流队列满只暂停该流；`END_STREAM` 记
   `finish_pending`，排空后再结束 body。
 - h2 响应输出有高/低水位与 compaction；h3 用未 ACK 的 `out_bytes` 反压。
-- WebSocket 有有界入站队列（默认 4 MiB），防止「串行 read→write + 对端不读」
-  互锁。
+- WebSocket 的入站数据在 h2 走按帧计数的有界 `ByteQueue`；h1 是 pull 读，
+  handler 不读，socket 就不读。
 - 所有入口都有上限：`H1Limits`/`H2Limits`/`EngineLimits` 的 header/body、
   SSE 行长、multipart part、WebSocket 消息大小。
 
@@ -399,8 +399,8 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 ### 5.4 WebSocket
 
 - 帧编解码手写（`proto/ws_frame.h`），transport 无关。
-- 有界入站队列与独立读泵；Close 顺序、UTF-8 校验、mask key CSPRNG、
-  64 位长度最高位为 0、部分帧 payload 只交付一次。
+- h2 入站 DATA 经按帧计数的有界 `ByteQueue`；Close 顺序、UTF-8 校验、
+  mask key CSPRNG、64 位长度最高位为 0、部分帧 payload 只交付一次。
 - 压缩帧在解压前不做 UTF-8 增量校验；空消息不压缩。
 
 ### 5.5 TLS / ALPN
@@ -425,7 +425,6 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 | `H2Limits::max_header_list_size` | 64 KiB |
 | `H2Limits::max_body_bytes` | 64 MiB |
 | `H2Limits::ws_compression` | false |
-| `EngineLimits::ws_read_ahead_bytes` | 4 MiB |
 
 ---
 
@@ -494,7 +493,7 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（372 个 `TEST_CASE`，59,055 断言） |
+| `unit` | fast | Catch2 单测（412 个 `TEST_CASE`，59,154 断言） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |
@@ -608,8 +607,9 @@ clang-tidy、CMake 构建。
 5. h1 framing 严格（CL/TE/重复 CL/HTTP/1.0）；空 chunk 是 no-op；
    未完成的流式响应不复用连接。
 6. h1 handler 不读 body 时 drain 上限 256 KiB；决定 close 时不得复用。
-7. WebSocket：有界读泵、Close 顺序、64 位长度最高位、部分帧只交付一次、
-   压缩帧解压前不做 UTF-8 校验、空消息不压缩、mask key 来自 CSPRNG。
+7. WebSocket：h2 入站 DATA 的有界队列、Close 顺序、64 位长度最高位、
+   部分帧只交付一次、压缩帧解压前不做 UTF-8 校验、空消息不压缩、
+   mask key 来自 CSPRNG。
 8. 一个响应只发一个头；`status()` 只接受 100..599；bodyless 仅 HEAD/204/304。
 9. HTTP/1.0 带 trailer 时保持 Content-Length 并丢弃 trailer
    （`ResponseSink::supports_trailers()`）。
@@ -641,8 +641,7 @@ clang-tidy、CMake 构建。
 - 请求解压默认关闭；只支持单个 gzip/br coding。客户端自动解压默认只 gzip。
 - `async_send_file` / `async_read_body_to_file` / streaming multipart 文件读取
   是同步 I/O。
-- 反代是缓冲式（响应 cap 64 MiB）；`HttpProxyTarget` 的 h2c/max_attempts
-  字段未使用。
+- 反代是缓冲式（响应 cap 64 MiB）。
 - 不支持 UNIX-domain 服务端监听。
 - `Server::stop()` 会等待 `shutdown_grace` 内已进入 handler 的请求和已关闭对端
   的连接完成清理，但不主动关闭仍存活的 keep-alive 连接；这类连接上的挂起协程

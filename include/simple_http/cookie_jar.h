@@ -11,7 +11,7 @@
 // deletes it. HttpOnly and SameSite are accepted and stored, but ignored for
 // sending (there is no script context here to protect).
 //
-// The jar is thread-safe; a HttpClient shares one across its redirect hops by
+// The jar is thread-safe; a Client shares one across its redirect hops by
 // default. It is advisory storage, not a spec-complete user agent: a single
 // jar, no partitioning, and no public-suffix list (a Domain attribute is only
 // checked against the request host, not against the PSL).

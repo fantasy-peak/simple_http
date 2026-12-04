@@ -130,16 +130,15 @@ class WsFrameParser {
         bool first = false; // true on the frame's first delivery
     };
 
-    // Payload size cap; frames larger than this are rejected. The engine sets
-    // this from its EngineLimits before serving.
+    // Payload size cap; frames larger than this are rejected. Sessions set it
+    // from H1Limits/H2Limits::ws_max_message_bytes through WsOptions.
     //
     // `expect_masked`: RFC 6455 §5.1 — every frame a *client* sends MUST be
     // masked; a server's frames NEVER are. This parser is used by both sides:
-    // the server (WsBackendImpl over an accepted connection) expects masked
-    // client frames and rejects unmasked ones (the mask stops a
-    // cache-poisoning intermediary from replaying client bytes verbatim);
-    // the client (open_websocket reuse of WsBackendImpl) expects unmasked
-    // server frames. The flag picks which.
+    // the server, over an accepted connection, expects masked client frames and
+    // rejects unmasked ones (the mask stops a cache-poisoning intermediary from
+    // replaying client bytes verbatim); the client's open_websocket expects
+    // unmasked server frames. The flag picks which.
     //
     // `allow_rsv1`: accept RSV1 on data frames, as permessage-deflate (RFC
     // 7692) requires once compression is negotiated. RSV2/RSV3 stay rejected
