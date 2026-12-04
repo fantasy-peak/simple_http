@@ -1,0 +1,224 @@
+#pragma once
+
+// Coroutine-native response facade. Protocol framing lives in the concrete
+// sink (HTTP/1.x here); the facade only tracks status, headers and state.
+
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+
+#include "simple_http/config.h"
+#include "simple_http/proto/headers.h"
+
+namespace simple_http {
+
+// `content_length` is set for fixed-length responses. When it is empty and
+// `bodyless` is false, the sink chooses its streaming framing.
+class ResponseSink {
+  public:
+    ResponseSink() = default;
+    virtual ~ResponseSink() = default;
+    ResponseSink(const ResponseSink &) = delete;
+    ResponseSink &operator=(const ResponseSink &) = delete;
+    ResponseSink(ResponseSink &&) = delete;
+    ResponseSink &operator=(ResponseSink &&) = delete;
+
+    // The pre-trailer shape stays available as a virtual seam: a sink that does
+    // not care about trailers overrides these, and the trailer-aware overloads
+    // below forward to them.
+    virtual capy::task<Error> send_head(int status, Headers headers, std::optional<std::size_t> content_length,
+                                        bool bodyless) {
+        (void)status;
+        (void)headers;
+        (void)content_length;
+        (void)bodyless;
+        co_return make_error_code(std::errc::operation_not_supported);
+    }
+    virtual capy::task<Error> write_body(std::string_view data) = 0;
+    virtual capy::task<Error> finish_body(std::string_view last) {
+        (void)last;
+        co_return make_error_code(std::errc::operation_not_supported);
+    }
+
+    // `trailers` is known at head time for HTTP/1.x, which must announce the
+    // field names in a Trailer header before the body. The same set is passed
+    // to finish_body(); an empty set means no trailer section.
+    virtual capy::task<Error> send_head(int status, Headers headers, std::optional<std::size_t> content_length,
+                                        bool bodyless, const Headers &trailers) {
+        (void)trailers;
+        co_return co_await send_head(status, std::move(headers), content_length, bodyless);
+    }
+    virtual capy::task<Error> finish_body(std::string_view last, Headers trailers) {
+        (void)trailers;
+        co_return co_await finish_body(last);
+    }
+
+    // One-shot response path. A sink whose framing does not require the head to
+    // reach the wire before the body may override this to emit both in a single
+    // write (HTTP/1.x uses one vectored write). The default keeps the
+    // head-then-body sequence needed by streaming framings.
+    virtual capy::task<Error> send_head_and_body(int status, Headers headers, std::optional<std::size_t> content_length,
+                                                 bool bodyless, const Headers &trailers, std::string body) {
+        if (auto ec = co_await send_head(status, std::move(headers), content_length, bodyless, trailers)) {
+            co_return ec;
+        }
+        if (!bodyless && !body.empty()) {
+            if (auto ec = co_await write_body(body)) {
+                co_return ec;
+            }
+        }
+        co_return Error{};
+    }
+
+    // False when the protocol cannot carry a trailer section (HTTP/1.0). The
+    // facade then keeps one-shot framing and drops the fields.
+    [[nodiscard]] virtual bool supports_trailers() const noexcept { return true; }
+    [[nodiscard]] virtual bool head_request() const noexcept = 0;
+    [[nodiscard]] virtual bool keep_alive() const noexcept = 0;
+    virtual void close_after() noexcept = 0;
+};
+
+class Response {
+  public:
+    Response(ResponseSink &sink, bool head_request) : m_sink(sink), m_head_request(head_request) {}
+
+    Response(const Response &) = delete;
+    Response &operator=(const Response &) = delete;
+    Response(Response &&) = delete;
+    Response &operator=(Response &&) = delete;
+
+    Response &status(int code) noexcept {
+        if (code < 100 || code > 599) {
+            m_bad_status = true;
+            return *this;
+        }
+        m_status = code;
+        return *this;
+    }
+    // The session's error fallback is allowed to override a handler that left
+    // an invalid status; ordinary code cannot unpoison by setting a valid one.
+    void clear_bad_status() noexcept { m_bad_status = false; }
+    Response &header(std::string name, std::string value) {
+        m_headers.add(std::move(name), std::move(value));
+        return *this;
+    }
+    Response &content_type(std::string_view type) { return header("content-type", std::string(type)); }
+    // Adds a response trailer field. Must be called before the response head is
+    // sent (HTTP/1.x needs the names in a Trailer header). Ignored for bodyless
+    // responses.
+    Response &trailer(std::string name, std::string value) {
+        m_trailers.add(std::move(name), std::move(value));
+        return *this;
+    }
+    // Replaces every existing occurrence, so the wire sees one field.
+    Response &replace_header(std::string name, std::string value) {
+        m_headers.erase(name);
+        return header(std::move(name), std::move(value));
+    }
+    Response &remove_header(std::string_view name) {
+        m_headers.erase(name);
+        return *this;
+    }
+
+    [[nodiscard]] int status_code() const noexcept { return m_status; }
+    [[nodiscard]] bool started() const noexcept { return m_started; }
+    [[nodiscard]] bool finished() const noexcept { return m_finished; }
+    [[nodiscard]] const Headers &headers() const noexcept { return m_headers; }
+
+    // Protocol switched; later HTTP writes are rejected.
+    void mark_upgraded() noexcept {
+        m_started = true;
+        m_finished = true;
+    }
+
+    // The sink all writes go through. A middleware may temporarily install a
+    // decorator (compression) and must restore the original before returning.
+    [[nodiscard]] ResponseSink &sink() noexcept { return m_sink_override != nullptr ? *m_sink_override : m_sink; }
+    [[nodiscard]] const ResponseSink &sink() const noexcept {
+        return m_sink_override != nullptr ? *m_sink_override : m_sink;
+    }
+    void set_sink(ResponseSink &sink) noexcept { m_sink_override = &sink; }
+    void reset_sink() noexcept { m_sink_override = nullptr; }
+
+    capy::task<Error> send(std::string body) {
+        if (m_started || m_bad_status || (m_status >= 100 && m_status < 200))
+            co_return make_error_code(std::errc::invalid_argument);
+        m_started = true;
+        const bool bodyless = m_head_request || m_status == 204 || m_status == 304;
+        // A bodyless message cannot carry trailers; drop them instead of
+        // handing sinks a section they cannot frame.
+        Headers trailers = bodyless ? Headers{} : m_trailers;
+        const bool framed_trailers = !bodyless && !trailers.empty() && sink().supports_trailers();
+        std::optional<std::size_t> length;
+        if (!bodyless && !framed_trailers)
+            length = body.size(); // trailers require streaming framing
+        else if (m_head_request && m_status != 204 && m_status != 304)
+            length = body.size(); // HEAD reports the length a GET would produce
+
+        if (auto ec = co_await sink().send_head_and_body(m_status, std::move(m_headers), length, bodyless, trailers,
+                                                         std::move(body)))
+            co_return ec;
+        m_finished = true;
+        co_return co_await sink().finish_body({}, std::move(trailers));
+    }
+
+    // Sends a HEAD response head with an explicit Content-Length.
+    capy::task<Error> send_head_only(std::optional<std::size_t> content_length = std::nullopt) {
+        if (m_started || m_bad_status || !m_head_request || (m_status >= 100 && m_status < 200)) {
+            co_return make_error_code(std::errc::invalid_argument);
+        }
+        m_started = true;
+        if (auto ec = co_await sink().send_head(m_status, std::move(m_headers), content_length, true, Headers{})) {
+            co_return ec;
+        }
+        m_finished = true;
+        co_return Error{};
+    }
+
+    capy::task<Error> begin() {
+        if (m_started || m_bad_status)
+            co_return make_error_code(std::errc::invalid_argument);
+        if (m_status == 204 || m_status == 304 || (m_status >= 100 && m_status < 200))
+            co_return make_error_code(std::errc::invalid_argument);
+        m_started = true;
+        const bool bodyless = m_head_request;
+        if (auto ec = co_await sink().send_head(m_status, std::move(m_headers), std::nullopt, bodyless,
+                                                bodyless ? Headers{} : m_trailers))
+            co_return ec;
+        if (bodyless)
+            m_finished = true;
+        co_return Error{};
+    }
+
+    capy::task<Error> write(std::string_view chunk) {
+        if (!m_started || m_finished)
+            co_return make_error_code(std::errc::invalid_argument);
+        co_return co_await sink().write_body(chunk);
+    }
+
+    capy::task<Error> finish(std::string_view last = {}) {
+        if (!m_started)
+            co_return make_error_code(std::errc::invalid_argument);
+        if (m_finished)
+            co_return Error{};
+        m_finished = true;
+        const bool bodyless = m_head_request || m_status == 204 || m_status == 304;
+        co_return co_await sink().finish_body(last, bodyless ? Headers{} : std::move(m_trailers));
+    }
+
+  private:
+    ResponseSink &m_sink;
+    ResponseSink *m_sink_override{nullptr};
+    bool m_head_request;
+    int m_status = 200;
+    Headers m_headers;
+    Headers m_trailers;
+    bool m_started = false;
+    bool m_finished = false;
+    bool m_bad_status = false;
+};
+
+} // namespace simple_http

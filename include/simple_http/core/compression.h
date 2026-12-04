@@ -15,9 +15,7 @@
 namespace simple_http {
 
 struct CompressionConfig {
-    // Whether to compress. The middleware::compress() entry point sets this to
-    // true by default, so mounting the middleware enables compression for its
-    // scope; set it false to explicitly disable a nested scope.
+    // Whether to compress. middleware::compress() enables it for its scope.
     bool enabled{false};
 
     // Paths (exact request targets) this policy does not apply to, the
@@ -30,6 +28,10 @@ struct CompressionConfig {
     // can make a small body bigger. Only the one-shot send() path can honour
     // this: a streamed response's length is not known when it starts.
     std::uint64_t min_bytes{1024};
+
+    // A known-length body larger than this is streamed compressed instead of
+    // buffered whole. 0 disables the cap (buffer everything, e.g. for tests).
+    std::size_t max_buffer_bytes{1024 * 1024};
 
     int gzip_level{6};     // zlib's Z_DEFAULT_COMPRESSION
     int brotli_quality{5}; // 0..11; 5 is the usual speed/ratio knee

@@ -28,8 +28,8 @@
 #include <cstdint>
 #include <functional>
 
-#include "../core/logging.h"
-#include "../core/types.h"
+#include "simple_http/core/logging.h"
+#include "simple_http/core/types.h"
 
 namespace simple_http::quic {
 
@@ -183,7 +183,7 @@ class QuicCrypto {
         return true;
     }
 
-    [[nodiscard]] SSL *ssl() const { return ngtcp2_crypto_ossl_ctx_get_ssl(m_ctx); }
+    [[nodiscard]] SSL *ssl() const { return m_ctx != nullptr ? ngtcp2_crypto_ossl_ctx_get_ssl(m_ctx) : nullptr; }
     // What the connection must hand to `ngtcp2_conn_set_tls_native_handle`. The
     // crypto helper retrieves its per-connection state with
     // `ngtcp2_conn_get_tls_native_handle2(conn)` and dereferences it without a

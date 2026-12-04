@@ -30,6 +30,90 @@
     }
   },
   {
+    "id": "policy.redirect_relative",
+    "client": {"version": "h1", "max_redirects": 10},
+    "request": {"method": "GET", "path": "/relative/start"},
+    "expect": {"status": 200, "body_mode": "exact"}
+  },
+  {
+    "id": "policy.redirect_relative_dotdot",
+    "client": {"version": "h1", "max_redirects": 10},
+    "request": {"method": "GET", "path": "/relative/a/b/up"},
+    "expect": {"status": 200, "body_mode": "exact"}
+  },
+  {
+    "id": "policy.redirect_303_head",
+    "client": {"version": "h1", "max_redirects": 10},
+    "request": {"method": "HEAD", "path": "/redirect303"},
+    "expect": {"status": 200, "body_mode": "none", "compare_headers": ["x-seen-method"]}
+  },
+  {
+    "id": "policy.h2raw_content_length_truncated",
+    "client": {"version": "h2c-raw"},
+    "request": {"method": "GET", "path": "/h2raw/cl-truncated"},
+    "expect": {"body_mode": "none"}
+  },
+  {
+    "id": "policy.h2raw_content_length_excess",
+    "client": {"version": "h2c-raw"},
+    "request": {"method": "GET", "path": "/h2raw/cl-excess"},
+    "expect": {"body_mode": "none"}
+  },
+  {
+    "id": "policy.h2raw_content_length_invalid",
+    "client": {"version": "h2c-raw"},
+    "request": {"method": "GET", "path": "/h2raw/cl-invalid"},
+    "expect": {"status": 200, "body_mode": "exact"}
+  },
+  {
+    "id": "policy.h2raw_early_reset",
+    "client": {"version": "h2c-raw"},
+    "request": {
+      "method": "POST",
+      "path": "/h2raw/early413",
+      "body": {"kind": "repeat", "value": "x", "size": 100000}
+    },
+    "probe_method": "GET",
+    "probe_path": "/h2raw/probe",
+    "expect": {"status": 413, "body_mode": "none"}
+  },
+  {
+    "id": "policy.transfer_encoding_not_chunked",
+    "client": {"version": "h1"},
+    "request": {"method": "GET", "path": "/raw-te-not-chunked"},
+    "expect": {"body_mode": "none"}
+  },
+  {
+    "id": "policy.tls_handshake_timeout",
+    "client": {"version": "silent-tls", "tls_handshake_timeout_ms": 100},
+    "request": {"method": "GET", "path": "/"},
+    "expect": {"body_mode": "none"}
+  },
+  {
+    "id": "policy.stream_compressed",
+    "client": {"version": "h1", "auto_decompress": true},
+    "request": {"method": "GET", "path": "/compress/stream"},
+    "expect": {"status": 200, "body_mode": "exact", "capture_trailers": true}
+  },
+  {
+    "id": "policy.stream_compressed_raw",
+    "client": {"version": "h1", "auto_decompress": false},
+    "request": {"method": "GET", "path": "/compress/stream-always"},
+    "expect": {"status": 200, "body_mode": "exact", "capture_trailers": true}
+  },
+  {
+    "id": "policy.early_hints",
+    "client": {"version": "h1"},
+    "request": {"method": "GET", "path": "/early-hints"},
+    "expect": {"status": 200, "body_mode": "exact"}
+  },
+  {
+    "id": "policy.h2_early_hints",
+    "client": {"version": "h2"},
+    "request": {"method": "GET", "path": "/early-hints"},
+    "expect": {"status": 200, "body_mode": "exact"}
+  },
+  {
     "id": "policy.compression_auto",
     "client": {
       "version": "h1",
@@ -259,6 +343,67 @@
     "expect": {
       "status": 200,
       "body_mode": "json"
+    }
+  },
+  {
+    "id": "policy.redirect_cross_origin_custom_host",
+    "client": {
+      "version": "h1",
+      "max_redirects": 10
+    },
+    "request": {
+      "method": "GET",
+      "path": "/redirect-cross",
+      "headers": [
+        {
+          "name": "host",
+          "value": "custom.example"
+        }
+      ]
+    },
+    "expect": {
+      "status": 200,
+      "body_mode": "exact"
+    }
+  },
+  {
+    "id": "policy.cookie_manual_header",
+    "client": {
+      "version": "h1",
+      "cookie_jar": true
+    },
+    "request": {
+      "method": "GET",
+      "path": "/cookies",
+      "headers": [
+        {
+          "name": "cookie",
+          "value": "manual=1"
+        }
+      ]
+    },
+    "expect": {
+      "status": 200,
+      "body_mode": "exact"
+    }
+  },
+  {
+    "id": "policy.redirect_302_put",
+    "client": {
+      "version": "h1",
+      "max_redirects": 10
+    },
+    "request": {
+      "method": "PUT",
+      "path": "/redirect/302",
+      "body": {
+        "kind": "text",
+        "value": "payload"
+      }
+    },
+    "expect": {
+      "status": 200,
+      "body_mode": "exact"
     }
   }
 ]

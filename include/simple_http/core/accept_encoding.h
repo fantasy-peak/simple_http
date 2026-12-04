@@ -27,9 +27,9 @@
 #include <string>
 #include <string_view>
 
-#include "http_field.h" // trim_ows
-#include "qvalue.h"     // parse_qvalue
-#include "types.h"      // iequals_ci
+#include "simple_http/core/http_field.h" // trim_ows
+#include "simple_http/core/qvalue.h"     // parse_qvalue
+#include "simple_http/core/types.h"      // iequals_ci
 
 namespace simple_http {
 

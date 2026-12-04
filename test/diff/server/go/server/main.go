@@ -484,6 +484,19 @@ func makeHandler(state *serverState, staticRoot string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/plain", func(w http.ResponseWriter, r *http.Request) { writeText(w, http.StatusOK, "hello") })
 	mux.HandleFunc("/echo", echoHandler)
+	mux.HandleFunc("/body/no-read", func(w http.ResponseWriter, r *http.Request) {
+		writeText(w, http.StatusOK, "ok")
+	})
+	mux.HandleFunc("/body/read-twice", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		var buf [1]byte
+		n, err := r.Body.Read(buf[:])
+		if n == 0 && err == io.EOF {
+			writeText(w, http.StatusOK, "eof")
+			return
+		}
+		writeText(w, http.StatusOK, "not-eof")
+	})
 	mux.HandleFunc("/multipart", multipartHandler)
 	mux.HandleFunc("/client-cert", func(w http.ResponseWriter, r *http.Request) {
 		cn := "none"
@@ -856,7 +869,7 @@ func makeHandler(state *serverState, staticRoot string) http.Handler {
 			}
 		}
 	})
-	mux.HandleFunc("/ws/echo", func(w http.ResponseWriter, r *http.Request) {
+	wsEcho := func(w http.ResponseWriter, r *http.Request) {
 		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -872,6 +885,15 @@ func makeHandler(state *serverState, staticRoot string) http.Handler {
 				return
 			}
 		}
+	}
+	mux.HandleFunc("/ws/echo", wsEcho)
+	// Middleware-style auth runs before the upgrade, like any HTTP handler.
+	mux.HandleFunc("/ws/middleware-guarded", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer letmein" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		wsEcho(w, r)
 	})
 	mux.Handle("/", staticHandler(staticRoot))
 	limited := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

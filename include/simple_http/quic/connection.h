@@ -2,18 +2,18 @@
 
 // One QUIC connection, owned by ngtcp2.
 //
-// What this file is *not* any more: a QUIC implementation. Packet parsing,
-// header protection, key derivation, ACK tracking, loss detection, PTO,
-// congestion control, stream state machines and flow control all live in
-// ngtcp2 now. What is left is the part a library cannot do for us — driving it
-// from asio, and deciding when to send, when to close, and who to tell.
+// What this file is *not*: a QUIC implementation. Packet parsing, header
+// protection, key derivation, ACK tracking, loss detection, PTO, congestion
+// control, stream state machines and flow control all live in ngtcp2. What is
+// left is the part a library cannot do for us — driving it from corosio, and
+// deciding when to send, when to close, and who to tell.
 //
 // The shape of that driving:
 //
-//   * One coroutine, `run()`, owns the connection's lifetime. It writes
-//     datagrams out, then parks until either a wake-up (a datagram arrived,
-//     crypto data is ready, an ACK freed the window) or ngtcp2's own timer
-//     expiry — whichever comes first.
+//   * One coroutine, `run_loop()`, owns the connection's lifetime. It writes
+//     datagrams out, then parks until either the send-side wake event fires (a
+//     datagram arrived, crypto data is ready, an ACK freed the window) or
+//     ngtcp2's own timer expiry — whichever comes first.
 //
 //   * `on_datagram()` is called by the endpoint on this connection's executor,
 //     never concurrently. It hands the bytes to ngtcp2 and pokes the loop.
@@ -23,62 +23,63 @@
 //     of stream data. That inversion is nghttp3's design, and it is why the
 //     engine has no write loop of its own.
 //
-// Everything here runs on the connection's single-threaded executor
+// Everything here runs on the connection's single-threaded corosio io_context
 // (concurrency model A), so there are no locks. The callbacks ngtcp2 invokes
 // are the exception to "no re-entrancy": they must not call back into ngtcp2,
 // must not throw, and must not block — see `protocol.h`.
 
 #include <ngtcp2/ngtcp2.h>
 #include <openssl/rand.h>
+#include <openssl/ssl.h>
 
-#include "../core/asio_compat.h"
-#include "../core/compat.h"
+#include <boost/capy/ex/async_event.hpp>
+#include <boost/capy/ex/run_async.hpp>
+#include <boost/corosio/delay.hpp>
+#include <boost/corosio/io_context.hpp>
+
+#include "simple_http/config.h"
+#include "simple_http/core/logging.h"
+#include "simple_http/core/span.h"
+#include "simple_http/core/types.h"
+#include "simple_http/quic/endpoint_type.h"
+#include "simple_http/quic/ngtcp2_config.h"
+#include "simple_http/quic/ngtcp2_crypto.h"
+#include "simple_http/quic/protocol.h"
+#include <boost/capy/cond.hpp>
+
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
-#if defined(_WIN32)
-#include <ws2tcpip.h>
-#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
-#endif
 
 #if defined(__linux__)
-// The GSO knobs (SOL_UDP, UDP_SEGMENT) come from the libc <netinet/udp.h>,
-// which exported UDP_SEGMENT since glibc 2.36. It has to be pulled in before
-// the `kPacketsPerFlush` probe below evaluates; on older glibc the macro is
-// absent and batching quietly stays off, which is fine. (The kernel's own
-// <linux/udp.h> is deliberately *not* included: it declares `struct udphdr`,
-// which the libc header also declares, and the redefinition is a compile
-// error.)
-#include <netinet/udp.h>
+// The GSO knobs (SOL_UDP, UDP_SEGMENT) have to be visible before the
+// `kPacketsPerFlush` probe below evaluates. The corosio data plane
+// (quic/udp.h) already includes the kernel header, and the libc <netinet/udp.h>
+// must not be mixed with it: both declare `struct udphdr`, and the redefinition
+// is a compile error. Include the same header here so raw_send_datagram keeps
+// UDP_SEGMENT when it is used on its own (the old client sink and the
+// synchronous shutdown flush).
+#include <linux/udp.h>  // SOL_UDP, UDP_SEGMENT
 #include <sys/socket.h> // sendmsg, cmsghdr, CMSG_LEN
 #include <sys/uio.h>    // iovec
 #endif
-
-#include "../core/logging.h"
-#include "../core/span.h"
-#include "../core/types.h"
-#include "../transport/transport.h" // SslHandle
-#include "ngtcp2_config.h"
-#include "ngtcp2_crypto.h"
-#include "protocol.h"
-#include "tls.h"
 
 namespace simple_http::quic {
 
@@ -90,7 +91,7 @@ namespace simple_http::quic {
 // endpoint owns it, and it is *moved* into the send queue, never copied.
 struct SendItem {
     std::vector<std::uint8_t> data;
-    asio::ip::udp::endpoint to;
+    Endpoint to;
     std::uint16_t gso_size{0};
 };
 
@@ -106,7 +107,7 @@ inline int raw_send_datagram(int fd, const SendItem &item) {
     }
     sockaddr_storage ss{};
     std::memcpy(&ss, item.to.data(), item.to.size());
-#if defined(__linux__) && defined(SOL_UDP) && defined(UDP_SEGMENT)
+#if defined(__linux__) && defined(UDP_SEGMENT)
     iovec iov{const_cast<std::uint8_t *>(item.data.data()), item.data.size()};
     msghdr mh{};
     mh.msg_name = &ss;
@@ -133,7 +134,7 @@ inline int raw_send_datagram(int fd, const SendItem &item) {
     } c{};
     if (item.gso_size > 0) {
         c.cmsg_len = CMSG_LEN(sizeof(std::uint16_t));
-        c.cmsg_level = SOL_UDP;
+        c.cmsg_level = IPPROTO_UDP;
         c.cmsg_type = UDP_SEGMENT;
         c.seg = item.gso_size;
         static_assert(sizeof(c) >= sizeof(cmsghdr) + sizeof(std::uint16_t));
@@ -230,7 +231,7 @@ inline constexpr std::size_t kRecvBatch = 64;
 // On platforms without GSO (non-Linux), batching is off: one packet per
 // datagram, exactly what the stack has always done — the aggregation above
 // exists only because GSO can deliver it.
-#if defined(__linux__) && defined(SOL_UDP) && defined(UDP_SEGMENT)
+#if defined(__linux__) && defined(UDP_SEGMENT)
 inline constexpr std::size_t kPacketsPerFlush = 8;
 #else
 inline constexpr std::size_t kPacketsPerFlush = 1;
@@ -277,19 +278,81 @@ struct QuicClientOptions {
     std::function<void(std::shared_ptr<SSL_SESSION>, std::vector<std::uint8_t>)> on_session_ticket;
 };
 
-template <typename Executor>
-class QuicConnection : public std::enable_shared_from_this<QuicConnection<Executor>>, public ConnectionCryptoBase {
+// A one-shot coroutine timer, the corosio replacement for asio::steady_timer.
+//
+// arming it starts a detached `corosio::delay(deadline)` task carrying the
+// caller's stop token; cancelling it requests that stop, so the wait resumes
+// with `capy::cond::canceled` and the expiry handler never runs. Re-arming
+// cancels the previous wait first, so at most one wait is live at a time. The
+// handler is copied into the detached task rather than captured by reference:
+// the task can outlive the connection that owns this timer (until the
+// cancellation is delivered), and it must not touch a destroyed timer.
+class QuicTimer {
   public:
-    using executor_type = Executor;
-    using Timer = asio::steady_timer;
-    using Channel = asio::experimental::concurrent_channel<void(error_code)>;
+    using clock_type = std::chrono::steady_clock;
+    using time_point = clock_type::time_point;
+    using duration = clock_type::duration;
 
-    QuicConnection(Executor exec, SSL_CTX *ssl_ctx, QuicConnectionConfig config, QuicBootstrap bootstrap,
-                   std::vector<std::uint32_t> versions, asio::ip::udp::endpoint local, asio::ip::udp::endpoint remote,
+    explicit QuicTimer(corosio::io_context &context) : m_context(context) {}
+    QuicTimer(const QuicTimer &) = delete;
+    QuicTimer &operator=(const QuicTimer &) = delete;
+    QuicTimer(QuicTimer &&) = delete;
+    QuicTimer &operator=(QuicTimer &&) = delete;
+    ~QuicTimer() { cancel(); }
+
+    void set_expiry_handler(std::function<void()> handler) { m_handler = std::move(handler); }
+
+    void expires_at(time_point deadline) {
+        cancel();
+        m_deadline = deadline;
+        // A fresh stop_source per arming: cancel() then only stops this wait,
+        // never a wait that has already fired.
+        m_stop = std::stop_source{};
+        m_armed = true;
+        if (!m_handler) {
+            return;
+        }
+        // The handler is copied so the detached task owns everything it
+        // touches; run_async keeps a work guard, so the task cannot outlive
+        // the io_context either.
+        capy::run_async(m_context.get_executor(), m_stop.get_token())(wait_deadline(m_deadline, m_handler));
+    }
+
+    void expires_after(duration delay) { expires_at(clock_type::now() + delay); }
+
+    void cancel() {
+        if (m_armed) {
+            m_armed = false;
+            m_stop.request_stop();
+        }
+    }
+
+  private:
+    static capy::task<> wait_deadline(time_point deadline, std::function<void()> on_expiry) {
+        auto [ec] = co_await corosio::delay(deadline);
+        if (!ec && on_expiry) {
+            on_expiry();
+        }
+    }
+
+    corosio::io_context &m_context;
+    std::stop_source m_stop;
+    std::function<void()> m_handler;
+    time_point m_deadline{};
+    bool m_armed{false};
+};
+
+class QuicConnection : public std::enable_shared_from_this<QuicConnection>, public ConnectionCryptoBase {
+  public:
+    using executor_type = corosio::io_context &;
+    using Timer = QuicTimer;
+
+    QuicConnection(corosio::io_context &context, SSL_CTX *ssl_ctx, QuicConnectionConfig config, QuicBootstrap bootstrap,
+                   std::vector<std::uint32_t> versions, Endpoint local, Endpoint remote,
                    span<const std::uint8_t> reset_secret, DatagramSink sink)
-        : m_executor(exec), m_timer(exec), m_wake(exec, 1), m_closed_signal(exec, 1), m_config(config),
-          m_bootstrap(std::move(bootstrap)), m_versions(std::move(versions)), m_local(std::move(local)),
-          m_remote(std::move(remote)), m_sink(std::move(sink)), m_crypto(this) {
+        : m_context(context), m_timer(context), m_config(config), m_bootstrap(std::move(bootstrap)),
+          m_versions(std::move(versions)), m_local(std::move(local)), m_remote(std::move(remote)),
+          m_sink(std::move(sink)), m_crypto(this) {
         m_reset_secret_len = std::min(reset_secret.size(), m_reset_secret.size());
         std::copy_n(reset_secret.begin(), m_reset_secret_len, m_reset_secret.begin());
         ngtcp2_ccerr_default(&m_last_error);
@@ -297,18 +360,17 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
         if (!m_crypto.init(ssl_ctx, /*client=*/false, {}, m_config.enable_0rtt)) {
             m_init_failed = true;
         } else if (SSL *ssl = m_crypto.ssl(); ssl != nullptr) {
-            (void)SSL_set_ex_data(ssl, session_owner_ex_index(), this);
+            (void)SSL_set_ex_data(ssl, session_owner_ex_index(), static_cast<ConnectionCryptoBase *>(this));
         }
     }
 
     // The client role: dial `remote` from `local`. There is no retry token, no
     // endpoint reset secret and no CID routing table — a client has one socket
     // and one peer, so every datagram on it belongs to this connection.
-    QuicConnection(Executor exec, SSL_CTX *ssl_ctx, QuicConnectionConfig config, QuicClientOptions client,
-                   asio::ip::udp::endpoint local, asio::ip::udp::endpoint remote, DatagramSink sink)
-        : m_executor(exec), m_timer(exec), m_wake(exec, 1), m_closed_signal(exec, 1), m_config(config),
-          m_client_options(std::move(client)), m_local(std::move(local)), m_remote(std::move(remote)),
-          m_sink(std::move(sink)), m_crypto(this) {
+    QuicConnection(corosio::io_context &context, SSL_CTX *ssl_ctx, QuicConnectionConfig config,
+                   QuicClientOptions client, Endpoint local, Endpoint remote, DatagramSink sink)
+        : m_context(context), m_timer(context), m_config(config), m_client_options(std::move(client)),
+          m_local(std::move(local)), m_remote(std::move(remote)), m_sink(std::move(sink)), m_crypto(this) {
         ngtcp2_ccerr_default(&m_last_error);
         m_client = true;
         // Matches the ngtcp2 ossl reference order: QuicCrypto::init calls
@@ -327,13 +389,13 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
             }
             if (SSL_set_session(ssl, m_client_options.session_ticket.get()) != 1) {
                 SIMPLE_HTTP_ERROR_LOG("quic: SSL_set_session failed");
-                return make_error_code(asio::error::invalid_argument);
+                return std::make_error_code(std::errc::invalid_argument);
             }
             if (m_client_options.allow_0rtt && !m_client_options.zero_rtt_transport_params.empty() &&
                 SSL_SESSION_get_max_early_data(m_client_options.session_ticket.get()) != 0) {
                 if (SSL_set_quic_tls_early_data_enabled(ssl, 1) != 1) {
                     SIMPLE_HTTP_ERROR_LOG("quic: SSL_set_quic_tls_early_data_enabled failed");
-                    return make_error_code(asio::error::invalid_argument);
+                    return std::make_error_code(std::errc::invalid_argument);
                 }
                 m_early_attempted = true;
             }
@@ -345,7 +407,7 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
             // Route OpenSSL's new-session callback back to this connection. The
             // callback is installed once on the client SSL_CTX; h1/h2 SSLs that
             // share that context simply have no owner here.
-            (void)SSL_set_ex_data(ssl, session_owner_ex_index(), this);
+            (void)SSL_set_ex_data(ssl, session_owner_ex_index(), static_cast<ConnectionCryptoBase *>(this));
         }
     }
 
@@ -357,21 +419,19 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
     QuicConnection(const QuicConnection &) = delete;
     QuicConnection &operator=(const QuicConnection &) = delete;
 
-    [[nodiscard]] Executor get_executor() const { return m_executor; }
+    [[nodiscard]] executor_type get_executor() const { return m_context; }
     [[nodiscard]] bool init_failed() const noexcept { return m_init_failed; }
 
-    // The peer as the rest of the library thinks of it. Requests carry a
-    // tcp::endpoint because that is what the h1/h2 engines have always
-    // produced; QUIC has no port of its own to report, so the UDP one stands
-    // in.
-    [[nodiscard]] asio::ip::tcp::endpoint peer() const {
-        return asio::ip::tcp::endpoint{m_remote.address(), m_remote.port()};
-    }
+    // The peer as the rest of the library thinks of it. The old tree modelled
+    // this as a tcp::endpoint because that is what the h1/h2 engines produce;
+    // QUIC has no port of its own to report, so the current (possibly
+    // migrated) UDP remote stands in.
+    [[nodiscard]] Endpoint peer() const { return m_remote; }
 
-    [[nodiscard]] SslHandle tls_handle() const {
-        SSL *ssl = m_crypto.ssl();
-        return ssl != nullptr ? SslHandle{ssl} : SslHandle{};
-    }
+    // The native SSL for the request/handler seam. The old tree wrapped it in
+    // SslHandle; this tree has no Asio transport header to define that type,
+    // and the corosio h3 engine consumes the SSL directly.
+    [[nodiscard]] SSL *tls_handle() const { return m_crypto.ssl(); }
 
     // Whether the QUIC handshake completed (ngtcp2's view, which is what its
     // stream limits are keyed to).
@@ -391,7 +451,7 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
 
     // ConnectionCryptoBase: OpenSSL produced a NewSessionTicket. Only the
     // client can resume, and the session must be paired with the peer's 0-RTT
-    // transport parameters, so it is stashed here and flushed by step() — never
+    // transport parameters, so it is stashed here and flushed by the run loop — never
     // from inside the OpenSSL/ngtcp2 callback stack.
     void on_new_session_ticket(SSL_SESSION *session) noexcept override {
         if (session == nullptr || !m_client || m_closed)
@@ -429,10 +489,10 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
     [[nodiscard]] bool init();
 
     // Feed one received datagram in. Runs on this connection's executor.
-    void on_datagram(span<const std::uint8_t> datagram, const asio::ip::udp::endpoint &from);
+    void on_datagram(span<const std::uint8_t> datagram, const Endpoint &from);
 
-    // Drive the connection until it is closed. Starts the send/expiry loop and
-    // returns immediately; `async_await_closed()` observes the end.
+    // Drive the connection until it is closed. Starts the send/expiry coroutine
+    // and returns immediately; `await_closed()` observes the end.
     void run();
 
     // --- protocol-engine-facing ---------------------------------------------
@@ -475,8 +535,10 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
                                          span<const std::uint8_t>{event.data.data(), event.data.size()});
             }
         }
-        if (m_closed)
+        if (m_closed && !m_closed_notified) {
+            m_closed_notified = true;
             protocol->on_connection_closed();
+        }
         poke();
     }
 
@@ -507,20 +569,13 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
         return params != nullptr ? params->initial_max_streams_bidi : 0;
     }
 
-    // Wait until the connection has finished. Completion signature: void().
-    template <typename Token> auto async_await_closed(Token &&token) {
-        auto self = this->shared_from_this();
-        return asio::async_initiate<Token, void()>(
-            [self](auto handler) {
-                if (self->m_closed) {
-                    std::move(handler)();
-                    return;
-                }
-                self->m_closed_signal.async_receive(
-                    [handler = std::move(handler)](error_code) mutable { std::move(handler)(); });
-            },
-            token);
-    }
+    // Wait until the connection has finished.
+    //
+    // The closed event is latched (async_event::set() stays set), which is the
+    // coroutine equivalent of the old capacity-1 channel: a connection that
+    // closes before anyone waits still completes every later waiter. It is
+    // never cleared — it means "closed", permanently.
+    capy::task<> await_closed() { (void)co_await m_closed_event.wait(); }
 
     // Open a unidirectional stream. Returns nullopt when the peer's limit is
     // reached — which for the three HTTP/3 critical streams is fatal, not a
@@ -573,8 +628,9 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
                                    const std::uint8_t *data, std::size_t datalen, void *user_data, void *) noexcept;
     static int cb_acked_stream_data_offset(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t, std::uint64_t datalen,
                                            void *user_data, void *) noexcept;
-    static int cb_stream_close(ngtcp2_conn *, std::uint32_t flags, std::int64_t stream_id, std::uint64_t app_error_code,
-                               void *user_data, void *) noexcept;
+    static int cb_stream_close2(ngtcp2_conn *, std::uint32_t flags, std::int64_t stream_id,
+                                std::uint64_t rx_app_error_code, std::uint64_t tx_app_error_code, void *user_data,
+                                void *) noexcept;
     static int cb_stream_reset(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t final_size,
                                std::uint64_t app_error_code, void *user_data, void *) noexcept;
     static int cb_recv_stop_sending(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t app_error_code,
@@ -623,8 +679,8 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
     // ngtcp2's timer expired — or, since any wake-up runs this, might have.
     void handle_expiry_due();
     // Pair a stashed NewSessionTicket with the peer's 0-RTT transport
-    // parameters and hand both to the client user. Runs only from `step()`,
-    // outside the OpenSSL/ngtcp2 callback stack, because encoding the
+    // parameters and hand both to the client user. Runs only from the run
+    // loop, outside the OpenSSL/ngtcp2 callback stack, because encoding the
     // parameters calls into ngtcp2.
     void flush_pending_session_ticket();
     // Mark the connection finished. If a callback is on the stack the packet
@@ -634,19 +690,25 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
     void finish_close();
     // Turn a fatal ngtcp2 error into a close.
     void fail(int liberr);
-    // One iteration of the run loop: arm the timer, park on the wake channel,
-    // then handle expiry/sends and re-arm.
-    void step();
+    // The run loop: handle expiry/sends, arm the timer, then park until the
+    // wake event is set or ngtcp2's deadline passes. Holds the connection
+    // alive for its whole life.
+    static capy::task<> run_loop(std::shared_ptr<QuicConnection> self);
 
     void arm_timer();
 
-    Executor m_executor;
+    corosio::io_context &m_context;
     Timer m_timer;
-    Channel m_wake;
-    // Latched once when the connection finishes. Capacity 1 means a close that
-    // happens before anyone waits is still observed by the waiter — which is
-    // the common case, since the engine's `run()` usually outlives the closes.
-    Channel m_closed_signal;
+    // Coalescing send-side wake latch. Poked by on_datagram(), by ngtcp2
+    // callbacks and by the timer handler; the loop clears it immediately
+    // before parking. This replaces the Asio concurrent_channel: an event is a
+    // broadcast latch, and the loop is its only consumer.
+    capy::async_event m_wake;
+    // Latched once when the connection finishes, and never cleared: a close
+    // that happens before anyone waits is still observed by every later
+    // waiter — which is the common case, since the engine's `run()` usually
+    // outlives the closes.
+    capy::async_event m_closed_event;
 
     QuicConnectionConfig m_config;
     QuicBootstrap m_bootstrap;
@@ -662,31 +724,22 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
     // asked to build the connection, which callbacks are installed, and whether
     // the send path may aggregate packets (the client's sink does not do GSO).
     bool m_client{false};
-    // Convert the path address ngtcp2 selected back into an asio endpoint.
-    static asio::ip::udp::endpoint endpoint_from_addr(const ngtcp2_addr &addr) {
-        asio::ip::udp::endpoint out;
+    // Convert the path address ngtcp2 selected back into an Endpoint. The
+    // storage is already a sockaddr, so this is a bounded copy plus the
+    // native length.
+    static Endpoint endpoint_from_addr(const ngtcp2_addr &addr) {
+        Endpoint out;
         if (addr.addr == nullptr || addr.addrlen == 0)
             return out;
-        if (addr.addrlen == sizeof(sockaddr_in)) {
-            sockaddr_in sin{};
-            std::memcpy(&sin, addr.addr, sizeof sin);
-            asio::ip::address_v4::bytes_type bytes{};
-            std::memcpy(bytes.data(), &sin.sin_addr.s_addr, bytes.size());
-            out.address(asio::ip::address_v4(bytes));
-            out.port(ntohs(sin.sin_port));
-        } else if (addr.addrlen == sizeof(sockaddr_in6)) {
-            sockaddr_in6 sin6{};
-            std::memcpy(&sin6, addr.addr, sizeof sin6);
-            asio::ip::address_v6::bytes_type bytes{};
-            std::memcpy(bytes.data(), sin6.sin6_addr.s6_addr, bytes.size());
-            out.address(asio::ip::address_v6(bytes));
-            out.port(ntohs(sin6.sin6_port));
+        if (addr.addrlen == sizeof(sockaddr_in) || addr.addrlen == sizeof(sockaddr_in6)) {
+            out.resize(addr.addrlen);
+            std::memcpy(out.data(), addr.addr, addr.addrlen);
         }
         return out;
     }
 
-    asio::ip::udp::endpoint m_local;
-    asio::ip::udp::endpoint m_remote;
+    Endpoint m_local;
+    Endpoint m_remote;
     DatagramSink m_sink;
 
     QuicCrypto m_crypto;
@@ -700,6 +753,7 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
     bool m_in_read_pkt{false};
     bool m_close_deferred{false};
     ngtcp2_ccerr m_last_error{};
+    std::string m_close_reason;
     ngtcp2_cid m_scid{};
     // The endpoint's reset secret. The advertised stateless reset token and the
     // endpoint's answers to stale packets must both be derived from it.
@@ -747,6 +801,11 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
     std::vector<std::uint8_t> m_flush_scratch;
 
     bool m_closed{false};
+    bool m_closed_notified{false};
+    // Guards run(): the endpoint creates a connection and the server's serve
+    // callback starts it exactly once. A second run would install a second
+    // loop over the same ngtcp2 connection.
+    bool m_running{false};
     bool m_init_failed{false};
     bool m_close_sent{false};
     // Whether `m_last_error` carries a reason. ngtcp2's `ngtcp2_ccerr` has no
@@ -761,7 +820,7 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection<Execut
 // Definition
 // ---------------------------------------------------------------------------
 
-template <typename Executor> bool QuicConnection<Executor>::init() {
+inline bool QuicConnection::init() {
     if (m_init_failed)
         return false;
 
@@ -807,7 +866,7 @@ template <typename Executor> bool QuicConnection<Executor>::init() {
             cb.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
             cb.recv_stream_data = &QuicConnection::cb_recv_stream_data;
             cb.acked_stream_data_offset = &QuicConnection::cb_acked_stream_data_offset;
-            cb.stream_close = &QuicConnection::cb_stream_close;
+            cb.stream_close2 = &QuicConnection::cb_stream_close2;
             cb.stream_reset = &QuicConnection::cb_stream_reset;
             cb.recv_stop_sending = &QuicConnection::cb_recv_stop_sending;
             cb.extend_max_stream_data = &QuicConnection::cb_extend_max_stream_data;
@@ -919,7 +978,7 @@ template <typename Executor> bool QuicConnection<Executor>::init() {
         // Ours: the things only the application can answer.
         cb.recv_stream_data = &QuicConnection::cb_recv_stream_data;
         cb.acked_stream_data_offset = &QuicConnection::cb_acked_stream_data_offset;
-        cb.stream_close = &QuicConnection::cb_stream_close;
+        cb.stream_close2 = &QuicConnection::cb_stream_close2;
         cb.stream_reset = &QuicConnection::cb_stream_reset;
         cb.recv_stop_sending = &QuicConnection::cb_recv_stop_sending;
         cb.extend_max_stream_data = &QuicConnection::cb_extend_max_stream_data;
@@ -961,8 +1020,7 @@ template <typename Executor> bool QuicConnection<Executor>::init() {
     return true;
 }
 
-template <typename Executor>
-void QuicConnection<Executor>::on_datagram(span<const std::uint8_t> datagram, const asio::ip::udp::endpoint &from) {
+inline void QuicConnection::on_datagram(span<const std::uint8_t> datagram, const Endpoint &from) {
     if (m_closed || m_conn == nullptr)
         return;
 
@@ -1072,37 +1130,63 @@ void QuicConnection<Executor>::on_datagram(span<const std::uint8_t> datagram, co
     poke();
 }
 
-template <typename Executor> void QuicConnection<Executor>::run() {
+inline void QuicConnection::run() {
     if (m_conn == nullptr) {
         close_now();
         return;
     }
+    if (m_running) {
+        return;
+    }
+    m_running = true;
     // The first flight (ServerHello and friends) is queued by the handshake,
     // which the crypto helper already drove when the client's Initial was read.
     if (!flush_writes())
         return;
-    step();
+    // The timer is observed by setting the wake event, exactly like the old
+    // asio timer handler did; the run loop re-derives its work from state.
+    m_timer.set_expiry_handler([weak = std::weak_ptr<QuicConnection>(this->shared_from_this())] {
+        if (auto self = weak.lock()) {
+            self->m_wake.set();
+        }
+    });
+    auto self = this->shared_from_this();
+    capy::run_async(m_context.get_executor())(run_loop(std::move(self)));
 }
 
-template <typename Executor> void QuicConnection<Executor>::step() {
-    if (m_closed)
-        return;
-    arm_timer();
-    auto self = this->shared_from_this();
-    m_wake.async_receive([self](error_code) {
+inline capy::task<> QuicConnection::run_loop(std::shared_ptr<QuicConnection> self) {
+    for (;;) {
         if (self->m_closed)
-            return;
+            break;
+        // Consume the wake that brought us here. A poke that arrives while the
+        // processing below runs sets the latch again: the check before parking
+        // then loops instead of dropping it. Every poke runs a full iteration,
+        // which is what the old capacity-1 channel guaranteed — a poke raised
+        // from a ngtcp2 callback during flush_writes (handshake completion is
+        // the one that matters) must be observed even though flush_writes
+        // itself had nothing left to write.
+        self->m_wake.clear();
         self->handle_expiry_due();
         if (self->m_closed)
-            return;
+            break;
         self->flush_pending_session_ticket();
         if (!self->flush_writes())
-            return;
-        self->step();
-    });
+            break;
+        if (self->m_closed)
+            break;
+        self->arm_timer();
+        if (self->m_wake.is_set())
+            continue;
+        // No suspension point separates this check from the wait, and a poke
+        // from another coroutine can only happen while this one is suspended,
+        // so a wake cannot be lost here.
+        auto [ec] = co_await self->m_wake.wait();
+        if (ec == capy::cond::canceled)
+            break; // environment stop: the io_context is being torn down
+    }
 }
 
-template <typename Executor> void QuicConnection<Executor>::flush_pending_session_ticket() {
+inline void QuicConnection::flush_pending_session_ticket() {
     if (!m_session_ticket_pending || m_closed || m_conn == nullptr || !m_client || !handshake_completed())
         return;
 
@@ -1137,7 +1221,7 @@ template <typename Executor> void QuicConnection<Executor>::flush_pending_sessio
     m_client_options.on_session_ticket(std::move(session), std::move(params));
 }
 
-template <typename Executor> std::optional<std::int64_t> QuicConnection<Executor>::open_uni_stream() {
+inline std::optional<std::int64_t> QuicConnection::open_uni_stream() {
     if (m_closed || m_conn == nullptr)
         return std::nullopt;
     std::int64_t stream_id = -1;
@@ -1147,7 +1231,7 @@ template <typename Executor> std::optional<std::int64_t> QuicConnection<Executor
     return stream_id;
 }
 
-template <typename Executor> std::optional<std::int64_t> QuicConnection<Executor>::open_bidi_stream() {
+inline std::optional<std::int64_t> QuicConnection::open_bidi_stream() {
     if (m_closed || m_conn == nullptr)
         return std::nullopt;
     std::int64_t stream_id = -1;
@@ -1157,8 +1241,7 @@ template <typename Executor> std::optional<std::int64_t> QuicConnection<Executor
     return stream_id;
 }
 
-template <typename Executor>
-void QuicConnection<Executor>::extend_stream_offset(std::int64_t stream_id, std::uint64_t count) noexcept {
+inline void QuicConnection::extend_stream_offset(std::int64_t stream_id, std::uint64_t count) noexcept {
     if (m_closed || m_conn == nullptr || count == 0)
         return;
     // ngtcp2 queues a MAX_STREAM_DATA (and MAX_DATA) frame rather than sending
@@ -1168,15 +1251,14 @@ void QuicConnection<Executor>::extend_stream_offset(std::int64_t stream_id, std:
     poke();
 }
 
-template <typename Executor> void QuicConnection<Executor>::extend_connection_offset(std::uint64_t count) noexcept {
+inline void QuicConnection::extend_connection_offset(std::uint64_t count) noexcept {
     if (m_closed || m_conn == nullptr || count == 0)
         return;
     ngtcp2_conn_extend_max_offset(m_conn, count);
     poke();
 }
 
-template <typename Executor>
-void QuicConnection<Executor>::shutdown_stream_read(std::int64_t stream_id, std::uint64_t app_error_code) noexcept {
+inline void QuicConnection::shutdown_stream_read(std::int64_t stream_id, std::uint64_t app_error_code) noexcept {
     if (m_closed || m_conn == nullptr)
         return;
     if (ngtcp2_conn_shutdown_stream_read(m_conn, 0, stream_id, app_error_code) != 0) {
@@ -1187,8 +1269,7 @@ void QuicConnection<Executor>::shutdown_stream_read(std::int64_t stream_id, std:
     poke();
 }
 
-template <typename Executor>
-void QuicConnection<Executor>::reset_stream(std::int64_t stream_id, std::uint64_t app_error_code) noexcept {
+inline void QuicConnection::reset_stream(std::int64_t stream_id, std::uint64_t app_error_code) noexcept {
     if (m_closed || m_conn == nullptr)
         return;
     if (ngtcp2_conn_shutdown_stream(m_conn, 0, stream_id, app_error_code) != 0)
@@ -1196,8 +1277,7 @@ void QuicConnection<Executor>::reset_stream(std::int64_t stream_id, std::uint64_
     poke();
 }
 
-template <typename Executor>
-void QuicConnection<Executor>::shutdown_stream_write(std::int64_t stream_id, std::uint64_t app_error_code) noexcept {
+inline void QuicConnection::shutdown_stream_write(std::int64_t stream_id, std::uint64_t app_error_code) noexcept {
     if (m_closed || m_conn == nullptr)
         return;
     if (ngtcp2_conn_shutdown_stream_write(m_conn, 0, stream_id, app_error_code) != 0)
@@ -1205,64 +1285,51 @@ void QuicConnection<Executor>::shutdown_stream_write(std::int64_t stream_id, std
     poke();
 }
 
-template <typename Executor>
-void QuicConnection<Executor>::close(std::uint64_t app_error_code, std::string_view reason) noexcept {
+inline void QuicConnection::close(std::uint64_t app_error_code, std::string_view reason) noexcept {
     if (m_closed || m_conn == nullptr) {
         close_now();
         return;
     }
-    // An application close carries the HTTP/3 error code; ngtcp2 frames it as
-    // CONNECTION_CLOSE with error code 0x1d (RFC 9000 §19.19).
+    // ngtcp2 keeps the reason pointer, so the connection must own the bytes
+    // until finish_close() writes them.
+    m_close_reason.assign(reason);
     ngtcp2_ccerr_set_application_error(&m_last_error, app_error_code,
-                                       reinterpret_cast<const std::uint8_t *>(reason.data()), reason.size());
+                                       reinterpret_cast<const std::uint8_t *>(m_close_reason.data()),
+                                       m_close_reason.size());
     m_has_error = true;
     close_now();
 }
 
 // --- the send path ---------------------------------------------------------
 
-template <typename Executor> void QuicConnection<Executor>::poke() noexcept {
-    // Coalescing on purpose: a wake that arrives while one is already queued
-    // adds no information. `try_send` posts rather than inlining the wake-up,
-    // which matters because `poke` is called from ngtcp2 callbacks.
-    (void)m_wake.try_send(error_code{});
-    // The timer is the other half of the wait. Cancelling one that is not
-    // armed is a no-op, so this needs no state.
-    (void)m_timer.cancel();
+inline void QuicConnection::poke() noexcept {
+    // Coalescing on purpose: an event set while the loop is running adds no
+    // information, because the loop always re-derives its work from the
+    // connection's state. `set()` wakes a parked loop (or records the poke in
+    // the latch), which matters because `poke` is called from ngtcp2
+    // callbacks.
+    m_wake.set();
 }
 
-template <typename Executor> void QuicConnection<Executor>::arm_timer() {
+inline void QuicConnection::arm_timer() {
     if (m_conn == nullptr)
         return;
-    // asio allows one outstanding wait per timer; the previous arm is either a
-    // no-op cancel (already fired) or a live wait that must go before re-arming.
-    (void)m_timer.cancel();
+    // Only one wait may be published on the timer; expires_at() cancels the
+    // previous one first. A poke does not have to cancel it: the event latch
+    // is what wakes the loop, and the loop re-arms from fresh state.
     const ngtcp2_tstamp expiry = ngtcp2_conn_get_expiry2(m_conn);
     if (expiry == kNoExpiry) {
-        m_timer.expires_at(Timer::time_point::max());
+        m_timer.cancel();
     } else {
         m_timer.expires_at(Timer::time_point{} + std::chrono::nanoseconds(expiry));
     }
-    // The expiry becomes a wake: the loop is waiting on the channel, so posting
-    // into it is how the timer is observed at all (see wait_for_event). A
-    // cancellation (poke) lands here too with operation_aborted and is dropped —
-    // the loop re-derives what to do from the connection's state either way.
-    //
-    // The callback holds a weak_ptr, not `this`: destroying the connection
-    // while a wait is pending completes the handler with operation_aborted on
-    // the executor — after the connection (and this m_timer) are already gone —
-    // so touching `this` there would be a use-after-free. The weak lock is the
-    // same discipline the h1 pull providers and Http2ResponseSink use.
-    m_timer.async_wait([weak = std::weak_ptr<QuicConnection>{this->shared_from_this()}](const error_code &ec) {
-        auto self = weak.lock();
-        if (ec || !self || self->m_closed) {
-            return;
-        }
-        (void)self->m_wake.try_send(error_code{});
-    });
+    // The expiry becomes a wake. The handler installed in run() holds a
+    // weak_ptr, not `this`: the detached wait can be resumed after the
+    // connection (and this m_timer) are already gone, so touching `this`
+    // there would be a use-after-free.
 }
 
-template <typename Executor> void QuicConnection<Executor>::handle_expiry_due() {
+inline void QuicConnection::handle_expiry_due() {
     if (m_conn == nullptr)
         return;
     const ngtcp2_tstamp expiry = ngtcp2_conn_get_expiry2(m_conn);
@@ -1286,15 +1353,17 @@ template <typename Executor> void QuicConnection<Executor>::handle_expiry_due() 
     // it.
 }
 
-template <typename Executor>
-ngtcp2_ssize QuicConnection<Executor>::write_pkt(ngtcp2_path *path, ngtcp2_pkt_info *pi, std::uint8_t *dest,
-                                                 std::size_t destlen, ngtcp2_tstamp ts) noexcept {
+inline ngtcp2_ssize QuicConnection::write_pkt(ngtcp2_path *path, ngtcp2_pkt_info *pi, std::uint8_t *dest,
+                                              std::size_t destlen, ngtcp2_tstamp ts) noexcept {
     // ngtcp2's write loop, as documented: after NGTCP2_ERR_WRITE_MORE the same
     // call must be repeated with the *same* conn/path/pi/dest/destlen/ts, and
     // no other ngtcp2 function may be called in between. The only two
     // exceptions are the close and shutdown calls — which is exactly what the
     // block/stop paths below need. Everything here is therefore either a local
     // computation or one of those few allowed calls.
+    // Once an error keeps the packet build open, ngtcp2 forbids other calls
+    // until writev_stream returns 0, a positive length, or another error.
+    bool write_more{false};
     for (;;) {
         std::int64_t stream_id = -1;
         int fin = 0;
@@ -1302,7 +1371,7 @@ ngtcp2_ssize QuicConnection<Executor>::write_pkt(ngtcp2_path *path, ngtcp2_pkt_i
 
         std::uint64_t engine_error = 0;
         const std::shared_ptr<Protocol> proto = protocol();
-        if (proto != nullptr && ngtcp2_conn_get_max_data_left2(m_conn) > 0) {
+        if (proto != nullptr && (write_more || ngtcp2_conn_get_max_data_left2(m_conn) > 0)) {
             const StreamData sd = proto->next_stream_data();
             engine_error = sd.error;
             if (sd.error == 0 && sd.stream_id >= 0) {
@@ -1349,17 +1418,25 @@ ngtcp2_ssize QuicConnection<Executor>::write_pkt(ngtcp2_path *path, ngtcp2_pkt_i
             case NGTCP2_ERR_STREAM_DATA_BLOCKED:
                 // The peer's stream window is full. nghttp3 has to stop
                 // offering this stream until MAX_STREAM_DATA arrives.
+                write_more = true;
                 proto->on_stream_blocked(stream_id);
                 continue;
             case NGTCP2_ERR_STREAM_SHUT_WR:
                 // The stream is gone from the sending side — the peer reset
                 // it, or we did. nghttp3 has to stop writing to it.
+                write_more = true;
+                proto->on_stream_shut_wr(stream_id);
+                continue;
+            case NGTCP2_ERR_STREAM_NOT_FOUND:
+                // ngtcp2 already dropped the stream; tell nghttp3 the same.
+                write_more = true;
                 proto->on_stream_shut_wr(stream_id);
                 continue;
             case NGTCP2_ERR_WRITE_MORE:
                 // Accepted into a packet that is already being built. The
                 // offset has to advance by exactly what ngtcp2 took, or the
                 // same bytes are offered again forever.
+                write_more = true;
                 proto->on_stream_data_written(stream_id, static_cast<std::size_t>(datalen));
                 continue;
             default:
@@ -1376,7 +1453,7 @@ ngtcp2_ssize QuicConnection<Executor>::write_pkt(ngtcp2_path *path, ngtcp2_pkt_i
     }
 }
 
-template <typename Executor> bool QuicConnection<Executor>::flush_writes() {
+inline bool QuicConnection::flush_writes() {
     if (m_closed || m_conn == nullptr)
         return false;
 
@@ -1384,7 +1461,7 @@ template <typename Executor> bool QuicConnection<Executor>::flush_writes() {
         // The aggregate buffer: up to kPacketsPerFlush full datagrams, one GSO
         // segment when there is that much to say. Both roles reuse a
         // per-connection scratch and copy the bytes ngtcp2 produced into the
-        // SendItem: most step() iterations have nothing to write, so allocating
+        // SendItem: most loop iterations have nothing to write, so allocating
         // (and zero-initialising) `needed` bytes before ngtcp2 says whether a
         // packet is pending would charge every wake-up for nothing. It would
         // also leave every queued packet holding a `needed`-sized capacity.
@@ -1439,7 +1516,7 @@ template <typename Executor> bool QuicConnection<Executor>::flush_writes() {
     }
 }
 
-template <typename Executor> void QuicConnection<Executor>::close_now() {
+inline void QuicConnection::close_now() {
     if (m_closed)
         return;
     m_closed = true;
@@ -1458,7 +1535,7 @@ template <typename Executor> void QuicConnection<Executor>::close_now() {
     finish_close();
 }
 
-template <typename Executor> void QuicConnection<Executor>::finish_close() {
+inline void QuicConnection::finish_close() {
     if (m_conn != nullptr && !m_close_sent) {
         m_close_sent = true;
         std::array<std::uint8_t, kMaxDatagram> buf{};
@@ -1481,15 +1558,19 @@ template <typename Executor> void QuicConnection<Executor>::finish_close() {
     }
 
     // Release the engine and anyone waiting: nothing will feed them again.
-    if (auto proto = protocol())
+    if (const auto proto = protocol(); proto != nullptr && !m_closed_notified) {
+        m_closed_notified = true;
         proto->on_connection_closed();
-    (void)m_closed_signal.try_send(error_code{});
-    (void)m_wake.try_send(error_code{});
+    }
+    // The closed event is a latch: every current and future await_closed()
+    // returns. The wake event ends the run loop.
+    m_closed_event.set();
+    m_wake.set();
     // Drop the arming handler so it cannot fire into the loop afterwards.
-    (void)m_timer.cancel();
+    m_timer.cancel();
 }
 
-template <typename Executor> void QuicConnection<Executor>::fail(int liberr) {
+inline void QuicConnection::fail(int liberr) {
     if (m_closed)
         return;
     // A callback may already have recorded something more specific than
@@ -1518,16 +1599,17 @@ template <typename Executor> void QuicConnection<Executor>::fail(int liberr) {
 // none may throw, block, or call back into ngtcp2 — the last is why the
 // forwarders below only touch the engine's own state and post wake-ups.
 
-template <typename Executor>
-int QuicConnection<Executor>::cb_recv_stream_data(ngtcp2_conn *, std::uint32_t flags, std::int64_t stream_id,
-                                                  std::uint64_t, const std::uint8_t *data, std::size_t datalen,
-                                                  void *user_data, void *) noexcept {
+inline int QuicConnection::cb_recv_stream_data(ngtcp2_conn *, std::uint32_t flags, std::int64_t stream_id,
+                                               std::uint64_t, const std::uint8_t *data, std::size_t datalen,
+                                               void *user_data, void *) noexcept {
     auto *self = from(user_data);
     // ngtcp2's flags are not the engine's vocabulary; the bits that cross the
     // seam are translated here so `engine/h3/` needs no ngtcp2 header.
-    std::uint32_t translated = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0 ? quic::kStreamDataFin : 0u;
-    // Connection-level observation only: HTTP/3 derives Request::used_0rtt()
-    // from the handshake state when the header section completes.
+    std::uint32_t translated = 0;
+    if ((flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0)
+        translated |= quic::kStreamDataFin;
+    if ((flags & NGTCP2_STREAM_DATA_FLAG_0RTT) != 0)
+        translated |= quic::kStreamData0Rtt;
     if ((flags & NGTCP2_STREAM_DATA_FLAG_0RTT) != 0)
         self->m_used_0rtt = true;
     if (auto proto = self->protocol()) {
@@ -1545,57 +1627,51 @@ int QuicConnection<Executor>::cb_recv_stream_data(ngtcp2_conn *, std::uint32_t f
     return 0;
 }
 
-template <typename Executor>
-int QuicConnection<Executor>::cb_acked_stream_data_offset(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t,
-                                                          std::uint64_t datalen, void *user_data, void *) noexcept {
+inline int QuicConnection::cb_acked_stream_data_offset(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t,
+                                                       std::uint64_t datalen, void *user_data, void *) noexcept {
     auto *self = from(user_data);
     if (auto proto = self->protocol())
         proto->on_acked_stream_data(stream_id, datalen);
     return 0;
 }
 
-template <typename Executor>
-int QuicConnection<Executor>::cb_stream_close(ngtcp2_conn *conn, std::uint32_t flags, std::int64_t stream_id,
-                                              std::uint64_t app_error_code, void *user_data, void *) noexcept {
+inline int QuicConnection::cb_stream_close2(ngtcp2_conn *conn, std::uint32_t flags, std::int64_t stream_id,
+                                            std::uint64_t rx_app_error_code, std::uint64_t tx_app_error_code,
+                                            void *user_data, void *) noexcept {
     auto *self = from(user_data);
-    // Hand the stream slot back. `ngtcp2_is_bidi_stream` and bit 0 together
-    // spell "the client opened this one" — this is a server, so streams we
-    // initiate are the other parity, and crediting those would be crediting
-    // ourselves.
-    if (ngtcp2_is_bidi_stream(stream_id) != 0 && (stream_id & 0x1) == 0) {
+    // Credit only streams the peer initiated: client streams are even,
+    // server streams odd.
+    const bool peer_initiated = self->m_client ? (stream_id & 0x1) != 0 : (stream_id & 0x1) == 0;
+    if (ngtcp2_is_bidi_stream(stream_id) != 0 && peer_initiated) {
         ngtcp2_conn_extend_max_streams_bidi(conn, 1);
     }
     if (auto proto = self->protocol()) {
-        // ngtcp2 1.24 reports a single application error code, and only when it
-        // is meaningful; the flag says which.
-        const bool has_code = (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) != 0;
-        proto->on_stream_close(stream_id, has_code ? std::optional<std::uint64_t>{app_error_code} : std::nullopt,
-                               std::nullopt);
+        const bool has_rx = (flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET) != 0;
+        const bool has_tx = (flags & NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET) != 0;
+        proto->on_stream_close(stream_id, has_rx ? std::optional<std::uint64_t>{rx_app_error_code} : std::nullopt,
+                               has_tx ? std::optional<std::uint64_t>{tx_app_error_code} : std::nullopt);
     }
     return 0;
 }
 
-template <typename Executor>
-int QuicConnection<Executor>::cb_stream_reset(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t,
-                                              std::uint64_t app_error_code, void *user_data, void *) noexcept {
+inline int QuicConnection::cb_stream_reset(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t,
+                                           std::uint64_t app_error_code, void *user_data, void *) noexcept {
     auto *self = from(user_data);
     if (auto proto = self->protocol())
         proto->on_stream_reset(stream_id, app_error_code);
     return 0;
 }
 
-template <typename Executor>
-int QuicConnection<Executor>::cb_recv_stop_sending(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t app_error_code,
-                                                   void *user_data, void *) noexcept {
+inline int QuicConnection::cb_recv_stop_sending(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t app_error_code,
+                                                void *user_data, void *) noexcept {
     auto *self = from(user_data);
     if (auto proto = self->protocol())
         proto->on_stream_stop_sending(stream_id, app_error_code);
     return 0;
 }
 
-template <typename Executor>
-int QuicConnection<Executor>::cb_extend_max_stream_data(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t max_data,
-                                                        void *user_data, void *) noexcept {
+inline int QuicConnection::cb_extend_max_stream_data(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t max_data,
+                                                     void *user_data, void *) noexcept {
     auto *self = from(user_data);
     if (auto proto = self->protocol())
         proto->on_extend_max_stream_data(stream_id, max_data);
@@ -1603,17 +1679,15 @@ int QuicConnection<Executor>::cb_extend_max_stream_data(ngtcp2_conn *, std::int6
     return 0;
 }
 
-template <typename Executor>
-int QuicConnection<Executor>::cb_extend_max_remote_streams_bidi(ngtcp2_conn *, std::uint64_t max_streams,
-                                                                void *user_data) noexcept {
+inline int QuicConnection::cb_extend_max_remote_streams_bidi(ngtcp2_conn *, std::uint64_t max_streams,
+                                                             void *user_data) noexcept {
     auto *self = from(user_data);
     if (auto proto = self->protocol())
         proto->on_extend_max_remote_streams_bidi(max_streams);
     return 0;
 }
 
-template <typename Executor>
-int QuicConnection<Executor>::cb_recv_tx_key(ngtcp2_conn *, ngtcp2_encryption_level level, void *user_data) noexcept {
+inline int QuicConnection::cb_recv_tx_key(ngtcp2_conn *, ngtcp2_encryption_level level, void *user_data) noexcept {
     auto *self = from(user_data);
     if (level == NGTCP2_ENCRYPTION_LEVEL_0RTT) {
         // The client may now open early streams. The HTTP/3 engine creates
@@ -1640,8 +1714,7 @@ int QuicConnection<Executor>::cb_recv_tx_key(ngtcp2_conn *, ngtcp2_encryption_le
     return 0;
 }
 
-template <typename Executor>
-int QuicConnection<Executor>::cb_recv_rx_key(ngtcp2_conn *, ngtcp2_encryption_level level, void *user_data) noexcept {
+inline int QuicConnection::cb_recv_rx_key(ngtcp2_conn *, ngtcp2_encryption_level level, void *user_data) noexcept {
     // The server installs early read keys here; that is the first moment it
     // can decode a 0-RTT request, even though the handshake is not complete.
     if (level != NGTCP2_ENCRYPTION_LEVEL_0RTT)
@@ -1657,8 +1730,7 @@ int QuicConnection<Executor>::cb_recv_rx_key(ngtcp2_conn *, ngtcp2_encryption_le
     return 0;
 }
 
-template <typename Executor>
-int QuicConnection<Executor>::cb_tls_early_data_rejected(ngtcp2_conn *, void *user_data) noexcept {
+inline int QuicConnection::cb_tls_early_data_rejected(ngtcp2_conn *, void *user_data) noexcept {
     auto *self = from(user_data);
     self->m_used_0rtt = false;
     if (auto proto = self->protocol()) {
@@ -1670,8 +1742,7 @@ int QuicConnection<Executor>::cb_tls_early_data_rejected(ngtcp2_conn *, void *us
     return 0;
 }
 
-template <typename Executor>
-int QuicConnection<Executor>::cb_handshake_completed(ngtcp2_conn *conn, void *user_data) noexcept {
+inline int QuicConnection::cb_handshake_completed(ngtcp2_conn *conn, void *user_data) noexcept {
     auto *self = from(user_data);
     if (self->m_client && self->m_early_attempted) {
         SSL *ssl = self->m_crypto.ssl();
@@ -1685,7 +1756,7 @@ int QuicConnection<Executor>::cb_handshake_completed(ngtcp2_conn *conn, void *us
             (void)ngtcp2_conn_tls_early_data_rejected(conn);
         }
     }
-    // The ticket flush is deferred to `step()` (outside this callback stack);
+    // The ticket flush is deferred to the run loop (outside this callback stack);
     // `poke()` below makes sure that step runs even if this callback did not
     // come from a read/write iteration.
     if (auto proto = self->protocol())
@@ -1694,10 +1765,8 @@ int QuicConnection<Executor>::cb_handshake_completed(ngtcp2_conn *conn, void *us
     return 0;
 }
 
-template <typename Executor>
-int QuicConnection<Executor>::cb_get_new_connection_id(ngtcp2_conn *, ngtcp2_cid *cid,
-                                                       ngtcp2_stateless_reset_token *token, std::size_t cidlen,
-                                                       void *user_data) noexcept {
+inline int QuicConnection::cb_get_new_connection_id(ngtcp2_conn *, ngtcp2_cid *cid, ngtcp2_stateless_reset_token *token,
+                                                    std::size_t cidlen, void *user_data) noexcept {
     auto *self = from(user_data);
     // ngtcp2 asks for a fresh connection ID; we mint the bytes and tell the
     // endpoint so that a datagram addressed to it still finds this connection.
@@ -1720,8 +1789,7 @@ int QuicConnection<Executor>::cb_get_new_connection_id(ngtcp2_conn *, ngtcp2_cid
     return 0;
 }
 
-template <typename Executor>
-int QuicConnection<Executor>::cb_remove_connection_id(ngtcp2_conn *, const ngtcp2_cid *cid, void *user_data) noexcept {
+inline int QuicConnection::cb_remove_connection_id(ngtcp2_conn *, const ngtcp2_cid *cid, void *user_data) noexcept {
     auto *self = from(user_data);
     if (self->m_on_retire_cid) {
         self->m_on_retire_cid(span<const std::uint8_t>{cid->data, cid->datalen});
@@ -1729,8 +1797,7 @@ int QuicConnection<Executor>::cb_remove_connection_id(ngtcp2_conn *, const ngtcp
     return 0;
 }
 
-template <typename Executor>
-void QuicConnection<Executor>::cb_rand(std::uint8_t *dest, std::size_t destlen, const ngtcp2_rand_ctx *) noexcept {
+inline void QuicConnection::cb_rand(std::uint8_t *dest, std::size_t destlen, const ngtcp2_rand_ctx *) noexcept {
     // ngtcp2 uses this for the random it needs in its own protocol machinery.
     // Failure here is unrecoverable — there is no return value to report it
     // with — so the process is in no state to continue if the CSPRNG is gone.
@@ -1739,10 +1806,9 @@ void QuicConnection<Executor>::cb_rand(std::uint8_t *dest, std::size_t destlen, 
     }
 }
 
-template <typename Executor>
-ngtcp2_ssize QuicConnection<Executor>::cb_write_pkt(ngtcp2_conn *, ngtcp2_path *path, ngtcp2_pkt_info *pi,
-                                                    std::uint8_t *dest, std::size_t destlen, ngtcp2_tstamp ts,
-                                                    void *user_data) noexcept {
+inline ngtcp2_ssize QuicConnection::cb_write_pkt(ngtcp2_conn *, ngtcp2_path *path, ngtcp2_pkt_info *pi,
+                                                 std::uint8_t *dest, std::size_t destlen, ngtcp2_tstamp ts,
+                                                 void *user_data) noexcept {
     return from(user_data)->write_pkt(path, pi, dest, destlen, ts);
 }
 

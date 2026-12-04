@@ -21,7 +21,7 @@
 
 #include <nghttp3/nghttp3.h>
 
-#include "../../core/limits.h"
+#include "simple_http/core/limits.h"
 
 namespace simple_http::h3 {
 

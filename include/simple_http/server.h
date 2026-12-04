@@ -1,92 +1,772 @@
 #pragma once
 
-// Server-only aggregate: core/proto/transport, the h1/h2/h3 engines, routing,
-// middleware, static files, sessions/CSRF, TLS listeners and net/server.
-//
-// Optional server features that pull in the client stack or glaze schemas are
-// not included here:
-//   * reverse proxy      -> <simple_http/proxy.h>
-//   * JWT/JWKS           -> <simple_http/handler/jwt.h>
-//   * JWKS fetching      -> <simple_http/handler/jwks_fetch.h>
-//   * OpenAPI generation -> <simple_http/openapi/openapi.h>
-// For everything use <simple_http.h>; for the client side use
-// <simple_http/client.h>.
+// Coroutine-native server: one io_context thread, one acceptor, one coroutine
+// per connection. Supports HTTP/1.x, WebSocket and h2c prior knowledge, plus
+// HTTP/3 over QUIC when SIMPLE_HTTP_ENABLE_HTTP3 is defined.
 
-// --- core ---
-#include "simple_http/core/accept_encoding.h"
-#include "simple_http/core/address.h"
-#include "simple_http/core/base64.h"
-#include "simple_http/core/compat.h"
-#include "simple_http/core/compression.h"
-#include "simple_http/core/content_encoding.h"
-#include "simple_http/core/format.h"
-#include "simple_http/core/glaze_support.h"
-#include "simple_http/core/http_date.h"
-#include "simple_http/core/http_field.h"
-#include "simple_http/core/http_method.h"
-#include "simple_http/core/http_status.h"
-#include "simple_http/core/io_pool.h"
-#include "simple_http/core/limits.h"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <coroutine>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <semaphore>
+#include <stdexcept>
+#include <stop_token>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <vector>
+
+#include <boost/corosio/timeout.hpp>
+#include <openssl/rand.h>
+#include <utility>
+
+#include "simple_http/config.h"
 #include "simple_http/core/logging.h"
-#include "simple_http/core/mime.h"
-#include "simple_http/core/resolve.h"
-#include "simple_http/core/result.h"
-#include "simple_http/core/source_location.h"
-#include "simple_http/core/static_table.h"
-#include "simple_http/core/tls_version.h"
-#include "simple_http/core/types.h"
-#include "simple_http/core/url_encoding.h"
-#include "simple_http/core/url_path.h"
-#include "simple_http/core/validators.h"
-#include "simple_http/core/version.h"
+#include "simple_http/detail/h1_session.h"
+#include "simple_http/detail/h2_session.h"
+#include "simple_http/middleware.h"
+#include "simple_http/router.h"
+#include <boost/capy/ex/run_async.hpp>
+#include <boost/corosio/delay.hpp>
+#include <boost/corosio/endpoint.hpp>
+#include <boost/corosio/family.hpp>
+#include <boost/corosio/io_context.hpp>
+#include <boost/corosio/ipv4_address.hpp>
+#include <boost/corosio/openssl_stream.hpp>
+#include <boost/corosio/socket_option.hpp>
+#include <boost/corosio/tcp_acceptor.hpp>
+#include <boost/corosio/tcp_socket.hpp>
+#include <boost/corosio/tls_context.hpp>
+#include <boost/corosio/tls_stream.hpp>
 
-// --- proto ---
-#include "simple_http/proto/body.h"
-#include "simple_http/proto/compressing_writer.h"
-#include "simple_http/proto/error_body.h"
-#include "simple_http/proto/form.h"
-#include "simple_http/proto/headers.h"
-#include "simple_http/proto/json.h"
-#include "simple_http/proto/multipart.h"
-#include "simple_http/proto/multipart_stream.h"
-#include "simple_http/proto/params.h"
-#include "simple_http/proto/query.h"
-#include "simple_http/proto/request.h"
-#include "simple_http/proto/response.h"
-#include "simple_http/proto/response_writer.h"
-#include "simple_http/proto/websocket.h"
-#include "simple_http/proto/ws_deflate.h"
-#include "simple_http/proto/ws_frame.h"
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3)
+#include "simple_http/engine/h3/h3_engine.h"
+#include "simple_http/quic/endpoint.h"
+#include "simple_http/quic/tls.h"
+#endif
 
-// --- transport ---
-#include "simple_http/transport/tcp_transport.h"
-#include "simple_http/transport/tls_context.h"
-#include "simple_http/transport/tls_transport.h"
-#include "simple_http/transport/transport.h"
+namespace simple_http {
 
-// --- engine/handler ---
-#include "simple_http/engine/dispatcher.h"
-#include "simple_http/engine/h1/ws_proxy.h"
-#include "simple_http/engine/ws_proxy_common.h"
-#include "simple_http/handler/builtin_middleware.h"
-#include "simple_http/handler/conditionals.h"
-#include "simple_http/handler/cors.h"
-#include "simple_http/handler/csrf.h"
-#include "simple_http/handler/extract.h"
-#include "simple_http/handler/file_response.h"
-#include "simple_http/handler/handler.h"
-#include "simple_http/handler/rate_limit.h"
-#include "simple_http/handler/router.h"
-#include "simple_http/handler/router_static.h"
-#include "simple_http/handler/secure_headers.h"
-#include "simple_http/handler/session.h"
-#include "simple_http/handler/static_files.h"
-#include "simple_http/handler/upload.h"
-#include "simple_http/handler/validation.h"
+struct TlsConfig {
+    std::string certificate_chain_file;
+    std::string private_key_file;
+    corosio::tls_version min_version = corosio::tls_version::tls_1_2;
+    bool h2 = false;
+    // Mutual TLS: require a client certificate signed by `ca_file`.
+    bool mutual = false;
+    std::string ca_file;
+    // Last-chance tuning hook (cipher suites, groups, session settings) applied
+    // after the fields above and before the listener starts. Exists so a
+    // consumer can reach tls_context knobs this struct does not model.
+    std::function<void(corosio::tls_context &)> setup;
+    // Bound the server-side handshake; <= 0 disables. A peer that connects and
+    // sends nothing must not hold a connection slot forever.
+    std::chrono::milliseconds handshake_timeout{10000};
+};
 
-// --- OpenAPI document model (schema generation is opt-in) ---
-#include "simple_http/openapi/openapi_doc.h"
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3)
+// HTTP/3 listener options. The transport knobs (retry, 0-RTT, stream/window
+// limits, versions) are `quic::QuicEndpointConfig`; TLS material is
+// `quic::QuicTlsConfig`; the HTTP-level limits are EngineLimits.
+struct QuicServerConfig {
+    bool enable = false;
+    // UDP port to bind. 0 binds an ephemeral port (query it with quic_port()).
+    std::uint16_t port = 0;
+    quic::QuicEndpointConfig endpoint{};
+    quic::QuicTlsConfig tls{};
+    EngineLimits h3_limits{};
+    bool alt_svc = true;
+    std::uint32_t alt_svc_max_age = 86400;
+};
+#endif
 
-// --- net ---
-#include "simple_http/net/connection.h"
-#include "simple_http/net/server.h"
+enum class PlaintextProtocols { Http1, Http2, Both, Http1WithH2cUpgrade };
+
+struct TcpListenerConfig {
+    std::string name;
+    corosio::endpoint listen{};
+    H1Limits limits{};
+    H2Limits h2{};
+    PlaintextProtocols plaintext = PlaintextProtocols::Http1;
+    bool tcp_no_delay = true;
+    std::size_t max_connections = 0;
+    std::optional<TlsConfig> tls;
+    std::function<void(corosio::tcp_acceptor &)> listener_setup;
+    std::function<void(corosio::tcp_socket &)> socket_setup;
+};
+
+struct ServerConfig {
+    corosio::endpoint listen{};
+    H1Limits limits{};
+    H2Limits h2{};
+    bool tcp_no_delay = true;
+    bool h2c = false;                // sniff the HTTP/2 preface on plaintext connections
+    bool h2_only = false;            // plaintext: require the HTTP/2 preface, never fall back to h1
+    unsigned worker_threads = 1;     // one io_context + acceptor per worker (SO_REUSEPORT)
+    std::size_t max_connections = 0; // 0 = unlimited
+    std::chrono::milliseconds shutdown_grace{5000};
+    std::optional<TlsConfig> tls;
+    std::vector<TcpListenerConfig> listeners;
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3)
+    QuicServerConfig quic{};
+#endif
+};
+
+struct ServerRuntime {
+    std::atomic<std::size_t> active_connections{0};
+    std::atomic<std::size_t> active_requests{0};
+    std::atomic<bool> draining{false};
+    // Cancels idle keep-alive sessions on stop so their coroutine frames and
+    // buffers are released instead of surviving until process exit.
+    std::stop_source stop;
+};
+
+struct ListenerRuntime {
+    TcpListenerConfig config;
+    std::uint16_t bound_port{0};
+    std::shared_ptr<corosio::tls_context> tls;
+    std::shared_ptr<std::atomic<std::size_t>> active{std::make_shared<std::atomic<std::size_t>>(0)};
+};
+
+// Plaintext connection: dispatch on the HTTP/2 client preface, otherwise
+// hand the already-read bytes to HTTP/1.1.
+template <ByteStream Stream>
+capy::task<> plain_session(Stream stream, Router &router, const TcpListenerConfig &config, std::string peer,
+                           corosio::io_context &context) {
+    Result<std::string> head;
+    if (config.limits.idle_timeout.count() > 0) {
+        head = co_await corosio::timeout(h2::detail::h2_read_preface_prefix(stream), config.limits.idle_timeout);
+    } else {
+        head = co_await h2::detail::h2_read_preface_prefix(stream);
+    }
+    auto [ec, initial] = std::move(head);
+    if (ec) {
+        co_return;
+    }
+    if (initial == h2::kH2ClientPreface) {
+        co_await h2::session(std::move(stream), router, config.h2, std::move(peer), context, std::move(initial));
+    } else {
+        co_await h1::session(std::move(stream), router, config.limits, std::move(peer), std::move(initial), false,
+                             h1::H2cUpgradeConfig{config.h2, &context}, &context);
+    }
+}
+
+inline capy::task<> tls_session(corosio::tcp_socket socket, const corosio::tls_context &context, Router &router,
+                                const TcpListenerConfig &config, std::string peer, corosio::io_context &io_context) {
+    corosio::openssl_stream tls(std::move(socket), context);
+    Error ec{};
+    if (config.tls->handshake_timeout.count() > 0) {
+        auto [handshake_ec] =
+            co_await corosio::timeout(tls.handshake(corosio::tls_role::server), config.tls->handshake_timeout);
+        ec = handshake_ec;
+    } else {
+        auto [handshake_ec] = co_await tls.handshake(corosio::tls_role::server);
+        ec = handshake_ec;
+    }
+    if (ec) {
+        co_return;
+    }
+    const std::string_view alpn = tls.alpn_protocol();
+    if (alpn == "h2" && config.tls.has_value() && config.tls->h2) {
+        co_await h2::session(std::move(tls), router, config.h2, std::move(peer), io_context, {}, true);
+    } else if (alpn.empty() || alpn == "http/1.1") {
+        co_await h1::session(std::move(tls), router, config.limits, std::move(peer), {}, true, std::nullopt,
+                             &io_context);
+    }
+}
+
+inline capy::task<> counted_session(capy::task<> session, ServerRuntime *runtime,
+                                    std::atomic<std::size_t> *listener_active) {
+    struct Guard {
+        ServerRuntime *runtime;
+        std::atomic<std::size_t> *listener_active;
+        ~Guard() {
+            runtime->active_connections.fetch_sub(1, std::memory_order_relaxed);
+            listener_active->fetch_sub(1, std::memory_order_relaxed);
+        }
+    } guard{runtime, listener_active};
+    co_await std::move(session);
+}
+
+inline capy::task<> accept_loop(corosio::io_context &context, corosio::tcp_acceptor &acceptor,
+                                ListenerRuntime &listener, Router &router, ServerRuntime &runtime) {
+    const std::stop_token token = runtime.stop.get_token();
+    for (;;) {
+        auto [ec, peer] = co_await acceptor.accept();
+        if (ec) {
+            co_return;
+        }
+        if (runtime.draining.load(std::memory_order_relaxed)) {
+            (void)peer.close();
+            continue;
+        }
+        if (listener.config.max_connections != 0 &&
+            listener.active->load(std::memory_order_relaxed) >= listener.config.max_connections) {
+            (void)peer.close();
+            continue;
+        }
+        if (listener.config.tcp_no_delay) {
+            (void)peer.set_option(corosio::socket_option::no_delay{true});
+        }
+        if (listener.config.socket_setup) {
+            listener.config.socket_setup(peer);
+        }
+        std::string peer_text = h1::detail::peer_string(peer);
+        runtime.active_connections.fetch_add(1, std::memory_order_relaxed);
+        listener.active->fetch_add(1, std::memory_order_relaxed);
+
+        const auto executor = context.get_executor();
+        if (listener.tls != nullptr) {
+            capy::run_async(executor, token)(counted_session(
+                tls_session(std::move(peer), *listener.tls, router, listener.config, std::move(peer_text), context),
+                &runtime, listener.active.get()));
+            continue;
+        }
+        switch (listener.config.plaintext) {
+        case PlaintextProtocols::Http2:
+            capy::run_async(executor, token)(
+                counted_session(h2::session(std::move(peer), router, listener.config.h2, std::move(peer_text), context),
+                                &runtime, listener.active.get()));
+            break;
+        case PlaintextProtocols::Both:
+            capy::run_async(executor, token)(
+                counted_session(plain_session(std::move(peer), router, listener.config, std::move(peer_text), context),
+                                &runtime, listener.active.get()));
+            break;
+        case PlaintextProtocols::Http1WithH2cUpgrade:
+            // By value: the coroutine frame must own it across suspension.
+            capy::run_async(executor, token)(
+                counted_session(h1::session(std::move(peer), router, listener.config.limits, std::move(peer_text), {},
+                                            false, h1::H2cUpgradeConfig{listener.config.h2, &context}, &context),
+                                &runtime, listener.active.get()));
+            break;
+        case PlaintextProtocols::Http1:
+        default:
+            capy::run_async(executor,
+                            token)(counted_session(h1::session(std::move(peer), router, listener.config.limits,
+                                                               std::move(peer_text), {}, false, std::nullopt, &context),
+                                                   &runtime, listener.active.get()));
+            break;
+        }
+    }
+}
+
+class Server {
+  public:
+    explicit Server(ServerConfig config = {}, unsigned concurrency_hint = 0) : m_config(std::move(config)) {
+        if (concurrency_hint != 0 && m_config.worker_threads == 1) {
+            m_config.worker_threads = concurrency_hint;
+        }
+    }
+
+    Server(const Server &) = delete;
+    Server &operator=(const Server &) = delete;
+    Server(Server &&) = delete;
+    Server &operator=(Server &&) = delete;
+
+    ~Server() { stop(); }
+
+    // Additional listener; must be called before start().
+    Server &listen(TcpListenerConfig config) {
+        if (!m_started) {
+            m_config.listeners.push_back(std::move(config));
+        }
+        return *this;
+    }
+
+    [[nodiscard]] Error start() {
+        if (m_started) {
+            return make_error_code(std::errc::invalid_argument);
+        }
+        try {
+            build_listeners();
+            for (auto &listener : m_listeners) {
+                if (listener.config.tls.has_value()) {
+                    listener.tls = std::make_shared<corosio::tls_context>();
+                    if (auto ec = configure_tls(*listener.config.tls, *listener.tls)) {
+                        m_listeners.clear();
+                        return ec;
+                    }
+                }
+            }
+
+            m_workers.clear();
+            m_runtime.active_connections.store(0, std::memory_order_relaxed);
+            m_runtime.active_requests.store(0, std::memory_order_relaxed);
+            m_runtime.draining.store(false, std::memory_order_relaxed);
+            m_runtime.stop = std::stop_source{};
+            m_router.set_request_counter(&m_runtime.active_requests);
+            const unsigned count = std::max(1U, m_config.worker_threads);
+            for (unsigned index = 0; index < count; ++index) {
+                auto worker = std::make_unique<Worker>();
+                if (worker->context.stopped()) {
+                    worker->context.restart();
+                }
+                worker->acceptors.resize(m_listeners.size());
+                for (std::size_t li = 0; li < m_listeners.size(); ++li) {
+                    auto &listener = m_listeners[li];
+                    corosio::endpoint endpoint = listener.config.listen;
+                    if (index != 0 && listener.bound_port != 0) {
+                        endpoint = corosio::endpoint(endpoint.address(), listener.bound_port);
+                    }
+                    auto &acceptor = worker->acceptors[li];
+                    if (count == 1) {
+                        acceptor.emplace(worker->context, endpoint);
+                    } else {
+                        acceptor.emplace(worker->context);
+                        const corosio::family family = endpoint.is_v4() ? corosio::family::v4 : corosio::family::v6;
+                        if (auto ec = acceptor->open(family)) {
+                            cleanup_workers();
+                            return ec;
+                        }
+                        (void)acceptor->set_option(corosio::socket_option::reuse_port{true});
+                        if (auto ec = acceptor->bind(endpoint)) {
+                            cleanup_workers();
+                            return ec;
+                        }
+                        if (auto ec = acceptor->listen(128)) {
+                            cleanup_workers();
+                            return ec;
+                        }
+                    }
+                    if (listener.config.listener_setup) {
+                        listener.config.listener_setup(*acceptor);
+                    }
+                    if (index == 0) {
+                        listener.bound_port = acceptor->local_endpoint().port();
+                    }
+                    capy::run_async(worker->context.get_executor(), m_runtime.stop.get_token())(
+                        accept_loop(worker->context, *acceptor, listener, m_router, m_runtime));
+                }
+                m_workers.push_back(std::move(worker));
+            }
+
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3)
+            if (auto ec = configure_quic()) {
+                cleanup_workers();
+                return ec;
+            }
+#endif
+            m_router.freeze_state();
+            for (auto &worker : m_workers) {
+                worker->thread = std::thread([context = &worker->context] { context->run(); });
+            }
+            m_started = true;
+        } catch (const std::system_error &error) {
+            cleanup_workers();
+            return error.code();
+        }
+        return Error{};
+    }
+
+    void stop() noexcept {
+        if (!m_started) {
+            return;
+        }
+        // A handler may call stop(); joining its own thread would terminate.
+        // Request the stop and let the owning thread finish the teardown.
+        if (on_worker_thread()) {
+            m_runtime.draining.store(true, std::memory_order_relaxed);
+            m_runtime.stop.request_stop();
+            for (auto &worker : m_workers) {
+                worker->context.stop();
+            }
+            SIMPLE_HTTP_ERROR_LOG("Server::stop() from a worker thread; deferring shutdown");
+            return;
+        }
+        m_started = false;
+        m_runtime.draining.store(true, std::memory_order_relaxed);
+        // In-flight requests get the full grace period; then idle keep-alive
+        // sessions are cancelled so their coroutine frames are released.
+        const auto deadline = std::chrono::steady_clock::now() + m_config.shutdown_grace;
+        while (m_runtime.active_requests.load(std::memory_order_relaxed) != 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        }
+        m_runtime.stop.request_stop();
+        const auto drain_deadline =
+            std::chrono::steady_clock::now() + std::min(m_config.shutdown_grace, std::chrono::milliseconds{500});
+        while (m_runtime.active_connections.load(std::memory_order_relaxed) != 0 &&
+               std::chrono::steady_clock::now() < drain_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        }
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3)
+        shutdown_quic();
+#endif
+        for (auto &worker : m_workers) {
+            worker->context.stop();
+        }
+        for (auto &worker : m_workers) {
+            if (worker->thread.joinable()) {
+                worker->thread.join();
+            }
+        }
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3)
+        cleanup_quic();
+#endif
+        for (auto &worker : m_workers) {
+            for (auto &acceptor : worker->acceptors) {
+                if (acceptor.has_value()) {
+                    acceptor->close();
+                }
+            }
+        }
+        m_workers.clear();
+        m_listeners.clear();
+    }
+
+    [[nodiscard]] std::size_t active_connections() const noexcept {
+        return m_runtime.active_connections.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::size_t active_requests() const noexcept {
+        return m_runtime.active_requests.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::uint16_t port(std::size_t index = 0) const noexcept {
+        if (!m_workers.empty() && index < m_workers.front()->acceptors.size() &&
+            m_workers.front()->acceptors[index].has_value()) {
+            return m_workers.front()->acceptors[index]->local_endpoint().port();
+        }
+        if (index < m_listeners.size()) {
+            return m_listeners[index].bound_port != 0 ? m_listeners[index].bound_port
+                                                      : m_listeners[index].config.listen.port();
+        }
+        return m_config.listen.port();
+    }
+
+    [[nodiscard]] std::uint16_t port(std::string_view name) const noexcept {
+        for (std::size_t i = 0; i < m_listeners.size(); ++i) {
+            if (m_listeners[i].config.name == name) {
+                return port(i);
+            }
+        }
+        return 0;
+    }
+
+    // The bound HTTP/3 UDP port, or 0 when no QUIC listener is running.
+    [[nodiscard]] std::uint16_t quic_port() const noexcept {
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3)
+        return m_quic_endpoints.empty() ? 0 : m_quic_endpoints.front()->port();
+#else
+        return 0;
+#endif
+    }
+
+    [[nodiscard]] Router &router() noexcept { return m_router; }
+
+    template <typename Doc = openapi::NoDoc>
+    Server &route(Method method, std::string pattern, Handler handler, Doc doc = {}) {
+        m_router.route(method, std::move(pattern), std::move(handler), std::move(doc));
+        return *this;
+    }
+
+    template <typename Doc = openapi::NoDoc>
+    Server &route(const std::vector<Method> &methods, std::string pattern, Handler handler, Doc doc = {}) {
+        m_router.route(methods, std::move(pattern), std::move(handler), std::move(doc));
+        return *this;
+    }
+
+    Server &use(Middleware middleware) {
+        m_router.use(std::move(middleware));
+        return *this;
+    }
+
+    Server &ws_route(std::string path, WsHandler handler) {
+        m_router.ws(std::move(path), std::move(handler));
+        return *this;
+    }
+
+    Server &ws_proxy(std::string path, WsProxyTarget target) {
+        m_router.ws_proxy(std::move(path), std::move(target));
+        return *this;
+    }
+
+    Server &ws_proxy_regex(std::string pattern, WsProxyTarget target) {
+        m_router.ws_proxy_regex(std::move(pattern), std::move(target));
+        return *this;
+    }
+
+    template <typename T> Server &state(std::shared_ptr<T> value) {
+        if (m_started) {
+            SIMPLE_HTTP_ERROR_LOG("Server::state() after start() ignored");
+        } else {
+            m_router.state<T>(std::move(value));
+        }
+        return *this;
+    }
+
+    Server &group(std::string prefix, std::vector<Middleware> middleware, std::function<void(Server &)> registrar) {
+        m_router.group(std::move(prefix), std::move(middleware), [this, &registrar](Router &) { registrar(*this); });
+        return *this;
+    }
+
+    Server &cors(middleware::CorsConfig config) {
+        m_router.use(middleware::make_cors_middleware(std::move(config)));
+        return *this;
+    }
+
+    Server &static_files(std::string prefix, std::filesystem::path root, std::size_t max_bytes = 64 * 1024 * 1024) {
+        m_router.static_files(std::move(prefix), std::move(root), max_bytes);
+        return *this;
+    }
+
+    Server &fallback(Handler handler) {
+        m_router.fallback(std::move(handler));
+        return *this;
+    }
+
+    [[nodiscard]] openapi::OpenApiSpec &openapi() noexcept { return m_router.openapi(); }
+
+    Server &serve_openapi(std::string path = "/openapi.json") {
+        m_router.serve_openapi(std::move(path));
+        return *this;
+    }
+
+    Server &serve_swagger_ui(std::string path = "/swagger", std::string spec_url = "/openapi.json") {
+        m_router.serve_swagger_ui(std::move(path), std::move(spec_url));
+        return *this;
+    }
+
+    // Needs simple_http/http_proxy.h included for the runtime.
+    Server &http_proxy(std::string path, HttpProxyTarget target) {
+        m_router.http_proxy(std::move(path), std::move(target));
+        return *this;
+    }
+
+    Server &http_proxy_regex(std::string pattern, HttpProxyTarget target) {
+        m_router.http_proxy_regex(std::move(pattern), std::move(target));
+        return *this;
+    }
+
+    // The first worker's io_context. Valid after start(); with
+    // worker_threads == 1 this is the executor handlers run on, which is what
+    // a handler needs to construct a Client or timer without hopping threads.
+    [[nodiscard]] corosio::io_context &context() {
+        if (m_workers.empty()) {
+            throw std::logic_error("Server::context() requires a started server");
+        }
+        return m_workers.front()->context;
+    }
+
+  private:
+    [[nodiscard]] bool on_worker_thread() const noexcept {
+        const auto self = std::this_thread::get_id();
+        for (const auto &worker : m_workers) {
+            if (worker->thread.get_id() == self) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    struct Worker {
+        // 2 enables cross-thread cancellation (the worker still runs one
+        // thread); stop() cancels idle sessions from the owning thread.
+        corosio::io_context context{2};
+        std::vector<std::optional<corosio::tcp_acceptor>> acceptors;
+        std::thread thread;
+    };
+
+    void cleanup_workers() noexcept {
+        for (auto &worker : m_workers) {
+            worker->context.stop();
+            if (worker->thread.joinable()) {
+                worker->thread.join();
+            }
+        }
+        m_workers.clear();
+    }
+
+    [[nodiscard]] static Error configure_tls(const TlsConfig &config, corosio::tls_context &tls) {
+        if (auto ec = tls.set_min_protocol_version(config.min_version)) {
+            return ec;
+        }
+        if (auto ec = tls.use_certificate_chain_file(config.certificate_chain_file)) {
+            return ec;
+        }
+        if (auto ec = tls.use_private_key_file(config.private_key_file, corosio::tls_file_format::pem)) {
+            return ec;
+        }
+        if (config.setup) {
+            config.setup(tls);
+        }
+        if (config.mutual) {
+            std::ifstream input(config.ca_file, std::ios::binary);
+            if (!input) {
+                return make_error_code(std::errc::no_such_file_or_directory);
+            }
+            const std::string ca((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            if (ca.empty()) {
+                return make_error_code(std::errc::invalid_argument);
+            }
+            if (auto ec = tls.add_certificate_authority(ca)) {
+                return ec;
+            }
+            if (auto ec = tls.set_verify_mode(corosio::tls_verify_mode::require_peer)) {
+                return ec;
+            }
+        }
+        return config.h2 ? tls.set_alpn({"h2", "http/1.1"}) : tls.set_alpn({"http/1.1"});
+    }
+
+    // Effective listener set: explicit listeners win, else one synthesized from
+    // the legacy single-listener fields.
+    void build_listeners() {
+        m_listeners.clear();
+        if (!m_config.listeners.empty()) {
+            for (const auto &config : m_config.listeners) {
+                ListenerRuntime listener;
+                listener.config = config;
+                m_listeners.push_back(std::move(listener));
+            }
+        } else {
+            ListenerRuntime listener;
+            listener.config.listen = m_config.listen;
+            listener.config.limits = m_config.limits;
+            listener.config.h2 = m_config.h2;
+            listener.config.tcp_no_delay = m_config.tcp_no_delay;
+            listener.config.max_connections = m_config.max_connections;
+            listener.config.tls = m_config.tls;
+            listener.config.plaintext = m_config.h2_only
+                                            ? PlaintextProtocols::Http2
+                                            : (m_config.h2c ? PlaintextProtocols::Both : PlaintextProtocols::Http1);
+            m_listeners.push_back(std::move(listener));
+        }
+        for (std::size_t i = 0; i < m_listeners.size(); ++i) {
+            if (m_listeners[i].config.name.empty()) {
+                m_listeners[i].config.name = "listener-" + std::to_string(i);
+            }
+            m_listeners[i].active->store(0, std::memory_order_relaxed);
+        }
+    }
+
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3)
+    [[nodiscard]] Error configure_quic() {
+        if (!m_config.quic.enable) {
+            return Error{};
+        }
+        if (m_workers.empty()) {
+            return make_error_code(std::errc::invalid_argument);
+        }
+        try {
+            const h3::Settings settings = h3::make_settings(m_config.quic.h3_limits);
+            quic::QuicEarlyDataConfig early;
+            early.enabled = m_config.quic.endpoint.connection.enable_0rtt;
+            early.ticket_appdata = h3::encode_ticket_settings(settings);
+            early.validate_ticket_appdata = [settings](std::string_view ticket) {
+                return h3::ticket_settings_compatible_for_0rtt(ticket, settings);
+            };
+            m_quic_tls = std::make_shared<quic::QuicTlsContext>(m_config.quic.tls, std::move(early));
+
+            quic::QuicEndpointConfig endpoint_config = m_config.quic.endpoint;
+            if (RAND_bytes(m_quic_secret.data(), static_cast<int>(m_quic_secret.size())) != 1) {
+                m_quic_tls.reset();
+                return make_error_code(std::errc::io_error);
+            }
+            endpoint_config.shared_secret = m_quic_secret;
+            endpoint_config.use_shared_secret = true;
+            m_quic_active = std::make_shared<std::atomic<std::size_t>>(0);
+            m_quic_global_active = std::make_shared<std::atomic<std::size_t>>(0);
+            endpoint_config.active = m_quic_active;
+            endpoint_config.global_active = m_quic_global_active;
+            m_quic_cids = std::make_shared<quic::SharedCidRegistry<quic::QuicConnection>>();
+
+            const auto serve = [this](std::shared_ptr<quic::QuicConnection> connection, std::function<void()> done) {
+                auto engine = std::make_shared<h3::Http3Engine>(std::move(connection), m_quic_limits);
+                engine->run(m_router, std::move(done));
+            };
+
+            std::uint16_t port = m_config.quic.port;
+            for (auto &worker : m_workers) {
+                auto endpoint = std::make_shared<quic::QuicEndpoint>(worker->context, m_quic_tls->native_handle(),
+                                                                     endpoint_config, serve, m_quic_cids);
+                const quic::Endpoint bind = quic::Endpoint::from(corosio::endpoint(corosio::ipv4_address::any(), port));
+                error_code ec;
+                if (!endpoint->open(bind, /*reuse_port=*/true, ec)) {
+                    cleanup_quic();
+                    return ec;
+                }
+                if (port == 0) {
+                    port = endpoint->port();
+                }
+                m_quic_endpoints.push_back(std::move(endpoint));
+            }
+
+            // The Alt-Svc value needs the bound port, so it is rendered only
+            // after open(). Every engine created from here on copies it.
+            m_quic_limits = m_config.quic.h3_limits;
+            m_quic_limits.h3_alt_svc = m_config.quic.alt_svc;
+            m_quic_limits.h3_alt_svc_max_age = m_config.quic.alt_svc_max_age;
+            m_quic_limits.alt_svc = m_quic_limits.render_alt_svc(port);
+            // Every TCP listener advertises the QUIC endpoint, not just h3.
+            for (auto &listener : m_listeners) {
+                listener.config.limits.alt_svc = m_quic_limits.alt_svc;
+                listener.config.h2.alt_svc = m_quic_limits.alt_svc;
+            }
+            for (auto &endpoint : m_quic_endpoints) {
+                endpoint->start();
+            }
+            return Error{};
+        } catch (const std::exception &) {
+            cleanup_quic();
+            return make_error_code(std::errc::invalid_argument);
+        }
+    }
+
+    void cleanup_quic() noexcept {
+        for (auto &endpoint : m_quic_endpoints) {
+            endpoint->close();
+        }
+        m_quic_endpoints.clear();
+        m_quic_cids.reset();
+        m_quic_tls.reset();
+    }
+
+    void shutdown_quic() noexcept {
+        for (std::size_t i = 0; i < m_quic_endpoints.size() && i < m_workers.size(); ++i) {
+            if (m_workers[i]->context.stopped()) {
+                continue;
+            }
+            auto done = std::make_shared<std::binary_semaphore>(0);
+            capy::run_async(m_workers[i]->context.get_executor())(shutdown_quic_endpoint(m_quic_endpoints[i], done));
+            (void)done->try_acquire_for(std::chrono::seconds(1));
+        }
+    }
+
+    static capy::task<> shutdown_quic_endpoint(std::shared_ptr<quic::QuicEndpoint> endpoint,
+                                               std::shared_ptr<std::binary_semaphore> done) {
+        endpoint->shutdown_on_executor();
+        done->release();
+        co_return;
+    }
+#endif
+
+    // Order matters: sessions reference the router and TLS context for as long
+    // as the io_context may still destroy their frames, so both are declared
+    // before it.
+    ServerRuntime m_runtime;
+    ServerConfig m_config;
+    std::vector<ListenerRuntime> m_listeners;
+    Router m_router;
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3)
+    EngineLimits m_quic_limits{};
+    std::shared_ptr<quic::QuicTlsContext> m_quic_tls;
+    std::shared_ptr<quic::SharedCidRegistry<quic::QuicConnection>> m_quic_cids;
+    std::vector<std::shared_ptr<quic::QuicEndpoint>> m_quic_endpoints;
+    std::array<std::uint8_t, 32> m_quic_secret{};
+    std::shared_ptr<std::atomic<std::size_t>> m_quic_active;
+    std::shared_ptr<std::atomic<std::size_t>> m_quic_global_active;
+#endif
+    std::vector<std::unique_ptr<Worker>> m_workers;
+    bool m_started = false;
+};
+
+} // namespace simple_http

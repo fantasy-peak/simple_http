@@ -19,12 +19,13 @@ env:
 jobs:
   build-and-test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
       # Reclaim the preinstalled toolchains the runner does not need. Building
-      # Boost, OpenSSL 4, ngtcp2 and nghttp3 from source needs the space.
+      # Boost.Corosio, OpenSSL 4, ngtcp2 and nghttp3 from source needs the
+      # space.
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
@@ -35,7 +36,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config autoconf automake libtool perl zip unzip
+            build-essential clang cmake git pkg-config autoconf automake \
+            libtool perl zip unzip
 
       # The differential runners build their Go probes and reference servers
       # from test/diff/go.mod.
@@ -44,7 +46,8 @@ jobs:
           go-version-file: test/diff/go.mod
           cache-dependency-path: test/diff/go.sum
 
-      # OpenAPI verification uses httpx/jsonschema/brotli; test/run.py picks up
+      # OpenAPI verification uses httpx/jsonschema/brotli; the HTTP/3 server
+      # e2e and the h3raw probe use aioquic. test/run.py picks up
       # test/.venv/bin/python automatically when it exists.
       - uses: actions/setup-python@v5
         with:
@@ -55,30 +58,31 @@ jobs:
       - name: Install Python dependencies
         run: |
           python3 -m venv test/.venv
-          test/.venv/bin/pip install --disable-pip-version-check -r test/requirements.txt
+          test/.venv/bin/pip install --disable-pip-version-check \
+            -r test/requirements.txt aioquic
 
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: latest
 
-      # xmake builds Boost/OpenSSL/ngtcp2/nghttp3 from source; the package cache
-      # is the difference between a 10-minute and a 40-minute job.
+      # xmake builds corosio/OpenSSL/ngtcp2/nghttp3 from source; the package
+      # cache is the difference between a 10-minute and a 40-minute job.
       - name: Cache xmake packages
         uses: actions/cache@v4
         with:
           path: |
             ~/.xmake
             build
-          key: xmake-${{ runner.os }}-${{ hashFiles('xmake.lua') }}
+          key: xmake-${{ runner.os }}-${{ hashFiles('xmake.lua', 'xmake-repo/packages/c/**') }}
           restore-keys: |
             xmake-${{ runner.os }}-
 
       - name: Configure
         run: xmake f -y -m release
 
-      # Each suite builds the targets it needs through test/run.py; running them
-      # as separate steps keeps a failure attributable to one suite.
-      - name: Unit + OpenAPI
+      # Each suite builds the targets it needs through test/run.py; running
+      # them as separate steps keeps a failure attributable to one suite.
+      - name: Unit, end-to-end and OpenAPI
         run: test/run.sh standard --jobs "$XMAKE_JOBS"
 
       - name: Client differential (C++ vs Go)

@@ -4,7 +4,7 @@
 #include <string>
 #include <string_view>
 
-#include <simple_http/client.h>
+#include <simple_http/cookie_jar.h>
 
 using namespace simple_http;
 

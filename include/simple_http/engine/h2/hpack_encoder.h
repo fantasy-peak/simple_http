@@ -3,8 +3,8 @@
 // HPACK response header-block encoder (RFC 7541), framework-free.
 //
 // This is a fresh, minimal encoder built on the two primitives that are
-// byte-for-byte correct: the Huffman codec (`codec::http_huffman_encode`) and
-// the HPACK static table (`codec::http2_header_static_table`). It does not
+// byte-for-byte correct: the Huffman codec (`h2::http_huffman_encode`) and
+// the HPACK static table (`h2::http2_header_static_table`). It does not
 // reuse the ported `make_http2_headers_item*` builders that used to live beside
 // that table — their varint continuation-byte math was wrong for values >= 127
 // and they double-emitted the length prefix — and those have since been deleted
@@ -26,10 +26,10 @@
 #include <string_view>
 #include <utility>
 
-#include "hpack_huffman.h"
-#include "hpack_static_table.h"
+#include "simple_http/engine/h2/hpack_huffman.h"
+#include "simple_http/engine/h2/hpack_static_table.h"
 
-namespace simple_http::codec {
+namespace simple_http::h2 {
 
 // Appends an HPACK integer (RFC 7541 §5.1) with the given prefix bits and
 // leading pattern already set in `prefix_byte` (e.g. 0x00 for "without
@@ -178,4 +178,4 @@ inline void hpack_append_status(std::string &out, int status) {
     }
 }
 
-} // namespace simple_http::codec
+} // namespace simple_http::h2

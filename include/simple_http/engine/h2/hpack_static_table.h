@@ -13,7 +13,7 @@
 #include <array>
 #include <string_view>
 
-namespace simple_http::codec {
+namespace simple_http::h2 {
 
 struct StaticTableEntry {
     std::string_view key;
@@ -88,4 +88,4 @@ inline constexpr std::array<StaticTableEntry, 62> http2_header_static_table{{
     {"www-authenticate", ""},             // 61
 }};
 
-} // namespace simple_http::codec
+} // namespace simple_http::h2

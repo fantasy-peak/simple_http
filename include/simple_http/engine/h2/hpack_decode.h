@@ -29,10 +29,10 @@
 #include <utility>
 #include <vector>
 
-#include "hpack_huffman.h"      // http_huffman_decode, SIMPLE_HTTP_HUFFMAN_OK
-#include "hpack_static_table.h" // http2_header_static_table
+#include "simple_http/engine/h2/hpack_huffman.h"      // http_huffman_decode, SIMPLE_HTTP_HUFFMAN_OK
+#include "simple_http/engine/h2/hpack_static_table.h" // http2_header_static_table
 
-namespace simple_http::codec {
+namespace simple_http::h2 {
 
 // A decoded header field. Names are as received (lowercased by the peer for
 // HTTP/2); pseudo-headers keep their leading ':'.
@@ -72,7 +72,9 @@ class HpackDecoder {
 
     // True when the last decode() stopped because the decoded list exceeded the
     // cap (a stream error, not a compression error). Reset at each decode().
-    bool header_list_too_large() const { return m_list_too_large; }
+    // A malformed block that also crossed the cap is a compression error, so
+    // the connection-level error takes precedence.
+    bool header_list_too_large() const { return m_list_too_large && !m_compression_error; }
 
     // True when the last decode() returned false because the block itself was
     // malformed (truncated integer/string, bad index, ...). This is distinct
@@ -407,4 +409,4 @@ inline bool HpackDecoder::decode(std::string_view block, std::vector<HpackHeader
     return !m_list_too_large;
 }
 
-} // namespace simple_http::codec
+} // namespace simple_http::h2

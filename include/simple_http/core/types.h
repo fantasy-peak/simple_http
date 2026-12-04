@@ -1,19 +1,7 @@
 #pragma once
 
-// Core protocol-agnostic value types shared across every layer of the server.
-// This header intentionally depends only on the standard library (plus
-// boost.system for error_code in Boost.Asio builds), so it can be included
-// from anywhere without pulling in Asio I/O machinery.
+// Core protocol-agnostic value types. Only the standard library is required.
 
-#if defined(__has_include)
-#if __has_include(<version>)
-#include <version> // __cpp_lib_generic_unordered_lookup
-#endif
-#endif
-
-#if !defined(SIMPLE_HTTP_USE_STANDALONE_ASIO)
-#include <boost/system/error_code.hpp>
-#endif
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -23,26 +11,10 @@
 
 namespace simple_http {
 
-// The error type follows the Asio source: standalone Asio completes with
-// std::error_code, Boost.Asio with boost::system::error_code. Keeping the alias
-// exact means no conversion is needed at any Asio boundary.
-#if defined(SIMPLE_HTTP_USE_STANDALONE_ASIO)
 using error_code = std::error_code;
 using error_category = std::error_category;
-#else
-using error_code = boost::system::error_code;
-using error_category = boost::system::error_category;
-#endif
 
-// std::errc -> the active error_code type. Call sites spell the POSIX condition
-// once; this keeps EINVAL-style checks value-compatible in both builds.
-inline error_code make_errc_code(std::errc condition) noexcept {
-#if defined(SIMPLE_HTTP_USE_STANDALONE_ASIO)
-    return std::make_error_code(condition);
-#else
-    return boost::system::errc::make_error_code(static_cast<boost::system::errc::errc_t>(condition));
-#endif
-}
+inline error_code make_errc_code(std::errc condition) noexcept { return std::make_error_code(condition); }
 
 // Whether a string carries a byte that must never appear in an HTTP field name,
 // value or request target (CR, LF, NUL). HTTP/2 does not delimit fields itself,
@@ -93,6 +65,21 @@ inline bool valid_pseudo_path(std::string_view p) noexcept {
     if (p.front() != '/')
         return false;
     return !contains_invalid_url_byte(p) && p.find('#') == std::string_view::npos;
+}
+
+// RFC 3986 §3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+// HTTP/2 and HTTP/3 carry the target URI's scheme verbatim; a space, CTL or
+// digit-first value would not survive a replay over HTTP/1.1. Non-http(s)
+// schemes remain valid (RFC 9113 §8.3.1 allows gateways to translate them).
+inline bool valid_scheme(std::string_view s) noexcept {
+    const auto is_alpha = [](char c) noexcept { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
+    if (s.empty() || !is_alpha(s.front()))
+        return false;
+    for (const char c : s) {
+        if (!is_alpha(c) && !(c >= '0' && c <= '9') && c != '+' && c != '-' && c != '.')
+            return false;
+    }
+    return true;
 }
 
 // RFC 9110 §5.5: a field value is *( HTAB / SP / VCHAR / obs-text ). Other
@@ -208,25 +195,6 @@ inline bool constant_time_equal(std::string_view a, std::string_view b) noexcept
     return diff == 0;
 }
 
-// ASCII case-insensitive substring test (allocation-free).
-inline bool icontains_ci(std::string_view haystack, std::string_view needle) noexcept {
-    if (needle.empty())
-        return true;
-    if (needle.size() > haystack.size())
-        return false;
-    const std::size_t last = haystack.size() - needle.size();
-    for (std::size_t i = 0; i <= last; ++i) {
-        std::size_t j = 0;
-        for (; j < needle.size(); ++j) {
-            if (ascii_lower(haystack[i + j]) != ascii_lower(needle[j]))
-                break;
-        }
-        if (j == needle.size())
-            return true;
-    }
-    return false;
-}
-
 // Transparent string hashing, so a lookup by std::string_view never has to
 // build a std::string key. Used by the router and the static-file table.
 struct StringHash {
@@ -236,23 +204,8 @@ struct StringHash {
 
 namespace detail {
 
-// Heterogeneous lookup for a std::unordered_map keyed by std::string. P0919
-// (transparent unordered lookup) only exists in C++20; on the C++17 baseline
-// the key has to be materialized, so that path pays one std::string
-// construction per lookup. Centralised here so callers do not each grow an
-// #if, and so the cost is visible in one place.
-#if defined(__cpp_lib_generic_unordered_lookup) && __cpp_lib_generic_unordered_lookup >= 201911L
+// Heterogeneous lookup; the map must have a transparent hash/equal.
 template <typename Map, typename Key> inline auto unordered_find(Map &map, const Key &key) { return map.find(key); }
-#else
-template <typename Map, typename Key> inline auto unordered_find(Map &map, const Key &key) {
-    // Map & deduces to const Map for const lvalues, so one overload serves both.
-    if constexpr (std::is_same_v<Key, typename Map::key_type>) {
-        return map.find(key);
-    } else {
-        return map.find(typename Map::key_type(key));
-    }
-}
-#endif
 
 } // namespace detail
 
@@ -278,24 +231,5 @@ inline constexpr std::string_view to_string(Version v) noexcept {
         return "Unknown";
     }
 }
-
-// Whether a body write is the final piece of the response body.
-enum class WriteMode : std::int8_t {
-    More, // more body chunks will follow
-    Last, // this is the last chunk; the response body is complete
-};
-
-// Outcome of reading from a request body stream.
-enum class StreamStatus : std::int8_t {
-    Ok,         // data read successfully, more may follow
-    Eof,        // the peer finished the request body normally
-    Rst,        // the stream was reset by the peer
-    Disconnect, // the underlying connection was lost
-};
-
-// Tag types used as sentinel values on the body/stream channels.
-struct Eof {};
-struct Rst {};
-struct Disconnect {};
 
 } // namespace simple_http

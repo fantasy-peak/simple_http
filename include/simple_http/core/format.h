@@ -1,6 +1,6 @@
 #pragma once
 
-// A deliberately small `{}` formatter for the C++17 port.
+// A deliberately small `{}` formatter.
 //
 // The C++23 implementation uses std::format. The only format strings this
 // library writes are log messages and a couple of protocol strings, and they

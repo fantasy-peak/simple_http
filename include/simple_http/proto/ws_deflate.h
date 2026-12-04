@@ -1,30 +1,16 @@
 #pragma once
 
-// permessage-deflate (RFC 7692): the one WebSocket compression extension this
-// library negotiates. Compiled in unconditionally — it needs only zlib, which
-// is a dependency of this library like boost.asio and OpenSSL. Whether a server
-// actually negotiates it is a runtime setting (EngineLimits::ws_compression,
-// per-connection toggles on the WebSocket handle).
+// permessage-deflate (RFC 7692) for the coroutine tree. Needs only zlib.
 //
-// The file is split into two halves:
-//   * negotiation: parse the client's Sec-WebSocket-Extensions offer and decide
-//     what to accept; render the response value. Pure string machinery.
-//   * the wire codec: per-direction DEFLATE streams with the RFC's frame-
-//     boundary rules.
+// Negotiation parses the client's Sec-WebSocket-Extensions offer and renders
+// the response value. The codec keeps one DEFLATE stream per direction with
+// context takeover across messages unless a no_context_takeover parameter was
+// negotiated.
 //
-// Wire semantics (RFC 7692 §7.2):
-//   * A message is deflated with Z_SYNC_FLUSH; the trailing flush marker
-//     (0x00 0x00 0xff 0xff) is stripped before the frame goes out.
-//   * The receiver re-feeds those 4 octets into its inflater (the sender
-//     removed them, and they are what lets the decoder's LZ77 window stay
-//     bit-identical to the encoder's — the marker decodes to no output, it only
-//     terminates the block). This matches what the reference implementations
-//     (the `websockets` library, browsers) do byte for byte.
-//   * RSV1 is set on the first frame of a compressed message, never on
-//     continuation frames, never on control frames.
-//   * Context takeover: with takeover disabled for a direction, the stream is
-//     reset at each message boundary instead of carrying its sliding window
-//     across messages.
+// Wire rules (RFC 7692 §7.2): messages deflate with Z_SYNC_FLUSH and the
+// trailing 00 00 ff ff marker is stripped; the receiver feeds that marker back
+// when the message ends. RSV1 marks the first frame of a compressed message
+// only. Empty messages are never compressed.
 
 #include <array>
 #include <cstddef>
@@ -37,33 +23,25 @@
 
 #include <zlib.h>
 
-#include "../core/http_field.h" // trim_ows
-#include "../core/types.h"      // iequals_ci
+#include "simple_http/core/http_field.h" // trim_ows
+#include "simple_http/core/types.h"      // iequals_ci
 
 namespace simple_http {
 
-// The accepted permessage-deflate parameters, named from the *server's* point
-// of view: server_* govern the outbound encoder, client_* the decoder of the
-// peer's inbound messages. `enabled` is false when nothing was negotiated.
+// Accepted permessage-deflate parameters, named from the server's point of
+// view: server_* govern our encoder, client_* the decoder of inbound messages.
 struct WsDeflateConfig {
     bool enabled = false;
-    bool server_no_context_takeover = false; // we reset our encoder per message
-    bool client_no_context_takeover = false; // we reset our decoder per message
-    int server_window_bits = 15;             // our encoder's LZ77 window (8..15)
-    int client_window_bits = 15;             // our decoder's window (8..15)
-    // Negotiation bookkeeping, for rendering the response (RFC 7692 §7.1.2):
-    // a client that offered server_max_window_bits must get an echoed value in
-    // the response, and a client_max_window_bits that carried a value should.
-    bool client_offered_server_window_bits = false;
+    bool server_no_context_takeover = false;        // reset our encoder per message
+    bool client_no_context_takeover = false;        // reset our decoder per message
+    int server_window_bits = 15;                    // our encoder LZ77 window (8..15)
+    int client_window_bits = 15;                    // our decoder window (8..15)
+    bool client_offered_server_window_bits = false; // echo in response
     bool echo_client_window_bits = false;
 };
 
-// --- negotiation -------------------------------------------------------------
-
 namespace detail {
 
-// Whether one comma-separated part of Sec-WebSocket-Extensions names
-// permessage-deflate (its parameters, if any, follow the first ';').
 inline bool ws_part_is_permessage_deflate(std::string_view part) {
     const std::size_t semi = part.find(';');
     return iequals_ci(trim_ows(part.substr(0, semi)), "permessage-deflate");
@@ -71,55 +49,37 @@ inline bool ws_part_is_permessage_deflate(std::string_view part) {
 
 } // namespace detail
 
-// Parses the parameters of a single permessage-deflate offer part; see the
-// definition for the param rules. Declared before ws_parse_deflate_offer so
-// the multi-offer scan can call it.
 std::optional<WsDeflateConfig> ws_parse_one_deflate_part(std::string_view part);
 
 // Parses a client's Sec-WebSocket-Extensions value. Returns the config to
-// enable when a valid permessage-deflate offer is present; std::nullopt when the
-// extension must be declined — not offered, or no offer can be honoured (an
-// unknown parameter, a repeated parameter, an out-of-range value, all of them
-// malformed). RFC 7692 makes a declined extension a non-negotiation rather than
-// a handshake failure: the upgrade proceeds, simply uncompressed.
-//
-// The header may list several *alternative* permessage-deflate offers,
-// comma-separated, in the client's preference order (RFC 6455 §9.1); the
-// server accepts at most one. This scans for the first offer it can process
-// and accepts it — later alternatives are only consulted if the earlier ones
-// are malformed.
+// enable when a valid permessage-deflate offer is present. A declined offer is
+// a non-negotiation, not a handshake failure (RFC 7692 §5).
 inline std::optional<WsDeflateConfig> ws_parse_deflate_offer(std::string_view extensions) {
     std::size_t pos = 0;
     while (pos <= extensions.size()) {
         const std::size_t comma = extensions.find(',', pos);
         const std::string_view part =
             trim_ows(extensions.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos));
-        if (comma == std::string_view::npos) {
-            pos = extensions.size() + 1;
-        } else {
-            pos = comma + 1;
-        }
+        pos = comma == std::string_view::npos ? extensions.size() + 1 : comma + 1;
         if (part.empty()) {
             continue;
         }
         if (!detail::ws_part_is_permessage_deflate(part)) {
-            continue; // some other extension; not one we process (RFC 6455 §9.1)
+            continue; // some other extension
         }
         if (auto cfg = ws_parse_one_deflate_part(part)) {
-            return cfg; // first acceptable offer wins (client preference order)
+            return cfg; // client preference order: first acceptable offer wins
         }
-        // A malformed alternative: keep scanning, a later one may be valid.
+        // Malformed alternative: a later one may be valid.
     }
-    return std::nullopt; // no acceptable permessage-deflate offer
+    return std::nullopt;
 }
 
-// Parses the parameters of one permessage-deflate offer. std::nullopt when
-// that offer cannot be honoured (an unknown parameter, a value on a valueless
-// parameter, an out-of-range or duplicated window-bits value, a duplicated
-// parameter).
+// Parses one permessage-deflate offer. nullopt when it cannot be honoured:
+// unknown/duplicate parameter, value on a valueless parameter, bad bits.
 inline std::optional<WsDeflateConfig> ws_parse_one_deflate_part(std::string_view part) {
     WsDeflateConfig cfg;
-    std::optional<bool> offered_snct, offered_cnct; // seen, to reject duplicates
+    std::optional<bool> offered_snct, offered_cnct;
     std::optional<int> offered_server_bits, offered_client_bits;
     bool client_bits_bare = false;
 
@@ -129,11 +89,7 @@ inline std::optional<WsDeflateConfig> ws_parse_one_deflate_part(std::string_view
         const std::size_t next_semi = part.find(';', p);
         const std::string_view token =
             trim_ows(part.substr(p, next_semi == std::string_view::npos ? std::string_view::npos : next_semi - p));
-        if (next_semi == std::string_view::npos) {
-            p = part.size() + 1;
-        } else {
-            p = next_semi + 1;
-        }
+        p = next_semi == std::string_view::npos ? part.size() + 1 : next_semi + 1;
         if (token.empty()) {
             continue;
         }
@@ -146,27 +102,21 @@ inline std::optional<WsDeflateConfig> ws_parse_one_deflate_part(std::string_view
 
         const auto bits8_15 = [](std::string_view v) -> std::optional<int> {
             if (v.size() == 1 && v[0] >= '8' && v[0] <= '9') {
-                return v[0] - '0'; // 8, 9
+                return v[0] - '0';
             }
             if (v.size() == 2 && v[0] == '1' && v[1] >= '0' && v[1] <= '5') {
-                return 10 + (v[1] - '0'); // 10..15
+                return 10 + (v[1] - '0');
             }
             return std::nullopt;
         };
 
         if (iequals_ci(pname, "server_no_context_takeover")) {
-            if (offered_snct) {
-                return std::nullopt; // duplicate
-            }
-            if (!pvalue.empty()) {
-                return std::nullopt; // a value is not allowed here
+            if (offered_snct || !pvalue.empty()) {
+                return std::nullopt;
             }
             offered_snct = true;
         } else if (iequals_ci(pname, "client_no_context_takeover")) {
-            if (offered_cnct) {
-                return std::nullopt;
-            }
-            if (!pvalue.empty()) {
+            if (offered_cnct || !pvalue.empty()) {
                 return std::nullopt;
             }
             offered_cnct = true;
@@ -175,11 +125,8 @@ inline std::optional<WsDeflateConfig> ws_parse_one_deflate_part(std::string_view
                 return std::nullopt;
             }
             auto bits = bits8_15(pvalue);
-            // zlib's raw deflate cannot initialise with windowBits 8 (it
-            // returns Z_STREAM_ERROR; only -9..-15 work), so accepting the
-            // offer would advertise a window we cannot encode with and then
-            // fail every compressed message. Decline the extension instead
-            // (RFC 7692 §7.1.2.2 allows the server to reject the offer).
+            // zlib raw deflate cannot initialise with windowBits 8; decline
+            // rather than advertise a window we cannot encode with.
             if (!bits || *bits == 8) {
                 return std::nullopt;
             }
@@ -189,7 +136,7 @@ inline std::optional<WsDeflateConfig> ws_parse_one_deflate_part(std::string_view
                 return std::nullopt;
             }
             if (pvalue.empty()) {
-                client_bits_bare = true; // offer without a limit
+                client_bits_bare = true;
             } else {
                 auto bits = bits8_15(pvalue);
                 if (!bits) {
@@ -198,9 +145,7 @@ inline std::optional<WsDeflateConfig> ws_parse_one_deflate_part(std::string_view
                 offered_client_bits = bits;
             }
         } else {
-            // An unknown parameter: the endpoint cannot honour the offer
-            // (RFC 7692 §6.1) — decline rather than guess.
-            return std::nullopt;
+            return std::nullopt; // unknown parameter: cannot honour the offer
         }
     }
 
@@ -212,7 +157,7 @@ inline std::optional<WsDeflateConfig> ws_parse_one_deflate_part(std::string_view
         cfg.client_offered_server_window_bits = true;
     }
     if (client_bits_bare) {
-        cfg.client_window_bits = 15; // no limit, accept the default
+        cfg.client_window_bits = 15;
     } else if (offered_client_bits) {
         cfg.client_window_bits = *offered_client_bits;
         cfg.echo_client_window_bits = true;
@@ -220,10 +165,44 @@ inline std::optional<WsDeflateConfig> ws_parse_one_deflate_part(std::string_view
     return cfg;
 }
 
-// The Sec-WebSocket-Extensions response value for an accepted negotiation, or
-// empty when `cfg.enabled` is false (nothing to advertise). Only parameters
-// that changed behaviour are rendered, so a plain offer answers with the bare
-// extension name.
+enum class WsDeflateClientNegotiation { none, accepted, invalid };
+
+// Client side: gorilla offers both no_context_takeover parameters and requires
+// both in the response (otherwise the handshake fails).
+inline WsDeflateClientNegotiation ws_client_deflate_negotiation(std::string_view extensions) {
+    std::size_t pos = 0;
+    while (pos <= extensions.size()) {
+        const std::size_t comma = extensions.find(',', pos);
+        const std::string_view part =
+            trim_ows(extensions.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos));
+        pos = comma == std::string_view::npos ? extensions.size() + 1 : comma + 1;
+        if (part.empty() || !detail::ws_part_is_permessage_deflate(part)) {
+            continue;
+        }
+        bool server_no_takeover = false;
+        bool client_no_takeover = false;
+        const std::size_t semi = part.find(';');
+        std::size_t p = semi == std::string_view::npos ? part.size() : semi + 1;
+        while (p <= part.size()) {
+            const std::size_t next_semi = part.find(';', p);
+            const std::string_view token =
+                trim_ows(part.substr(p, next_semi == std::string_view::npos ? std::string_view::npos : next_semi - p));
+            p = next_semi == std::string_view::npos ? part.size() + 1 : next_semi + 1;
+            const std::size_t eq = token.find('=');
+            const std::string_view name = trim_ows(token.substr(0, eq));
+            if (iequals_ci(name, "server_no_context_takeover")) {
+                server_no_takeover = true;
+            } else if (iequals_ci(name, "client_no_context_takeover")) {
+                client_no_takeover = true;
+            }
+        }
+        return server_no_takeover && client_no_takeover ? WsDeflateClientNegotiation::accepted
+                                                        : WsDeflateClientNegotiation::invalid;
+    }
+    return WsDeflateClientNegotiation::none;
+}
+
+// Sec-WebSocket-Extensions response value, empty when nothing was negotiated.
 [[nodiscard]] inline std::string ws_deflate_response_value(const WsDeflateConfig &cfg) {
     if (!cfg.enabled) {
         return {};
@@ -235,7 +214,6 @@ inline std::optional<WsDeflateConfig> ws_parse_one_deflate_part(std::string_view
     if (cfg.client_no_context_takeover) {
         out += "; client_no_context_takeover";
     }
-    // A client that tied our encoder window down must receive the echo (§7.1.2).
     if (cfg.client_offered_server_window_bits) {
         out += "; server_max_window_bits=";
         out += std::to_string(cfg.server_window_bits);
@@ -247,27 +225,14 @@ inline std::optional<WsDeflateConfig> ws_parse_one_deflate_part(std::string_view
     return out;
 }
 
-// The flushing DEFLATE encoding that permessage-deflate frames with.
-//
-// One stream per direction, so the LZ77 window carries across messages while
-// context takeover is on; a no-context-takeover peer resets the stream at every
-// message boundary instead.
-
-// Outbound encoder. Compresses one whole message with Z_SYNC_FLUSH and drops
-// the trailing flush marker, per RFC 7692 §7.2.1.
+// Outbound encoder: one stream, LZ77 window survives across messages unless
+// `reset` asks for a reset after each one.
 class WsDeflater {
   public:
-    // `level`: 0 = zlib default, or 1..9 (fastest..most). The encoder holds the
-    // stream so the LZ77 window survives across messages (context takeover);
-    // set_level() re-initializes it, which is safe for the peer — a fresh
-    // window simply never references history the decoder does not have.
     explicit WsDeflater(int window_bits, int level = 0) {
         std::memset(&m_strm, 0, sizeof(m_strm));
         m_ok = ::deflateInit2(&m_strm, level <= 0 ? Z_DEFAULT_COMPRESSION : level, Z_DEFLATED, -window_bits, 8,
                               Z_DEFAULT_STRATEGY) == Z_OK;
-        if (m_ok) {
-            m_level = level;
-        }
     }
     ~WsDeflater() {
         if (m_ok) {
@@ -279,40 +244,8 @@ class WsDeflater {
 
     [[nodiscard]] bool ok() const { return m_ok; }
 
-    // Changes the write compression level (0 = zlib default, 1..9), taking
-    // effect from the next message. True on success; false on a bad level or a
-    // zlib failure. deflateParams keeps the LZ77 window, so context takeover
-    // survives the change, and the level persists across per-message resets
-    // (no-context-takeover mode).
-    bool set_level(int level) {
-        if (!m_ok) {
-            return false;
-        }
-        if (level != 0 && (level < 1 || level > 9)) {
-            return false;
-        }
-        if (level == m_level) {
-            return true;
-        }
-        if (::deflateParams(&m_strm, level <= 0 ? Z_DEFAULT_COMPRESSION : level, Z_DEFAULT_STRATEGY) != Z_OK) {
-            return false;
-        }
-        m_level = level;
-        return true;
-    }
-
-    // Deflates `plain` into `out` (the 4-octet sync-flush marker removed) and sets
-    // `compressed` to whether the peer should see RSV1 set on the frame. When
-    // `reset` (server-side no context takeover) the stream is re-initialized
-    // after the message, so no window survives to the next one. False on a zlib
-    // failure; the stream is then unusable.
-    //
-    // An empty message is deliberately NOT compressed (compressed = false, out
-    // stays empty): its deflate is only the sync-flush marker, and RFC 7692
-    // §7.2.3.5 singles out exactly this case for uncompressed handling — a
-    // bare marker on a context-taken-over stream is where reference decoders
-    // differ. Every receiver accepts an uncompressed message once the extension
-    // is negotiated.
+    // Deflates `plain` into `out` (flush marker removed) and reports whether
+    // RSV1 must be set. Empty input is not compressed (§7.2.3.5).
     bool compress(std::string_view plain, std::string &out, bool reset, bool &compressed) {
         out.clear();
         if (!m_ok) {
@@ -325,8 +258,6 @@ class WsDeflater {
             }
             return true;
         }
-        // zlib's avail_in is 32-bit; a longer message would be compressed as
-        // its prefix and presented as if complete.
         if (plain.size() > std::numeric_limits<uInt>::max()) {
             m_ok = false;
             return false;
@@ -334,11 +265,10 @@ class WsDeflater {
         m_strm.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(plain.data()));
         m_strm.avail_in = static_cast<uInt>(plain.size());
         std::array<char, 16384> tmp;
-        int rc = Z_OK;
         for (;;) {
             m_strm.next_out = reinterpret_cast<Bytef *>(tmp.data());
             m_strm.avail_out = static_cast<uInt>(tmp.size());
-            rc = ::deflate(&m_strm, Z_SYNC_FLUSH);
+            const int rc = ::deflate(&m_strm, Z_SYNC_FLUSH);
             if (rc != Z_OK && rc != Z_BUF_ERROR) {
                 return false;
             }
@@ -348,7 +278,7 @@ class WsDeflater {
             }
         }
         if (out.size() < 4) {
-            return false; // a deflated message always carries at least the flush marker
+            return false; // a deflated message always carries the flush marker
         }
         out.resize(out.size() - 4);
         compressed = true;
@@ -358,8 +288,6 @@ class WsDeflater {
         return true;
     }
 
-    // Convenience overload for callers that always send the frame compressed
-    // (the empty-message special case then yields an empty, uncompressed frame).
     bool compress(std::string_view plain, std::string &out, bool reset) {
         bool flag = false;
         return compress(plain, out, reset, flag);
@@ -368,16 +296,12 @@ class WsDeflater {
   private:
     z_stream m_strm{};
     bool m_ok = false;
-    int m_level = 0;
 };
 
-// Result of decoding a compressed chunk.
 enum class WsInflateStatus { Ok, Overflow, Error };
 
-// Inbound decoder. `feed` consumes compressed octets (fragment payloads),
-// `finish` terminates the message by re-feeding the 4-octet marker the sender
-// stripped (RFC 7692 §7.2.2), and — with no context takeover — resets the
-// stream so no window survives to the next message.
+// Inbound decoder. feed() consumes fragment payloads; finish() re-feeds the
+// four stripped marker octets and optionally resets the stream.
 class WsInflater {
   public:
     explicit WsInflater(int window_bits) {
@@ -398,12 +322,7 @@ class WsInflater {
         return pump(data, Z_NO_FLUSH, out, budget);
     }
 
-    // Terminates the current message: flushes the decoder and resets the stream
-    // when `reset` was negotiated. Called once per message, after its last
-    // fragment.
     WsInflateStatus finish(std::string &out, std::size_t budget, bool reset) {
-        // The 4 octets the sender removed, fed back so the decoder's window
-        // lands exactly where the encoder's did. They decode to no output.
         static constexpr char kTail[4] = {0x00, 0x00, static_cast<char>(0xFF), static_cast<char>(0xFF)};
         const WsInflateStatus st = pump(std::string_view{kTail, sizeof(kTail)}, Z_SYNC_FLUSH, out, budget);
         if (st == WsInflateStatus::Ok && reset) {
@@ -429,13 +348,11 @@ class WsInflater {
             m_strm.avail_out = static_cast<uInt>(tmp.size());
             const int rc = ::inflate(&m_strm, flush);
             if (rc != Z_OK && rc != Z_BUF_ERROR) {
-                // Z_STREAM_END should never occur: a permessage-deflate stream
-                // never carries a deflate terminator, only sync flushes.
                 return WsInflateStatus::Error;
             }
             const std::size_t produced = tmp.size() - m_strm.avail_out;
             if (produced > budget - out.size()) {
-                return WsInflateStatus::Overflow; // zip bomb: bounded, like the uncompressed path
+                return WsInflateStatus::Overflow; // zip bomb: bounded
             }
             out.append(tmp.data(), produced);
             if (m_strm.avail_out != 0) {

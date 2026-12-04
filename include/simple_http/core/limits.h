@@ -12,16 +12,73 @@
 #include <cstdint>
 #include <string>
 
-#include "compression.h"
+#include "simple_http/core/compression.h"
 
 namespace simple_http {
 
+// HTTP/1.x connection limits.
+struct H1Limits {
+    // Idle read timeout (Slowloris defense); <= 0 disables.
+    std::chrono::milliseconds idle_timeout{120000};
+    // Absolute deadline for reading one request head (Go ReadHeaderTimeout).
+    // <= 0 disables; it caps a byte-per-minute drip that resets idle_timeout.
+    std::chrono::milliseconds read_header_timeout{10000};
+    // Absolute deadline for one request including its body (Go ReadTimeout).
+    // 0 disables; otherwise it also bounds an Expect:100-continue body read.
+    std::chrono::milliseconds read_timeout{30000};
+    // Per-write budget for the response (Go-style WriteByteTimeout). A client
+    // that stops reading cannot pin the connection forever; <= 0 disables.
+    std::chrono::milliseconds write_timeout{30000};
+    std::size_t max_header_bytes = 64 * 1024;
+    std::size_t max_body_bytes = 64 * 1024 * 1024;
+    std::size_t drain_limit_bytes = 256 * 1024;
+    std::size_t ws_max_message_bytes = 16 * 1024 * 1024;
+    // Negotiate permessage-deflate on WebSocket upgrades.
+    bool ws_compression{false};
+    // Rendered Alt-Svc value (RFC 7838); empty disables advertisement.
+    std::string alt_svc;
+};
+
+inline constexpr std::int64_t h2_default_window = 65535;
+inline constexpr std::uint32_t h2_default_max_frame_size = 16384;
+
+// Per-connection outbound buffering bounds. The HTTP/2 read loop pauses when the
+// unsent bytes exceed the high-water mark and resumes once they fall to the low
+// mark; control frames have no flow control, so this is what keeps a peer that
+// stops reading from growing the queue without bound.
+inline constexpr std::size_t h2_outbound_high_water = 2 * 1024 * 1024;
+inline constexpr std::size_t h2_outbound_low_water = 512 * 1024;
+
+// HTTP/2 connection limits.
+struct H2Limits {
+    // Idle timeout when no streams are open; <= 0 disables.
+    std::chrono::milliseconds idle_timeout{120000};
+    // Per-write deadline for the outbound writer; <= 0 disables.
+    std::chrono::milliseconds write_timeout{30000};
+    std::int64_t initial_window = h2_default_window;
+    std::uint32_t max_frame_size = h2_default_max_frame_size;
+    std::uint32_t max_concurrent_streams = 200;
+    std::size_t max_header_list_size = 64 * 1024;
+    std::size_t max_body_bytes = 64 * 1024 * 1024;
+    std::size_t body_queue_frames = 16;
+    std::size_t max_queued_streams = 0;
+    bool enable_connect_protocol = true;
+    // Negotiate permessage-deflate on RFC 8441 WebSocket streams.
+    bool ws_compression{false};
+    // Largest reassembled WebSocket message; 0 uses the 16 MiB default.
+    std::size_t ws_max_message_bytes = 16 * 1024 * 1024;
+    // Rendered Alt-Svc value; see H1Limits::alt_svc.
+    std::string alt_svc;
+
+    // Rapid Reset defense (CVE-2023-44487); 0 follows max_concurrent_streams.
+    [[nodiscard]] std::size_t effective_max_queued_streams() const noexcept {
+        return max_queued_streams != 0 ? max_queued_streams : max_concurrent_streams;
+    }
+};
+
 struct EngineLimits {
     // --- shared ---
-    // Idle timeout: a connection with no bytes for this long is closed (Slowloris
-    // defense). Applies to both HTTP/1.x and HTTP/2. <= 0 disables it (the same
-    // convention net/connection.h uses for protocol detection and the TLS
-    // handshake), so no engine starts a zero-length watchdog.
+    // HTTP/3 connection idle timeout (Slowloris defense); <= 0 disables.
     std::chrono::seconds idle_timeout{120};
 
     // --- HTTP/1.x ---
@@ -35,16 +92,6 @@ struct EngineLimits {
     std::size_t max_body_bytes{64ull * 1024 * 1024};
 
     // --- WebSocket ---
-    // Per-connection cap on inbound messages the engine read-aheads while the
-    // handler is busy (typically blocked writing because the peer stopped
-    // reading). The reader keeps draining the socket into a bounded queue up to
-    // this many bytes — payload plus a per-message overhead — then stops; read()
-    // making room resumes it. This is what keeps a peer that pipelines a burst
-    // without reading from deadlocking the connection, so it should comfortably
-    // exceed the largest burst a client sends while it is not reading. 0 keeps
-    // the library default (4 MiB). Memory cost is bounded at roughly this per
-    // connection only while the application is not consuming.
-    std::size_t ws_read_ahead_bytes{4 * 1024 * 1024};
     // Negotiate permessage-deflate (RFC 7692) for WebSocket, compressing frames
     // in both directions. Off by default: it adds per-connection CPU cost, so a
     // server opts in. A WebSocket handle can further tune a single connection

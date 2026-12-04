@@ -388,6 +388,8 @@ func bodyCases() []caseSpec {
 			Headers: map[string]string{"Expect": "100-continue"},
 			Body:    bytes.Repeat([]byte("x"), 2<<20)},
 		{ID: "body.chunked_echo", Method: "POST", Path: "/echo", Body: []byte("chunked body"), Chunked: true},
+		// A second Read after EOF must report EOF, not wait for the next request.
+		{ID: "body.read_twice", Method: "POST", Path: "/body/read-twice", Body: []byte("hello"), Chunked: true},
 		{ID: "body.expect_ok", Method: "POST", Path: "/expect-ok",
 			Headers: map[string]string{"Expect": "100-continue"}, Body: []byte("hello!")},
 		{ID: "body.expect_reject", Method: "POST", Path: "/expect-reject",
@@ -618,34 +620,73 @@ func runWSOrigin(target, base string) {
 }
 
 func runWS(target, base string) {
-	url := strings.Replace(base, "http://", "ws://", 1)
-	conn, _, err := websocket.DefaultDialer.Dial(url+"/ws/echo", nil)
+	root := strings.Replace(base, "http://", "ws://", 1)
+	dialer := websocket.Dialer{HandshakeTimeout: 3 * time.Second}
+	conn, _, err := dialer.Dial(root+"/ws/echo", nil)
 	if err != nil {
 		wsObservation("ws.text", target, "", nil, err)
 		wsObservation("ws.binary", target, "", nil, err)
 		wsObservation("ws.large", target, "", nil, err)
-		return
-	}
-	defer conn.Close()
-	if err := conn.WriteMessage(websocket.TextMessage, []byte("hello")); err != nil {
-		wsObservation("ws.text", target, "", nil, err)
 	} else {
-		_, data, err := conn.ReadMessage()
-		wsObservation("ws.text", target, string(data), nil, err)
+		defer conn.Close()
+		if err := conn.WriteMessage(websocket.TextMessage, []byte("hello")); err != nil {
+			wsObservation("ws.text", target, "", nil, err)
+		} else {
+			_, data, err := conn.ReadMessage()
+			wsObservation("ws.text", target, string(data), nil, err)
+		}
+		binary := []byte{0x00, 0x01, 0xff, 0xfe}
+		if err := conn.WriteMessage(websocket.BinaryMessage, binary); err != nil {
+			wsObservation("ws.binary", target, "", nil, err)
+		} else {
+			_, data, err := conn.ReadMessage()
+			wsObservation("ws.binary", target, "", data, err)
+		}
+		large := bytes.Repeat([]byte("x"), 64*1024)
+		if err := conn.WriteMessage(websocket.TextMessage, large); err != nil {
+			wsObservation("ws.large", target, "", nil, err)
+		} else {
+			_, data, err := conn.ReadMessage()
+			wsObservation("ws.large", target, string(data), nil, err)
+		}
 	}
-	binary := []byte{0x00, 0x01, 0xff, 0xfe}
-	if err := conn.WriteMessage(websocket.BinaryMessage, binary); err != nil {
-		wsObservation("ws.binary", target, "", nil, err)
-	} else {
-		_, data, err := conn.ReadMessage()
-		wsObservation("ws.binary", target, "", data, err)
-	}
-	large := bytes.Repeat([]byte("x"), 64*1024)
-	if err := conn.WriteMessage(websocket.TextMessage, large); err != nil {
-		wsObservation("ws.large", target, "", nil, err)
-	} else {
-		_, data, err := conn.ReadMessage()
-		wsObservation("ws.large", target, string(data), nil, err)
+
+	// Middleware-style auth runs before the upgrade on both servers.
+	for _, probe := range []struct {
+		caseName string
+		auth     string
+	}{
+		{"ws.middleware_denied", ""},
+		{"ws.middleware_allowed", "Bearer letmein"},
+	} {
+		var header http.Header
+		if probe.auth != "" {
+			header = http.Header{"Authorization": {probe.auth}}
+		}
+		conn, resp, err := dialer.Dial(root+"/ws/middleware-guarded", header)
+		obs := observation{Case: probe.caseName, Target: target, Headers: map[string][]string{},
+			BodyEncoding: "utf8"}
+		if resp != nil {
+			status := resp.StatusCode
+			obs.Status = &status
+		}
+		if err != nil {
+			reason := "other"
+			obs.Error = &reason
+		}
+		if conn != nil {
+			if writeErr := conn.WriteMessage(websocket.TextMessage, []byte("hello")); writeErr != nil {
+				reason := "other"
+				obs.Error = &reason
+			} else if _, data, readErr := conn.ReadMessage(); readErr != nil {
+				reason := "other"
+				obs.Error = &reason
+			} else {
+				obs.Body = string(data)
+			}
+			_ = conn.Close()
+		}
+		emit(obs)
 	}
 }
 
@@ -691,6 +732,9 @@ func rawCases() []rawCase {
 		{ID: "raw.cl_te", Request: "POST /plain HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"},
 		{ID: "raw.duplicate_cl", Request: "POST /plain HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nbody"},
 		{ID: "raw.bad_line", Request: "GARBAGE\r\n\r\n"},
+		{ID: "raw.host_space", Request: "GET /plain HTTP/1.1\r\nHost: a b\r\n\r\n"},
+		{ID: "raw.host_at", Request: "GET /plain HTTP/1.1\r\nHost: a@b\r\n\r\n"},
+		{ID: "raw.host_empty", Request: "GET /plain HTTP/1.1\r\nHost:\r\n\r\n"},
 		{ID: "raw.obs_fold", Request: "GET /plain HTTP/1.1\r\nHost: x\r\nX-Test: a\r\n b\r\n\r\n"},
 		{ID: "raw.large_head", Request: "GET /plain HTTP/1.1\r\nHost: x\r\nX-Big: " + big + "\r\n\r\n"},
 		// The handler (/plain) never reads the body. A Content-Length body with

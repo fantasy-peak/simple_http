@@ -26,17 +26,37 @@
 // and tells us about new ones (ngtcp2 mints them); every ID it has ever
 // advertised must keep routing here, because the client may switch to any of
 // them at any time.
+//
+// Corosio shape: every endpoint of one server lives on the same single-threaded
+// io_context (model A). Receive and send are coroutines started with
+// `capy::run_async`; the socket is a QuicUdp (corosio udp_socket readiness plus
+// recvmmsg/sendmmsg with UDP_SEGMENT). The send queue is drained by the send
+// coroutine; a closed endpoint is signalled through a std::stop_source so a
+// parked socket wait is cancelled instead of hanging on a socket that is
+// deliberately not closed underneath its own awaitables.
 
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
 #include <openssl/rand.h>
 
-#include "../core/asio_compat.h"
-#include "../core/compat.h"
+#include <boost/capy/ex/async_event.hpp>
+#include <boost/capy/ex/run_async.hpp>
+#include <boost/corosio/delay.hpp>
+#include <boost/corosio/io_context.hpp>
+
+#include "simple_http/config.h"
+#include "simple_http/core/logging.h"
+#include "simple_http/core/span.h"
+#include "simple_http/core/types.h"
+#include "simple_http/quic/connection.h"
+#include "simple_http/quic/endpoint_type.h"
+#include "simple_http/quic/tls.h"
+#include "simple_http/quic/udp.h"
+#include <boost/capy/cond.hpp>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -45,34 +65,25 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
-#if defined(__linux__)
-// The GSO send path (sendmsg + UDP_SEGMENT) and the batched receive path
-// (recvmmsg) both need the raw-syscall headers; SOL_UDP and UDP_SEGMENT come
-// from the libc <netinet/udp.h> (glibc ≥ 2.36). On platforms without them the
-// endpoint falls back to plain sendto/recvfrom — the feature checks below
-// (`UDP_SEGMENT`, `SOL_UDP`) decide which half compiles.
-#include <netinet/udp.h> // SOL_UDP, UDP_SEGMENT
-#include <sys/socket.h>  // sendmsg, recvmmsg, sockaddr_storage
-#include <sys/uio.h>     // iovec
-#endif
-
-#include "../core/logging.h"
-#include "../core/span.h"
-#include "../core/types.h"
-#include "connection.h"
-#include "tls.h"
+#include <netinet/in.h>
+#include <sys/socket.h> // setsockopt, sockaddr_storage
 
 namespace simple_http::quic {
 
 // How long a Retry token stays valid. Bounded because the token is what proves
 // the client owned its address at some point, and "some point" has to expire.
 inline constexpr ngtcp2_duration kRetryTokenTimeout = 30 * NGTCP2_SECONDS;
+
+// How many queued datagrams one send() call hands to sendmmsg. QuicUdp only
+// batches within one call; the deque stays the queue of record.
+inline constexpr std::size_t kSendBatch = 32;
 
 // A Connection ID, for the endpoint's routing table.
 //
@@ -103,8 +114,8 @@ struct CidKey {
     std::uint8_t len{0};
 };
 
-// A UDP endpoint for QUIC. The fields mirror InetAddress, and that is the whole
-// difference: QUIC is another *transport*, not another address family.
+// A UDP endpoint for QUIC. QUIC is another *transport*, not another address
+// family.
 struct QuicEndpointConfig {
     QuicConnectionConfig connection{};
     // Ask the client to prove it owns its address before any state is created.
@@ -141,19 +152,20 @@ struct QuicEndpointConfig {
 };
 
 // Cross-endpoint CID routing for a SO_REUSEPORT listener. A connection lives on
-// one endpoint's executor (model A), but a peer that migrates to a new 4-tuple
-// can hash to a different socket. That socket forwards the datagram to the
-// owning endpoint instead of answering with a stateless reset.
+// the endpoint that accepted it, but a peer that migrates to a new 4-tuple can
+// hash to a different socket. That socket forwards the datagram to the owning
+// endpoint instead of answering with a stateless reset.
 //
 // The local per-endpoint table stays the fast path; this one is consulted only
-// on a miss, so the common case pays no lock.
+// on a miss, so the common case pays no lock. In the corosio tree all endpoints
+// share one io_context (model A), so forwarding is a direct call rather than a
+// post; the mutex still exists because the route() caller may be a different
+// thread than the one that registered the connection.
 template <typename ConnectionType> class SharedCidRegistry {
   public:
-    using Executor = typename ConnectionType::executor_type;
-
-    void add(const CidKey &key, const std::weak_ptr<ConnectionType> &conn, const Executor &exec) {
+    void add(const CidKey &key, const std::weak_ptr<ConnectionType> &conn, corosio::io_context &context) {
         std::lock_guard lock(m_mutex);
-        m_entries.insert_or_assign(key, Entry{conn, exec});
+        m_entries.insert_or_assign(key, Entry{conn, &context});
     }
 
     void remove(const CidKey &key) {
@@ -161,40 +173,51 @@ template <typename ConnectionType> class SharedCidRegistry {
         m_entries.erase(key);
     }
 
-    // Hands the datagram to the connection's executor. False means no live
+    // Hands the datagram to the owning connection. False means no live
     // connection owns this CID (caller may answer a stateless reset).
-    bool route(const CidKey &key, std::string_view datagram, const asio::ip::udp::endpoint &from) {
-        std::lock_guard lock(m_mutex);
-        auto it = m_entries.find(key);
-        if (it == m_entries.end())
-            return false;
-        auto conn = it->second.conn.lock();
-        if (!conn) {
-            m_entries.erase(it);
-            return false;
+    bool route(const CidKey &key, span<const std::uint8_t> datagram, const Endpoint &from) {
+        std::shared_ptr<ConnectionType> conn;
+        corosio::io_context *context = nullptr;
+        {
+            std::lock_guard lock(m_mutex);
+            auto it = m_entries.find(key);
+            if (it == m_entries.end())
+                return false;
+            conn = it->second.conn.lock();
+            if (!conn) {
+                m_entries.erase(it);
+                return false;
+            }
+            context = it->second.context;
         }
-        // post() never runs the handler inline, so holding the lock here cannot
-        // re-enter this registry. Do not log per datagram: a migrated connection
-        // forwards every packet through here.
-        asio::post(it->second.exec, [conn = std::move(conn), data = std::string{datagram}, from]() mutable {
-            conn->on_datagram(
-                span<const std::uint8_t>{reinterpret_cast<const std::uint8_t *>(data.data()), data.size()}, from);
-        });
+        // Deliver on the owning endpoint's io_context: a migrated peer can hash
+        // to a different SO_REUSEPORT socket. The datagram is copied because
+        // the receive scratch is reused as soon as this returns.
+        std::string data{reinterpret_cast<const char *>(datagram.data()), datagram.size()};
+        capy::run_async(context->get_executor())(deliver(std::move(conn), std::move(data), from));
         return true;
     }
 
   private:
     struct Entry {
         std::weak_ptr<ConnectionType> conn;
-        Executor exec;
+        corosio::io_context *context;
     };
+
+    static capy::task<void> deliver(std::shared_ptr<ConnectionType> conn, std::string data, Endpoint from) {
+        conn->on_datagram(span<const std::uint8_t>{reinterpret_cast<const std::uint8_t *>(data.data()), data.size()},
+                          from);
+        co_return;
+    }
+
     std::mutex m_mutex;
     std::unordered_map<CidKey, Entry, CidKey::Hash> m_entries;
 };
 
-template <typename Executor> class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint<Executor>> {
+class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
   public:
-    using Connection = QuicConnection<Executor>;
+    using Connection = QuicConnection;
+    using executor_type = corosio::io_context &;
 
     // What to do with a connection once it exists. The server supplies this; it
     // is where the HTTP/3 engine is built, which is what keeps this file free of
@@ -203,10 +226,10 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
     // releases its bookkeeping.
     using ServeFn = std::function<void(std::shared_ptr<Connection>, std::function<void()>)>;
 
-    QuicEndpoint(Executor exec, SSL_CTX *ssl_ctx, QuicEndpointConfig config, ServeFn serve,
+    QuicEndpoint(corosio::io_context &context, SSL_CTX *ssl_ctx, QuicEndpointConfig config, ServeFn serve,
                  std::shared_ptr<SharedCidRegistry<Connection>> shared_cids = nullptr)
-        : m_executor(std::move(exec)), m_socket(m_executor), m_ssl_ctx(ssl_ctx), m_config(std::move(config)),
-          m_serve(std::move(serve)), m_shared_cids(std::move(shared_cids)) {
+        : m_context(context), m_ssl_ctx(ssl_ctx), m_config(std::move(config)), m_serve(std::move(serve)),
+          m_shared_cids(std::move(shared_cids)) {
         if (m_config.use_shared_secret) {
             m_secret = m_config.shared_secret;
         } else if (RAND_bytes(m_secret.data(), static_cast<int>(m_secret.size())) != 1) {
@@ -216,81 +239,66 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
 
     QuicEndpoint(const QuicEndpoint &) = delete;
     QuicEndpoint &operator=(const QuicEndpoint &) = delete;
+    QuicEndpoint(QuicEndpoint &&) = delete;
+    QuicEndpoint &operator=(QuicEndpoint &&) = delete;
 
     // Bind the socket. Returns false and reports why on failure.
-    bool open(const asio::ip::udp::endpoint &endpoint, bool reuse_port, error_code &ec) {
-        m_socket.open(endpoint.protocol(), ec);
-        if (ec)
+    //
+    // QuicUdp opens and binds in its constructor and reports failure by
+    // throwing std::system_error (a startup-time error), so this adapter turns
+    // that back into the error_code the old open() contract promised.
+    bool open(const Endpoint &endpoint, bool reuse_port, error_code &ec) {
+        try {
+            m_socket = std::make_unique<QuicUdp>(m_context, endpoint.to_corosio(), reuse_port);
+        } catch (const std::system_error &error) {
+            ec = error.code();
             return false;
-        // Load-bearing, not decoration: the receive and send paths touch the
-        // native handle directly (recvmmsg / sendmsg), and asio leaves a socket
-        // *blocking* until the first async op switches it. A blocking recvmmsg
-        // would freeze the whole io_context thread — the receive loop would
-        // never come back to the event loop. asio itself is fine with a
-        // non-blocking socket; its speculative poll covers readiness.
-        m_socket.non_blocking(true);
-        if (reuse_port) {
-            m_socket.set_option(asio::socket_base::reuse_address(true), ec);
-            if (ec) {
-                SIMPLE_HTTP_ERROR_LOG("quic: SO_REUSEADDR: {}", ec.message());
-                ec.clear();
-            }
-#ifdef SO_REUSEPORT
-            int one = 1;
-            ::setsockopt(m_socket.native_handle(), SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
-#endif
+        } catch (const std::exception &) {
+            ec = make_errc_code(std::errc::io_error);
+            return false;
         }
         // A generous receive buffer: QUIC's own flow control is the real limit,
-        // and a small kernel buffer turns a burst into avoidable loss.
-        m_socket.set_option(asio::socket_base::receive_buffer_size(8 * 1024 * 1024), ec);
-        ec.clear();
-        m_socket.bind(endpoint, ec);
-        if (ec)
-            return false;
+        // and a small kernel buffer turns a burst into avoidable loss. The
+        // socket is already open and bound, so this is a post-bind tuning
+        // knob; QuicUdp itself sets SO_REUSEPORT before bind when asked.
+        const int receive_buffer = 8 * 1024 * 1024;
+        (void)::setsockopt(m_socket->native_handle(), SOL_SOCKET, SO_RCVBUF, &receive_buffer, sizeof receive_buffer);
         return true;
     }
 
-    [[nodiscard]] std::uint16_t port() const {
-        error_code ec;
-        const auto endpoint = m_socket.local_endpoint(ec);
-        return ec ? 0 : endpoint.port();
-    }
+    [[nodiscard]] std::uint16_t port() const { return m_socket ? m_socket->local_endpoint().port() : 0; }
 
-    // Start reading. Returns immediately; the receive and send loops run until
-    // close().
+    // Start reading and sending. Returns immediately; both coroutines run
+    // until close().
     void start() {
-        if (m_started)
+        if (m_started || !m_socket)
             return;
         m_started = true;
-        receive_loop();
-        send_loop();
+        // Each coroutine is launched with the endpoint's stop token, so close()
+        // cancels whichever socket wait is parked instead of leaving it to the
+        // io_context teardown.
+        auto self = this->shared_from_this();
+        capy::run_async(m_context.get_executor(), m_stop.get_token())(receive_loop(self));
+        capy::run_async(m_context.get_executor(), m_stop.get_token())(send_loop(std::move(self)));
     }
 
-    Executor get_executor() const { return m_executor; }
+    executor_type get_executor() const { return m_context; }
 
     // Stop listening. Connections are left alone; use shutdown_connections()
-    // first to wind them down. Safe from any thread: the socket and the send
-    // queue are only ever touched on this endpoint's executor.
-    void close() {
-        auto self = this->shared_from_this();
-        asio::dispatch(m_executor, [self] { self->close_on_executor(); });
-    }
+    // first to wind them down. In model A this runs on the endpoint's
+    // single-threaded io_context, like every other member.
+    void close() { close_on_executor(); }
 
     // Ask every live connection to close. This is the shutdown path the Server
     // uses: it is not a connection error, so each connection gets a proper
-    // application close rather than a silent socket drop. The CID table is
-    // endpoint-thread state, so the work is posted there rather than walked from
-    // the caller's thread.
-    void shutdown_connections() {
-        auto self = this->shared_from_this();
-        asio::dispatch(m_executor, [self] { self->shutdown_connections_on_executor(); });
-    }
+    // application close rather than a silent socket drop.
+    void shutdown_connections() { shutdown_connections_on_executor(); }
 
-    // Both of the above, on the endpoint's executor, with the socket closed only
-    // after the datagrams the closes just queued (CONNECTION_CLOSE) have been
-    // flushed. The Server posts this and waits before stopping its io_context
-    // pool — otherwise receive_loop stays parked on the UDP socket and every
-    // stop() pays the pool's full drain grace.
+    // Both of the above, with the queued CONNECTION_CLOSE datagrams flushed
+    // before the io_context stops. The Server calls this on the endpoint's
+    // executor before tearing the pool down — otherwise receive_loop stays
+    // parked on the UDP socket and every stop() pays the pool's full drain
+    // grace.
     void shutdown_on_executor() {
         shutdown_connections_on_executor();
         close_on_executor();
@@ -310,20 +318,20 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
         if (m_closed)
             return;
         m_closed = true;
-        if (m_socket.is_open()) {
-            // Connection::close() built CONNECTION_CLOSE synchronously and queued
-            // it; the send loop is parked on m_send_wake, so flush here before
-            // the socket goes. Best-effort, like every other send on this path:
-            // a full socket buffer means the peer gets the timeout instead.
-            while (!m_send_queue.empty()) {
-                SendItem item = std::move(m_send_queue.front());
-                m_send_queue.pop_front();
-                (void)raw_send(m_socket.native_handle(), item);
-            }
-            error_code ec;
-            (void)m_socket.close(ec);
+        // Cancels the parked receive and send waits. The socket itself is not
+        // closed here: its awaitables keep a reference, and destroying the
+        // socket underneath them would be a use-after-free.
+        m_stop.request_stop();
+        // Connection::close() built CONNECTION_CLOSE synchronously and queued
+        // it. Flush it best-effort, like every other send on this path: a full
+        // socket buffer means the peer gets the timeout instead. If a send is
+        // in flight its wait was just cancelled, and send_loop performs this
+        // flush on the way out — touching the deque here would race the
+        // iovecs it handed to the kernel.
+        if (!m_send_inflight) {
+            flush_send_queue();
         }
-        (void)m_send_wake.try_send(error_code{});
+        m_send_wake.set();
     }
 
     using ConnectionPtr = std::shared_ptr<Connection>;
@@ -334,106 +342,76 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
         // `datagram_size` follows the max_udp_payload_size this endpoint
         // advertises: the peer may send up to it, so a fixed kMaxDatagram slot
         // would truncate larger datagrams.
-        explicit RecvState(std::size_t datagram_size) : datagram_size(datagram_size) {
-#if defined(__linux__)
+        explicit RecvState(std::size_t slot_size) : datagram_size(slot_size) {
             // One large scratch the batch reads into (reused across calls: every
             // datagram is consumed synchronously and copied where it needs to
             // live, so nothing references it after the batch is processed).
-            scratch.resize(kRecvBatch * datagram_size);
-#else
-            buffer.resize(datagram_size);
-#endif
+            scratch.resize(kRecvBatch * slot_size);
         }
         std::size_t datagram_size;
-#if defined(__linux__)
         std::vector<std::uint8_t> scratch;
-        std::array<asio::ip::udp::endpoint, kRecvBatch> from{};
+        std::array<Endpoint, kRecvBatch> from{};
         std::array<iovec, kRecvBatch> iov{};
         std::array<mmsghdr, kRecvBatch> msgs{};
-#else
-        std::vector<std::uint8_t> buffer;
-        asio::ip::udp::endpoint remote{};
-#endif
     };
 
-    void receive_loop() {
-        auto state = std::make_shared<RecvState>(max_datagram_size(m_config.connection.max_udp_payload_size));
-#if defined(__linux__)
+    static capy::task<> receive_loop(std::shared_ptr<QuicEndpoint> self) {
+        RecvState state(max_datagram_size(self->m_config.connection.max_udp_payload_size));
         for (std::size_t i = 0; i < kRecvBatch; ++i) {
-            state->iov[i].iov_base = state->scratch.data() + (i * state->datagram_size);
-            state->iov[i].iov_len = state->datagram_size;
-            state->msgs[i].msg_hdr.msg_iov = &state->iov[i];
-            state->msgs[i].msg_hdr.msg_iovlen = 1;
-            state->msgs[i].msg_hdr.msg_name = state->from[i].data();
-            state->msgs[i].msg_hdr.msg_namelen = state->from[i].capacity();
+            state.iov[i].iov_base = state.scratch.data() + (i * state.datagram_size);
+            state.iov[i].iov_len = state.datagram_size;
+            state.msgs[i].msg_hdr.msg_iov = &state.iov[i];
+            state.msgs[i].msg_hdr.msg_iovlen = 1;
+            state.msgs[i].msg_hdr.msg_name = state.from[i].data();
+            state.msgs[i].msg_hdr.msg_namelen = static_cast<socklen_t>(state.from[i].capacity());
         }
-#endif
-        receive_wait(std::move(state));
-    }
 
-    void receive_wait(std::shared_ptr<RecvState> state) {
-        auto self = this->shared_from_this();
-#if defined(__linux__)
-        m_socket.async_wait(asio::ip::udp::socket::wait_read, [self, state](error_code ec) {
+        for (;;) {
+            if (self->m_closed)
+                break;
+            // QuicUdp waits for readability, then drains one recvmmsg batch.
+            // Looping here keeps a burst from costing one event-loop wake-up
+            // per packet; the readiness wait is satisfied immediately while
+            // the socket still has datagrams queued.
+            auto [ec, count] = co_await self->m_socket->receive(state.msgs.data(), kRecvBatch);
             if (ec) {
-                if (ec == asio::error::operation_aborted)
-                    return;
-                self->receive_wait(std::move(state));
-                return;
-            }
-            // Readiness first, then drain with recvmmsg until the socket is
-            // empty: one event-loop wake-up serves a whole batch of datagrams
-            // instead of one syscall per packet.
-            for (;;) {
-                const int n = static_cast<int>(
-                    ::recvmmsg(self->m_socket.native_handle(), state->msgs.data(), kRecvBatch, 0, nullptr));
-                if (n <= 0) {
-                    // EAGAIN/EWOULDBLOCK = drained; EINTR = try again next turn.
-                    // A connection-refused here means a previous send drew an
-                    // ICMP port-unreachable -- not fatal, nothing to reply to.
+                // Cancellation / teardown ends the loop. Everything else is
+                // transient and must not kill the listener: a previous send
+                // can draw an ICMP port-unreachable, which surfaces here as
+                // ECONNREFUSED on the next recvmmsg (the old loop re-armed on
+                // it too), and EINTR is likewise not a reason to stop.
+                if (self->m_closed || ec == capy::cond::canceled || ec == std::errc::bad_file_descriptor) {
                     break;
                 }
-                for (int i = 0; i < n; ++i) {
-                    if (state->msgs[i].msg_len == 0)
-                        continue;
-                    state->from[i].resize(state->msgs[i].msg_hdr.msg_namelen);
-                    self->handle_datagram(
-                        span<const std::uint8_t>{state->scratch.data() +
-                                                     (static_cast<std::size_t>(i) * state->datagram_size),
-                                                 static_cast<std::size_t>(state->msgs[i].msg_len)},
-                        state->from[i]);
-                }
+                continue;
             }
-            self->receive_wait(std::move(state));
-        });
-#else
-        m_socket.async_receive_from(
-            asio::buffer(state->buffer), state->remote, [self, state](error_code ec, std::size_t n) {
-                if (ec) {
-                    if (ec == asio::error::operation_aborted)
-                        return;
-                    // A connection-refused on a UDP socket means a previous send
-                    // drew an ICMP port-unreachable. Not fatal, and there is
-                    // nothing to reply to.
-                    self->receive_wait(std::move(state));
-                    return;
+            if (count == 0)
+                continue;
+            for (std::size_t i = 0; i < count; ++i) {
+                if (state.msgs[i].msg_len == 0) {
+                    continue;
                 }
-                if (n != 0) {
-                    self->handle_datagram(span<const std::uint8_t>{state->buffer.data(), n}, state->remote);
-                }
-                self->receive_wait(std::move(state));
-            });
-#endif
+                state.from[i].resize(state.msgs[i].msg_hdr.msg_namelen);
+                self->handle_datagram(span<const std::uint8_t>{state.scratch.data() + (i * state.datagram_size),
+                                                               static_cast<std::size_t>(state.msgs[i].msg_len)},
+                                      state.from[i]);
+                // recvmmsg overwrites msg_namelen only for the datagrams it
+                // returns; restore capacity for this slot's next use.
+                state.msgs[i].msg_hdr.msg_namelen = static_cast<socklen_t>(state.from[i].capacity());
+            }
+        }
     }
 
-    void handle_datagram(span<const std::uint8_t> data, const asio::ip::udp::endpoint &remote) {
+    void handle_datagram(span<const std::uint8_t> data, const Endpoint &remote) {
+        if (m_closed)
+            return;
         ngtcp2_version_cid vc{};
         // RFC 9000 §17.2 caps a connection ID at NGTCP2_MAX_CIDLEN (20)
         // octets. The configured length is a public knob; passing an
         // unchecked one to ngtcp2_pkt_decode_version_cid lets vc.dcidlen
         // exceed the fixed ngtcp2_cid buffer used by send_stateless_reset.
         const std::size_t scid_len = std::min<std::size_t>(m_config.connection.connection_id_length, NGTCP2_MAX_CIDLEN);
-        switch (const int rv = ngtcp2_pkt_decode_version_cid(&vc, data.data(), data.size(), scid_len)) {
+        switch (ngtcp2_pkt_decode_version_cid(&vc, data.data(), data.size(), scid_len)) {
         case 0:
             break;
         case NGTCP2_ERR_VERSION_NEGOTIATION:
@@ -461,9 +439,7 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
         // Not ours locally. A migrating peer can hash to a different
         // SO_REUSEPORT socket even though the connection lives here; forward it
         // to the owning endpoint before treating the CID as unknown.
-        if (m_shared_cids &&
-            m_shared_cids->route(key, std::string_view{reinterpret_cast<const char *>(data.data()), data.size()},
-                                 remote)) {
+        if (m_shared_cids && m_shared_cids->route(key, data, remote)) {
             return;
         }
 
@@ -553,11 +529,7 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
         bootstrap.token = std::move(token);
         bootstrap.token_type = token_type;
 
-        auto self = this;
-        error_code local_ec;
-        auto local = m_socket.local_endpoint(local_ec);
-        if (local_ec)
-            local = asio::ip::udp::endpoint{};
+        const Endpoint local = m_socket ? Endpoint::from(m_socket->local_endpoint()) : Endpoint{};
 
         // The Initial is well-formed and all stateless work is done: only now
         // does accepting it allocate connection state, so this is the point the
@@ -567,44 +539,82 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
             return;
         }
 
-        auto conn = std::make_shared<Connection>(m_executor, m_ssl_ctx, m_config.connection, bootstrap,
-                                                 m_config.supported_versions, local, remote,
-                                                 span<const std::uint8_t>{m_secret.data(), m_secret.size()},
-                                                 [self](SendItem &&item) { self->queue_datagram(std::move(item)); });
+        std::shared_ptr<Connection> conn;
+        try {
+            auto self = this->shared_from_this();
+            conn = std::make_shared<Connection>(m_context, m_ssl_ctx, m_config.connection, bootstrap,
+                                                m_config.supported_versions, local, remote,
+                                                span<const std::uint8_t>{m_secret.data(), m_secret.size()},
+                                                [weak = std::weak_ptr<QuicEndpoint>(self)](SendItem &&item) {
+                                                    if (auto endpoint = weak.lock()) {
+                                                        endpoint->queue_datagram(std::move(item));
+                                                    }
+                                                });
+        } catch (const std::bad_alloc &) {
+            release_connection();
+            SIMPLE_HTTP_ERROR_LOG("quic: allocation failed for a new connection");
+            return;
+        }
         if (conn->init_failed()) {
             release_connection();
             SIMPLE_HTTP_ERROR_LOG("quic: could not set up TLS for a new connection");
             return;
         }
-        // Every CID ngtcp2 may hand out later has to route here too. Without
-        // this a client that migrates to a fresh connection ID becomes
-        // unreachable — and its packets look exactly like those of a connection
-        // that never existed.
-        conn->set_cid_callbacks(
-            [self, weak = std::weak_ptr<Connection>(conn)](span<const std::uint8_t> cid, span<const std::uint8_t>) {
-                self->associate_cid(cid, weak);
-            },
-            [self](span<const std::uint8_t> cid) { self->dissociate_cid(cid); });
+        auto self = this->shared_from_this();
+        try {
+            // Every CID ngtcp2 may hand out later has to route here too. Without
+            // this a client that migrates to a fresh connection ID becomes
+            // unreachable — and its packets look exactly like those of a
+            // connection that never existed.
+            conn->set_cid_callbacks(
+                [self, weak = std::weak_ptr<Connection>(conn)](span<const std::uint8_t> cid, span<const std::uint8_t>) {
+                    self->associate_cid(cid, weak);
+                },
+                [self](span<const std::uint8_t> cid) { self->dissociate_cid(cid); });
 
-        if (!conn->init()) {
+            if (!conn->init()) {
+                release_connection();
+                SIMPLE_HTTP_ERROR_LOG("quic: ngtcp2 could not create a connection");
+                return;
+            }
+            // The Initial itself still has to be delivered — it carries the
+            // ClientHello. Our own Source Connection ID is already in the table:
+            // `init()` walks the IDs ngtcp2 pre-allocated and registers each one.
+            //
+            // The client's initial DCID must route here too. A ClientHello that
+            // carries a large PSK (or many extensions) is split across several
+            // Initial packets; all of them — and any Initial retransmission —
+            // use the same client-chosen DCID, not one of our server SCIDs yet.
+            // Without this entry each fragment looks like a new connection, the
+            // ClientHello is never reassembled, and no session ticket is ever
+            // decrypted.
+            associate_cid(span<const std::uint8_t>{vc.dcid, vc.dcidlen}, std::weak_ptr<Connection>(conn));
+            conn->on_datagram(data, remote);
+
+            serve(conn);
+        } catch (const std::bad_alloc &) {
             release_connection();
-            SIMPLE_HTTP_ERROR_LOG("quic: ngtcp2 could not create a connection");
-            return;
+            forget_cids(conn.get());
+            SIMPLE_HTTP_ERROR_LOG("quic: allocation failed while starting a connection");
         }
-        // The Initial itself still has to be delivered — it carries the
-        // ClientHello. Our own Source Connection ID is already in the table:
-        // `init()` walks the IDs ngtcp2 pre-allocated and registers each one.
-        //
-        // The client's initial DCID must route here too. A ClientHello that
-        // carries a large PSK (or many extensions) is split across several
-        // Initial packets; all of them — and any Initial retransmission — use
-        // the same client-chosen DCID, not one of our server SCIDs yet. Without
-        // this entry each fragment looks like a new connection, the ClientHello
-        // is never reassembled, and no session ticket is ever decrypted.
-        associate_cid(span<const std::uint8_t>{vc.dcid, vc.dcidlen}, std::weak_ptr<Connection>(conn));
-        conn->on_datagram(data, remote);
+    }
 
-        serve(conn);
+    // Wait for a connection to finish, then drop its bookkeeping. The old tree
+    // used a token-based async_await_closed callback; the coroutine form keeps
+    // the same "one waiter per finished connection" accounting.
+    // A peer that has not yet processed our CONNECTION_CLOSE may send one more
+    // packet. If its CIDs were forgotten already, that packet looks like an
+    // unknown short-header packet and gets a stateless reset — which races with
+    // (and at the client can replace) the transport error we just sent. Keep the
+    // CID entries routable briefly after close; late packets reach the closed
+    // connection, whose on_datagram drops them.
+    static constexpr auto kClosedCidHold = std::chrono::seconds(1);
+
+    static capy::task<> await_and_forget(std::shared_ptr<QuicEndpoint> self, std::shared_ptr<Connection> conn) {
+        co_await conn->await_closed();
+        self->release_connection();
+        (void)co_await corosio::delay(kClosedCidHold);
+        self->forget_cids(conn.get());
     }
 
     void serve(ConnectionPtr conn) {
@@ -613,13 +623,7 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
         // bookkeeping entry afterwards.
         auto self = this->shared_from_this();
         m_serve(conn, [self, conn]() mutable {
-            conn->async_await_closed([self, conn]() mutable {
-                // Its IDs are dead with it: nothing can route to this connection
-                // again, and the weak entries would otherwise outlive it by the
-                // process.
-                self->forget_cids(conn.get());
-                self->release_connection();
-            });
+            capy::run_async(self->m_context.get_executor())(await_and_forget(std::move(self), std::move(conn)));
         });
     }
 
@@ -674,7 +678,7 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
         const CidKey key = cid_key(cid.data(), cid.size());
         m_by_cid[key] = conn;
         if (m_shared_cids)
-            m_shared_cids->add(key, conn, m_executor);
+            m_shared_cids->add(key, conn, m_context);
         // Remember which keys this connection owns. ngtcp2 retires an ID through
         // its `remove_connection_id` callback, but it does not call that on
         // teardown — `ngtcp2_conn_del` only frees memory. Without this list every
@@ -724,9 +728,9 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
     // --- stateless answers --------------------------------------------------
 
     // These build their datagram in a stack buffer, so the payload is copied
-    // into the queued item — the cheap move path below is for the connection's
+    // into the queued item — the cheap move path is for the connection's
     // persistent send buffers; these are one-per-connection events at most.
-    void queue_datagram_copy(span<const std::uint8_t> data, const asio::ip::udp::endpoint &to) {
+    void queue_datagram_copy(span<const std::uint8_t> data, const Endpoint &to) {
         if (m_closed)
             return;
         SendItem item;
@@ -735,7 +739,7 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
         queue_datagram(std::move(item));
     }
 
-    void send_version_negotiation(const ngtcp2_version_cid &vc, const asio::ip::udp::endpoint &remote) {
+    void send_version_negotiation(const ngtcp2_version_cid &vc, const Endpoint &remote) {
         std::array<std::uint8_t, kMaxDatagram> buf;
         // The server must swap the connection IDs in its answer (§6.1): the
         // client checks that its own SCID came back as the DCID, which is what
@@ -747,7 +751,7 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
             queue_datagram_copy(span<const std::uint8_t>{buf.data(), static_cast<std::size_t>(n)}, remote);
     }
 
-    void send_retry(const ngtcp2_pkt_hd &hd, const ngtcp2_version_cid &vc, const asio::ip::udp::endpoint &remote) {
+    void send_retry(const ngtcp2_pkt_hd &hd, const ngtcp2_version_cid &vc, const Endpoint &remote) {
         std::array<std::uint8_t, kMaxDatagram> buf;
         std::array<std::uint8_t, NGTCP2_CRYPTO_MAX_RETRY_TOKENLEN2> token;
         // The Retry's own Source Connection ID, which the client will echo as
@@ -775,8 +779,7 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
             queue_datagram_copy(span<const std::uint8_t>{buf.data(), static_cast<std::size_t>(n)}, remote);
     }
 
-    void send_stateless_reset(std::size_t packet_len, const ngtcp2_version_cid &vc,
-                              const asio::ip::udp::endpoint &remote) {
+    void send_stateless_reset(std::size_t packet_len, const ngtcp2_version_cid &vc, const Endpoint &remote) {
         // RFC 9000 §10.3: a reset is at least 21 octets (token + 5 random) and
         // strictly smaller than the packet it answers. A packet too small to fit
         // a valid reset is simply dropped.
@@ -830,47 +833,89 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
         if (m_closed)
             return;
         m_send_queue.emplace_back(std::move(item));
-        (void)m_send_wake.try_send(error_code{});
+        m_send_wake.set();
     }
 
-    // One datagram on the wire (shared with the HTTP/3 client, see
-    // quic::raw_send_datagram). Returns the number of bytes handed to the
-    // kernel, or -1 with errno set.
-    static int raw_send(int fd, const SendItem &item) { return raw_send_datagram(fd, item); }
-
-    void send_loop() {
-        auto self = this->shared_from_this();
-        m_send_wake.async_receive([self](error_code) {
-            if (self->m_closed)
-                return;
-            self->drain_send();
-        });
-    }
-
-    // Drain the queue without recursion. A datagram the kernel refuses with
-    // EAGAIN goes back to the front and waits for writability; every other
-    // error drops it (QUIC retransmits, and ngtcp2 owns the deadline).
-    void drain_send() {
-        while (!m_closed && !m_send_queue.empty()) {
+    // Synchronous best-effort drain, used only when no send is in flight (or
+    // after the in-flight one has returned). Returns nothing: a datagram the
+    // kernel refuses is dropped, because QUIC retransmits and ngtcp2 owns the
+    // deadline.
+    void flush_send_queue() {
+        if (!m_socket) {
+            m_send_queue.clear();
+            return;
+        }
+        const int fd = m_socket->native_handle();
+        while (!m_send_queue.empty()) {
             SendItem item = std::move(m_send_queue.front());
             m_send_queue.pop_front();
-            const int r = raw_send(m_socket.native_handle(), item);
-            if (r < 0) {
-                const int e = errno;
-                if (e == EAGAIN || e == EWOULDBLOCK) {
-                    m_send_queue.push_front(std::move(item));
-                    auto self = this->shared_from_this();
-                    m_socket.async_wait(asio::ip::udp::socket::wait_write, [self](error_code) { self->drain_send(); });
-                    return;
-                }
-            }
+            (void)raw_send_datagram(fd, item);
         }
-        if (!m_closed)
-            send_loop();
     }
 
-    Executor m_executor;
-    asio::ip::udp::socket m_socket;
+    static capy::task<> send_loop(std::shared_ptr<QuicEndpoint> self) {
+        for (;;) {
+            if (self->m_closed && self->m_send_queue.empty())
+                break;
+
+            if (!self->m_send_queue.empty()) {
+                // Move a batch out of the queue. The items must stay alive and
+                // unmoved until send() completes: its iovecs point into them.
+                // deque guarantees references to existing elements survive
+                // push_back, and nothing else pops these while we own them.
+                std::vector<SendItem> inflight;
+                inflight.reserve(kSendBatch);
+                while (!self->m_send_queue.empty() && inflight.size() < kSendBatch) {
+                    inflight.push_back(std::move(self->m_send_queue.front()));
+                    self->m_send_queue.pop_front();
+                }
+
+                std::vector<UdpSendItem> batch(inflight.size());
+                for (std::size_t i = 0; i < inflight.size(); ++i) {
+                    std::memcpy(&batch[i].address, inflight[i].to.data(), inflight[i].to.size());
+                    batch[i].address_length = static_cast<socklen_t>(inflight[i].to.size());
+                    batch[i].iov.iov_base = inflight[i].data.data();
+                    batch[i].iov.iov_len = inflight[i].data.size();
+                    batch[i].segment_size = inflight[i].gso_size;
+                }
+
+                self->m_send_inflight = true;
+                auto [ec, sent] = co_await self->m_socket->send(batch.data(), batch.size());
+                self->m_send_inflight = false;
+
+                if (self->m_closed) {
+                    // close_on_executor() deferred the flush to us; return the
+                    // part sendmmsg did not take and flush the rest. This is
+                    // the last chance for the CONNECTION_CLOSE datagrams.
+                    for (std::size_t i = inflight.size(); i > sent; --i) {
+                        self->m_send_queue.push_front(std::move(inflight[i - 1]));
+                    }
+                    self->flush_send_queue();
+                    break;
+                }
+                if (ec) {
+                    // A send error is not fatal: QUIC retransmits and ngtcp2
+                    // owns the deadline. Drop the batch (like a non-EAGAIN
+                    // errno on the old path) and keep draining.
+                    continue;
+                }
+                // sendmmsg may have accepted only a prefix; return the rest to
+                // the front, order preserved, and retry.
+                for (std::size_t i = inflight.size(); i > sent; --i) {
+                    self->m_send_queue.push_front(std::move(inflight[i - 1]));
+                }
+                continue;
+            }
+
+            self->m_send_wake.clear();
+            auto [ec] = co_await self->m_send_wake.wait();
+            if (ec == capy::cond::canceled)
+                break;
+        }
+    }
+
+    corosio::io_context &m_context;
+    std::unique_ptr<QuicUdp> m_socket;
     SSL_CTX *m_ssl_ctx;
     QuicEndpointConfig m_config;
     ServeFn m_serve;
@@ -884,7 +929,11 @@ template <typename Executor> class QuicEndpoint : public std::enable_shared_from
     std::unordered_map<const Connection *, std::vector<CidKey>> m_cids_by_conn;
 
     std::deque<SendItem> m_send_queue;
-    asio::experimental::concurrent_channel<void(error_code)> m_send_wake{m_executor, 128};
+    capy::async_event m_send_wake;
+    std::stop_source m_stop;
+    // True while send_loop is parked inside QuicUdp::send(). close() must not
+    // touch the queue then: the iovecs handed to the kernel point into it.
+    bool m_send_inflight{false};
     bool m_started{false};
     bool m_closed{false};
 };

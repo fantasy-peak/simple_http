@@ -81,6 +81,9 @@ CASE_OPTIONS: dict[str, dict] = {
     "ws.origin_allowed": {"body_mode": "none"},
     "ws.origin_denied": {"body_mode": "none", "ignore_headers": ["content-type"]},
     "ws.origin_missing": {"body_mode": "none", "ignore_headers": ["content-type"]},
+    # The auth gate runs before the upgrade; the denial bodies differ.
+    "ws.middleware_denied": {"body_mode": "none", "ignore_headers": ["content-type"]},
+    "ws.middleware_allowed": {"body_mode": "exact"},
     "static.index": {"body_mode": "exact"},
     "static.file": {"body_mode": "exact"},
     "static.spa": {"body_mode": "exact"},
@@ -193,7 +196,8 @@ def run_h2raw(probe: Path, report_dir: Path, registry: dict) -> int:
     output = report_dir / "h2raw.log"
     stderr_path = report_dir / "h2raw.stderr"
     result = run_probe([str(probe), "--h2c", "http://127.0.0.1:7821",
-                        "--sniff", "http://127.0.0.1:7820"], output)
+                        "--sniff", "http://127.0.0.1:7820",
+                        "--go", "http://127.0.0.1:7831"], output)
     stderr_path.write_text(result.stderr or "", encoding="utf-8")
     report = harness.DiffReport("server-h2raw", registry)
     found = False

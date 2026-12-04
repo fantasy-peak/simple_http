@@ -1,0 +1,200 @@
+#pragma once
+
+// Buffered HTTP reverse proxy (not a CONNECT tunnel).
+
+#include <algorithm>
+#include <charconv>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "simple_http/client.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/http_status.h"
+#include "simple_http/core/types.h"
+#include "simple_http/core/url_parse.h"
+#include "simple_http/request.h"
+#include "simple_http/response.h"
+#include "simple_http/router.h"
+
+namespace simple_http {
+
+inline constexpr std::size_t http_proxy_max_request_body = 64u * 1024 * 1024;
+inline constexpr std::size_t http_proxy_max_response_body = 64u * 1024 * 1024;
+
+namespace detail {
+
+inline bool proxy_drops_request_field(std::string_view name) {
+    return is_hop_by_hop_field(name) || name == "forwarded" || name == "x-forwarded-for" ||
+           name == "x-forwarded-host" || name == "x-forwarded-proto" || name == "host";
+}
+
+inline bool proxy_drops_response_field(std::string_view name) {
+    return is_hop_by_hop_field(name) || name == "content-length" || name == "transfer-encoding";
+}
+
+inline bool drops_by_token(std::string_view name, const std::vector<std::string> &tokens) {
+    return std::find(tokens.begin(), tokens.end(), name) != tokens.end();
+}
+
+inline capy::task<void> run_http_proxy(Request &req, Response &res, const HttpProxyTarget &target) {
+    const auto fail = [&req, &res, &target](int code, Error ec, std::string_view text) -> capy::task<void> {
+        if (res.started()) {
+            co_return;
+        }
+        if (target.hooks.error_handler) {
+            co_await target.hooks.error_handler(res, req, ec);
+            co_return;
+        }
+        res.status(code).content_type("text/plain");
+        co_await res.send(std::string(text));
+    };
+
+    if (req.method() == Method::Connect) {
+        co_await fail(status::method_not_allowed, make_error_code(std::errc::operation_not_supported),
+                      "method not allowed");
+        co_return;
+    }
+    if (req.context() == nullptr) {
+        co_await fail(status::internal_server_error, make_error_code(std::errc::invalid_argument),
+                      "proxy requires a server context");
+        co_return;
+    }
+
+    std::string forwarded = target.rewrite_path.empty() ? std::string(req.target()) : target.rewrite_path;
+    if (!target.rewrite_path.empty() && forwarded.find('?') == std::string::npos && !req.query().empty()) {
+        forwarded.push_back('?');
+        forwarded.append(req.query());
+    }
+    if (contains_ctl(req.method_token()) || contains_ctl(forwarded)) {
+        co_await fail(status::bad_request, make_error_code(std::errc::invalid_argument), "bad request");
+        co_return;
+    }
+
+    const auto inbound_tokens = connection_tokens(req.headers());
+    Headers out_headers;
+    for (const auto &[name, value] : req.headers()) {
+        if (proxy_drops_request_field(name) || drops_by_token(name, inbound_tokens)) {
+            continue;
+        }
+        out_headers.add(name, value);
+    }
+    std::string xff;
+    if (target.preserve_inbound_forwarding) {
+        if (const auto inbound = req.header("x-forwarded-for"); inbound && !inbound->empty()) {
+            xff.assign(*inbound);
+        }
+    }
+    xff = xff.empty() ? std::string(req.peer()) : xff + ", " + std::string(req.peer());
+    out_headers.add_lower("x-forwarded-for", std::move(xff));
+    out_headers.add_lower("x-forwarded-proto", req.secure() ? "https" : "http");
+    if (const auto host = req.header("host")) {
+        out_headers.add_lower("x-forwarded-host", std::string(*host));
+    }
+    if (!target.host_header.empty()) {
+        if (contains_ctl(target.host_header)) {
+            co_await fail(status::bad_request, make_error_code(std::errc::invalid_argument), "bad request");
+            co_return;
+        }
+        out_headers.add_lower("host", target.host_header);
+    } else if (target.preserve_host) {
+        if (const auto host = req.header("host")) {
+            out_headers.add_lower("host", std::string(*host));
+        }
+    } else {
+        out_headers.add_lower("host", target.port == 0 ? target.host : target.host + ":" + std::to_string(target.port));
+    }
+
+    Request outbound(req.method(), std::string(req.method_token()), Version::Http11, forwarded, std::move(out_headers),
+                     Body(Body::Reader{}), std::string(req.peer()), true, req.secure(), req.context());
+    if (target.hooks.rewrite) {
+        target.hooks.rewrite(req, outbound);
+    }
+
+    auto [body_ec, body] = co_await req.body().read_all(http_proxy_max_request_body);
+    if (body_ec) {
+        const int code = body_ec == std::errc::message_size ? status::payload_too_large : status::bad_request;
+        co_await fail(code, body_ec, reason_phrase(code));
+        co_return;
+    }
+
+    ClientConfig config;
+    config.verify_peer = target.verify_peer;
+    config.ca_file = target.ca_file;
+    config.resolve = target.resolve;
+    config.auto_decompress = false;
+    config.cookies = false;
+    config.max_redirects = 0;
+    config.max_body_bytes = http_proxy_max_response_body;
+    config.request_timeout = target.request_timeout;
+
+    const std::uint16_t port = target.port == 0 ? (target.tls ? https_port : http_port) : target.port;
+    std::string url = target.tls ? "https://" : "http://";
+    url.append(target.host);
+    url.push_back(':');
+    url.append(std::to_string(port));
+    url.append(outbound.target());
+
+    Client client{*req.context(), std::move(config)};
+    auto [ec, upstream] =
+        co_await client.send(outbound.method(), std::move(url), std::move(outbound.headers()), std::move(body));
+    if (ec) {
+        const bool timeout = ec == std::errc::timed_out || ec == capy::cond::timeout ||
+                             is_client_error(ec, ClientErrc::response_head_timeout) ||
+                             is_client_error(ec, ClientErrc::body_idle_timeout);
+        const int code = timeout ? status::gateway_timeout : status::bad_gateway;
+        co_await fail(code, ec, reason_phrase(code));
+        co_return;
+    }
+
+    int code = upstream.status;
+    Headers headers = upstream.headers;
+    if (target.hooks.modify_response) {
+        if (const auto hook_ec = target.hooks.modify_response(code, headers, req)) {
+            co_await fail(status::bad_gateway, hook_ec, reason_phrase(status::bad_gateway));
+            co_return;
+        }
+    }
+    if (code < 100 || code > 599) {
+        co_await fail(status::bad_gateway, make_error_code(std::errc::protocol_error), "bad gateway");
+        co_return;
+    }
+
+    const auto outbound_tokens = connection_tokens(headers);
+    std::vector<std::pair<std::string, std::string>> seen;
+    for (const auto &[name, value] : headers.fields()) {
+        if (proxy_drops_response_field(name) || drops_by_token(name, outbound_tokens)) {
+            continue;
+        }
+        // Two identical Set-Cookie fields are still two cookies to a browser;
+        // deduplicating them would silently drop one. Dedupe only the rest (a
+        // duplicated singleton field from upstream is not worth forwarding).
+        if (name != "set-cookie") {
+            const std::pair<std::string, std::string> field{name, value};
+            if (std::find(seen.begin(), seen.end(), field) != seen.end()) {
+                continue;
+            }
+            seen.push_back(field);
+        }
+        res.header(name, value);
+    }
+    res.status(code);
+    if (req.method() == Method::Head) {
+        std::optional<std::size_t> length;
+        if (const auto cl = headers.get("content-length"); cl.has_value()) {
+            std::size_t parsed = 0;
+            const auto [ptr, parse_ec] = std::from_chars(cl->data(), cl->data() + cl->size(), parsed);
+            if (parse_ec == std::errc{} && ptr == cl->data() + cl->size()) {
+                length = parsed;
+            }
+        }
+        co_await res.send_head_only(length);
+        co_return;
+    }
+    co_await res.send(std::move(upstream.body));
+}
+
+} // namespace detail
+} // namespace simple_http

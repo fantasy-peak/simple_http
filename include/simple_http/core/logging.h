@@ -1,6 +1,6 @@
 #pragma once
 
-// Logging facade (C++17 port).
+// Logging facade.
 //
 // The library never writes to a stream itself. It formats a record and hands it
 // to whatever LogSink is installed, so a deployment can route records into
@@ -11,14 +11,8 @@
 // a set of typed `attrs` (key + value), the shape Go's `log/slog` and Rust's
 // `tracing` settled on.
 //
-// C++17 substitutions relative to the C++23 implementation:
-//   * std::format / std::format_string -> core/format.h's `{}` subset;
-//   * std::source_location              -> core/source_location.h;
-//   * std::span<const Attr>             -> simple_http::span<const Attr>;
-//   * std::atomic<std::shared_ptr<>>    -> gated on __cpp_lib_atomic_shared_ptr:
-//     std::atomic<std::shared_ptr<LogSink>> when available, otherwise the
-//     atomic_load/atomic_store free functions (the C++17 spelling of the same
-//     guarantee: a reader inside a sink keeps that sink alive across a swap).
+// core/format.h supplies the small `{}` formatter; source_location and span
+// alias the std types.
 //
 // Logging can be compiled out entirely with SIMPLE_HTTP_ENABLE_LOG=0, or
 // compiled down to a minimum level with SIMPLE_HTTP_LOG_ACTIVE_LEVEL.
@@ -38,10 +32,10 @@
 #include <variant>
 #include <vector>
 
-#include "asio_compat.h"
-#include "format.h"
-#include "source_location.h"
-#include "span.h"
+#include "simple_http/core/format.h"
+#include "simple_http/core/source_location.h"
+#include "simple_http/core/span.h"
+#include "simple_http/core/types.h"
 
 namespace simple_http {
 
@@ -92,7 +86,7 @@ struct Attr {
     Value value;
 
     Attr(std::string_view k, std::string_view v) : key(k), value(v) {}
-    Attr(std::string_view k, const char *v) : key(k), value(std::string_view{v}) {}
+    Attr(std::string_view k, const char *v) : key(k), value(v != nullptr ? std::string_view{v} : std::string_view{}) {}
     Attr(std::string_view k, bool v) : key(k), value(v) {}
     // Any other arithmetic type (int, unsigned, long, size_t, float, ...)
     // narrows to a signed/unsigned 64-bit or a double, so there is one overload
@@ -144,15 +138,8 @@ class LogSink {
 
 namespace detail {
 
-// The installed sink. std::atomic<std::shared_ptr<>> where the standard library
-// provides it (C++20+), with the C++17 free functions as the fallback. Either
-// spelling gives a reader a single atomic load, a writer a safe swap, and a
-// thread inside a sink its own shared_ptr, so a swap cannot pull the sink out
-// from under it. The feature test keeps the headers parsing under -std=c++17
-// (test_cpp17_smoke) without tripping the C++20 deprecation warning on C++23
-// builds.
-#if defined(__cpp_lib_atomic_shared_ptr) && __cpp_lib_atomic_shared_ptr >= 201711L
-
+// The installed sink. Atomic swap: a reader keeps its own shared_ptr, so a
+// concurrent set_log_sink cannot free the sink under it.
 inline std::atomic<std::shared_ptr<LogSink>> &sink_slot() noexcept {
     static std::atomic<std::shared_ptr<LogSink>> slot;
     return slot;
@@ -163,19 +150,6 @@ inline std::shared_ptr<LogSink> load_sink() noexcept { return sink_slot().load(s
 inline void store_sink(std::shared_ptr<LogSink> sink) noexcept {
     sink_slot().store(std::move(sink), std::memory_order_release);
 }
-
-#else
-
-inline std::shared_ptr<LogSink> &sink_slot() noexcept {
-    static std::shared_ptr<LogSink> slot;
-    return slot;
-}
-
-inline std::shared_ptr<LogSink> load_sink() noexcept { return std::atomic_load(&sink_slot()); }
-
-inline void store_sink(std::shared_ptr<LogSink> sink) noexcept { std::atomic_store(&sink_slot(), std::move(sink)); }
-
-#endif
 
 // Appends an attr's rendered value directly to the log line, avoiding a
 // temporary string per attribute.
@@ -327,12 +301,19 @@ inline void log_with_attrs(LogLevel level, std::string_view category, source_loc
 
 #if SIMPLE_HTTP_ENABLE_LOG
 // `category` is a string_view; use "" when the call site has no module tag.
+#if SIMPLE_HTTP_LOG_ACTIVE_LEVEL > 0
 #define SIMPLE_HTTP_LOG_AT_IMPL(level, category, ...)                                                                  \
     do {                                                                                                               \
-        if constexpr (SIMPLE_HTTP_LOG_ACTIVE_LEVEL <= 0 || static_cast<int>(level) >= SIMPLE_HTTP_LOG_ACTIVE_LEVEL) {  \
+        if (static_cast<int>(level) >= SIMPLE_HTTP_LOG_ACTIVE_LEVEL) {                                                 \
             ::simple_http::log(level, category, ::simple_http::source_location::current(), __VA_ARGS__);               \
         }                                                                                                              \
     } while (false)
+#else
+#define SIMPLE_HTTP_LOG_AT_IMPL(level, category, ...)                                                                  \
+    do {                                                                                                               \
+        ::simple_http::log(level, category, ::simple_http::source_location::current(), __VA_ARGS__);                   \
+    } while (false)
+#endif
 #else
 #define SIMPLE_HTTP_LOG_AT_IMPL(level, category, ...) ((void)0)
 #endif
@@ -347,10 +328,10 @@ inline void log_with_attrs(LogLevel level, std::string_view category, source_loc
 namespace simple_http {
 
 // Model A has no runtime enforcement: connection-owned objects (Request,
-// Body, ResponseWriter, WebSocket) are used only from the thread running the
+// Body, Response, WebSocket) are used only from the thread running the
 // connection's single-threaded io_context, and the caller is responsible for
-// hopping explicitly (e.g. asio::post(req->executor(), ...)) when it needs to
-// move work between threads. Observability APIs such as
+// hopping explicitly (e.g. capy::run_async(target.get_executor())(...)) when
+// it needs to move work between threads. Observability APIs such as
 // Server::active_connections() synchronize themselves and are exempt.
 
 } // namespace simple_http

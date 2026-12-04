@@ -28,11 +28,10 @@
 // `<ngtcp2/ngtcp2.h>`; the connection translates it to `ngtcp2_vec`, which is
 // layout-compatible but a different type with a non-const base pointer.
 
-#include "../core/span.h"
+#include "simple_http/core/span.h"
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <vector>
 
 namespace simple_http::quic {
 
@@ -40,6 +39,11 @@ namespace simple_http::quic {
 // own bit rather than ngtcp2's, so the engine needs no ngtcp2 header; the
 // connection translates on the way in.
 inline constexpr std::uint32_t kStreamDataFin = 0x01;
+
+// Set when the slice arrived as QUIC 0-RTT (early) data. An HTTP/3 request that
+// carried its header section in early data is replayable even if the server
+// processes it after the handshake (reordering or a delayed dispatch).
+inline constexpr std::uint32_t kStreamData0Rtt = 0x02;
 
 // A piece of a scatter list. `base` is borrowed: the bytes must stay alive
 // until the connection reports them acknowledged (or the stream is gone),
@@ -117,7 +121,7 @@ class Protocol {
     // The peer raised this stream's flow-control limit.
     virtual void on_extend_max_stream_data(std::int64_t stream_id, std::uint64_t max_data) noexcept = 0;
 
-    // The peer raised the number of bidirectional streams we may open.
+    // The remote endpoint may now open more bidirectional streams.
     virtual void on_extend_max_remote_streams_bidi(std::uint64_t max_streams) noexcept = 0;
 
     // The 1-RTT transmit keys are installed. This is when a *server* engine may

@@ -1,3 +1,4 @@
+#include <simple_http/proto.h>
 // engine/h2: the frame codec, HPACK (encode + decode, dynamic table) and the
 // Huffman codec. These are the pieces both roles share, and where a silent
 // mismatch corrupts every later header — hence the regression cases below.
@@ -7,12 +8,13 @@
 #include <string>
 #include <vector>
 
-#include "test_support.h"
-#include <simple_http/engine/h2/h2_engine.h>
+#include <simple_http/engine/h2/h2_frame.h>
+#include <simple_http/engine/h2/hpack_decode.h>
+#include <simple_http/engine/h2/hpack_encoder.h>
+#include <simple_http/engine/h2/hpack_huffman.h>
 
 using namespace simple_http;
-using namespace simple_http::codec;
-using namespace simple_http::test;
+using namespace simple_http::h2;
 
 namespace {
 

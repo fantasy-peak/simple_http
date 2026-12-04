@@ -1,0 +1,1231 @@
+#pragma once
+
+// HTTP/1.1 server connection. One coroutine owns the stream, the parse buffer
+// and the response framing; a handler runs inline inside that coroutine.
+// Templated on the stream so plaintext TCP and TLS share the same framing.
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include "simple_http/config.h"
+#include "simple_http/core/http_date.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/http_status.h"
+#include "simple_http/core/limits.h"
+#include "simple_http/core/logging.h"
+#include "simple_http/core/types.h"
+#include "simple_http/core/version.h"
+#include "simple_http/detail/h2_session.h"
+#include "simple_http/detail/ws_tunnel.h"
+#include "simple_http/engine/h1/h1_parser.h"
+#include "simple_http/request.h"
+#include "simple_http/response.h"
+#include "simple_http/router.h"
+#include "simple_http/websocket.h"
+#include <boost/capy/cond.hpp>
+#include <boost/capy/io/any_stream.hpp>
+#include <boost/capy/io/write.hpp>
+#include <boost/corosio/endpoint.hpp>
+#include <boost/corosio/io_context.hpp>
+#include <boost/corosio/shutdown_type.hpp>
+#include <boost/corosio/tcp_socket.hpp>
+#include <boost/corosio/timeout.hpp>
+
+namespace simple_http::h1 {
+
+inline constexpr std::size_t body_read_buffer_size = 8192;
+inline constexpr std::size_t head_read_buffer_size = 4096;
+
+namespace detail {
+
+// One transport read bounded by the idle timeout. A deadline is reported as
+// std::errc::timed_out so the caller can close without answering.
+template <ByteStream Stream>
+capy::task<Result<std::size_t>> h1_read_some(Stream &stream, capy::mutable_buffer buffer,
+                                             std::chrono::milliseconds idle_timeout) {
+    if (idle_timeout.count() > 0) {
+        auto [ec, n] = co_await corosio::timeout(stream.read_some(buffer), idle_timeout);
+        if (ec == capy::cond::timeout) {
+            co_return Result<std::size_t>{make_error_code(std::errc::timed_out), 0};
+        }
+        co_return Result<std::size_t>{ec, n};
+    }
+    auto [ec, n] = co_await stream.read_some(buffer);
+    co_return Result<std::size_t>{ec, n};
+}
+
+} // namespace detail
+
+// Enables RFC 9113 §3.2 h2c Upgrade on a plaintext HTTP/1.1 connection. Only
+// the sniffing listener passes it; TLS never allows Upgrade, and a declared
+// HTTP/1.x listener must answer 200, not 101.
+struct H2cUpgradeConfig {
+    H2Limits limits{};
+    corosio::io_context *context = nullptr;
+};
+
+enum class BodyMode { none, fixed, chunked };
+
+template <ByteStream Stream> class H1Sink final : public ResponseSink {
+  public:
+    H1Sink(Stream &stream, Version version, bool head_request, bool keep_alive,
+           std::function<bool()> body_keep_alive = {}, std::stop_token cancelled = {}, std::string alt_svc = {},
+           std::chrono::milliseconds write_timeout = {}) noexcept
+        : m_stream(stream), m_version(version), m_head_request(head_request), m_keep_alive(keep_alive),
+          m_body_keep_alive(std::move(body_keep_alive)), m_cancelled(std::move(cancelled)),
+          m_alt_svc(std::move(alt_svc)), m_write_timeout(write_timeout) {}
+
+    capy::task<Error> send_head(int status_code, Headers headers, std::optional<std::size_t> content_length,
+                                bool bodyless, const Headers &trailers) override {
+        if (m_cancelled.stop_requested()) {
+            co_return make_error_code(std::errc::operation_canceled);
+        }
+        co_return co_await write_all(build_head(status_code, std::move(headers), content_length, bodyless, trailers));
+    }
+
+    // One-shot fixed-length responses go out as one vectored write: corosio
+    // unrolls the two-buffer sequence into iovecs, so the head and body never
+    // need to be concatenated. Streaming framing (no content_length) still
+    // sends the head before the first body byte.
+    capy::task<Error> send_head_and_body(int status_code, Headers headers, std::optional<std::size_t> content_length,
+                                         bool bodyless, const Headers &trailers, std::string body) override {
+        if (m_cancelled.stop_requested()) {
+            co_return make_error_code(std::errc::operation_canceled);
+        }
+        if (!content_length.has_value()) {
+            if (auto ec = co_await send_head(status_code, std::move(headers), content_length, bodyless, trailers)) {
+                co_return ec;
+            }
+            if (!bodyless && !body.empty()) {
+                co_return co_await write_body(body);
+            }
+            co_return Error{};
+        }
+        std::string out = build_head(status_code, std::move(headers), content_length, bodyless, trailers);
+        if (bodyless || body.empty()) {
+            co_return co_await write_all(out);
+        }
+        co_return co_await write_all(capy::const_buffer(out.data(), out.size()),
+                                     capy::const_buffer(body.data(), body.size()));
+    }
+
+  private:
+    // Builds the response head. Kept separate so the one-shot path can append
+    // the body before the single write.
+    std::string build_head(int status_code, Headers headers, std::optional<std::size_t> content_length, bool bodyless,
+                           const Headers &trailers) {
+        m_bodyless = bodyless;
+        // Decide reuse before the head goes out: an unread fixed body at or over
+        // the drain limit is not drained (Go's maxPostHandlerReadBytes), so the
+        // connection must already say close.
+        if (m_keep_alive && m_body_keep_alive && !m_body_keep_alive()) {
+            m_keep_alive = false;
+        }
+        headers.erase("content-length");
+        headers.erase("transfer-encoding");
+        headers.erase("connection");
+
+        std::string out;
+        out.reserve(160 + headers.size() * 40);
+        out += to_string(m_version == Version::Http1 ? Version::Http1 : Version::Http11);
+        out += ' ';
+        out += std::to_string(status_code);
+        out += ' ';
+        out += reason_phrase(status_code);
+        out += "\r\n";
+
+        if (!headers.contains("date")) {
+            const std::string_view date = http_date_now();
+            out.append("date: ");
+            out.append(date.data(), date.size());
+            out.append("\r\n");
+        }
+        if (!headers.contains("server")) {
+            out.append("server: ");
+            out.append(server_product.data(), server_product.size());
+            out.append("\r\n");
+        }
+        if (!m_alt_svc.empty() && !headers.contains("alt-svc")) {
+            append_header(out, "alt-svc", m_alt_svc);
+        }
+
+        if (bodyless) {
+            if (content_length.has_value()) {
+                append_header(out, "content-length", std::to_string(*content_length));
+            }
+        } else if (content_length.has_value()) {
+            append_header(out, "content-length", std::to_string(*content_length));
+        } else if (m_version == Version::Http11) {
+            append_header(out, "transfer-encoding", "chunked");
+            m_chunked = true;
+        } else {
+            m_keep_alive = false;
+        }
+
+        if (m_chunked && !trailers.empty()) {
+            std::string names;
+            for (const auto &[name, value] : trailers.fields()) {
+                (void)value;
+                if (is_forbidden_trailer_field(name) || !valid_header_name(name)) {
+                    continue;
+                }
+                if (!names.empty()) {
+                    names.append(", ");
+                }
+                names.append(name);
+            }
+            if (!names.empty()) {
+                append_header(out, "trailer", names);
+            }
+        }
+
+        if (!m_keep_alive) {
+            append_header(out, "connection", "close");
+        } else if (m_version == Version::Http1) {
+            append_header(out, "connection", "keep-alive");
+        }
+
+        for (const auto &header : headers.fields()) {
+            if (is_hop_by_hop_field(header.first) || header.first == "content-length" ||
+                header.first == "transfer-encoding") {
+                continue;
+            }
+            // Reject injection attempts rather than emit a split response.
+            if (!valid_header_name(header.first) || !valid_header_value(header.second)) {
+                continue;
+            }
+            append_header(out, header.first, header.second);
+        }
+        out.append("\r\n");
+        return out;
+    }
+
+  public:
+    capy::task<Error> write_body(std::string_view data) override {
+        if (m_cancelled.stop_requested()) {
+            co_return make_error_code(std::errc::operation_canceled);
+        }
+        if (m_bodyless) {
+            co_return Error{};
+        }
+        if (!m_chunked) {
+            co_return co_await write_all(data);
+        }
+        if (data.empty()) {
+            co_return Error{};
+        }
+        std::string frame;
+        frame.reserve(data.size() + 24);
+        append_chunk_size(frame, data.size());
+        frame.append(data);
+        frame.append("\r\n");
+        co_return co_await write_all(frame);
+    }
+
+    capy::task<Error> finish_body(std::string_view last, Headers trailers) override {
+        if (m_cancelled.stop_requested()) {
+            co_return make_error_code(std::errc::operation_canceled);
+        }
+        if (m_chunked) {
+            if (!last.empty()) {
+                if (auto ec = co_await write_body(last)) {
+                    co_return ec;
+                }
+            }
+            std::string end = "0\r\n";
+            for (const auto &[name, value] : trailers.fields()) {
+                if (is_forbidden_trailer_field(name) || !valid_header_name(name) || !valid_header_value(value)) {
+                    continue;
+                }
+                append_header(end, name, value);
+            }
+            end.append("\r\n");
+            co_return co_await write_all(end);
+        }
+        if (!last.empty()) {
+            co_return co_await write_all(last);
+        }
+        co_return Error{};
+    }
+
+    [[nodiscard]] bool supports_trailers() const noexcept override { return m_version != Version::Http1; }
+    [[nodiscard]] bool head_request() const noexcept override { return m_head_request; }
+    [[nodiscard]] bool keep_alive() const noexcept override { return m_keep_alive; }
+    void close_after() noexcept override { m_keep_alive = false; }
+
+  private:
+    static bool valid_header_name(std::string_view name) {
+        if (name.empty()) {
+            return false;
+        }
+        constexpr std::string_view separators = "()<>@,;:\\\"/[]?={}";
+        for (const unsigned char c : name) {
+            if (c <= 0x20 || c >= 0x7f || separators.find(static_cast<char>(c)) != std::string_view::npos) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool valid_header_value(std::string_view value) {
+        for (const unsigned char c : value) {
+            if (c == '\r' || c == '\n' || c == 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static void append_header(std::string &out, std::string_view name, std::string_view value) {
+        out.append(name.data(), name.size());
+        out.append(": ");
+        out.append(value.data(), value.size());
+        out.append("\r\n");
+    }
+
+    static void append_chunk_size(std::string &out, std::size_t size) {
+        char digits[32];
+        std::size_t count = 0;
+        do {
+            const unsigned digit = static_cast<unsigned>(size & 0x0fU);
+            digits[count++] = static_cast<char>(digit < 10 ? '0' + digit : 'a' + (digit - 10));
+            size >>= 4;
+        } while (size != 0);
+        while (count != 0) {
+            out.push_back(digits[--count]);
+        }
+        out.append("\r\n");
+    }
+
+    // Writes two buffers as one sequence: corosio's epoll backend unrolls it
+    // into iovecs and calls sendmsg once, so the head and body need no
+    // concatenation. capy::write loops over any short write.
+    capy::task<Error> write_all(capy::const_buffer first, capy::const_buffer second) {
+        const auto buffers = std::array<capy::const_buffer, 2>{first, second};
+        if (m_write_timeout.count() > 0) {
+            auto [ec, written] = co_await corosio::timeout(capy::write(m_stream, buffers), m_write_timeout);
+            if (ec == capy::cond::timeout) {
+                co_return make_error_code(std::errc::timed_out);
+            }
+            (void)written;
+            co_return ec;
+        }
+        auto [ec, written] = co_await capy::write(m_stream, buffers);
+        (void)written;
+        co_return ec;
+    }
+
+    capy::task<Error> write_all(std::string_view bytes) {
+        while (!bytes.empty()) {
+            auto [ec, written] = co_await write_some(capy::const_buffer(bytes.data(), bytes.size()));
+            if (ec) {
+                co_return ec;
+            }
+            if (written == 0) {
+                co_return make_error_code(std::errc::broken_pipe);
+            }
+            bytes.remove_prefix(written);
+        }
+        co_return Error{};
+    }
+
+    capy::task<std::tuple<Error, std::size_t>> write_some(capy::const_buffer buffer) {
+        if (m_write_timeout.count() <= 0) {
+            co_return co_await m_stream.write_some(buffer);
+        }
+        auto [ec, written] = co_await corosio::timeout(m_stream.write_some(buffer), m_write_timeout);
+        if (ec == capy::cond::timeout) {
+            co_return std::tuple<Error, std::size_t>{make_error_code(std::errc::timed_out), 0};
+        }
+        co_return std::tuple<Error, std::size_t>{ec, written};
+    }
+
+    Stream &m_stream;
+    Version m_version;
+    bool m_head_request;
+    bool m_keep_alive;
+    std::function<bool()> m_body_keep_alive;
+    std::stop_token m_cancelled;
+    std::string m_alt_svc;
+    std::chrono::milliseconds m_write_timeout;
+    bool m_bodyless = false;
+    bool m_chunked = false;
+};
+
+// Pull-mode body framing for one request.
+template <ByteStream Stream> class H1BodyPump {
+  public:
+    H1BodyPump(std::string &input, Stream &stream, BodyMode mode, std::uint64_t length, H1Limits limits,
+               Headers *trailers = nullptr,
+               std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max())
+        : m_input(input), m_stream(stream), m_mode(mode), m_remaining(length), m_limits(limits), m_trailers(trailers),
+          m_deadline(deadline) {}
+
+    [[nodiscard]] bool done() const noexcept { return m_done; }
+    [[nodiscard]] bool continue_sent() const noexcept { return m_continue_sent; }
+
+    // Reads then report operation_canceled instead of a clean EOF once the
+    // request's stop token is signalled.
+    void set_cancelled(std::stop_token token) noexcept { m_cancelled = std::move(token); }
+
+    // Sent lazily on the first body read (Go's expectContinueReader). The
+    // callback must not emit 100 after a final response has started.
+    void set_continue_handler(std::function<capy::task<Error>()> handler) { m_continue_handler = std::move(handler); }
+    void disable_continue() noexcept { m_continue_allowed = false; }
+
+    // Whether a response head can promise keep-alive right now. Go's rule
+    // (net/http maxPostHandlerReadBytes): a fixed body with at least the drain
+    // limit still unread is not drained, so the connection must close. Chunked
+    // length is unknown at head time; the post-handler drain decides.
+    [[nodiscard]] bool body_allows_keep_alive(std::size_t drain_limit) const noexcept {
+        return m_mode != BodyMode::fixed || m_done || m_remaining < drain_limit;
+    }
+
+    // Drops the consumed prefix before the next keep-alive request.
+    void compact() {
+        if (m_pos != 0) {
+            m_input.erase(0, m_pos);
+            m_pos = 0;
+        }
+    }
+
+    capy::task<Result<ReadResult>> read() {
+        if (m_cancelled.stop_requested()) {
+            co_return Result<ReadResult>{make_error_code(std::errc::operation_canceled), {}};
+        }
+        if (m_done) {
+            co_return Result<ReadResult>{Error{}, ReadResult::end()};
+        }
+        if (m_sticky_error) {
+            co_return Result<ReadResult>{m_sticky_error, {}};
+        }
+        if (m_continue_handler && m_continue_allowed && !m_continue_sent) {
+            m_continue_sent = true;
+            if (auto ec = co_await m_continue_handler()) {
+                co_return failed(ec);
+            }
+        }
+        for (;;) {
+            switch (m_mode) {
+            case BodyMode::none:
+                m_done = true;
+                co_return Result<ReadResult>{Error{}, ReadResult::end()};
+
+            case BodyMode::fixed:
+                if (m_remaining == 0) {
+                    m_done = true;
+                    co_return Result<ReadResult>{Error{}, ReadResult::end()};
+                }
+                if (available() == 0 && !co_await fill()) {
+                    co_return failed(m_error);
+                }
+                {
+                    const std::size_t take = static_cast<std::size_t>(
+                        std::min<std::uint64_t>(m_remaining, static_cast<std::uint64_t>(available())));
+                    std::string chunk = m_input.substr(m_pos, take);
+                    drop_consumed(take);
+                    m_remaining -= take;
+                    co_return Result<ReadResult>{Error{}, ReadResult::chunk(std::move(chunk))};
+                }
+
+            case BodyMode::chunked:
+                if (m_phase == Phase::size) {
+                    auto [ec, line] = co_await read_line();
+                    if (ec) {
+                        co_return failed(ec);
+                    }
+                    if (!parse_chunk_size(line, m_remaining)) {
+                        co_return failed(make_error_code(std::errc::protocol_error));
+                    }
+                    m_phase = m_remaining == 0 ? Phase::trailers : Phase::data;
+                    continue;
+                }
+                if (m_phase == Phase::data) {
+                    if (m_remaining == 0) {
+                        m_phase = Phase::data_crlf;
+                        continue;
+                    }
+                    if (available() == 0 && !co_await fill()) {
+                        co_return failed(m_error);
+                    }
+                    const std::size_t take = static_cast<std::size_t>(
+                        std::min<std::uint64_t>(m_remaining, static_cast<std::uint64_t>(available())));
+                    if (m_limits.max_body_bytes != 0 && m_delivered + take > m_limits.max_body_bytes) {
+                        co_return failed(make_error_code(std::errc::message_size));
+                    }
+                    std::string chunk = m_input.substr(m_pos, take);
+                    drop_consumed(take);
+                    m_remaining -= take;
+                    m_delivered += take;
+                    co_return Result<ReadResult>{Error{}, ReadResult::chunk(std::move(chunk))};
+                }
+                if (m_phase == Phase::data_crlf) {
+                    while (available() < 2) {
+                        if (!co_await fill()) {
+                            co_return failed(m_error);
+                        }
+                    }
+                    if (m_input[m_pos] != '\r' || m_input[m_pos + 1] != '\n') {
+                        co_return failed(make_error_code(std::errc::protocol_error));
+                    }
+                    drop_consumed(2);
+                    m_phase = Phase::size;
+                    continue;
+                }
+                for (;;) {
+                    auto [ec, line] = co_await read_line();
+                    if (ec) {
+                        co_return failed(ec);
+                    }
+                    if (line.empty()) {
+                        m_done = true;
+                        co_return Result<ReadResult>{Error{}, ReadResult::end()};
+                    }
+                    m_trailer_bytes += line.size();
+                    if (m_trailer_bytes > m_limits.max_header_bytes) {
+                        co_return failed(make_error_code(std::errc::message_size));
+                    }
+                    if (!store_trailer(line)) {
+                        co_return failed(make_error_code(std::errc::protocol_error));
+                    }
+                }
+            }
+        }
+    }
+
+  private:
+    enum class Phase { size, data, data_crlf, trailers };
+
+    // A completed body or a protocol error is terminal: later reads must see the
+    // same end/error instead of parsing the next request's bytes.
+    Result<ReadResult> failed(Error error) {
+        m_sticky_error = error;
+        return Result<ReadResult>{error, {}};
+    }
+
+    capy::task<bool> fill() {
+        std::array<char, body_read_buffer_size> buffer{};
+        auto timeout = m_limits.idle_timeout;
+        if (m_deadline != std::chrono::steady_clock::time_point::max()) {
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(m_deadline - std::chrono::steady_clock::now());
+            if (remaining.count() <= 0) {
+                m_error = make_error_code(std::errc::timed_out);
+                co_return false;
+            }
+            if (timeout.count() <= 0 || remaining < timeout) {
+                timeout = remaining;
+            }
+        }
+        auto [ec, n] =
+            co_await detail::h1_read_some(m_stream, capy::mutable_buffer(buffer.data(), buffer.size()), timeout);
+        if (ec) {
+            m_error = ec;
+            co_return false;
+        }
+        if (n == 0) {
+            m_error = make_error_code(std::errc::connection_reset);
+            co_return false;
+        }
+        m_input.append(buffer.data(), n);
+        co_return true;
+    }
+
+    [[nodiscard]] std::size_t available() const noexcept { return m_input.size() - m_pos; }
+
+    // A cursor keeps tiny chunks linear; compact only when the consumed prefix
+    // is large enough for the memmove to be amortised.
+    void drop_consumed(std::size_t n) noexcept {
+        m_pos += n;
+        if (m_pos >= 65536 || (m_pos >= 4096 && m_pos * 2 >= m_input.size())) {
+            m_input.erase(0, m_pos);
+            m_pos = 0;
+        }
+    }
+
+    capy::task<Result<std::string>> read_line() {
+        for (;;) {
+            const std::size_t pos = m_input.find("\r\n", m_pos);
+            if (pos != std::string::npos) {
+                std::string line = m_input.substr(m_pos, pos - m_pos);
+                drop_consumed(pos - m_pos + 2);
+                co_return Result<std::string>{Error{}, std::move(line)};
+            }
+            if (available() > body_read_buffer_size) {
+                co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
+            }
+            if (!co_await fill()) {
+                co_return Result<std::string>{m_error, {}};
+            }
+        }
+    }
+
+    // A trailer field shares the header grammar. Refuse malformed lines rather
+    // than silently dropping them: a framing-adjacent field the peer believes
+    // was forwarded must not vanish.
+    bool store_trailer(std::string_view line) {
+        const std::size_t colon = line.find(':');
+        if (colon == std::string_view::npos) {
+            return false;
+        }
+        std::string_view name = line.substr(0, colon);
+        std::string_view value = trim_ows(line.substr(colon + 1));
+        if (name.empty() || !is_http_token(name)) {
+            return false;
+        }
+        for (const unsigned char c : value) {
+            if (c == '\r' || c == '\n' || c == 0) {
+                return false;
+            }
+        }
+        if (m_trailers != nullptr && !is_forbidden_trailer_field(name)) {
+            m_trailers->add(std::string{name}, std::string{value});
+        }
+        return true;
+    }
+
+    static bool parse_chunk_size(std::string_view line, std::uint64_t &size) {
+        std::uint64_t value = 0;
+        bool any = false;
+        for (const char c : line) {
+            if (c == ';' || c == ' ' || c == '\t') {
+                break;
+            }
+            unsigned digit = 0;
+            if (c >= '0' && c <= '9') {
+                digit = static_cast<unsigned>(c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+                digit = static_cast<unsigned>(c - 'a') + 10;
+            } else if (c >= 'A' && c <= 'F') {
+                digit = static_cast<unsigned>(c - 'A') + 10;
+            } else {
+                return false;
+            }
+            if (value > (std::numeric_limits<std::uint64_t>::max() - digit) / 16) {
+                return false;
+            }
+            value = value * 16 + digit;
+            any = true;
+        }
+        if (!any) {
+            return false;
+        }
+        size = value;
+        return true;
+    }
+
+    std::string &m_input;
+    std::size_t m_pos = 0;
+    Stream &m_stream;
+    BodyMode m_mode;
+    Phase m_phase = Phase::size;
+    std::uint64_t m_remaining = 0;
+    std::size_t m_delivered = 0;
+    H1Limits m_limits;
+    Headers *m_trailers = nullptr;
+    std::chrono::steady_clock::time_point m_deadline;
+    std::size_t m_trailer_bytes = 0;
+    std::stop_token m_cancelled;
+    std::function<capy::task<Error>()> m_continue_handler;
+    bool m_continue_sent = false;
+    bool m_continue_allowed = true;
+    Error m_error;
+    Error m_sticky_error;
+    bool m_done = false;
+};
+
+namespace detail {
+
+// RFC 9112 §3.2.2 / Go's httpguts.ValidHostHeader: a lenient byte set, because
+// the Host field historically carries zone ids and sub-delims.
+inline bool valid_host_bytes(std::string_view value) {
+    for (const unsigned char c : value) {
+        const bool alnum = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        if (alnum) {
+            continue;
+        }
+        switch (c) {
+        case '!':
+        case '$':
+        case '%':
+        case '&':
+        case '(':
+        case ')':
+        case '*':
+        case '+':
+        case ',':
+        case '-':
+        case '.':
+        case ':':
+        case ';':
+        case '=':
+        case '[':
+        case ']':
+        case '_':
+        case '~':
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool request_keep_alive(const ParsedHead &head) {
+    bool close = false;
+    bool keep = false;
+    head.headers.for_each("connection", [&](std::string_view value) {
+        close = close || value_has_token(value, "close");
+        keep = keep || value_has_token(value, "keep-alive");
+    });
+    if (head.version == Version::Http1) {
+        return keep && !close;
+    }
+    return !close;
+}
+
+inline std::string peer_string(const corosio::tcp_socket &socket) {
+    const corosio::endpoint peer = socket.remote_endpoint();
+    const std::string address = peer.address().to_string();
+    const bool v6 = address.find(':') != std::string::npos;
+    return (v6 ? "[" + address + "]" : address) + ":" + std::to_string(peer.port());
+}
+
+// RFC 9113 §3.2: h2c Upgrade requires HTTP/1.1, `Connection: Upgrade,
+// HTTP2-Settings`, an `Upgrade: h2c` token and the HTTP2-Settings field.
+inline bool is_h2c_upgrade(const ParsedHead &head) {
+    if (head.version != Version::Http11 || !head.headers.contains("http2-settings")) {
+        return false;
+    }
+    bool connection_upgrade = false;
+    bool connection_settings = false;
+    head.headers.for_each("connection", [&](std::string_view value) {
+        connection_upgrade = connection_upgrade || value_has_token(value, "upgrade");
+        connection_settings = connection_settings || value_has_token(value, "http2-settings");
+    });
+    bool upgrade_h2c = false;
+    head.headers.for_each("upgrade",
+                          [&](std::string_view value) { upgrade_h2c = upgrade_h2c || value_has_token(value, "h2c"); });
+    return connection_upgrade && connection_settings && upgrade_h2c;
+}
+
+inline bool is_websocket_upgrade(const ParsedHead &head) {
+    if (head.method != Method::Get) {
+        return false;
+    }
+    bool connection_upgrade = false;
+    bool websocket = false;
+    head.headers.for_each("connection", [&connection_upgrade](std::string_view value) {
+        connection_upgrade = connection_upgrade || value_has_token(value, "upgrade");
+    });
+    head.headers.for_each("upgrade", [&websocket](std::string_view value) {
+        websocket = websocket || iequals_ci(trim_ows(value), "websocket");
+    });
+    return connection_upgrade && websocket && head.headers.contains("sec-websocket-key");
+}
+
+template <ByteStream Stream> capy::task<Error> write_all_raw(Stream &stream, std::string_view bytes) {
+    while (!bytes.empty()) {
+        auto [ec, written] = co_await stream.write_some(capy::const_buffer(bytes.data(), bytes.size()));
+        if (ec) {
+            co_return ec;
+        }
+        if (written == 0) {
+            co_return make_error_code(std::errc::broken_pipe);
+        }
+        bytes.remove_prefix(written);
+    }
+    co_return Error{};
+}
+
+template <ByteStream Stream>
+capy::task<Result<ParsedHead>> read_head(Stream &stream, std::string &input, const H1Limits &limits) {
+    H1Parser parser;
+    for (;;) {
+        const H1Parser::State state = parser.parse_head(input);
+        if (state == H1Parser::State::Done) {
+            ParsedHead head = std::move(parser.head());
+            input.erase(0, parser.consumed());
+            co_return Result<ParsedHead>{Error{}, std::move(head)};
+        }
+        if (state == H1Parser::State::Error) {
+            co_return Result<ParsedHead>{make_error_code(std::errc::protocol_error), {}};
+        }
+        if (input.size() >= limits.max_header_bytes) {
+            co_return Result<ParsedHead>{make_error_code(std::errc::message_size), {}};
+        }
+        std::array<char, head_read_buffer_size> buffer{};
+        auto [ec, n] =
+            co_await h1_read_some(stream, capy::mutable_buffer(buffer.data(), buffer.size()), limits.idle_timeout);
+        if (ec) {
+            co_return Result<ParsedHead>{ec, {}};
+        }
+        if (n == 0) {
+            co_return Result<ParsedHead>{make_error_code(std::errc::connection_reset), {}};
+        }
+        input.append(buffer.data(), n);
+    }
+}
+
+inline Result<BodyMode> request_mode(const ParsedHead &head, const H1Limits &limits, std::uint64_t &length) {
+    const bool has_te = head.headers.contains("transfer-encoding");
+    const bool has_cl = head.headers.contains("content-length");
+    if (has_te && has_cl) {
+        return {make_error_code(std::errc::protocol_error), BodyMode::none};
+    }
+    if (has_te) {
+        if (head.version == Version::Http1) {
+            return {make_error_code(std::errc::protocol_error), BodyMode::none};
+        }
+        std::string_view value;
+        std::size_t count = 0;
+        head.headers.for_each("transfer-encoding", [&](std::string_view item) {
+            ++count;
+            value = item;
+        });
+        if (count != 1) {
+            return {make_error_code(std::errc::protocol_error), BodyMode::none};
+        }
+        const std::string_view trimmed = trim_ows(value);
+        if (!iequals_ci(trimmed, "chunked")) {
+            return {make_error_code(std::errc::not_supported), BodyMode::none};
+        }
+        return {Error{}, BodyMode::chunked};
+    }
+    if (has_cl) {
+        if (head.headers.count("content-length") != 1) {
+            return {make_error_code(std::errc::protocol_error), BodyMode::none};
+        }
+        const std::string_view value = trim_ows(*head.headers.get("content-length"));
+        if (value.empty()) {
+            return {make_error_code(std::errc::protocol_error), BodyMode::none};
+        }
+        std::uint64_t parsed = 0;
+        for (const char c : value) {
+            if (c < '0' || c > '9') {
+                return {make_error_code(std::errc::protocol_error), BodyMode::none};
+            }
+            const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+            if (parsed > (std::numeric_limits<std::uint64_t>::max() - digit) / 10) {
+                return {make_error_code(std::errc::protocol_error), BodyMode::none};
+            }
+            parsed = parsed * 10 + digit;
+        }
+        if (limits.max_body_bytes != 0 && parsed > limits.max_body_bytes) {
+            return {make_error_code(std::errc::message_size), BodyMode::none};
+        }
+        length = parsed;
+        return {Error{}, BodyMode::fixed};
+    }
+    return {Error{}, BodyMode::none};
+}
+
+template <ByteStream Stream> capy::task<void> send_plain(Stream &stream, int status_code, std::string_view body) {
+    H1Sink<Stream> sink(stream, Version::Http11, false, false);
+    Response response(sink, false);
+    response.status(status_code).content_type("text/plain; charset=utf-8");
+    co_await response.send(std::string(body));
+}
+
+template <ByteStream Stream> capy::task<Error> drain(H1BodyPump<Stream> &pump, std::size_t limit) {
+    std::size_t total = 0;
+    for (;;) {
+        auto [ec, result] = co_await pump.read();
+        if (ec) {
+            co_return ec;
+        }
+        if (result.eof) {
+            co_return Error{};
+        }
+        total += result.data.size();
+        if (total > limit) {
+            co_return make_error_code(std::errc::message_size);
+        }
+    }
+}
+
+template <ByteStream Stream> capy::task<void> finish_stream(Stream &stream) {
+    if constexpr (requires { stream.shutdown(corosio::shutdown_both); }) {
+        (void)stream.shutdown(corosio::shutdown_both);
+        stream.close();
+    } else {
+        (void)co_await stream.shutdown();
+    }
+}
+
+} // namespace detail
+
+// Per-exchange cancellation state. The transport action only touches `stream`
+// on the connection executor; `active` gates a cancel that outlived its
+// exchange. Shared because the std::stop_callback action may be posted.
+template <ByteStream Stream> struct H1CancelState {
+    Stream *stream = nullptr;
+    bool active = true;
+};
+
+template <ByteStream Stream>
+capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::string peer, std::string initial = {},
+                         bool secure = false, std::optional<H2cUpgradeConfig> h2c = std::nullopt,
+                         corosio::io_context *context = nullptr) {
+    std::string input = std::move(initial);
+    for (;;) {
+        Result<ParsedHead> head_result;
+        if (limits.read_header_timeout.count() > 0) {
+            head_result =
+                co_await corosio::timeout(detail::read_head(stream, input, limits), limits.read_header_timeout);
+        } else {
+            head_result = co_await detail::read_head(stream, input, limits);
+        }
+        auto [head_ec, head] = std::move(head_result);
+        if (head_ec == capy::cond::timeout) {
+            head_ec = make_error_code(std::errc::timed_out);
+        }
+        if (head_ec) {
+            if (head_ec != std::errc::connection_reset && head_ec != std::errc::operation_canceled &&
+                head_ec != std::errc::timed_out) {
+                const int code =
+                    head_ec == std::errc::message_size ? status::request_header_fields_too_large : status::bad_request;
+                co_await detail::send_plain(stream, code, "bad request\n");
+            }
+            break;
+        }
+
+        const Method method = head.method;
+        const Version version = head.version;
+        const bool head_request = method == Method::Head;
+        const bool keep_alive = detail::request_keep_alive(head);
+
+        // RFC 9112 §3.2.2: absolute-form overrides the Host field.
+        if (head.absolute_form) {
+            head.headers.erase("host");
+            head.headers.add_lower("host", head.authority);
+        }
+
+        // RFC 9112 §3.2: HTTP/1.1 requires exactly one Host; duplicates are a
+        // smuggling vector on every version.
+        const std::size_t hosts = head.headers.count("host");
+        if (hosts > 1 || (version == Version::Http11 && hosts == 0)) {
+            co_await detail::send_plain(stream, status::bad_request, "bad host\n");
+            break;
+        }
+        if (const auto host = head.headers.get("host"); host.has_value() && !detail::valid_host_bytes(*host)) {
+            co_await detail::send_plain(stream, status::bad_request, "bad host\n");
+            break;
+        }
+
+        std::uint64_t body_length = 0;
+        auto [mode_ec, mode] = detail::request_mode(head, limits, body_length);
+        if (mode_ec) {
+            const int code = mode_ec == std::errc::message_size    ? status::payload_too_large
+                             : mode_ec == std::errc::not_supported ? status::not_implemented
+                                                                   : status::bad_request;
+            co_await detail::send_plain(stream, code, "bad request\n");
+            break;
+        }
+
+        // A `Content-Length: 0` request has no body to replay; treat it like
+        // bodyless for upgrade purposes.
+        const bool no_request_body = mode == BodyMode::none || (mode == BodyMode::fixed && body_length == 0);
+
+        // RFC 9113 §3.2 h2c Upgrade: answer 101 and replay this request as
+        // stream 1. Only bodyless requests are upgraded; a request with a body
+        // must have been sent before the 101, and this server does not replay
+        // bodies across the switch.
+        if (h2c.has_value() && h2c->context != nullptr && no_request_body && detail::is_h2c_upgrade(head)) {
+            h2::H2UpgradeRequest replay;
+            replay.method = method;
+            replay.method_token = head.method_token;
+            replay.target = head.target;
+            replay.headers = head.headers;
+            replay.headers.erase("connection");
+            replay.headers.erase("upgrade");
+            replay.headers.erase("http2-settings");
+            if (auto ec = co_await detail::write_all_raw(
+                    stream, "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: h2c\r\n\r\n")) {
+                break;
+            }
+            co_await h2::session(std::move(stream), router, h2c->limits, std::move(peer), *h2c->context,
+                                 std::move(input), secure, std::move(replay));
+            co_return;
+        }
+
+        if (no_request_body && detail::is_websocket_upgrade(head)) {
+            const std::size_t query = head.target.find('?');
+            const std::string_view path = std::string_view{head.target}.substr(0, query);
+            const auto early_plan = router.ws_upgrade_plan(path);
+            if (early_plan.kind != WsUpgradeKind::None) {
+                const auto key = head.headers.get("sec-websocket-key");
+                const auto ws_version = head.headers.get("sec-websocket-version");
+                if (!key.has_value() || key->size() != 24 || !ws_version.has_value() || trim_ows(*ws_version) != "13") {
+                    co_await detail::send_plain(stream, status::bad_request, "bad websocket upgrade\n");
+                    break;
+                }
+                // Copy before headers are moved; the view would dangle.
+                const std::string ws_key{*key};
+
+                Body ws_body(Body::Reader{});
+                Request ws_request(method, std::move(head.method_token), version, std::move(head.target),
+                                   std::move(head.headers), std::move(ws_body), peer, keep_alive, secure, context,
+                                   router.state_ptr());
+                auto ws_cancel_state = std::make_shared<H1CancelState<Stream>>();
+                ws_cancel_state->stream = &stream;
+                ws_request.set_cancel_handler([ws_cancel_state] {
+                    if (!ws_cancel_state->active) {
+                        return;
+                    }
+                    if constexpr (requires { ws_cancel_state->stream->cancel(); }) {
+                        ws_cancel_state->stream->cancel();
+                    }
+                });
+
+                H1Sink<Stream> upgrade_sink(stream, version, false, keep_alive, {}, ws_request.stop_token(),
+                                            limits.alt_svc, limits.write_timeout);
+                Response upgrade_response(upgrade_sink, false);
+                const auto reject = [&](int code, std::string_view text) -> capy::task<void> {
+                    upgrade_response.status(code).content_type("text/plain; charset=utf-8");
+                    co_await upgrade_response.send(std::string(text));
+                };
+
+                bool switched = false;
+                const auto terminal = [&](const WsUpgradePlan &plan) -> capy::task<bool> {
+                    if (plan.kind == WsUpgradeKind::Local) {
+                        if (!router.ws_allowed(ws_request)) {
+                            co_await reject(status::forbidden, "forbidden\n");
+                            co_return false;
+                        }
+                        WsDeflateConfig deflate;
+                        if (limits.ws_compression) {
+                            if (const auto offered = ws_request.header("sec-websocket-extensions")) {
+                                if (auto parsed = ws_parse_deflate_offer(*offered)) {
+                                    deflate = *parsed;
+                                }
+                            }
+                        }
+
+                        std::string handshake;
+                        handshake.reserve(240);
+                        handshake += "HTTP/1.1 101 Switching Protocols\r\n";
+                        handshake += "upgrade: websocket\r\n";
+                        handshake += "connection: Upgrade\r\n";
+                        handshake += "sec-websocket-accept: ";
+                        handshake += ws_accept_key(ws_key);
+                        handshake += "\r\n";
+                        if (deflate.enabled) {
+                            handshake += "sec-websocket-extensions: ";
+                            handshake += ws_deflate_response_value(deflate);
+                            handshake += "\r\n";
+                        }
+                        handshake += "\r\n";
+                        upgrade_response.status(status::switching_protocols);
+                        upgrade_response.mark_upgraded();
+                        switched = true;
+                        if (auto ec = co_await detail::write_all_raw(stream, handshake)) {
+                            co_return true;
+                        }
+
+                        WsOptions ws_options;
+                        ws_options.max_message_bytes = limits.ws_max_message_bytes;
+                        ws_options.idle_timeout = limits.idle_timeout;
+                        ws_options.deflate = deflate;
+                        WebSocket ws(capy::any_stream(&stream), std::move(ws_options), std::move(input));
+                        bool ws_threw = false;
+                        try {
+                            co_await router.dispatch_ws(ws_request, ws);
+                        } catch (...) {
+                            ws_threw = true;
+                        }
+                        if (ws_threw) {
+                            (void)co_await ws.close(ws_close::internal_error);
+                        } else if (ws.is_open()) {
+                            (void)co_await ws.close(ws_close::normal);
+                        }
+                        co_return true;
+                    }
+
+                    if (plan.kind != WsUpgradeKind::Proxy || !plan.proxy.has_value()) {
+                        co_return false;
+                    }
+                    if (plan.proxy->guard && !plan.proxy->guard(ws_request)) {
+                        co_await reject(status::forbidden, "forbidden\n");
+                        co_return false;
+                    }
+                    if (!router.ws_proxy_ready() || context == nullptr) {
+                        co_await reject(status::bad_gateway, "bad gateway\n");
+                        co_return false;
+                    }
+                    auto tunnel = co_await ::simple_http::detail::open_ws_tunnel(*context, ws_request, *plan.proxy);
+                    if (tunnel.ec) {
+                        SIMPLE_HTTP_ERROR_LOG("ws proxy {} -> {}:{} failed: {}", ws_request.path(), plan.proxy->host,
+                                              plan.proxy->port, tunnel.ec.message());
+                        const bool bad_request = tunnel.ec == std::errc::invalid_argument;
+                        co_await reject(bad_request ? status::bad_request : status::bad_gateway,
+                                        bad_request ? "bad request\n" : "bad gateway\n");
+                        co_return false;
+                    }
+                    if (tunnel.status != status::switching_protocols) {
+                        if (tunnel.status >= 100 && tunnel.status <= 599) {
+                            upgrade_response.status(tunnel.status);
+                        }
+                        upgrade_response.mark_upgraded();
+                        switched = true;
+                        if (auto ec = co_await detail::write_all_raw(stream, tunnel.head); ec) {
+                            co_return true;
+                        }
+                        if (!tunnel.body.empty()) {
+                            (void)co_await detail::write_all_raw(stream, tunnel.body);
+                        }
+                        co_return true;
+                    }
+                    upgrade_response.status(status::ok);
+                    upgrade_response.mark_upgraded();
+                    switched = true;
+                    if (auto ec = co_await detail::write_all_raw(stream, tunnel.head); ec) {
+                        co_return true;
+                    }
+                    co_await ::simple_http::detail::run_ws_tunnel(stream, *tunnel.backend, std::move(input),
+                                                                  std::move(tunnel.initial), plan.proxy->idle_timeout);
+                    co_return true;
+                };
+
+                bool handled = false;
+                bool threw = false;
+                try {
+                    handled = co_await router.run_ws_upgrade(ws_request, upgrade_response, terminal);
+                } catch (...) {
+                    threw = true;
+                }
+                if (threw && !switched && !upgrade_response.started()) {
+                    co_await reject(status::internal_server_error, "internal server error\n");
+                }
+                ws_cancel_state->active = false;
+                if (handled) {
+                    break;
+                }
+                if (upgrade_response.started() && upgrade_response.finished() && upgrade_sink.keep_alive()) {
+                    continue;
+                }
+                break;
+            }
+        }
+
+        // 100-continue is sent when the handler first reads the body, so a
+        // rejection can be answered without inviting the upload.
+        bool expect_continue = false;
+        if (version == Version::Http11 && mode != BodyMode::none && !(mode == BodyMode::fixed && body_length == 0)) {
+            head.headers.for_each("expect", [&expect_continue](std::string_view value) {
+                expect_continue = expect_continue || value_has_token(value, "100-continue");
+            });
+        }
+
+        auto trailers = std::make_shared<Headers>();
+        const auto body_deadline = limits.read_timeout.count() > 0
+                                       ? std::chrono::steady_clock::now() + limits.read_timeout
+                                       : std::chrono::steady_clock::time_point::max();
+        H1BodyPump<Stream> pump(input, stream, mode, body_length, limits, trailers.get(), body_deadline);
+        auto cancel_state = std::make_shared<H1CancelState<Stream>>();
+        cancel_state->stream = &stream;
+        Body body([&pump]() -> capy::task<Result<ReadResult>> { co_return co_await pump.read(); }, std::move(trailers));
+        Request request(method, std::move(head.method_token), version, std::move(head.target), std::move(head.headers),
+                        std::move(body), peer, keep_alive, secure, context, router.state_ptr());
+        pump.set_cancelled(request.stop_token());
+        // h1 has one operation in flight at a time, so cancelling the transport
+        // aborts a parked body read or response write. The stop token is what
+        // body reads and the sink observe; the connection closes when the
+        // handler returns.
+        request.set_cancel_handler([cancel_state] {
+            if (!cancel_state->active) {
+                return;
+            }
+            if constexpr (requires { cancel_state->stream->cancel(); }) {
+                cancel_state->stream->cancel();
+            }
+        });
+        H1Sink<Stream> sink(
+            stream, version, head_request, keep_alive,
+            [&pump, limit = limits.drain_limit_bytes, expect_continue] {
+                if (expect_continue && !pump.continue_sent() && !pump.done()) {
+                    return false;
+                }
+                return pump.body_allows_keep_alive(limit);
+            },
+            request.stop_token(), limits.alt_svc, limits.write_timeout);
+        Response response(sink, head_request);
+        if (expect_continue) {
+            pump.set_continue_handler([&stream, &response]() -> capy::task<Error> {
+                if (response.started()) {
+                    co_return Error{};
+                }
+                co_return co_await detail::write_all_raw(stream, "HTTP/1.1 100 Continue\r\n\r\n");
+            });
+        }
+
+        bool threw = false;
+        try {
+            co_await router.dispatch(request, response);
+        } catch (...) {
+            // A handler may throw anything; h2/h3 already use catch-all, and an
+            // exception escaping here would skip finish_stream and terminate.
+            threw = true;
+        }
+        pump.disable_continue();
+        // The token is signalled synchronously even when the transport action
+        // is still queued on this executor.
+        cancel_state->active = false;
+        if (request.cancelled()) {
+            break;
+        }
+        if (threw) {
+            if (!response.started()) {
+                response.clear_bad_status();
+                response.status(status::internal_server_error);
+                co_await response.send("internal server error\n");
+            } else {
+                sink.close_after();
+            }
+        }
+
+        if (!response.started()) {
+            response.clear_bad_status();
+            response.status(status::internal_server_error);
+            co_await response.send("internal server error\n");
+        }
+
+        if (!response.finished()) {
+            // A started response without its terminator cannot be reused.
+            sink.close_after();
+        }
+
+        if (sink.keep_alive() && !pump.done()) {
+            if (expect_continue && !pump.continue_sent()) {
+                // The client is waiting for 100 and will not send the body.
+                sink.close_after();
+            } else {
+                const auto drain_ec = co_await detail::drain(pump, limits.drain_limit_bytes);
+                if (drain_ec) {
+                    sink.close_after();
+                }
+            }
+        }
+        pump.compact();
+
+        if (!sink.keep_alive()) {
+            break;
+        }
+    }
+
+    co_await detail::finish_stream(stream);
+}
+
+} // namespace simple_http::h1

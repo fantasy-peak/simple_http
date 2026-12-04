@@ -10,7 +10,7 @@
 
 #include <string_view>
 
-#include "types.h" // iequals_ci
+#include "simple_http/core/types.h" // iequals_ci
 
 namespace simple_http {
 

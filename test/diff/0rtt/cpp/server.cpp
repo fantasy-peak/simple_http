@@ -3,52 +3,61 @@
 // The handler reports whether the request was accepted as early data, so a
 // client can observe both ends of the exchange. QUIC 0-RTT is enabled
 // explicitly; this fixture is the C++ side of the Go/C++ cross-checks.
-#include <chrono>
-#include <csignal>
-#include <cstdlib>
-#include <iostream>
-#include <thread>
 
-#include <simple_http/core/asio_compat.h>
 #include <simple_http/server.h>
 
-namespace asio = simple_http::asio;
-using namespace simple_http;
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+
+namespace http = simple_http;
+namespace capy = boost::capy;
+namespace corosio = boost::corosio;
 
 namespace {
+
 volatile std::sig_atomic_t g_stop = 0;
-void on_sig(int) { g_stop = 1; }
+
+void request_stop(int) { g_stop = 1; }
+
+constexpr const char *kCertChain = "test/tls_certificates/server_cert.pem";
+constexpr const char *kPrivateKey = "test/tls_certificates/server_key.pem";
+
 } // namespace
 
 int main(int argc, char **argv) {
-    const int port = argc > 1 ? std::atoi(argv[1]) : 7931;
+    const auto port = static_cast<std::uint16_t>(argc > 1 ? std::atoi(argv[1]) : 7931);
     const bool enable_0rtt = argc > 2 ? std::atoi(argv[2]) != 0 : true;
-    const int workers = argc > 3 ? std::atoi(argv[3]) : 2;
-    std::signal(SIGINT, on_sig);
-    std::signal(SIGTERM, on_sig);
 
-    ServerConfig cfg;
-    cfg.listen = InetAddress{"127.0.0.1", static_cast<std::uint16_t>(port), false};
-    cfg.quic = InetAddress{"127.0.0.1", static_cast<std::uint16_t>(port), false};
-    cfg.worker_threads = static_cast<unsigned>(workers > 0 ? workers : 1);
-    cfg.quic_options.connection.enable_0rtt = enable_0rtt;
-    cfg.tls = TlsConfig{};
-    cfg.tls->cert_chain_file = "./test/tls_certificates/server_cert.pem";
-    cfg.tls->private_key_file = "./test/tls_certificates/server_key.pem";
+    std::signal(SIGINT, request_stop);
+    std::signal(SIGTERM, request_stop);
 
-    Server server{cfg};
-    server.route(any_methods, "/0rtt", [](RequestPtr req, ResponsePtr res) -> asio::awaitable<void> {
-        co_await res->status(200)
-            .content_type("text/plain")
-            .async_send(req->used_0rtt() ? "early" : "normal", asio::use_awaitable);
+    http::ServerConfig config;
+    config.listen = corosio::endpoint(corosio::ipv4_address::loopback(), port);
+    config.quic.enable = true;
+    config.quic.port = port;
+    config.quic.tls.cert_chain_file = kCertChain;
+    config.quic.tls.private_key_file = kPrivateKey;
+    config.quic.endpoint.connection.enable_0rtt = enable_0rtt;
+
+    http::Server server{config};
+    server.router().get("/0rtt", [](http::Request &req, http::Response &res) -> capy::task<> {
+        res.status(200).content_type("text/plain");
+        co_await res.send(req.used_0rtt() ? "early" : "normal");
     });
-    if (!server.start()) {
-        std::cerr << "start failed\n";
+
+    if (auto ec = server.start()) {
+        std::fprintf(stderr, "start failed: %s\n", ec.message().c_str());
         return 1;
     }
-    std::cout << "ready\n" << std::flush;
-    while (g_stop == 0)
+    std::printf("ready\n");
+    std::fflush(stdout);
+    while (g_stop == 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
     server.stop();
     return 0;
 }

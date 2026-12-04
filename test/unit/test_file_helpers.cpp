@@ -1,250 +1,258 @@
-// handler/file_response.h + handler/upload.h: the streaming file primitives.
-//
-// send_file and read_body_to_file are the low-level building blocks behind
-// static serving and uploads. Their contracts are easy to break silently — a
-// cap checked after the first chunk, a HEAD that still writes a body, a stat
-// failure that leaks headers — so each is driven over a real ResponseWriter or
-// Body here.
+// Streaming file primitives: async_send_file and async_read_body_to_file.
+// Ported from test/unit/test_file_helpers.cpp; SendFileOptions was replaced by
+// the (content_type, ByteRange) signature and the request-level upload helper.
 
 #include <catch2/catch_test_macros.hpp>
+
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <memory>
+#include <random>
 #include <string>
+#include <system_error>
+#include <utility>
 
-#include "../support/static_fixture.h"
-#include "test_support.h"
-#include <simple_http/client.h>
-#include <simple_http/core/asio_compat.h>
-#include <simple_http/server.h>
+#include <simple_http/config.h>
+#include <simple_http/core/http_field.h>
+#include <simple_http/core/http_status.h>
+#include <simple_http/core/validators.h>
+#include <simple_http/file_response.h>
+#include <simple_http/request.h>
+#include <simple_http/response.h>
+#include <simple_http/upload.h>
+
+#include "coro_test_support.h"
 
 using namespace simple_http;
-using namespace simple_http::test;
+using namespace simple_http::coro_test;
 
 namespace {
+
+class TempDir {
+  public:
+    TempDir() {
+        std::random_device nonce;
+        m_path = std::filesystem::temp_directory_path() / ("simple_http_coro_" + std::to_string(nonce()));
+        std::filesystem::create_directories(m_path);
+    }
+    ~TempDir() {
+        std::error_code ignored;
+        std::filesystem::remove_all(m_path, ignored);
+    }
+    TempDir(const TempDir &) = delete;
+    TempDir &operator=(const TempDir &) = delete;
+
+    [[nodiscard]] const std::filesystem::path &path() const noexcept { return m_path; }
+
+    std::string write(std::string_view relative, std::string_view data) {
+        const auto target = m_path / std::filesystem::path{relative};
+        std::filesystem::create_directories(target.parent_path());
+        std::ofstream out(target, std::ios::binary | std::ios::trunc);
+        out.write(data.data(), static_cast<std::streamsize>(data.size()));
+        return target.string();
+    }
+
+    [[nodiscard]] std::string file(std::string_view relative) const {
+        return (m_path / std::filesystem::path{relative}).string();
+    }
+
+    [[nodiscard]] std::size_t entry_count() const {
+        std::size_t count = 0;
+        for (const auto &entry : std::filesystem::directory_iterator(m_path)) {
+            (void)entry;
+            ++count;
+        }
+        return count;
+    }
+
+  private:
+    std::filesystem::path m_path;
+};
 
 std::string read_file(const std::string &path) {
     std::ifstream file{path, std::ios::binary};
     return {std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
 }
 
-std::string chunks_of(const FakeResponseSink &writer) {
-    std::string body;
-    for (const auto &chunk : writer.chunks) {
-        body += chunk;
-    }
-    return body;
+Error send_file(Response &res, const std::string &path, std::string content_type = {},
+                std::optional<ByteRange> range = {}) {
+    Error result;
+    run_task([&]() -> Task {
+        result = co_await async_send_file(res, path, std::move(content_type), range);
+        co_return;
+    }());
+    return result;
+}
+
+struct UploadResult {
+    Error error;
+    std::size_t written{0};
+};
+
+UploadResult upload(Request &req, const std::string &path, std::size_t max_bytes = 0) {
+    UploadResult result;
+    run_task([&]() -> Task {
+        auto [ec, written] = co_await async_read_body_to_file(req, path, max_bytes);
+        result.error = ec;
+        result.written = written;
+        co_return;
+    }());
+    return result;
 }
 
 } // namespace
 
 TEST_CASE("file: send_file streams content with a derived type and length", "[file]") {
-    StaticFixture fixture;
-    fixture.write("assets/a.txt", "hello file");
+    TempDir dir;
+    const std::string path = dir.write("assets/a.txt", "hello file");
 
-    asio::io_context ctx;
-    auto writer = std::make_shared<FakeResponseSink>(ctx.get_executor());
-    ResponseWriter res{writer};
-    auto ec = run_on(
-        ctx, as_ec(async_send_file(res, fixture.root_string() + "/assets/a.txt", asio::as_tuple(asio::use_awaitable))));
-    REQUIRE(ec.has_value());
-    CHECK_FALSE(*ec);
+    CaptureSink sink;
+    Response res(sink, false);
+    const Error ec = send_file(res, path);
 
-    CHECK(writer->begun);
-    CHECK(writer->finished);
-    CHECK(writer->header("content-type") == "text/plain; charset=utf-8");
-    CHECK(writer->header("content-length") == "10");
-    CHECK(chunks_of(*writer) == "hello file");
+    CHECK_FALSE(ec);
+    CHECK(sink.begun);
+    CHECK(sink.finished);
+    CHECK(sink.header(field::content_type) == "text/plain; charset=utf-8");
+    CHECK(sink.header(field::content_length) == "10");
+    CHECK(sink.header(field::accept_ranges) == "bytes");
+    CHECK(sink.last_body == "hello file");
 }
 
-TEST_CASE("file: send_file honours max_bytes and custom options", "[file]") {
-    StaticFixture fixture;
-    fixture.write("a.txt", "hello file");
+TEST_CASE("file: send_file errors before writing any head", "[file]") {
+    TempDir dir;
+    const std::string path = dir.write("a.txt", "hello file");
 
-    SECTION("a file above max_bytes is refused before any header goes out") {
-        asio::io_context ctx;
-        auto writer = std::make_shared<FakeResponseSink>(ctx.get_executor());
-        ResponseWriter res{writer};
-        auto ec =
-            run_on(ctx, as_ec(async_send_file(res, fixture.root_string() + "/a.txt", SendFileOptions{.max_bytes = 4},
-                                              asio::as_tuple(asio::use_awaitable))));
-        REQUIRE(ec.has_value());
-        CHECK(*ec == simple_http::make_errc_code(std::errc::file_too_large));
-        CHECK_FALSE(writer->begun);
-        CHECK(writer->calls == 0);
-        CHECK(writer->chunks.empty());
+    {
+        CaptureSink sink;
+        Response res(sink, false);
+        const Error ec = send_file(res, dir.file("missing.txt"));
+        CHECK(ec == make_error_code(std::errc::no_such_file_or_directory));
+        CHECK_FALSE(sink.begun);
+        CHECK(sink.last_headers.empty());
+        CHECK(sink.chunks.empty());
     }
+    {
+        // A directory is not a regular file.
+        CaptureSink sink;
+        Response res(sink, false);
+        const Error ec = send_file(res, dir.path().string());
+        CHECK(ec == make_error_code(std::errc::no_such_file_or_directory));
+        CHECK_FALSE(sink.begun);
+    }
+    {
+        // A range past the end is refused before the head.
+        CaptureSink sink;
+        Response res(sink, false);
+        const Error ec = send_file(res, path, {}, ByteRange{2, 20});
+        CHECK(ec == make_error_code(std::errc::invalid_argument));
+        CHECK_FALSE(sink.begun);
+        CHECK(sink.last_headers.empty());
+    }
+}
 
-    SECTION("a missing file leaves the response untouched") {
-        asio::io_context ctx;
-        auto writer = std::make_shared<FakeResponseSink>(ctx.get_executor());
-        ResponseWriter res{writer};
-        auto ec = run_on(ctx, as_ec(async_send_file(res, fixture.root_string() + "/missing.txt",
-                                                    asio::as_tuple(asio::use_awaitable))));
-        REQUIRE(ec.has_value());
-        CHECK(*ec == simple_http::make_errc_code(std::errc::no_such_file_or_directory));
-        CHECK_FALSE(writer->begun);
-        CHECK(writer->calls == 0);
-    }
+TEST_CASE("file: send_file honours a content-type override", "[file]") {
+    TempDir dir;
+    const std::string path = dir.write("a.txt", "hello file");
 
-    SECTION("content_type overrides the extension and content-length is optional") {
-        asio::io_context ctx;
-        auto writer = std::make_shared<FakeResponseSink>(ctx.get_executor());
-        ResponseWriter res{writer};
-        auto ec = run_on(ctx, as_ec(async_send_file(
-                                  res, fixture.root_string() + "/a.txt",
-                                  SendFileOptions{.content_type = "application/x-test", .set_content_length = false},
-                                  asio::as_tuple(asio::use_awaitable))));
-        REQUIRE(ec.has_value());
-        CHECK_FALSE(*ec);
-        CHECK(writer->header("content-type") == "application/x-test");
-        CHECK_FALSE(writer->has_header("content-length"));
-    }
+    CaptureSink sink;
+    Response res(sink, false);
+    const Error ec = send_file(res, path, "application/x-test");
+    CHECK_FALSE(ec);
+    CHECK(sink.header(field::content_type) == "application/x-test");
+    CHECK(sink.header(field::content_length) == "10");
 }
 
 TEST_CASE("file: send_file streams a requested byte range", "[file]") {
-    StaticFixture fixture;
-    fixture.write("range.txt", "0123456789");
+    TempDir dir;
+    const std::string path = dir.write("range.txt", "0123456789");
 
-    asio::io_context ctx;
-    auto writer = std::make_shared<FakeResponseSink>(ctx.get_executor());
-    ResponseWriter res{writer};
-    res.content_type("text/plain"); // the caller already built the head
-    SendFileOptions opts;
-    opts.offset = 2;
-    opts.length = 3;
-    opts.apply_content_type = false;
-    opts.set_content_length = false;
-    auto ec = run_on(ctx, as_ec(async_send_file(res, fixture.root_string() + "/range.txt", opts,
-                                                asio::as_tuple(asio::use_awaitable))));
-    REQUIRE(ec.has_value());
-    CHECK_FALSE(*ec);
-    CHECK(chunks_of(*writer) == "234");
-    CHECK(writer->header("content-type") == "text/plain");
-    CHECK_FALSE(writer->has_header("content-length"));
+    CaptureSink sink;
+    Response res(sink, false);
+    const Error ec = send_file(res, path, {}, ByteRange{2, 4});
+    CHECK_FALSE(ec);
+    CHECK(sink.last_status == status::partial_content);
+    CHECK(sink.last_body == "234");
+    CHECK(sink.header(field::content_range) == "bytes 2-4/10");
+    CHECK(sink.header(field::content_length) == "3");
+    CHECK(sink.header(field::accept_ranges) == "bytes");
 }
 
 TEST_CASE("file: send_file answers HEAD without a body", "[file]") {
-    StaticFixture fixture;
-    fixture.write("a.txt", "hello file");
+    TempDir dir;
+    const std::string path = dir.write("a.txt", "hello file");
 
-    asio::io_context ctx;
-    auto writer = std::make_shared<FakeResponseSink>(ctx.get_executor());
-    writer->head = true;
-    ResponseWriter res{writer};
-    auto ec =
-        run_on(ctx, as_ec(async_send_file(res, fixture.root_string() + "/a.txt", asio::as_tuple(asio::use_awaitable))));
-    REQUIRE(ec.has_value());
-    CHECK_FALSE(*ec);
+    CaptureSink sink;
+    sink.head = true;
+    Response res(sink, true);
+    const Error ec = send_file(res, path);
+    CHECK_FALSE(ec);
 
-    CHECK(writer->sent_bodyless);
-    CHECK_FALSE(writer->begun);
-    CHECK(writer->chunks.empty());
-    // HEAD keeps the GET metadata, so a cache still learns the size and type.
-    CHECK(writer->header("content-type") == "text/plain; charset=utf-8");
-    CHECK(writer->header("content-length") == "10");
+    CHECK(sink.sent_bodyless);
+    CHECK(sink.last_body.empty());
+    CHECK(sink.chunks.empty());
+    // HEAD keeps the GET metadata, so a cache learns the size and type.
+    CHECK(sink.header(field::content_type) == "text/plain; charset=utf-8");
+    CHECK(sink.header(field::content_length) == "10");
 }
 
 TEST_CASE("file: read_body_to_file streams every chunk to disk", "[file]") {
-    StaticFixture fixture;
-    const std::string path = fixture.root_string() + "/upload.bin";
+    TempDir dir;
+    const std::string path = dir.file("upload.bin");
+    auto req = make_request("/up", Method::Post, {}, body_chunks({"hello ", "world"}));
 
-    asio::io_context ctx;
-    Body body{ctx.get_executor()};
-    REQUIRE(body.feed(std::string{"hello "}));
-    REQUIRE(body.feed(std::string{"world"}));
-    body.finish();
-
-    auto result = run_on(ctx, as_expected(async_read_body_to_file(body, path, asio::as_tuple(asio::use_awaitable))));
-    REQUIRE(result.has_value());
-    REQUIRE(result->has_value());
-    CHECK(**result == 11);
+    const UploadResult result = upload(*req, path);
+    CHECK_FALSE(result.error);
+    CHECK(result.written == 11);
     CHECK(read_file(path) == "hello world");
 }
 
 TEST_CASE("file: read_body_to_file caps the upload before it fills the disk", "[file]") {
-    StaticFixture fixture;
-    const std::string path = fixture.root_string() + "/upload.bin";
+    TempDir dir;
+    const std::string path = dir.file("upload.bin");
+    auto req = make_request("/up", Method::Post, {}, body_from("0123456789"));
 
-    asio::io_context ctx;
-    Body body{ctx.get_executor()};
-    REQUIRE(body.feed(std::string{"0123456789"}));
-    body.finish();
-
-    auto result = run_on(
-        ctx, as_expected(async_read_body_to_file(body, path, /*max_bytes=*/4, asio::as_tuple(asio::use_awaitable))));
-    REQUIRE(result.has_value());
-    REQUIRE_FALSE(result->has_value());
-    CHECK(result->error() == simple_http::make_errc_code(std::errc::file_too_large));
+    const UploadResult result = upload(*req, path, /*max_bytes=*/4);
+    CHECK(result.error == make_error_code(std::errc::file_too_large));
     // The upload wrote to a temporary file, which is removed on failure; the
     // target is never created.
     CHECK_FALSE(std::filesystem::exists(path));
+    CHECK(dir.entry_count() == 0);
 }
 
 TEST_CASE("file: a failed upload leaves an existing target untouched", "[file]") {
-    StaticFixture fixture;
-    fixture.write("upload.bin", "ORIGINAL-CONTENT");
-    const std::string path = fixture.root_string() + "/upload.bin";
+    TempDir dir;
+    const std::string path = dir.write("upload.bin", "ORIGINAL-CONTENT");
+    auto req = make_request("/up", Method::Post, {}, body_from("0123456789"));
 
-    asio::io_context ctx;
-    Body body{ctx.get_executor()};
-    REQUIRE(body.feed(std::string{"0123456789"}));
-    body.finish();
-
-    auto result = run_on(
-        ctx, as_expected(async_read_body_to_file(body, path, /*max_bytes=*/4, asio::as_tuple(asio::use_awaitable))));
-    REQUIRE(result.has_value());
-    REQUIRE_FALSE(result->has_value());
-    CHECK(result->error() == simple_http::make_errc_code(std::errc::file_too_large));
+    const UploadResult result = upload(*req, path, /*max_bytes=*/4);
+    CHECK(result.error == make_error_code(std::errc::file_too_large));
     CHECK(read_file(path) == "ORIGINAL-CONTENT");
-
     // No temporary file is left behind.
-    std::size_t entries = 0;
-    for (const auto &entry : std::filesystem::directory_iterator(fixture.root())) {
-        ++entries;
-        CHECK(entry.path().filename() == "upload.bin");
-    }
-    CHECK(entries == 1);
+    CHECK(dir.entry_count() == 1);
 }
 
-// client/multipart_stream.h: a short read at end-of-file sets both eofbit and
-// failbit. The chunk loop treats gcount()==0 as the end, so only badbit is a
-// real error; classifying fail() as io_error made every upload end with one.
-TEST_CASE("file: reaching EOF is not a read error", "[file]") {
-    StaticFixture fixture;
-    fixture.write("ten.bin", "0123456789");
-    std::ifstream in{fixture.root() / "ten.bin", std::ios::binary};
-    REQUIRE(in);
+TEST_CASE("file: a read error removes the partial upload", "[file]") {
+    TempDir dir;
+    const std::string path = dir.file("upload.bin");
+    auto req = make_request("/up", Method::Post, {}, body_then_error("partial", make_error_code(std::errc::io_error)));
 
-    std::string buffer(4, '\0');
-    std::size_t total = 0;
-    for (;;) {
-        in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        const auto n = static_cast<std::size_t>(in.gcount());
-        total += n;
-        if (n == 0)
-            break;
-    }
-
-    CHECK(total == 10);
-    // The final zero-byte read is a clean EOF; the old `fail()` test reported
-    // io_error here.
-    CHECK(in.eof());
-    CHECK_FALSE(detail::file_read_error(in));
+    const UploadResult result = upload(*req, path);
+    CHECK(result.error == make_error_code(std::errc::io_error));
+    CHECK(result.written == 7);
+    CHECK_FALSE(std::filesystem::exists(path));
+    CHECK(dir.entry_count() == 0);
 }
 
 TEST_CASE("file: an empty body still creates the destination file", "[file]") {
-    StaticFixture fixture;
-    const std::string path = fixture.root_string() + "/empty.bin";
+    TempDir dir;
+    const std::string path = dir.file("empty.bin");
+    auto req = make_request("/up", Method::Post, {}, body_from(""));
 
-    asio::io_context ctx;
-    Body body{ctx.get_executor()};
-    body.finish();
-
-    auto result = run_on(ctx, as_expected(async_read_body_to_file(body, path, asio::as_tuple(asio::use_awaitable))));
-    REQUIRE(result.has_value());
-    REQUIRE(result->has_value());
-    CHECK(**result == 0);
+    const UploadResult result = upload(*req, path);
+    CHECK_FALSE(result.error);
+    CHECK(result.written == 0);
+    CHECK(std::filesystem::exists(path));
     CHECK(read_file(path).empty());
 }

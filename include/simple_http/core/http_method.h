@@ -30,9 +30,6 @@ enum class Method : std::uint8_t {
     Head0RTT,
 };
 
-// Number of distinct enumerators, including the API-only sentinels.
-inline constexpr std::size_t method_count = static_cast<std::size_t>(Method::Head0RTT) + 1;
-
 // Whether this is the 0-RTT sentinel (client-side opt-in).
 inline constexpr bool is_0rtt(Method m) noexcept { return m == Method::Get0RTT || m == Method::Head0RTT; }
 
@@ -95,11 +92,6 @@ inline constexpr bool is_idempotent(Method m) noexcept {
     }
     return false;
 }
-
-// The routing mask bit for a method. Method::Unknown is not routable — a route
-// registration rejects it — but the mask is wide enough to include it so that
-// an "any method" route can match an extension method token such as PROPFIND.
-inline constexpr std::uint16_t method_bit(Method m) noexcept { return std::uint16_t{1} << static_cast<unsigned>(m); }
 
 inline constexpr std::string_view to_string(Method m) noexcept {
     switch (m) {

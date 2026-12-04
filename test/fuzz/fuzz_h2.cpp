@@ -14,23 +14,23 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
     }
     const std::string_view bytes{reinterpret_cast<const char *>(data), size};
 
-    simple_http::codec::H2FrameHeader header;
-    if (simple_http::codec::parse_frame_header(bytes, header)) {
+    simple_http::h2::H2FrameHeader header;
+    if (simple_http::h2::parse_frame_header(bytes, header)) {
         volatile std::uint32_t sink = header.length + header.type + header.flags + header.stream_id;
         (void)sink;
-        if (bytes.size() >= simple_http::codec::kH2FrameHeaderSize + header.length) {
-            const auto payload = bytes.substr(simple_http::codec::kH2FrameHeaderSize, header.length);
+        if (bytes.size() >= simple_http::h2::kH2FrameHeaderSize + header.length) {
+            const auto payload = bytes.substr(simple_http::h2::kH2FrameHeaderSize, header.length);
             volatile auto n = payload.size();
             (void)n;
         }
     }
 
-    simple_http::codec::HpackDecoder decoder;
-    std::vector<simple_http::codec::HpackHeader> out;
+    simple_http::h2::HpackDecoder decoder;
+    std::vector<simple_http::h2::HpackHeader> out;
     (void)decoder.decode(bytes, out);
     if (size >= 2) {
         // A second block on the same decoder exercises the dynamic table.
-        std::vector<simple_http::codec::HpackHeader> more;
+        std::vector<simple_http::h2::HpackHeader> more;
         (void)decoder.decode(bytes.substr(size / 2), more);
     }
     return 0;

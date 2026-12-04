@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -53,6 +54,7 @@ type bodyPart struct {
 type bodySpec struct {
 	Kind  string     `json:"kind"`
 	Value string     `json:"value"`
+	Size  int64      `json:"size"`
 	Parts []bodyPart `json:"parts"`
 }
 
@@ -67,6 +69,7 @@ type clientSpec struct {
 	AutoDecompress   *bool      `json:"auto_decompress"`
 	AcceptEncodings  []string   `json:"accept_encodings"`
 	RequestTimeoutMS int        `json:"request_timeout_ms"`
+	TLSHandshakeMS   int        `json:"tls_handshake_timeout_ms"`
 	MaxBodyBytes     int64      `json:"max_body_bytes"`
 	CookieJar        bool       `json:"cookie_jar"`
 	Retry            *retrySpec `json:"retry"`
@@ -95,11 +98,13 @@ type expectSpec struct {
 }
 
 type testCase struct {
-	ID      string      `json:"id"`
-	Mode    string      `json:"mode"`
-	Client  clientSpec  `json:"client"`
-	Request requestSpec `json:"request"`
-	Expect  expectSpec  `json:"expect"`
+	ID          string      `json:"id"`
+	Mode        string      `json:"mode"`
+	Client      clientSpec  `json:"client"`
+	Request     requestSpec `json:"request"`
+	ProbeMethod string      `json:"probe_method"`
+	ProbePath   string      `json:"probe_path"`
+	Expect      expectSpec  `json:"expect"`
 }
 
 type observation struct {
@@ -167,11 +172,22 @@ func baseFor(version string, spec clientSpec) (string, http.RoundTripper, func()
 			TLSClientConfig:   tlsConfig,
 			ForceAttemptHTTP2: version == "h2",
 		}
+		if spec.TLSHandshakeMS > 0 {
+			transport.TLSHandshakeTimeout = time.Duration(spec.TLSHandshakeMS) * time.Millisecond
+		}
 		port := "7811"
 		if version == "mtls" {
 			port = "7814"
 		}
 		return "https://127.0.0.1:" + port, transport, transport.CloseIdleConnections, nil
+	case "silent-tls":
+		transport := &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12},
+		}
+		if spec.TLSHandshakeMS > 0 {
+			transport.TLSHandshakeTimeout = time.Duration(spec.TLSHandshakeMS) * time.Millisecond
+		}
+		return "https://127.0.0.1:7818", transport, transport.CloseIdleConnections, nil
 	case "h2c":
 		transport := &http2.Transport{
 			AllowHTTP: true,
@@ -182,6 +198,16 @@ func baseFor(version string, spec clientSpec) (string, http.RoundTripper, func()
 			},
 		}
 		return "http://127.0.0.1:7812", transport, noop, nil
+	case "h2c-raw":
+		transport := &http2.Transport{
+			AllowHTTP: true,
+			DialTLSContext: func(ctx context.Context, network, addr string,
+				cfg *tls.Config) (net.Conn, error) {
+				var dialer net.Dialer
+				return dialer.DialContext(ctx, network, addr)
+			},
+		}
+		return "http://127.0.0.1:7819", transport, noop, nil
 	case "h3":
 		tlsConfig, err := tlsConfigFor(spec, tls.VersionTLS13)
 		if err != nil {
@@ -308,6 +334,17 @@ func buildRequest(c testCase, base string) (*http.Request, error) {
 			}
 			body = bytes.NewReader(data)
 			contentType = formType
+		case "repeat":
+			unit := c.Request.Body.Value
+			if unit == "" {
+				unit = "x"
+			}
+			size := int(c.Request.Body.Size)
+			if size <= 0 {
+				body = strings.NewReader("")
+				break
+			}
+			body = strings.NewReader(strings.Repeat(unit, (size+len(unit)-1)/len(unit))[:size])
 		default:
 			return nil, fmt.Errorf("unknown body kind %q", c.Request.Body.Kind)
 		}
@@ -317,6 +354,12 @@ func buildRequest(c testCase, base string) (*http.Request, error) {
 		return nil, err
 	}
 	for _, header := range c.Request.Headers {
+		// Go carries a custom Host in Request.Host, not the header map; this
+		// also gives the redirect path the same Host semantics as net/http.
+		if strings.EqualFold(header.Name, "Host") {
+			request.Host = header.Value
+			continue
+		}
 		request.Header.Add(header.Name, header.Value)
 	}
 	if contentType != "" && request.Header.Get("Content-Type") == "" {
@@ -347,6 +390,10 @@ func classifyError(err error, bodyTooLarge bool) string {
 	// anything unmapped stays "other" on both sides.
 	text := strings.ToLower(err.Error())
 	switch {
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "connection_reset"
+	case strings.Contains(text, "more than declared content-length"):
+		return "protocol_error"
 	case strings.Contains(text, "connection refused") || strings.Contains(text, "connect:"):
 		return "connect"
 	case strings.Contains(text, "unsupported protocol scheme"):
@@ -359,6 +406,8 @@ func classifyError(err error, bodyTooLarge bool) string {
 		return "too_many_redirects"
 	case strings.Contains(text, "server response headers exceeded"):
 		return "header_too_large"
+	case strings.Contains(text, "unsupported transfer encoding"):
+		return "protocol_error"
 	case strings.Contains(text, "gzip") || strings.Contains(text, "flate") || strings.Contains(text, "brotli"):
 		return "body_decode_failed"
 	case strings.Contains(text, "goaway"):
@@ -457,6 +506,57 @@ func runDeclarative(path string) error {
 	return nil
 }
 
+// runBasicExtra mirrors the C++ probe's h2 concurrency check: eight goroutines
+// share one x/net/http2 connection to the h2c reference server.
+func runBasicExtra() {
+	const count = 8
+	transport := &http2.Transport{
+		AllowHTTP: true,
+		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
+			var dialer net.Dialer
+			return dialer.DialContext(ctx, network, addr)
+		},
+	}
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	ok := 0
+	for i := 0; i < count; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := client.Get("http://127.0.0.1:7812/version")
+			if err != nil {
+				return
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err == nil && resp.StatusCode == 200 && string(body) == "HTTP/2.0" {
+				mu.Lock()
+				ok++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	status := 200
+	obs := observation{
+		Case:         "basic.h2_concurrent",
+		Target:       "go",
+		Status:       &status,
+		Version:      "HTTP/2",
+		Headers:      map[string][]string{},
+		Body:         "HTTP/2.0",
+		BodyEncoding: "utf8",
+		Notes:        map[string]string{"responses": fmt.Sprintf("%d/%d", ok, count)},
+	}
+	if ok != count {
+		reason := fmt.Sprintf("only %d/%d concurrent h2 requests succeeded", ok, count)
+		obs.Error = &reason
+	}
+	emit(obs)
+}
+
 func runOne(c testCase) observation {
 	client, base, cleanup, err := newClient(c.Client)
 	defer cleanup()
@@ -470,7 +570,33 @@ func runOne(c testCase) observation {
 		return observation{Error: &reason}
 	}
 	resp, err := client.Do(request)
-	return observeResponse(resp, err, c.Client.MaxBodyBytes)
+	obs := observeResponse(resp, err, c.Client.MaxBodyBytes)
+	if c.ProbePath != "" {
+		if obs.Notes == nil {
+			obs.Notes = map[string]string{}
+		}
+		probeMethod := c.ProbeMethod
+		if probeMethod == "" {
+			probeMethod = http.MethodGet
+		}
+		if probeRequest, probeErr := http.NewRequest(probeMethod, base+c.ProbePath, nil); probeErr == nil {
+			probeRequest.Header.Set("User-Agent", "diff-probe")
+			probeResp, probeDoErr := client.Do(probeRequest)
+			probeObs := observeResponse(probeResp, probeDoErr, 0)
+			probeError := ""
+			if probeObs.Error != nil {
+				probeError = *probeObs.Error
+			}
+			probeStatus := 0
+			if probeObs.Status != nil {
+				probeStatus = *probeObs.Status
+			}
+			obs.Notes["probe.error"] = probeError
+			obs.Notes["probe.status"] = fmt.Sprintf("%d", probeStatus)
+			obs.Notes["probe.body"] = probeObs.Body
+		}
+	}
+	return obs
 }
 
 // --- streaming body group ---------------------------------------------------
@@ -520,6 +646,29 @@ func runBodyGroup() error {
 		resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(request)
 		obs := observeResponse(resp, err, 0)
 		obs.Case = "body.file_upload"
+		emit(obs)
+	}
+
+	// 2b. Large h2 upload: exceeds the default 65535-byte flow-control window.
+	{
+		payload := make([]byte, 200000)
+		for index := range payload {
+			payload[index] = byte('a' + index%26)
+		}
+		request, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1:7812/echo", bytes.NewReader(payload))
+		request.Header.Set("User-Agent", "diff-probe")
+		transport := &http2.Transport{
+			AllowHTTP: true,
+			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				var dialer net.Dialer
+				return dialer.DialContext(ctx, network, addr)
+			},
+		}
+		transport.DisableCompression = true
+		client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+		resp, err := client.Do(request)
+		obs := observeResponse(resp, err, 0)
+		obs.Case = "body.h2_large_upload"
 		emit(obs)
 	}
 
@@ -639,9 +788,9 @@ func runBodyGroup() error {
 
 // --- policy group -----------------------------------------------------------
 
-func runProxyCase(caseID string, transport http.RoundTripper) observation {
+func runProxyCase(caseID string, transport http.RoundTripper, target string) observation {
 	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
-	request, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1:7811/echo", nil)
+	request, _ := http.NewRequest(http.MethodGet, target, nil)
 	request.Header.Set("User-Agent", "diff-probe")
 	resp, err := client.Do(request)
 	obs := observeResponse(resp, err, 0)
@@ -686,7 +835,66 @@ func runPolicyGroup() error {
 			Proxy:           http.ProxyURL(proxyURL),
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12},
 		}
-		emit(runProxyCase("policy.proxy_connect", transport))
+		emit(runProxyCase("policy.proxy_connect", transport, "https://127.0.0.1:7811/echo"))
+	}
+	{
+		// Plaintext HTTP through an HTTP proxy uses absolute-form, and the
+		// proxy URL's userinfo becomes Proxy-Authorization.
+		proxyURL, _ := url.Parse("http://127.0.0.1:7816")
+		transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+		emit(runProxyCase("policy.proxy_absolute", transport, "http://127.0.0.1:7810/echo"))
+	}
+	{
+		proxyURL, _ := url.Parse("http://user:pass@127.0.0.1:7816")
+		transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+		emit(runProxyCase("policy.proxy_absolute_auth", transport, "http://127.0.0.1:7810/echo"))
+	}
+	{
+		// Streaming requests use absolute-form too.
+		proxyURL, _ := url.Parse("http://127.0.0.1:7816")
+		transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+		emit(runProxyCase("policy.proxy_absolute_stream", transport, "http://127.0.0.1:7810/echo"))
+	}
+	{
+		// SSE through the proxy also uses absolute-form.
+		proxyURL, _ := url.Parse("http://127.0.0.1:7816")
+		transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+		client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+		request, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:7810/sse", nil)
+		request.Header.Set("User-Agent", "diff-probe")
+		resp, err := client.Do(request)
+		obs := observeResponse(resp, err, 0)
+		obs.Case = "policy.proxy_absolute_sse"
+		if obs.Error == nil {
+			var data strings.Builder
+			for _, line := range strings.Split(obs.Body, "\n") {
+				if strings.HasPrefix(line, "data: ") {
+					data.WriteString(strings.TrimPrefix(line, "data: "))
+				}
+			}
+			obs.Body = data.String()
+		}
+		emit(obs)
+	}
+	{
+		// The pooled proxy connection must render each request's own path.
+		proxyURL, _ := url.Parse("http://127.0.0.1:7816")
+		transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+		client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+		first, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:7810/echo", nil)
+		first.Header.Set("User-Agent", "diff-probe")
+		resp, err := client.Do(first)
+		obs := observeResponse(resp, err, 0)
+		obs.Case = "policy.proxy_absolute_reuse"
+		second, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:7810/echo?two=1", nil)
+		second.Header.Set("User-Agent", "diff-probe")
+		resp2, err2 := client.Do(second)
+		secondObs := observeResponse(resp2, err2, 0)
+		if obs.Notes == nil {
+			obs.Notes = map[string]string{}
+		}
+		obs.Notes["second.body"] = secondObs.Body
+		emit(obs)
 	}
 	{
 		dialer, err := xproxy.SOCKS5("tcp", "127.0.0.1:7817", nil, &net.Dialer{})
@@ -700,7 +908,7 @@ func runPolicyGroup() error {
 				},
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12},
 			}
-			emit(runProxyCase("policy.proxy_socks5", transport))
+			emit(runProxyCase("policy.proxy_socks5", transport, "https://127.0.0.1:7811/echo"))
 		}
 	}
 	{
@@ -715,7 +923,7 @@ func runPolicyGroup() error {
 			Proxy:           bypass,
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12},
 		}
-		emit(runProxyCase("policy.no_proxy", transport))
+		emit(runProxyCase("policy.no_proxy", transport, "https://127.0.0.1:7811/echo"))
 	}
 
 	// Default status handling: no retry, the 429 is returned to the caller.
@@ -728,6 +936,19 @@ func runPolicyGroup() error {
 		resp, err := client.Do(request)
 		obs := observeResponse(resp, err, 0)
 		obs.Case = "policy.retry_default_off"
+		emit(obs)
+	}
+
+	// Non-idempotent requests are not replayed by default.
+	{
+		reset, _ := http.NewRequest(http.MethodGet, base+"/retry/reset", nil)
+		_, _ = (&http.Client{Timeout: 5 * time.Second}).Do(reset)
+		client := &http.Client{Timeout: 5 * time.Second}
+		request, _ := http.NewRequest(http.MethodPost, base+"/retry/2", strings.NewReader("x"))
+		request.Header.Set("User-Agent", "diff-probe")
+		resp, err := client.Do(request)
+		obs := observeResponse(resp, err, 0)
+		obs.Case = "policy.retry_post_no_replay"
 		emit(obs)
 	}
 	return nil
@@ -789,6 +1010,34 @@ func runWSGroup() error {
 		_, data, readErr := conn.ReadMessage()
 		wsObservation("ws.large", string(data), nil, readErr)
 	}
+
+	// A 101 without Upgrade/Connection must fail the handshake.
+	{
+		if _, _, err := websocket.DefaultDialer.Dial("ws://127.0.0.1:7820/ws/bad-101", nil); err != nil {
+			reason := "protocol_error"
+			emit(observation{Case: "ws.bad_upgrade", Target: "go", Error: &reason})
+		} else {
+			wsObservation("ws.bad_upgrade", "connected", nil, nil)
+		}
+	}
+
+	// compressed: the raw fixture reports whether RSV1 was set.
+	{
+		dialer := *websocket.DefaultDialer
+		dialer.EnableCompression = true
+		compressedConn, _, err := dialer.Dial("ws://127.0.0.1:7820/ws", nil)
+		if err != nil {
+			wsObservation("ws.compressed", "", nil, err)
+		} else {
+			defer compressedConn.Close()
+			if err := compressedConn.WriteMessage(websocket.TextMessage, bytes.Repeat([]byte("x"), 1024)); err != nil {
+				wsObservation("ws.compressed", "", nil, err)
+			} else {
+				_, data, readErr := compressedConn.ReadMessage()
+				wsObservation("ws.compressed", string(data), nil, readErr)
+			}
+		}
+	}
 	return nil
 }
 
@@ -805,6 +1054,9 @@ func main() {
 			break
 		}
 		err = runDeclarative(*casesFile)
+		if err == nil && *group == "basic" {
+			runBasicExtra()
+		}
 	case "policy":
 		if *casesFile != "" {
 			if err = runDeclarative(*casesFile); err != nil {

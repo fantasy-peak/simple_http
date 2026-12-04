@@ -1,0 +1,475 @@
+#pragma once
+
+// WebSocket reverse proxy, byte level -- the same shape as Go's
+// net/http/httputil.ReverseProxy: forward the Upgrade request to the backend,
+// relay a refusal verbatim, and after a 101 splice the two byte streams without
+// decoding a single frame.
+//
+// The message-level relay this replaces re-parsed every frame, imposed a message
+// size cap and re-negotiated extensions/compression on both legs. A transparent
+// tunnel preserves everything: frame boundaries, fragmentation, masking,
+// permessage-deflate, reserved bits and protocol extensions the library does not
+// know about. It is also the only shape that can relay a backend's non-101
+// response (401/403/302) to the browser.
+//
+// Frontends:
+//   * HTTP/1.1 Upgrade -- h1_session writes the backend's 101 head verbatim and
+//     then splices the raw connection.
+//   * HTTP/2 RFC 8441 extended CONNECT -- h2_session answers 200 (the CONNECT
+//     equivalent of 101) and splices the DATA-frame stream.
+// Both use the same upstream handshake here; only the frontend framing differs.
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include <openssl/rand.h>
+
+#include <boost/capy/io/any_stream.hpp>
+#include <boost/capy/when_any.hpp>
+#include <boost/corosio/connect.hpp>
+#include <boost/corosio/ip_address.hpp>
+#include <boost/corosio/openssl_stream.hpp>
+#include <boost/corosio/socket_option.hpp>
+#include <boost/corosio/tcp_socket.hpp>
+#include <boost/corosio/timeout.hpp>
+#include <boost/corosio/tls_context.hpp>
+
+#include "simple_http/client.h" // detail::read_body (chunked refusal bodies)
+#include "simple_http/core/base64.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/http_status.h"
+#include "simple_http/core/resolve.h"
+#include "simple_http/core/types.h"
+#include "simple_http/core/url_parse.h" // http_port / https_port
+#include "simple_http/engine/h1/h1_parser.h"
+#include "simple_http/proto/headers.h"
+#include "simple_http/proto/ws_frame.h"
+#include "simple_http/router.h"
+
+namespace simple_http::detail {
+
+inline constexpr std::size_t kMaxWsProxyHeaderBytes = 64 * 1024;
+inline constexpr std::size_t kMaxWsProxyRefusalBody = 4 * 1024 * 1024;
+
+inline std::uint16_t ws_tunnel_port(const WsProxyTarget &target) noexcept {
+    return target.port != 0 ? target.port : (target.tls ? https_port : http_port);
+}
+
+inline std::string ws_tunnel_authority(const WsProxyTarget &target) {
+    std::string out;
+    if (target.host.find(':') != std::string::npos) {
+        out.push_back('[');
+        out.append(target.host);
+        out.push_back(']');
+    } else {
+        out.append(target.host);
+    }
+    out.push_back(':');
+    out.append(std::to_string(ws_tunnel_port(target)));
+    return out;
+}
+
+// Synthesized for the extended-CONNECT leg, which carries no key of its own.
+inline std::string ws_tunnel_client_key() {
+    std::array<unsigned char, 16> nonce{};
+    if (RAND_bytes(nonce.data(), static_cast<int>(nonce.size())) != 1) {
+        return {};
+    }
+    return base64_encode(std::string_view{reinterpret_cast<const char *>(nonce.data()), nonce.size()});
+}
+
+inline std::optional<std::string> ws_tunnel_request_target(const Request &req, const WsProxyTarget &target) {
+    std::string out = target.rewrite_target
+                          ? target.rewrite_target(req)
+                          : (target.rewrite_path.empty() ? std::string(req.path()) : target.rewrite_path);
+    if (out.empty()) {
+        out = "/";
+    }
+    if (target.rewrite_target == nullptr && target.rewrite_path.empty() &&
+        req.target().find('?') != std::string_view::npos) {
+        out.push_back('?');
+        out.append(req.query());
+    }
+    if (contains_invalid_url_byte(out) || out.find('#') != std::string::npos) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+// Go's ReverseProxy header policy: hop-by-hop and Connection-nominated fields
+// are dropped, Host follows the route, and X-Forwarded-* are authored here.
+// Sec-WebSocket-Protocol / -Extensions and the client's other fields pass
+// through untouched, so extension negotiation stays end to end.
+inline std::string build_ws_tunnel_head(const Request &req, const WsProxyTarget &target,
+                                        std::string_view request_target, std::string_view key) {
+    const auto &in = req.headers();
+    const auto inbound_host = req.header("host");
+    const auto tokens = connection_tokens(in);
+
+    std::string host = target.host_header;
+    if (host.empty() && target.preserve_host && inbound_host.has_value()) {
+        host.assign(*inbound_host);
+    }
+    if (host.empty() || contains_ctl(host)) {
+        host = ws_tunnel_authority(target);
+    }
+
+    std::string out;
+    out.reserve(512 + request_target.size());
+    out.append("GET ");
+    out.append(request_target);
+    out.append(" HTTP/1.1\r\nhost: ");
+    out.append(host);
+    out.append("\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: ");
+    out.append(key.empty() ? ws_tunnel_client_key() : std::string{key});
+    out.append("\r\n");
+
+    if (const auto version = in.get("sec-websocket-version"); version.has_value() && !contains_ctl(*version)) {
+        out.append("sec-websocket-version: ");
+        out.append(*version);
+        out.append("\r\n");
+    } else {
+        out.append("sec-websocket-version: 13\r\n");
+    }
+
+    for (const auto &[name, value] : in) {
+        if (is_hop_by_hop_field(name) || contains_ctl(name) || contains_ctl(value)) {
+            continue;
+        }
+        if (name == "host" || name == "content-length" || name == "expect" || name == "sec-websocket-key" ||
+            name == "sec-websocket-version" || name == "forwarded" || name == "x-forwarded-for" ||
+            name == "x-forwarded-host" || name == "x-forwarded-proto") {
+            continue;
+        }
+        if (std::find(tokens.begin(), tokens.end(), name) != tokens.end()) {
+            continue;
+        }
+        out.append(name);
+        out.append(": ");
+        out.append(value);
+        out.append("\r\n");
+    }
+    for (const auto &[name, value] : target.headers) {
+        if (is_hop_by_hop_field(name) || contains_ctl(name) || contains_ctl(value) || !is_http_token(name)) {
+            continue;
+        }
+        out.append(name);
+        out.append(": ");
+        out.append(value);
+        out.append("\r\n");
+    }
+
+    std::string xff;
+    if (target.preserve_inbound_forwarding) {
+        for (const auto prior : in.get_all("x-forwarded-for")) {
+            if (!xff.empty()) {
+                xff.append(", ");
+            }
+            xff.append(prior);
+        }
+    }
+    if (!req.peer().empty()) {
+        if (!xff.empty()) {
+            xff.append(", ");
+        }
+        xff.append(req.peer());
+    }
+    if (!xff.empty()) {
+        out.append("x-forwarded-for: ");
+        out.append(xff);
+        out.append("\r\n");
+    }
+    out.append("x-forwarded-proto: ");
+    out.append(req.secure() ? "https" : "http");
+    out.append("\r\n");
+    if (inbound_host.has_value() && !contains_ctl(*inbound_host)) {
+        out.append("x-forwarded-host: ");
+        out.append(*inbound_host);
+        out.append("\r\n");
+    }
+    out.append("\r\n");
+    return out;
+}
+
+template <ByteStream Stream> capy::task<Error> tunnel_write_all(Stream &stream, std::string_view data) {
+    while (!data.empty()) {
+        auto [ec, n] = co_await stream.write_some(capy::const_buffer(data.data(), data.size()));
+        if (ec) {
+            co_return ec;
+        }
+        if (n == 0) {
+            co_return make_error_code(std::errc::broken_pipe);
+        }
+        data.remove_prefix(n);
+    }
+    co_return Error{};
+}
+
+template <ByteStream Stream>
+capy::task<capy::results<std::size_t>> tunnel_read_some(Stream &stream, char *data, std::size_t size,
+                                                        std::chrono::milliseconds idle) {
+    if (idle.count() > 0) {
+        co_return co_await corosio::timeout(stream.read_some(capy::mutable_buffer(data, size)), idle);
+    }
+    co_return co_await stream.read_some(capy::mutable_buffer(data, size));
+}
+
+// One upstream leg: connected stream, or the backend's refusal to relay.
+struct WsTunnel {
+    Error ec;
+    std::unique_ptr<capy::any_stream> backend;
+    int status{0};
+    Headers headers;     // parsed response fields (refusal / negotiation)
+    std::string head;    // raw response head, including CRLFCRLF
+    std::string body;    // refusal body (status != 101)
+    std::string initial; // tunnel bytes the backend sent after a 101 head
+};
+
+// Rebuilds a refusal response head after the body was decoded: the upstream
+// Transfer-Encoding no longer describes the bytes we forward.
+inline std::string build_ws_refusal_head(int status, const Headers &headers, std::size_t body_size) {
+    std::string out = "HTTP/1.1 " + std::to_string(status) + " " + std::string{reason_phrase(status)} + "\r\n";
+    for (const auto &[name, value] : headers) {
+        if (is_hop_by_hop_field(name) || name == "content-length" || name == "transfer-encoding" ||
+            !is_http_token(name) || contains_ctl(name) || contains_ctl(value)) {
+            continue;
+        }
+        out += name;
+        out += ": ";
+        out += value;
+        out += "\r\n";
+    }
+    if (status != status::no_content && status != status::not_modified) {
+        out += "content-length: ";
+        out += std::to_string(body_size);
+        out += "\r\n";
+    }
+    out += "\r\n";
+    return out;
+}
+
+inline capy::task<WsTunnel> open_ws_tunnel(corosio::io_context &context, const Request &req,
+                                           const WsProxyTarget &target) {
+    WsTunnel out;
+
+    auto request_target = ws_tunnel_request_target(req, target);
+    if (!request_target.has_value()) {
+        out.ec = make_error_code(std::errc::invalid_argument);
+        co_return out;
+    }
+    std::string key;
+    if (const auto inbound_key = req.header("sec-websocket-key"); inbound_key.has_value()) {
+        key.assign(*inbound_key);
+    }
+
+    auto [resolve_ec, endpoints] =
+        co_await resolve_endpoints(context, target.resolve, target.host, ws_tunnel_port(target));
+    if (resolve_ec) {
+        out.ec = resolve_ec;
+        co_return out;
+    }
+    if (endpoints.empty()) {
+        out.ec = make_error_code(std::errc::host_unreachable);
+        co_return out;
+    }
+
+    corosio::tcp_socket socket(context);
+    (void)socket.set_option(corosio::socket_option::no_delay{true});
+    if (target.connect_timeout.count() > 0) {
+        auto [connect_ec, endpoint] =
+            co_await corosio::timeout(corosio::connect(socket, std::move(endpoints)), target.connect_timeout);
+        (void)endpoint;
+        if (connect_ec) {
+            out.ec = connect_ec;
+            co_return out;
+        }
+    } else {
+        auto [connect_ec, endpoint] = co_await corosio::connect(socket, std::move(endpoints));
+        (void)endpoint;
+        if (connect_ec) {
+            out.ec = connect_ec;
+            co_return out;
+        }
+    }
+
+    std::unique_ptr<capy::any_stream> backend;
+    if (target.tls) {
+        corosio::tls_context tls;
+        (void)tls.set_min_protocol_version(corosio::tls_version::tls_1_2);
+        (void)tls.set_verify_mode(target.verify_peer ? corosio::tls_verify_mode::peer : corosio::tls_verify_mode::none);
+        if (target.verify_peer) {
+            if (!target.ca_file.empty()) {
+                (void)tls.load_verify_file(target.ca_file);
+            } else {
+                (void)tls.set_default_verify_paths();
+            }
+        }
+        (void)tls.set_alpn({"http/1.1"});
+        auto tls_stream = std::make_unique<corosio::openssl_stream>(std::move(socket), tls);
+        tls_stream->set_hostname(target.host);
+        if (auto [handshake_ec] = co_await tls_stream->handshake(corosio::tls_role::client); handshake_ec) {
+            out.ec = handshake_ec;
+            co_return out;
+        }
+        backend = std::make_unique<capy::any_stream>(std::move(*tls_stream));
+    } else {
+        backend = std::make_unique<capy::any_stream>(std::move(socket));
+    }
+
+    const std::string head = build_ws_tunnel_head(req, target, *request_target, key);
+    if (auto ec = co_await tunnel_write_all(*backend, head); ec) {
+        out.ec = ec;
+        co_return out;
+    }
+
+    h1::H1ResponseParser parser(true);
+    std::string raw;
+    for (;;) {
+        const auto state = parser.parse_head();
+        if (state == h1::H1ResponseParser::State::Done) {
+            break;
+        }
+        if (state == h1::H1ResponseParser::State::Error) {
+            out.ec = make_error_code(std::errc::protocol_error);
+            co_return out;
+        }
+        if (parser.buffered() > kMaxWsProxyHeaderBytes) {
+            out.ec = make_error_code(std::errc::message_size);
+            co_return out;
+        }
+        std::array<char, 4096> buffer{};
+        auto [read_ec, n] = co_await tunnel_read_some(*backend, buffer.data(), buffer.size(), target.connect_timeout);
+        if (read_ec || n == 0) {
+            out.ec = read_ec ? read_ec : make_error_code(std::errc::connection_reset);
+            co_return out;
+        }
+        raw.append(buffer.data(), n);
+        parser.feed(std::string_view(buffer.data(), n));
+    }
+
+    const auto consumed = parser.consumed();
+    out.status = parser.head().status;
+    out.headers = parser.head().headers;
+    out.head = raw.substr(0, consumed);
+    std::string after = raw.substr(consumed);
+
+    if (out.status == status::switching_protocols) {
+        out.initial = std::move(after);
+        out.backend = std::move(backend);
+        co_return out;
+    }
+
+    // A refusal. Decode a chunked body, read a Content-Length body up to a cap,
+    // or read a close-delimited body to EOF.
+    out.body = std::move(after);
+    if (const auto te = out.headers.get("transfer-encoding"); te.has_value() && value_has_token(*te, "chunked")) {
+        auto [body_ec, body] =
+            co_await read_body(*backend, std::move(out.body), 0, true, kMaxWsProxyRefusalBody, target.connect_timeout);
+        if (body_ec) {
+            out.ec = body_ec;
+            co_return out;
+        }
+        out.body = std::move(body);
+        out.head = build_ws_refusal_head(out.status, out.headers, out.body.size());
+        co_return out;
+    }
+    if (!out.headers.contains("content-length")) {
+        for (;;) {
+            if (out.body.size() >= kMaxWsProxyRefusalBody) {
+                break;
+            }
+            std::array<char, 4096> buffer{};
+            auto [read_ec, n] =
+                co_await tunnel_read_some(*backend, buffer.data(), buffer.size(), target.connect_timeout);
+            if (read_ec || n == 0) {
+                break;
+            }
+            const std::size_t room = kMaxWsProxyRefusalBody - out.body.size();
+            out.body.append(buffer.data(), std::min(n, room));
+        }
+        out.head = build_ws_refusal_head(out.status, out.headers, out.body.size());
+        co_return out;
+    }
+    std::size_t want = 0;
+    if (const auto length = parser.head().headers.get("content-length"); length.has_value()) {
+        for (const char c : *length) {
+            if (c < '0' || c > '9') {
+                want = 0;
+                break;
+            }
+            want = want * 10 + static_cast<std::size_t>(c - '0');
+            if (want > kMaxWsProxyRefusalBody) {
+                want = kMaxWsProxyRefusalBody;
+                break;
+            }
+        }
+    }
+    while (out.body.size() < want) {
+        std::array<char, 4096> buffer{};
+        auto [read_ec, n] = co_await tunnel_read_some(*backend, buffer.data(), buffer.size(), target.connect_timeout);
+        if (read_ec || n == 0) {
+            break;
+        }
+        out.body.append(buffer.data(), n);
+    }
+    out.head = build_ws_refusal_head(out.status, out.headers, out.body.size());
+    co_return out;
+}
+
+// Splices the two sides until either direction ends (Go's switchProtocolCopier
+// semantics: the first finished copy tears the tunnel down). Errors and EOF are
+// deliberately reported as success so the sibling is cancelled either way.
+template <ByteStream Frontend, ByteStream Backend>
+capy::task<void> run_ws_tunnel(Frontend &frontend, Backend &backend, std::string to_backend, std::string to_frontend,
+                               std::chrono::milliseconds idle) {
+    auto up = [&]() -> capy::task<capy::results<>> {
+        if (!to_backend.empty()) {
+            if (auto ec = co_await tunnel_write_all(backend, to_backend); ec) {
+                co_return capy::results<>{};
+            }
+        }
+        std::array<char, 32 * 1024> buffer{};
+        for (;;) {
+            auto [ec, n] = co_await tunnel_read_some(frontend, buffer.data(), buffer.size(), idle);
+            if (ec || n == 0) {
+                break;
+            }
+            if (auto write_ec = co_await tunnel_write_all(backend, std::string_view(buffer.data(), n)); write_ec) {
+                break;
+            }
+        }
+        co_return capy::results<>{};
+    };
+
+    auto down = [&]() -> capy::task<capy::results<>> {
+        if (!to_frontend.empty()) {
+            if (auto ec = co_await tunnel_write_all(frontend, to_frontend); ec) {
+                co_return capy::results<>{};
+            }
+        }
+        std::array<char, 32 * 1024> buffer{};
+        for (;;) {
+            auto [ec, n] = co_await tunnel_read_some(backend, buffer.data(), buffer.size(), idle);
+            if (ec || n == 0) {
+                break;
+            }
+            if (auto write_ec = co_await tunnel_write_all(frontend, std::string_view(buffer.data(), n)); write_ec) {
+                break;
+            }
+        }
+        co_return capy::results<>{};
+    };
+
+    (void)co_await capy::when_any(up(), down());
+    co_return;
+}
+
+} // namespace simple_http::detail

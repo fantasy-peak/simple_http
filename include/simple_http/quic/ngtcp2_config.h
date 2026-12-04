@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace simple_http::quic {
 
@@ -81,14 +82,27 @@ struct Ngtcp2Params {
 // place that knows whether a Retry was issued (RFC 9000 §7.3 requires the
 // server to echo both back, and §7.4.1 lets the client detect a forgery when
 // they disagree).
+// RFC 9000 §18.2: max_udp_payload_size is 1200..65527, and ngtcp2 asserts
+// that range. The connection's send buffer is sized from the same value.
+inline constexpr std::uint64_t kMinUdpPayloadSize = 1200;
+inline constexpr std::uint64_t kMaxUdpPayloadSize = 65527;
+
+inline std::uint64_t clamp_udp_payload(std::uint64_t value) noexcept {
+    return std::clamp(value, kMinUdpPayloadSize, kMaxUdpPayloadSize);
+}
+
+inline ngtcp2_duration millis_to_ngtcp2(std::uint64_t ms) noexcept {
+    constexpr std::uint64_t kMaxMs = std::numeric_limits<std::uint64_t>::max() / NGTCP2_MILLISECONDS;
+    return std::min(ms, kMaxMs) * NGTCP2_MILLISECONDS;
+}
+
 inline Ngtcp2Params make_ngtcp2_params(const QuicConnectionConfig &cfg, ngtcp2_tstamp ts) {
     Ngtcp2Params out;
 
     ngtcp2_settings_default(&out.settings);
     out.settings.initial_ts = ts;
-    // 65535 is the largest value a UDP length field can carry. The connection's
-    // send buffer is sized from the same clamped value.
-    out.settings.max_tx_udp_payload_size = std::min<std::uint64_t>(cfg.max_udp_payload_size, 65535);
+    // 65527 is the RFC 9000 maximum; larger values trip ngtcp2's assertion.
+    out.settings.max_tx_udp_payload_size = clamp_udp_payload(cfg.max_udp_payload_size);
     out.settings.ack_thresh = static_cast<std::size_t>(cfg.ack_thresh);
 
     // Today's stack treats `max_udp_payload_size` as a hard ceiling, and so does
@@ -114,11 +128,12 @@ inline Ngtcp2Params make_ngtcp2_params(const QuicConnectionConfig &cfg, ngtcp2_t
     out.transport.initial_max_data = cfg.initial_max_data;
     out.transport.initial_max_streams_bidi = cfg.initial_max_streams_bidi;
     out.transport.initial_max_streams_uni = cfg.initial_max_streams_uni;
-    out.transport.max_idle_timeout = cfg.max_idle_timeout_ms * NGTCP2_MILLISECONDS;
-    out.transport.max_udp_payload_size = cfg.max_udp_payload_size;
-    out.transport.active_connection_id_limit = cfg.active_connection_id_limit;
-    out.transport.ack_delay_exponent = cfg.ack_delay_exponent;
-    out.transport.max_ack_delay = cfg.max_ack_delay_ms * NGTCP2_MILLISECONDS;
+    out.transport.max_idle_timeout = millis_to_ngtcp2(cfg.max_idle_timeout_ms);
+    out.transport.max_udp_payload_size = clamp_udp_payload(cfg.max_udp_payload_size);
+    // RFC 9000 §18.2: active_connection_id_limit must be at least 2.
+    out.transport.active_connection_id_limit = std::max<std::uint64_t>(2, cfg.active_connection_id_limit);
+    out.transport.ack_delay_exponent = std::min<std::uint64_t>(20, cfg.ack_delay_exponent);
+    out.transport.max_ack_delay = millis_to_ngtcp2(cfg.max_ack_delay_ms);
     // Connection migration: the endpoint forwards datagrams for a known CID to
     // the owning worker even when they hash to another SO_REUSEPORT socket, and
     // writes go to the path ngtcp2 selects (including the PATH_CHALLENGE probe

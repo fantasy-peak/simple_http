@@ -1,0 +1,638 @@
+#pragma once
+
+// Client-side HTTP/1.1 streaming exchange: chunked request upload and a
+// framed response body that can be read incrementally. The response head is
+// read lazily so a handler waiting for the request body cannot deadlock.
+
+#include <boost/capy/io/any_stream.hpp>
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include "simple_http/body.h"
+#include "simple_http/client_errors.h"
+#include "simple_http/config.h"
+#include "simple_http/core/content_encoding.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/http_method.h"
+#include "simple_http/core/types.h"
+#include "simple_http/core/url_parse.h"
+#include "simple_http/engine/h1/h1_parser.h"
+#include "simple_http/proto/headers.h"
+
+namespace simple_http {
+
+// A chunk-size or trailer line is framing, not body; bound it so a peer that
+// never sends CRLF cannot grow the read buffer.
+inline constexpr std::size_t max_stream_chunk_line_bytes = 8 * 1024;
+inline constexpr std::size_t max_stream_trailer_bytes = 64 * 1024;
+
+// True only for a Transfer-Encoding value whose single coding is `chunked`.
+// A substring test would accept `xchunked`, and a different final coding means
+// this client would otherwise frame the body as EOF-delimited.
+inline bool transfer_encoding_is_chunked(std::string_view value) noexcept {
+    bool seen = false;
+    std::size_t pos = 0;
+    for (;;) {
+        const std::size_t comma = value.find(',', pos);
+        const std::string_view token =
+            trim_ows(value.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos));
+        if (!token.empty()) {
+            if (seen || !iequals_ci(token, "chunked")) {
+                return false;
+            }
+            seen = true;
+        }
+        if (comma == std::string_view::npos) {
+            return seen;
+        }
+        pos = comma + 1;
+    }
+}
+
+struct StreamHead {
+    int status = 0;
+    Version version = Version::Http11;
+    Headers headers;
+};
+
+struct StreamOptions {
+    Method method = Method::Get;
+    Headers headers;
+    // Send `Expect: 100-continue` before the body and wait for the interim
+    // response; a final response instead surfaces as expectation_failed.
+    bool auto_expect_continue = false;
+    // Decode a gzip/br body while reading. Client::open_stream enables this
+    // only when it injected Accept-Encoding (Go transport semantics).
+    bool auto_decompress = false;
+    // Decoded-body cap; 0 leaves it to read_all()'s limit.
+    std::size_t max_body_bytes = 0;
+    std::size_t max_header_bytes = 64 * 1024;
+};
+
+class ClientStream {
+  public:
+    enum class Mode { chunked, length, eof, none };
+
+    ClientStream(capy::any_stream stream, Method method, bool request_chunked, bool expect_continue = false,
+                 bool auto_decompress = false, std::size_t max_body_bytes = 0, std::size_t max_header_bytes = 64 * 1024)
+        : m_stream(std::move(stream)), m_method(method), m_request_chunked(request_chunked), m_expect(expect_continue),
+          m_auto_decompress(auto_decompress), m_max_body_bytes(max_body_bytes), m_max_header_bytes(max_header_bytes) {}
+
+    ClientStream(const ClientStream &) = delete;
+    ClientStream &operator=(const ClientStream &) = delete;
+    ClientStream(ClientStream &&) = delete;
+    ClientStream &operator=(ClientStream &&) = delete;
+
+    // Valid after read_head() (or the first read()).
+    [[nodiscard]] const StreamHead &head() const noexcept { return m_head; }
+    [[nodiscard]] int status() const noexcept { return m_head.status; }
+    [[nodiscard]] bool finished() const noexcept { return m_done; }
+    // Trailing fields received after the chunked body (valid after EOF).
+    [[nodiscard]] const Headers &trailers() const noexcept { return m_trailers; }
+
+    capy::task<Error> write(std::string_view data) {
+        if (!m_request_chunked) {
+            co_return make_error_code(std::errc::operation_not_permitted);
+        }
+        if (m_request_finished) {
+            co_return make_error_code(std::errc::operation_not_permitted);
+        }
+        if (m_expect && !m_continue_done) {
+            if (auto ec = co_await await_continue()) {
+                co_return ec;
+            }
+        }
+        std::string frame;
+        frame.reserve(data.size() + 24);
+        append_hex(frame, data.size());
+        frame.append("\r\n");
+        frame.append(data);
+        frame.append("\r\n");
+        co_return co_await write_all(frame);
+    }
+
+    capy::task<Error> finish() {
+        if (!m_request_chunked || m_request_finished) {
+            co_return Error{};
+        }
+        if (m_expect && !m_continue_done) {
+            if (auto ec = co_await await_continue()) {
+                co_return ec;
+            }
+        }
+        m_request_finished = true;
+        co_return co_await write_all("0\r\n\r\n");
+    }
+
+    // Terminates the chunked request with a trailer section:
+    //   0\r\n<name>: <value>\r\n...\r\n
+    capy::task<Error> finish_trailers(Headers fields) {
+        if (!m_request_chunked || m_request_finished) {
+            co_return Error{};
+        }
+        if (m_expect && !m_continue_done) {
+            if (auto ec = co_await await_continue()) {
+                co_return ec;
+            }
+        }
+        m_request_finished = true;
+        std::string frame = "0\r\n";
+        for (const auto &field : fields.fields()) {
+            if (is_forbidden_trailer_field(field.first) || !is_http_token(field.first) ||
+                contains_invalid_field_value(field.second)) {
+                co_return make_error_code(std::errc::invalid_argument);
+            }
+            frame += field.first;
+            frame += ": ";
+            frame += field.second;
+            frame += "\r\n";
+        }
+        frame += "\r\n";
+        co_return co_await write_all(frame);
+    }
+
+    // Parses one response head from the stream, seeding the parser with any
+    // bytes left over (e.g. the tail of a 100-continue response).
+    capy::task<Result<h1::ParsedResponseHead>> read_one_head() {
+        h1::H1ResponseParser parser{true};
+        if (!m_raw.empty()) {
+            parser.feed(m_raw);
+            m_raw.clear();
+        }
+        auto state = parser.parse_head();
+        while (state == h1::H1ResponseParser::State::NeedMore) {
+            if (m_max_header_bytes != 0 && parser.buffered() >= m_max_header_bytes) {
+                co_return Result<h1::ParsedResponseHead>{make_error_code(std::errc::message_size), {}};
+            }
+            std::array<char, 8192> buffer{};
+            auto [ec, n] = co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+            if (ec || n == 0) {
+                co_return Result<h1::ParsedResponseHead>{make_error_code(std::errc::connection_reset), {}};
+            }
+            parser.feed(std::string_view(buffer.data(), n));
+            state = parser.parse_head();
+        }
+        if (m_max_header_bytes != 0 && parser.consumed() > m_max_header_bytes) {
+            co_return Result<h1::ParsedResponseHead>{make_error_code(std::errc::message_size), {}};
+        }
+        if (state == h1::H1ResponseParser::State::Error) {
+            co_return Result<h1::ParsedResponseHead>{make_error_code(std::errc::protocol_error), {}};
+        }
+        h1::ParsedResponseHead head = parser.head();
+        m_raw = std::string(parser.remainder());
+        co_return Result<h1::ParsedResponseHead>{Error{}, std::move(head)};
+    }
+
+    // Adopts a final response head: records status/headers and the body framing.
+    // On success m_head_read is set, so read()/read_head() use it directly.
+    Error apply_head(const h1::ParsedResponseHead &head) {
+        m_head = StreamHead{head.status, head.version, head.headers};
+        const bool no_body = m_method == Method::Head || head.status == 204 || head.status == 304;
+        if (no_body) {
+            m_mode = Mode::none;
+        } else if (head.headers.contains("transfer-encoding")) {
+            const auto te = head.headers.get("transfer-encoding");
+            // Two framings or a coding this client cannot decode make the body
+            // boundary ambiguous; refuse rather than guess.
+            if (head.headers.count("transfer-encoding") != 1 || head.headers.contains("content-length") ||
+                !te.has_value() || !transfer_encoding_is_chunked(*te)) {
+                return make_error_code(std::errc::protocol_error);
+            }
+            m_mode = Mode::chunked;
+        } else if (const auto cl = head.headers.get("content-length"); cl.has_value()) {
+            if (head.headers.count("content-length") != 1) {
+                return make_error_code(std::errc::protocol_error);
+            }
+            std::uint64_t parsed = 0;
+            const auto [ptr, ec] = std::from_chars(cl->data(), cl->data() + cl->size(), parsed);
+            if (ec != std::errc{} || ptr != cl->data() + cl->size() ||
+                parsed > std::numeric_limits<std::size_t>::max()) {
+                return make_error_code(std::errc::protocol_error);
+            }
+            m_mode = Mode::length;
+            m_remaining = parsed;
+        } else {
+            m_mode = Mode::eof;
+        }
+        m_head_read = true;
+        if (m_auto_decompress && !no_body) {
+            if (const auto encoding = m_head.headers.get("content-encoding")) {
+                const auto coding = parse_content_coding(*encoding);
+                if (coding == ContentCoding::Gzip || coding == ContentCoding::Brotli) {
+                    m_decoder = make_decoder(coding == ContentCoding::Gzip ? kEncodingGzip : kEncodingBrotli);
+                    if (m_decoder) {
+                        // Mirror Go's Transport: the body is decoded and the
+                        // wire framing fields no longer describe it.
+                        m_head.headers.erase("content-encoding");
+                        m_head.headers.erase("content-length");
+                    }
+                }
+            }
+        }
+        return Error{};
+    }
+
+    // Expect: 100-continue. Sends nothing; reads the interim response. A 100
+    // continues the body, any final response is stored for read_head() and
+    // reported as expectation_failed.
+    capy::task<Error> await_continue() {
+        for (;;) {
+            auto [ec, head] = co_await read_one_head();
+            if (ec) {
+                co_return ec;
+            }
+            if (head.status == 100) {
+                m_continue_done = true;
+                co_return Error{};
+            }
+            if (head.status >= 200 || head.status == 101) {
+                m_continue_done = true;
+                m_request_finished = true;
+                if (auto head_ec = apply_head(head)) {
+                    co_return head_ec;
+                }
+                co_return make_client_error(ClientErrc::expectation_failed);
+            }
+            // Other 1xx (e.g. 103 Early Hints) are informational; keep reading.
+        }
+    }
+
+    capy::task<Error> read_head() {
+        if (m_head_read) {
+            co_return Error{};
+        }
+        for (;;) {
+            auto [ec, head] = co_await read_one_head();
+            if (ec) {
+                co_return ec;
+            }
+            // 1xx is informational; the final head follows it. A 100 that the
+            // caller explicitly waited for is consumed by await_continue().
+            if (head.status >= 200 || head.status == 101) {
+                co_return apply_head(head);
+            }
+        }
+    }
+
+    // An empty chunk with eof=false means no body bytes are available yet.
+    capy::task<Result<ReadResult>> read() {
+        if (!m_head_read) {
+            if (auto ec = co_await read_head()) {
+                co_return Result<ReadResult>{ec, {}};
+            }
+        }
+        if (m_done) {
+            co_return Result<ReadResult>{Error{}, ReadResult::end()};
+        }
+        auto [ec, chunk] = co_await read_body();
+        if (ec) {
+            co_return Result<ReadResult>{ec, {}};
+        }
+        if (chunk.eof) {
+            m_done = true;
+        }
+        if (m_decoder) {
+            std::string decoded;
+            if (const auto decode_ec = decode_chunk(chunk.data, chunk.eof, decoded)) {
+                co_return Result<ReadResult>{decode_ec, {}};
+            }
+            chunk.data = std::move(decoded);
+        }
+        if (!chunk.data.empty()) {
+            co_return Result<ReadResult>{Error{}, ReadResult::chunk(std::move(chunk.data))};
+        }
+        if (m_done) {
+            co_return Result<ReadResult>{Error{}, ReadResult::end()};
+        }
+        co_return Result<ReadResult>{Error{}, ReadResult::chunk({})};
+    }
+
+    capy::task<Result<std::string>> read_all(std::size_t max_bytes = 0) {
+        std::string out;
+        for (;;) {
+            auto [ec, result] = co_await read();
+            if (ec) {
+                co_return Result<std::string>{ec, {}};
+            }
+            if (result.eof) {
+                co_return Result<std::string>{Error{}, std::move(out)};
+            }
+            if (max_bytes != 0 && (out.size() > max_bytes || result.data.size() > max_bytes - out.size())) {
+                co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
+            }
+            out.append(result.data);
+        }
+    }
+
+  private:
+    struct BodyChunk {
+        std::string data;
+        bool eof{false};
+    };
+
+    Error decode_chunk(std::string_view input, bool eof, std::string &out) {
+        const std::size_t cap = m_max_body_bytes;
+        const auto remaining = [&]() noexcept {
+            return cap == 0 ? std::numeric_limits<std::size_t>::max() : cap - std::min(cap, m_decoded_bytes);
+        };
+        bool exceeded = false;
+        out = m_decoder->write_bounded(input, remaining(), exceeded);
+        if (exceeded) {
+            return make_error_code(std::errc::message_size);
+        }
+        m_decoded_bytes += out.size();
+        if (m_decoder->failed()) {
+            return make_error_code(std::errc::protocol_error);
+        }
+        if (eof) {
+            auto tail = m_decoder->finish_bounded(remaining(), exceeded);
+            if (exceeded) {
+                return make_error_code(std::errc::message_size);
+            }
+            m_decoded_bytes += tail.size();
+            out += tail;
+            if (m_decoder->failed()) {
+                return make_error_code(std::errc::protocol_error);
+            }
+        }
+        return Error{};
+    }
+
+    static void append_hex(std::string &out, std::size_t size) {
+        char digits[32];
+        std::size_t count = 0;
+        do {
+            const unsigned digit = static_cast<unsigned>(size & 0x0FU);
+            digits[count++] = static_cast<char>(digit < 10 ? '0' + digit : 'a' + (digit - 10));
+            size >>= 4;
+        } while (size != 0);
+        while (count != 0) {
+            out.push_back(digits[--count]);
+        }
+    }
+
+    capy::task<Error> write_all(std::string_view bytes) {
+        while (!bytes.empty()) {
+            auto [ec, written] = co_await m_stream.write_some(capy::const_buffer(bytes.data(), bytes.size()));
+            if (ec) {
+                co_return ec;
+            }
+            if (written == 0) {
+                co_return make_error_code(std::errc::broken_pipe);
+            }
+            bytes.remove_prefix(written);
+        }
+        co_return Error{};
+    }
+
+    capy::task<Result<BodyChunk>> read_body() {
+        switch (m_mode) {
+        case Mode::none:
+            co_return Result<BodyChunk>{Error{}, BodyChunk{{}, true}};
+        case Mode::length:
+            co_return co_await read_length();
+        case Mode::eof:
+            co_return co_await read_until_eof();
+        case Mode::chunked:
+            co_return co_await read_chunked();
+        }
+        co_return Result<BodyChunk>{make_error_code(std::errc::invalid_argument), {}};
+    }
+
+    capy::task<Result<BodyChunk>> read_length() {
+        if (m_remaining == 0) {
+            co_return Result<BodyChunk>{Error{}, BodyChunk{{}, true}};
+        }
+        std::string data;
+        if (!m_raw.empty()) {
+            const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(m_remaining, m_raw.size()));
+            data.assign(m_raw, 0, take);
+            m_raw.erase(0, take);
+            m_remaining -= take;
+            co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(data), m_remaining == 0}};
+        }
+        std::array<char, 8192> buffer{};
+        auto [ec, n] = co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+        if (ec || n == 0) {
+            co_return Result<BodyChunk>{make_error_code(std::errc::connection_reset), {}};
+        }
+        const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(m_remaining, n));
+        data.assign(buffer.data(), take);
+        if (take < n) {
+            m_raw.append(buffer.data() + take, n - take);
+        }
+        m_remaining -= take;
+        co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(data), m_remaining == 0}};
+    }
+
+    capy::task<Result<BodyChunk>> read_until_eof() {
+        if (!m_raw.empty()) {
+            std::string data = std::move(m_raw);
+            m_raw.clear();
+            co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(data), false}};
+        }
+        std::array<char, 8192> buffer{};
+        auto [ec, n] = co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+        if (ec) {
+            co_return Result<BodyChunk>{ec, {}};
+        }
+        if (n == 0) {
+            co_return Result<BodyChunk>{Error{}, BodyChunk{{}, true}};
+        }
+        co_return Result<BodyChunk>{Error{}, BodyChunk{std::string(buffer.data(), n), false}};
+    }
+
+    capy::task<Result<BodyChunk>> read_chunked() {
+        for (;;) {
+            if (m_phase == Phase::size) {
+                std::size_t line_end = m_raw.find("\r\n");
+                while (line_end == std::string::npos) {
+                    if (!co_await fill_raw()) {
+                        co_return Result<BodyChunk>{make_error_code(std::errc::connection_reset), {}};
+                    }
+                    line_end = m_raw.find("\r\n");
+                    if (line_end == std::string::npos && m_raw.size() > max_stream_chunk_line_bytes) {
+                        co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
+                    }
+                }
+                const std::string_view line{m_raw.data(), line_end};
+                const std::string_view size_text = line.substr(0, line.find(';'));
+                std::size_t size = 0;
+                const auto [ptr, ec] = std::from_chars(size_text.data(), size_text.data() + size_text.size(), size, 16);
+                if (ec != std::errc{} || ptr != size_text.data() + size_text.size()) {
+                    co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
+                }
+                m_raw.erase(0, line_end + 2);
+                m_chunk_remaining = size;
+                m_phase = size == 0 ? Phase::trailers : Phase::data;
+                continue;
+            }
+            if (m_phase == Phase::data) {
+                if (m_chunk_remaining == 0) {
+                    m_phase = Phase::data_crlf;
+                    continue;
+                }
+                if (m_raw.empty() && !co_await fill_raw()) {
+                    co_return Result<BodyChunk>{make_error_code(std::errc::connection_reset), {}};
+                }
+                const std::size_t take =
+                    static_cast<std::size_t>(std::min<std::uint64_t>(m_chunk_remaining, m_raw.size()));
+                std::string data = m_raw.substr(0, take);
+                m_raw.erase(0, take);
+                m_chunk_remaining -= take;
+                co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(data), false}};
+            }
+            if (m_phase == Phase::data_crlf) {
+                while (m_raw.size() < 2) {
+                    if (!co_await fill_raw()) {
+                        co_return Result<BodyChunk>{make_error_code(std::errc::connection_reset), {}};
+                    }
+                }
+                if (m_raw[0] != '\r' || m_raw[1] != '\n') {
+                    co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
+                }
+                m_raw.erase(0, 2);
+                m_phase = Phase::size;
+                continue;
+            }
+            for (;;) {
+                std::size_t line_end = m_raw.find("\r\n");
+                while (line_end == std::string::npos) {
+                    if (!co_await fill_raw()) {
+                        co_return Result<BodyChunk>{make_error_code(std::errc::connection_reset), {}};
+                    }
+                    line_end = m_raw.find("\r\n");
+                    if (line_end == std::string::npos && m_raw.size() > max_stream_chunk_line_bytes) {
+                        co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
+                    }
+                }
+                const bool empty = line_end == 0;
+                if (!empty) {
+                    m_trailer_bytes += line_end + 2;
+                    if (m_trailer_bytes > max_stream_trailer_bytes) {
+                        co_return Result<BodyChunk>{make_error_code(std::errc::message_size), {}};
+                    }
+                    const std::string_view line{m_raw.data(), line_end};
+                    const std::size_t colon = line.find(':');
+                    if (colon == std::string_view::npos) {
+                        co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
+                    }
+                    const std::string_view name = line.substr(0, colon);
+                    const std::string_view value = trim_ows(line.substr(colon + 1));
+                    if (!is_http_token(name) || contains_invalid_field_value(value)) {
+                        co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
+                    }
+                    m_trailers.add(std::string{name}, std::string{value});
+                }
+                m_raw.erase(0, line_end + 2);
+                if (empty) {
+                    co_return Result<BodyChunk>{Error{}, BodyChunk{{}, true}};
+                }
+            }
+        }
+    }
+
+    capy::task<bool> fill_raw() {
+        std::array<char, 8192> buffer{};
+        auto [ec, n] = co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+        if (ec || n == 0) {
+            co_return false;
+        }
+        m_raw.append(buffer.data(), n);
+        co_return true;
+    }
+
+    enum class Phase { size, data, data_crlf, trailers };
+
+    capy::any_stream m_stream;
+    Method m_method = Method::Get;
+    StreamHead m_head;
+    Mode m_mode = Mode::none;
+    std::uint64_t m_remaining = 0;
+    std::uint64_t m_chunk_remaining = 0;
+    Phase m_phase = Phase::size;
+    bool m_request_chunked = true;
+    bool m_request_finished = false;
+    bool m_head_read = false;
+    bool m_done = false;
+    bool m_expect = false;
+    bool m_continue_done = false;
+    Headers m_trailers;
+    std::size_t m_trailer_bytes = 0;
+    bool m_auto_decompress = false;
+    std::size_t m_max_body_bytes = 0;
+    std::size_t m_max_header_bytes = 64 * 1024;
+    std::size_t m_decoded_bytes = 0;
+    std::unique_ptr<ContentDecoder> m_decoder;
+    std::string m_raw;
+};
+
+namespace detail {
+
+template <ByteStream Stream> capy::task<bool> cs_write_all(Stream &stream, std::string_view bytes) {
+    while (!bytes.empty()) {
+        auto [ec, written] = co_await stream.write_some(capy::const_buffer(bytes.data(), bytes.size()));
+        if (ec || written == 0) {
+            co_return false;
+        }
+        bytes.remove_prefix(written);
+    }
+    co_return true;
+}
+
+template <ByteStream Stream>
+capy::task<Result<std::unique_ptr<ClientStream>>>
+stream_handshake(Stream stream, const ParsedUrl &url, StreamOptions options, std::string_view absolute_target = {},
+                 std::string_view proxy_authorization = {}) {
+    std::string request;
+    request.reserve(256);
+    request += to_string(options.method);
+    request += ' ';
+    request += absolute_target.empty() ? url.path_query : absolute_target;
+    request += " HTTP/1.1\r\nhost: ";
+    request += url.authority;
+    request += "\r\n";
+    for (const auto &header : options.headers.fields()) {
+        if (is_hop_by_hop_field(header.first) || header.first == "host" || header.first == "content-length" ||
+            header.first == "transfer-encoding" || header.first == "expect") {
+            continue;
+        }
+        if (!is_http_token(header.first) || contains_invalid_field_value(header.second)) {
+            co_return Result<std::unique_ptr<ClientStream>>{make_error_code(std::errc::invalid_argument), nullptr};
+        }
+        request += header.first;
+        request += ": ";
+        request += header.second;
+        request += "\r\n";
+    }
+    if (!proxy_authorization.empty()) {
+        request += "proxy-authorization: ";
+        request += proxy_authorization;
+        request += "\r\n";
+    }
+    if (options.auto_expect_continue) {
+        request += "expect: 100-continue\r\n";
+    }
+    request += "transfer-encoding: chunked\r\n\r\n";
+    if (!co_await cs_write_all(stream, request)) {
+        co_return Result<std::unique_ptr<ClientStream>>{make_error_code(std::errc::broken_pipe), nullptr};
+    }
+
+    auto owned = capy::any_stream(std::move(stream));
+    co_return Result<std::unique_ptr<ClientStream>>{
+        Error{},
+        std::make_unique<ClientStream>(std::move(owned), options.method, true, options.auto_expect_continue,
+                                       options.auto_decompress, options.max_body_bytes, options.max_header_bytes)};
+}
+
+} // namespace detail
+} // namespace simple_http

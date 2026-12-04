@@ -28,10 +28,9 @@ inline constexpr std::string_view image_gif = "image/gif";
 //
 // Textual types carry `; charset=utf-8` rather than a bare essence. That is
 // part of the contract, not decoration: a text response without a charset
-// leaves the decoding to the browser, and callers also branch on the prefix —
-// handler/static_files.h chooses its cache policy with
-// `starts_with("text/html")`. Returning the bare essence would silently change
-// that policy.
+// leaves the decoding to the browser, and callers branch on the prefix (for
+// example a cache policy that checks `starts_with("text/html")`). Returning
+// the bare essence would silently change that policy.
 inline std::string_view by_extension(std::string_view path) {
     const auto dot = path.rfind('.');
     if (dot == std::string_view::npos)

@@ -1,7 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <glaze/glaze.hpp>
 
-#include "simple_http/proto/error_body.h"
+#include <simple_http/core/http_status.h>
+#include <simple_http/error_body.h>
 
 namespace {
 

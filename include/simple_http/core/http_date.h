@@ -140,7 +140,7 @@ inline void http_date_to(char *out, std::int64_t unix_seconds) {
 // A 29-byte IMF-fixdate that owns its bytes, so a caller that only needs a view
 // (writing it into a header block, logging it) pays no heap allocation.
 struct HttpDate {
-    char bytes[29];
+    char bytes[29]{};
 
     std::string_view view() const { return {bytes, sizeof(bytes)}; }
     operator std::string_view() const { return view(); }
