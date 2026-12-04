@@ -61,6 +61,8 @@ struct H3Stream {
     bool dispatched{false};
     bool queued{false};
     bool request_complete{false};
+    // The request's header section (or body) arrived in QUIC 0-RTT data.
+    bool used_0rtt{false};
     bool reset_by_peer{false};
     bool reset{false};
     bool read_stopped{false};

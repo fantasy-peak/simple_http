@@ -333,6 +333,12 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine>, public qui
     // --- quic::Protocol: read side and events ------------------------------
 
     void on_stream_data(std::uint32_t flags, std::int64_t stream_id, span<const std::uint8_t> data) noexcept override {
+        if ((flags & quic::kStreamData0Rtt) != 0) {
+            // The request was sent as early data, whatever the current handshake
+            // state is when this slice is finally processed.
+            if (auto stream = ensure_stream(stream_id))
+                stream->used_0rtt = true;
+        }
         if (h3() == nullptr) {
             if (m_h3_dead)
                 return;
@@ -1176,11 +1182,12 @@ inline capy::task<> Http3Engine::run_handler(std::shared_ptr<Http3Engine> self, 
     Request request(stream->method, std::move(stream->method_token), Version::Http3, std::move(stream->target),
                     std::move(stream->headers), std::move(body), self->m_peer, /*keep_alive=*/true,
                     /*secure=*/true, &self->m_context, self->m_router->state_ptr());
-    // A request is early data when its header section completes before the
-    // handshake does. Connection-level "saw 0-RTT keys" would also be true
-    // when the early packets were dropped and the request only arrived on the
-    // 1-RTT retransmission, which must report false.
-    request.set_used_0rtt(!self->m_conn->handshake_completed());
+    // Recorded from QUIC's 0-RTT stream-data flag when the header section
+    // arrived. Sampling handshake_completed() here would misreport a request
+    // that was delayed behind the dispatch pump or reordered after the
+    // handshake, and connection-level "saw 0-RTT keys" would leak true onto a
+    // request that only arrived on a 1-RTT retransmission.
+    request.set_used_0rtt(stream->used_0rtt);
     std::weak_ptr<Http3Engine> weak_self = self;
     request.set_cancel_handler([weak_self, stream_id] {
         if (auto engine = weak_self.lock())

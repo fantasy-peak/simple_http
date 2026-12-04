@@ -24,6 +24,22 @@ class H3Client(QuicConnectionProtocol):
         self._buffers = {}
         self._waiters = {}
 
+    def start_request(self, method: bytes, authority: str, path: str, body: bytes = b""):
+        stream_id = self._quic.get_next_available_stream_id()
+        headers = [
+            (b":method", method),
+            (b":scheme", b"https"),
+            (b":authority", authority.encode()),
+            (b":path", path.encode()),
+        ]
+        if body:
+            headers.append((b"content-length", str(len(body)).encode()))
+        self._http.send_headers(stream_id, headers, end_stream=not body)
+        if body:
+            self._http.send_data(stream_id, body, end_stream=True)
+        self.transmit()
+        return stream_id
+
     async def request(self, method: bytes, authority: str, path: str, body: bytes = b""):
         stream_id = self._quic.get_next_available_stream_id()
         headers = [
@@ -112,6 +128,22 @@ async def run(port: int) -> bool:
             if status_of(headers) != 200 or body != b"hello h3":
                 print(f"FAIL: concurrent GET status={status_of(headers)} body={body!r}")
                 return False
+
+        # A stream reset mid-response must not take the connection down: the
+        # server has queued a 1 MiB body, the client cancels the stream, then
+        # four fresh streams must still be served on the same connection.
+        for _ in range(20):
+            cancelled = client.start_request(b"GET", "127.0.0.1", "/half")
+            await asyncio.sleep(0.01)
+            client._quic.reset_stream(cancelled, 0x10C)  # H3_REQUEST_CANCELLED
+            client.transmit()
+            replies = await asyncio.gather(
+                *(client.request(b"GET", "127.0.0.1", "/hello") for _ in range(4))
+            )
+            for headers, body in replies:
+                if status_of(headers) != 200 or body != b"hello h3":
+                    print(f"FAIL: stream reset broke the connection status={status_of(headers)} body={body!r}")
+                    return False
     return True
 
 

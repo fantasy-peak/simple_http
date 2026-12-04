@@ -67,6 +67,14 @@ int main() {
         res.status(204);
         co_await res.send({});
     });
+    // Starts a response larger than the initial stream window and returns
+    // without finishing it: the client cancels it, and the connection must
+    // survive for the other streams.
+    server.router().get("/half", [](http::Request &, http::Response &res) -> http::capy::task<void> {
+        res.status(200).content_type("text/plain");
+        co_await res.begin();
+        co_await res.write(std::string(1u << 20, 'x'));
+    });
 
     if (auto ec = server.start()) {
         std::fprintf(stderr, "server start failed: %s\n", ec.message().c_str());

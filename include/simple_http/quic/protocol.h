@@ -41,6 +41,11 @@ namespace simple_http::quic {
 // connection translates on the way in.
 inline constexpr std::uint32_t kStreamDataFin = 0x01;
 
+// Set when the slice arrived as QUIC 0-RTT (early) data. An HTTP/3 request that
+// carried its header section in early data is replayable even if the server
+// processes it after the handshake (reordering or a delayed dispatch).
+inline constexpr std::uint32_t kStreamData0Rtt = 0x02;
+
 // A piece of a scatter list. `base` is borrowed: the bytes must stay alive
 // until the connection reports them acknowledged (or the stream is gone),
 // because QUIC retransmits from the same memory.

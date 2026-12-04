@@ -55,7 +55,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -1589,9 +1588,11 @@ inline int QuicConnection::cb_recv_stream_data(ngtcp2_conn *, std::uint32_t flag
     auto *self = from(user_data);
     // ngtcp2's flags are not the engine's vocabulary; the bits that cross the
     // seam are translated here so `engine/h3/` needs no ngtcp2 header.
-    std::uint32_t translated = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0 ? quic::kStreamDataFin : 0u;
-    // Connection-level observation only: HTTP/3 derives Request::used_0rtt()
-    // from the handshake state when the header section completes.
+    std::uint32_t translated = 0;
+    if ((flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0)
+        translated |= quic::kStreamDataFin;
+    if ((flags & NGTCP2_STREAM_DATA_FLAG_0RTT) != 0)
+        translated |= quic::kStreamData0Rtt;
     if ((flags & NGTCP2_STREAM_DATA_FLAG_0RTT) != 0)
         self->m_used_0rtt = true;
     if (auto proto = self->protocol()) {
