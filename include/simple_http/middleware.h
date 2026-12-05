@@ -615,7 +615,7 @@ inline bool peer_is_trusted(std::string_view peer, const std::vector<std::string
 // resolved address is written back into Request::peer(), which is how the
 // coroutine Request exposes a client identity (there is no state map here).
 inline Middleware real_ip(std::vector<std::string> trusted_proxies = {}) {
-    return [trusted = std::move(trusted_proxies)](Request &req, Response &res, Next next) -> capy::task<void> {
+    return [trusted = std::move(trusted_proxies)](Request &req, Response &, Next next) -> capy::task<void> {
         const std::string_view peer = detail::host_part(req.peer());
         if (detail::peer_is_trusted(peer, trusted)) {
             bool have_real = false;
@@ -718,7 +718,7 @@ inline Middleware clean_path() {
 // its root. Only a whole-segment prefix matches. As with clean_path(), the
 // rewrite affects what the handler sees, not route selection.
 inline Middleware strip_prefix(std::string prefix) {
-    return [prefix = std::move(prefix)](Request &req, Response &res, Next next) -> capy::task<void> {
+    return [prefix = std::move(prefix)](Request &req, Response &, Next next) -> capy::task<void> {
         std::string target;
         const std::string_view path = req.path();
         if (path == prefix) {
@@ -793,7 +793,7 @@ inline Middleware recovery() {
 // Bounds the downstream chain. On expiry an unanswered request becomes 504 (the
 // Asio tree's status) and a started one is closed.
 inline Middleware timeout(std::chrono::milliseconds deadline) {
-    return [deadline](Request &req, Response &res, Next next) -> capy::task<void> {
+    return [deadline](Request &, Response &res, Next next) -> capy::task<void> {
         auto [ec] = co_await corosio::timeout(detail::chain_result(std::move(next)), deadline);
         if (ec != capy::cond::timeout) {
             co_return;

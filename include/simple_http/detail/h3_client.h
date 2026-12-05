@@ -568,8 +568,8 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
 
   private:
     struct RecvState {
-        explicit RecvState(std::size_t datagram_size) : datagram_size(datagram_size) {
-            scratch.resize(quic::kRecvBatch * datagram_size);
+        explicit RecvState(std::size_t slot_size) : datagram_size(slot_size) {
+            scratch.resize(quic::kRecvBatch * slot_size);
         }
         std::size_t datagram_size;
         std::vector<std::uint8_t> scratch;

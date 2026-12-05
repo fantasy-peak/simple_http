@@ -301,12 +301,19 @@ inline void log_with_attrs(LogLevel level, std::string_view category, source_loc
 
 #if SIMPLE_HTTP_ENABLE_LOG
 // `category` is a string_view; use "" when the call site has no module tag.
+#if SIMPLE_HTTP_LOG_ACTIVE_LEVEL > 0
 #define SIMPLE_HTTP_LOG_AT_IMPL(level, category, ...)                                                                  \
     do {                                                                                                               \
-        if constexpr (SIMPLE_HTTP_LOG_ACTIVE_LEVEL <= 0 || static_cast<int>(level) >= SIMPLE_HTTP_LOG_ACTIVE_LEVEL) {  \
+        if (static_cast<int>(level) >= SIMPLE_HTTP_LOG_ACTIVE_LEVEL) {                                                 \
             ::simple_http::log(level, category, ::simple_http::source_location::current(), __VA_ARGS__);               \
         }                                                                                                              \
     } while (false)
+#else
+#define SIMPLE_HTTP_LOG_AT_IMPL(level, category, ...)                                                                  \
+    do {                                                                                                               \
+        ::simple_http::log(level, category, ::simple_http::source_location::current(), __VA_ARGS__);                   \
+    } while (false)
+#endif
 #else
 #define SIMPLE_HTTP_LOG_AT_IMPL(level, category, ...) ((void)0)
 #endif

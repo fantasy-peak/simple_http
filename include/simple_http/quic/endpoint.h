@@ -342,11 +342,11 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
         // `datagram_size` follows the max_udp_payload_size this endpoint
         // advertises: the peer may send up to it, so a fixed kMaxDatagram slot
         // would truncate larger datagrams.
-        explicit RecvState(std::size_t datagram_size) : datagram_size(datagram_size) {
+        explicit RecvState(std::size_t slot_size) : datagram_size(slot_size) {
             // One large scratch the batch reads into (reused across calls: every
             // datagram is consumed synchronously and copied where it needs to
             // live, so nothing references it after the batch is processed).
-            scratch.resize(kRecvBatch * datagram_size);
+            scratch.resize(kRecvBatch * slot_size);
         }
         std::size_t datagram_size;
         std::vector<std::uint8_t> scratch;
@@ -411,7 +411,7 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
         // unchecked one to ngtcp2_pkt_decode_version_cid lets vc.dcidlen
         // exceed the fixed ngtcp2_cid buffer used by send_stateless_reset.
         const std::size_t scid_len = std::min<std::size_t>(m_config.connection.connection_id_length, NGTCP2_MAX_CIDLEN);
-        switch (const int rv = ngtcp2_pkt_decode_version_cid(&vc, data.data(), data.size(), scid_len)) {
+        switch (ngtcp2_pkt_decode_version_cid(&vc, data.data(), data.size(), scid_len)) {
         case 0:
             break;
         case NGTCP2_ERR_VERSION_NEGOTIATION:

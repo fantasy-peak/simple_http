@@ -185,8 +185,8 @@ inline capy::task<void> run_http_proxy(Request &req, Response &res, const HttpPr
         std::optional<std::size_t> length;
         if (const auto cl = headers.get("content-length"); cl.has_value()) {
             std::size_t parsed = 0;
-            const auto [ptr, ec] = std::from_chars(cl->data(), cl->data() + cl->size(), parsed);
-            if (ec == std::errc{} && ptr == cl->data() + cl->size()) {
+            const auto [ptr, parse_ec] = std::from_chars(cl->data(), cl->data() + cl->size(), parsed);
+            if (parse_ec == std::errc{} && ptr == cl->data() + cl->size()) {
                 length = parsed;
             }
         }

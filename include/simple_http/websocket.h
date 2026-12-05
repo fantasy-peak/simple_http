@@ -156,9 +156,10 @@ class WebSocket {
                 if (frame.fin) {
                     if (compressed) {
                         std::string message;
-                        const WsInflateStatus status = inflate_message(frame.payload, message, /*finalize=*/true);
-                        if (status != WsInflateStatus::Ok) {
-                            co_await fail(inflate_close_code(status), inflate_error(status));
+                        const WsInflateStatus inflate_status =
+                            inflate_message(frame.payload, message, /*finalize=*/true);
+                        if (inflate_status != WsInflateStatus::Ok) {
+                            co_await fail(inflate_close_code(inflate_status), inflate_error(inflate_status));
                             continue;
                         }
                         if (text && !valid_utf8(message)) {
@@ -178,10 +179,10 @@ class WebSocket {
                 m_fragment_compressed = compressed;
                 if (compressed) {
                     m_fragment.clear();
-                    const WsInflateStatus status =
+                    const WsInflateStatus inflate_status =
                         m_inflater->feed(frame.payload, m_fragment, m_options.max_message_bytes);
-                    if (status != WsInflateStatus::Ok) {
-                        co_await fail(inflate_close_code(status), inflate_error(status));
+                    if (inflate_status != WsInflateStatus::Ok) {
+                        co_await fail(inflate_close_code(inflate_status), inflate_error(inflate_status));
                         continue;
                     }
                 } else {
@@ -204,10 +205,10 @@ class WebSocket {
                     continue;
                 }
                 if (m_fragment_compressed) {
-                    const WsInflateStatus status =
+                    const WsInflateStatus inflate_status =
                         m_inflater->feed(frame.payload, m_fragment, m_options.max_message_bytes);
-                    if (status != WsInflateStatus::Ok) {
-                        co_await fail(inflate_close_code(status), inflate_error(status));
+                    if (inflate_status != WsInflateStatus::Ok) {
+                        co_await fail(inflate_close_code(inflate_status), inflate_error(inflate_status));
                         continue;
                     }
                 } else {
@@ -228,10 +229,10 @@ class WebSocket {
                     continue;
                 }
                 if (m_fragment_compressed) {
-                    const WsInflateStatus status = m_inflater->finish(m_fragment, m_options.max_message_bytes,
-                                                                      m_options.deflate.client_no_context_takeover);
-                    if (status != WsInflateStatus::Ok) {
-                        co_await fail(inflate_close_code(status), inflate_error(status));
+                    const WsInflateStatus inflate_status = m_inflater->finish(
+                        m_fragment, m_options.max_message_bytes, m_options.deflate.client_no_context_takeover);
+                    if (inflate_status != WsInflateStatus::Ok) {
+                        co_await fail(inflate_close_code(inflate_status), inflate_error(inflate_status));
                         continue;
                     }
                 }

@@ -161,7 +161,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     H2Connection(Stream &stream, Router &router, H2Limits limits, std::string peer, corosio::io_context &context,
                  bool secure = false, std::optional<H2UpgradeRequest> upgrade = std::nullopt)
         : m_stream(stream), m_router(router), m_limits(limits), m_peer(std::move(peer)), m_context(context),
-          m_secure(secure), m_upgrade(std::move(upgrade)) {
+          m_upgrade(std::move(upgrade)), m_secure(secure) {
         // The decoder's default list cap is independent of the configured one;
         // make SETTINGS_MAX_HEADER_LIST_SIZE the single source of truth.
         m_decoder.set_max_list_size(m_limits.max_header_list_size);
@@ -197,14 +197,14 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         if (m_closing) {
             co_return make_error_code(std::errc::operation_canceled);
         }
-        auto it = m_streams.find(id);
-        if (it == m_streams.end() || it->second->reset) {
+        auto stream_it = m_streams.find(id);
+        if (stream_it == m_streams.end() || stream_it->second->reset) {
             co_return make_error_code(std::errc::operation_canceled);
         }
         if (data.empty()) {
             if (end_stream) {
                 append_frame(id, H2FrameType::Data, H2_FLAG_END_STREAM, {});
-                it->second->local_end = true;
+                stream_it->second->local_end = true;
             }
             co_return Error{};
         }
