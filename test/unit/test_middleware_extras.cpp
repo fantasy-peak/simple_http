@@ -273,6 +273,8 @@ TEST_CASE("compress: brotli and q-values choose the coding", "[middleware][compr
     CHECK_FALSE(run("gzip;q=0, br;q=0")->has_header(field::content_encoding));
     CHECK_FALSE(run("identity")->has_header(field::content_encoding));
     CHECK_FALSE(run("deflate")->has_header(field::content_encoding));
+    // No coding is acceptable and identity is refused: 406, not plaintext.
+    CHECK(run("gzip;q=0, br;q=0, identity;q=0")->last_status == status::not_acceptable);
     // Missing Accept-Encoding means no compression.
     Router router;
     router.use(middleware::compress(policy()));

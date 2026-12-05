@@ -110,7 +110,7 @@ class CookieJar {
             // scheme must be discarded. Otherwise a plaintext hop can plant a
             // cookie that is later sent over HTTPS (session fixation). The
             // loopback exception mirrors matches().
-            if (cookie->secure && parsed.scheme != "https" && !loopback_domain(parsed.host)) {
+            if (cookie->secure && !parsed.secure && !loopback_domain(parsed.host)) {
                 continue;
             }
             // RFC 6265 §5.3 step 6: a Domain attribute that does not cover the

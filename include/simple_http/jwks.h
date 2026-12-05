@@ -151,6 +151,12 @@ class Jwks {
             BN_free(bn_e);
             return nullptr;
         }
+        // Reject weak keys: RSA < 2048 bits, or an even/one exponent.
+        if (BN_num_bits(bn_n) < 2048 || !BN_is_odd(bn_e) || BN_cmp(bn_e, BN_value_one()) <= 0) {
+            BN_free(bn_n);
+            BN_free(bn_e);
+            return nullptr;
+        }
 
         OSSL_PARAM_BLD *builder = OSSL_PARAM_BLD_new();
         if (!builder || OSSL_PARAM_BLD_push_BN(builder, OSSL_PKEY_PARAM_RSA_N, bn_n) != 1 ||

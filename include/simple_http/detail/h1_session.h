@@ -803,6 +803,10 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                 // verbatim; a non-101 is relayed as the response the backend
                 // actually produced (401/403/302), not replaced by a 502.
                 if (plan.kind == WsUpgradeKind::Proxy) {
+                    if (plan.proxy->guard && !plan.proxy->guard(ws_request)) {
+                        co_await detail::send_plain(stream, status::forbidden, "forbidden\n");
+                        break;
+                    }
                     if (!router.ws_proxy_ready() || context == nullptr) {
                         co_await detail::send_plain(stream, status::bad_gateway, "bad gateway\n");
                         break;

@@ -30,6 +30,7 @@
 #include <simple_http/detail/h1_session.h>
 #include <simple_http/detail/h2_session.h>
 #include <simple_http/file_response.h>
+#include <simple_http/jwks_fetch.h>
 
 #include "coro_test_support.h"
 #include <simple_http/jwt.h>
@@ -193,6 +194,30 @@ TEST_CASE("client: h2 response trailers complete the stream", "[review][client][
     auto [ec, response] = std::move(result);
     CHECK(ec == Error{});
     CHECK(response.status == 200);
+}
+
+TEST_CASE("jwks fetch: plaintext non-loopback URLs are refused", "[review][jwks]") {
+    corosio::io_context ioc{1};
+    ClientConfig config;
+    Client client{ioc, config};
+    Error ec;
+    bool done = false;
+    auto task = [&]() -> capy::task<> {
+        auto [fetch_ec, body] = co_await async_fetch_jwks_json(client, "http://example.com/jwks");
+        (void)body;
+        ec = fetch_ec;
+        done = true;
+    };
+    capy::run_async(ioc.get_executor())(task());
+    ioc.run();
+    CHECK(done);
+    CHECK(ec == std::errc::invalid_argument);
+}
+
+TEST_CASE("jwks: weak RSA keys are rejected", "[review][jwks]") {
+    const std::string modulus = simple_http::base64_url_encode(std::string(64, '\x01')); // 512-bit
+    const std::string json = R"({"keys":[{"kty":"RSA","kid":"k","n":")" + modulus + R"(","e":"AQAB"}]})";
+    CHECK_FALSE(Jwks::parse(json).has_value());
 }
 
 TEST_CASE("response: send_head_only preserves an explicit content length", "[review][response]") {

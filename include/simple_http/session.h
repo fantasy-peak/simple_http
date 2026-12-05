@@ -383,11 +383,15 @@ inline Middleware session(std::shared_ptr<SessionStore> store, SessionConfig con
         }
         // A rotated id must not leave the old entry resolvable.
         if (!original_id.empty() && current->id() != original_id) {
-            (void)co_await store->destroy(original_id);
+            if (auto ec = co_await store->destroy(original_id)) {
+                SIMPLE_HTTP_ERROR_LOG("session: destroy failed: {}", ec.message());
+            }
         }
         SessionData out = current->data();
         out.expires_unix = config.max_age.count() > 0 ? now_unix() + config.max_age.count() : 0;
-        (void)co_await store->save(current->id(), std::move(out));
+        if (auto ec = co_await store->save(current->id(), std::move(out))) {
+            SIMPLE_HTTP_ERROR_LOG("session: save failed: {}", ec.message());
+        }
     };
 }
 

@@ -85,6 +85,9 @@ struct WsProxyTarget {
     bool verify_peer{true};
     std::string ca_file;
     Headers headers;
+    // Runs before the tunnel is opened; false answers 403. Global `use()`
+    // middleware does not run for upgrades, so this is the auth hook.
+    std::function<bool(const Request &)> guard;
     ResolveFn resolve;
     // Per-request upstream request-target (path + query). Empty rewrite_path
     // means "use the frontend path as-is"; this hook is for a regex proxy that

@@ -5,19 +5,37 @@
 // callers decide when to refresh (there is no background cache).
 
 #include "simple_http/client.h"
+#include "simple_http/core/url_parse.h"
 #include <boost/corosio/io_context.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
 namespace simple_http {
 
+namespace detail {
+
+inline bool jwks_loopback_host(std::string_view host) {
+    return host == "localhost" || host == "127.0.0.1" || host == "::1";
+}
+
+} // namespace detail
+
 inline capy::task<Result<std::string>> async_fetch_jwks_json(Client &client, std::string url,
                                                              std::size_t max_bytes = std::size_t{1} << 20) {
+    // Trust anchors fetched over plaintext defeat the purpose; allow loopback
+    // for local development.
+    const auto parsed = detail::parse_url(url);
+    if (!parsed.has_value() || (!parsed->tls && !detail::jwks_loopback_host(parsed->host))) {
+        co_return Result<std::string>{make_error_code(std::errc::invalid_argument), {}};
+    }
     RequestBuilder request = client.get(std::move(url));
     request.header("accept", "application/json").max_body_bytes(max_bytes);
+    request.timeout(std::chrono::seconds{10}, std::chrono::seconds{30});
     auto [ec, response] = co_await request.send();
     if (ec) {
         co_return Result<std::string>{ec, {}};

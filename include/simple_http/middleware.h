@@ -791,14 +791,9 @@ inline Middleware recovery() {
 }
 
 // Bounds the downstream chain. On expiry an unanswered request becomes 504 (the
-// Asio tree's status) and a started one is closed. WebSocket upgrades are
-// long-lived and are left alone.
+// Asio tree's status) and a started one is closed.
 inline Middleware timeout(std::chrono::milliseconds deadline) {
     return [deadline](Request &req, Response &res, Next next) -> capy::task<void> {
-        if (req.header(field::upgrade) && header_has_token(req.headers(), field::upgrade, "websocket")) {
-            co_await next();
-            co_return;
-        }
         auto [ec] = co_await corosio::timeout(detail::chain_result(std::move(next)), deadline);
         if (ec != capy::cond::timeout) {
             co_return;
@@ -938,8 +933,18 @@ inline Middleware compress(CompressionConfig config = {}, std::function<bool(con
         }
 
         const auto accept = req.header(field::accept_encoding);
-        auto encoding = accept ? negotiate_encoding(parse_accept_encoding(*accept), config) : std::nullopt;
-        if (!encoding || req.method() == Method::Head || res.sink().head_request()) {
+        const AcceptEncoding ae = accept ? parse_accept_encoding(*accept) : AcceptEncoding{};
+        auto encoding = accept ? negotiate_encoding(ae, config) : std::nullopt;
+        if (!encoding) {
+            if (accept && identity_q(ae) == 0.0) {
+                res.status(status::not_acceptable).content_type("text/plain");
+                co_await res.send("not acceptable");
+                co_return;
+            }
+            co_await next();
+            co_return;
+        }
+        if (req.method() == Method::Head || res.sink().head_request()) {
             co_await next();
             co_return;
         }

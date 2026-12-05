@@ -15,9 +15,7 @@
 namespace simple_http {
 
 struct CompressionConfig {
-    // Whether to compress. The middleware::compress() entry point sets this to
-    // true by default, so mounting the middleware enables compression for its
-    // scope; set it false to explicitly disable a nested scope.
+    // Whether to compress. middleware::compress() enables it for its scope.
     bool enabled{false};
 
     // Paths (exact request targets) this policy does not apply to, the

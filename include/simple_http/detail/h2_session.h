@@ -1361,6 +1361,10 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         // happens before the 200, so a failed handshake is a 502 rather than a
         // tunnel that immediately dies.
         if (plan.kind == WsUpgradeKind::Proxy) {
+            if (plan.proxy->guard && !plan.proxy->guard(request)) {
+                co_await send_status(status::forbidden, "forbidden\n");
+                co_return;
+            }
             if (!m_router.ws_proxy_ready()) {
                 co_await send_status(status::bad_gateway, "bad gateway\n");
                 co_return;

@@ -141,7 +141,11 @@ inline capy::task<void> run_http_proxy(Request &req, Response &res, const HttpPr
     auto [ec, upstream] =
         co_await client.send(outbound.method(), std::move(url), std::move(outbound.headers()), std::move(body));
     if (ec) {
-        co_await fail(status::bad_gateway, ec, reason_phrase(status::bad_gateway));
+        const bool timeout = ec == std::errc::timed_out || ec == capy::cond::timeout ||
+                             is_client_error(ec, ClientErrc::response_head_timeout) ||
+                             is_client_error(ec, ClientErrc::body_idle_timeout);
+        const int code = timeout ? status::gateway_timeout : status::bad_gateway;
+        co_await fail(code, ec, reason_phrase(code));
         co_return;
     }
 
