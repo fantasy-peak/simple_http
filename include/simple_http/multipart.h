@@ -202,6 +202,14 @@ inline std::optional<std::vector<MultipartPart>> parse_multipart(std::string_vie
         pos = 2;
     }
     const std::string break_delim = "\r\n" + delim;
+    // RFC 2046 §5.1.1: an optional preamble may precede the first delimiter.
+    if (body.substr(pos, delim.size()) != delim) {
+        const std::size_t first = body.find(break_delim, pos);
+        if (first == std::string_view::npos) {
+            return std::nullopt;
+        }
+        pos = first + 2;
+    }
 
     for (;;) {
         if (body.substr(pos, delim.size()) != delim) {

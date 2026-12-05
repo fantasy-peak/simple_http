@@ -90,7 +90,7 @@ include/
     engine/h1/  engine/h2/  engine/h3/   解析器与协议引擎
     quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（udp.h，宏门控）
 test/
-  unit/                             Catch2 单测（419 个 TEST_CASE）
+  unit/                             Catch2 单测（422 个 TEST_CASE）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/…）
   fixtures/conformance_server.cpp   外部合规/压力夹具
@@ -493,7 +493,7 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（419 个 `TEST_CASE`，59,173 断言） |
+| `unit` | fast | Catch2 单测（422 个 `TEST_CASE`，59,179 断言） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |

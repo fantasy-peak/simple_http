@@ -73,6 +73,13 @@ TEST_CASE("proto/multipart: boundary extraction", "[multipart]") {
     CHECK_FALSE(multipart_boundary("multipart/form-data; boundary=a\r\nb").has_value());
 }
 
+TEST_CASE("proto/multipart: a preamble before the first boundary is ignored", "[multipart]") {
+    auto parts = parse_multipart("preamble text\r\n" + kBody, "X");
+    REQUIRE(parts.has_value());
+    CHECK(parts->size() == 2);
+    CHECK((*parts)[0].data == "hello");
+}
+
 TEST_CASE("proto/multipart: fields and files split by the boundary", "[multipart]") {
     auto parts = parse_multipart(kBody, "X");
     REQUIRE(parts.has_value());

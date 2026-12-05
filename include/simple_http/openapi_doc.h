@@ -11,6 +11,7 @@
 // of the OAS skeleton — info, servers, paths, per-method operations — is built
 // by hand here.
 
+#include <algorithm>
 #include <map>
 #include <string>
 #include <string_view>
@@ -241,7 +242,7 @@ class OpenApiSpec {
     // root); scalars stay inline. Paths are sorted for determinism; operations
     // keep registration order.
     std::string render_json() const {
-        // Pass 1: collect the object schemas that repeat.
+        // Pass 1: collect object schemas to hoist into components.
         std::map<std::string, std::string> component_names; // schema JSON -> "schema_N"
         std::size_t component_count = 0;
         auto hoist = [&](const std::string &schema) {
@@ -319,12 +320,17 @@ class OpenApiSpec {
         for (const auto &[path, ops] : m_paths) {
             j.key(path);
             j.begin_object();
+            std::vector<std::string_view> emitted_methods;
             for (const auto &op : ops) {
                 for (Method m : op.methods) {
                     const std::string_view method = method_name_lower(m);
                     if (method.empty()) {
                         continue; // Method::Unknown is not an operation
                     }
+                    if (std::find(emitted_methods.begin(), emitted_methods.end(), method) != emitted_methods.end()) {
+                        continue; // one operation object per method key
+                    }
+                    emitted_methods.push_back(method);
                     j.key(method);
                     j.begin_object();
                     if (!op.info.tag.empty()) {
@@ -402,8 +408,14 @@ class OpenApiSpec {
                     render_response(j, op.info.success_status, reason_phrase(op.info.success_status),
                                     op.info.response_content_type, op.response_schema, op.info.response_headers,
                                     component_names);
-                    // The declared error responses: one entry per resp<T>().
+                    // The declared error responses: one entry per status.
+                    std::vector<int> emitted_statuses{op.info.success_status};
                     for (const auto &extra : op.extras) {
+                        if (std::find(emitted_statuses.begin(), emitted_statuses.end(), extra.status) !=
+                            emitted_statuses.end()) {
+                            continue;
+                        }
+                        emitted_statuses.push_back(extra.status);
                         render_response(j, extra.status,
                                         extra.description.empty() ? reason_phrase(extra.status)
                                                                   : std::string_view{extra.description},

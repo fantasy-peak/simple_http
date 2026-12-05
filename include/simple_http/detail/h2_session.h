@@ -1474,11 +1474,6 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     }
 
     static capy::task<void> run_stream(std::shared_ptr<H2Connection> self, std::shared_ptr<H2Stream> stream) {
-        // A reset may arrive after the stream was queued for dispatch.
-        if (stream->reset) {
-            co_await self->finish_stream(stream);
-            co_return;
-        }
         if (stream->websocket) {
             co_await self->dispatch_ws_stream(stream);
         } else {

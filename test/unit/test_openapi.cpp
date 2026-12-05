@@ -306,3 +306,16 @@ TEST_CASE("openapi: document and Swagger UI are served", "[openapi]") {
     CHECK(router.openapi().operations().size() == 1);
     router.verify_openapi();
 }
+
+TEST_CASE("openapi: duplicate path/method entries render one operation key", "[openapi]") {
+    openapi::OpenApiSpec spec;
+    spec.add_operation(std::vector<Method>{Method::Get}, "/dup", openapi::OperationInfo{}, "", "");
+    spec.add_operation(std::vector<Method>{Method::Get}, "/dup", openapi::OperationInfo{}, "", "");
+
+    const std::string doc = spec.render_json();
+    std::size_t count = 0;
+    for (std::size_t pos = 0; (pos = doc.find("\"get\":", pos)) != std::string::npos; ++pos) {
+        ++count;
+    }
+    CHECK(count == 1);
+}

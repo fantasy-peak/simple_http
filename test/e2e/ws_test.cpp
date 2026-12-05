@@ -4,6 +4,7 @@
 
 #include <boost/capy/write.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -32,6 +33,25 @@ template <http::ByteStream Stream> http::capy::task<bool> write_all(Stream &stre
 
 template <http::ByteStream Stream> http::capy::task<bool> read_exact(Stream &stream, char *out, std::size_t size) {
     std::size_t have = 0;
+    while (have < size) {
+        auto [ec, n] = co_await stream.read_some(http::capy::mutable_buffer(out + have, size - have));
+        if (ec || n == 0) {
+            co_return false;
+        }
+        have += n;
+    }
+    co_return true;
+}
+
+template <http::ByteStream Stream>
+http::capy::task<bool> read_exact_with_carry(Stream &stream, std::string &carry, char *out, std::size_t size) {
+    std::size_t have = 0;
+    if (!carry.empty()) {
+        const std::size_t take = std::min(size, carry.size());
+        std::memcpy(out, carry.data(), take);
+        carry.erase(0, take);
+        have = take;
+    }
     while (have < size) {
         auto [ec, n] = co_await stream.read_some(http::capy::mutable_buffer(out + have, size - have));
         if (ec || n == 0) {
@@ -89,14 +109,16 @@ http::capy::task<> client(corosio::io_context &ioc, std::uint16_t port, bool &ok
         co_return;
     }
 
+    // The 101 and the echoed frame may arrive in one read; keep the tail.
+    std::string carry = response.substr(response.find("\r\n\r\n") + 4);
     char header[2];
-    if (!co_await read_exact(socket, header, 2)) {
+    if (!co_await read_exact_with_carry(socket, carry, header, sizeof(header))) {
         ioc.stop();
         co_return;
     }
     const std::size_t length = static_cast<unsigned char>(header[1]);
     std::string echoed(length, '\0');
-    if (!co_await read_exact(socket, echoed.data(), length)) {
+    if (!co_await read_exact_with_carry(socket, carry, echoed.data(), length)) {
         ioc.stop();
         co_return;
     }

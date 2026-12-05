@@ -29,6 +29,7 @@
 #include <simple_http/core/url_parse.h>
 #include <simple_http/detail/h1_session.h>
 #include <simple_http/detail/h2_session.h>
+#include <simple_http/error_body.h>
 #include <simple_http/file_response.h>
 #include <simple_http/jwks_fetch.h>
 
@@ -194,6 +195,16 @@ TEST_CASE("client: h2 response trailers complete the stream", "[review][client][
     auto [ec, response] = std::move(result);
     CHECK(ec == Error{});
     CHECK(response.status == 200);
+}
+
+TEST_CASE("error body: invalid UTF-8 is replaced, valid UTF-8 is kept", "[review][json]") {
+    std::string out;
+    simple_http::detail::json_escape_into(out, std::string_view{"\xFF", 1});
+    CHECK(out == "\xEF\xBF\xBD");
+
+    out.clear();
+    simple_http::detail::json_escape_into(out, "caf\xC3\xA9");
+    CHECK(out == "caf\xC3\xA9");
 }
 
 TEST_CASE("jwks fetch: plaintext non-loopback URLs are refused", "[review][jwks]") {
