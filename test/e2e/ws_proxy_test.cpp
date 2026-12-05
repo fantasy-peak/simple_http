@@ -65,6 +65,31 @@ http::capy::task<int> raw_upgrade_status(corosio::io_context &ioc, std::uint16_t
     co_return std::stoi(response.substr(9, 3));
 }
 
+http::capy::task<std::string> raw_upgrade_response(corosio::io_context &ioc, std::uint16_t port,
+                                                   std::string_view path) {
+    corosio::tcp_socket socket(ioc);
+    if (auto [ec] = co_await socket.connect(corosio::endpoint(corosio::ipv4_address::loopback(), port)); ec) {
+        co_return {};
+    }
+    std::string request = "GET ";
+    request += path;
+    request += " HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+               "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    if (!co_await write_all(socket, request)) {
+        co_return {};
+    }
+    std::string response;
+    char chunk[512];
+    for (;;) {
+        auto [ec, n] = co_await socket.read_some(http::capy::mutable_buffer(chunk, sizeof(chunk)));
+        if (ec || n == 0) {
+            break;
+        }
+        response.append(chunk, n);
+    }
+    co_return response;
+}
+
 http::capy::task<bool> exchange(http::Client &client, std::uint16_t port, std::string path, std::string payload,
                                 std::string &out, bool binary = false) {
     auto [ec, ws] = co_await client.open_websocket("ws://127.0.0.1:" + std::to_string(port) + path);
@@ -137,6 +162,16 @@ http::capy::task<> run_client(corosio::io_context &ioc, std::uint16_t front, boo
         }
     }
 
+    // A chunked refusal body is decoded and re-framed with Content-Length.
+    {
+        const auto raw = co_await raw_upgrade_response(ioc, front, "/refuse");
+        if (raw.find("HTTP/1.1 401") == std::string::npos || raw.find("refusal-body") == std::string::npos ||
+            raw.find("transfer-encoding") != std::string::npos) {
+            std::fprintf(stderr, "chunked refusal relay failed: [%s]\n", raw.c_str());
+            ok = false;
+        }
+    }
+
     ioc.stop();
     co_return;
 }
@@ -146,6 +181,12 @@ http::capy::task<> run_client(corosio::io_context &ioc, std::uint16_t front, boo
 int main() {
     http::Server backend;
     backend.router().ws("/echo", echo);
+    backend.router().get("/refuse", [](http::Request &, http::Response &res) -> http::Task {
+        res.status(http::status::unauthorized).content_type("text/plain");
+        co_await res.begin();
+        co_await res.write("refusal-");
+        co_await res.finish("body");
+    });
     if (auto ec = backend.start()) {
         std::fprintf(stderr, "backend start: %s\n", ec.message().c_str());
         return 1;
@@ -180,6 +221,8 @@ int main() {
         }
     });
     front.router().ws_proxy("/down", http::WsProxyTarget{.host = "127.0.0.1", .port = 1, .rewrite_path = "/echo"});
+    front.router().ws_proxy("/refuse",
+                            http::WsProxyTarget{.host = "127.0.0.1", .port = backend_port, .rewrite_path = "/refuse"});
     if (auto ec = front.start()) {
         std::fprintf(stderr, "front start: %s\n", ec.message().c_str());
         backend.stop();

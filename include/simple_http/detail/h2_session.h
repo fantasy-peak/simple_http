@@ -516,6 +516,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 m_recv_window += static_cast<std::int64_t>(restore);
                 append_frame(0, H2FrameType::WindowUpdate, 0, encode_u32(restore));
             };
+            m_pending_stream_credit.erase(frame.stream_id);
             const auto it = m_streams.find(frame.stream_id);
             if (it != m_streams.end()) {
                 it->second->reset = true;
@@ -1154,6 +1155,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             return;
         }
         stream.reset = true;
+        m_pending_stream_credit.erase(id);
         if (stream.body) {
             stream.body->fail(make_error_code(std::errc::operation_canceled));
         }
@@ -1176,17 +1178,54 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             it->second->recv_window += static_cast<std::int64_t>(n);
             it->second->recv_unconsumed -= std::min<std::uint64_t>(it->second->recv_unconsumed, n);
         }
-        const auto self = this->shared_from_this();
-        capy::run_async(m_context.get_executor())(window_update_task(self, id, n, it != m_streams.end()));
+        if (m_closing) {
+            return;
+        }
+        m_pending_conn_credit += n;
+        if (it != m_streams.end()) {
+            m_pending_stream_credit[id] += n;
+        }
+        // Return credit in batches: one WINDOW_UPDATE per ~16 KiB instead of
+        // one per consumed chunk.
+        if (m_pending_conn_credit >= kWindowUpdateThreshold) {
+            flush_connection_credit();
+        }
+        if (it != m_streams.end()) {
+            const auto sit = m_pending_stream_credit.find(id);
+            if (sit != m_pending_stream_credit.end() && sit->second >= kWindowUpdateThreshold) {
+                flush_stream_credit(id);
+            }
+        }
     }
 
-    static capy::task<void> window_update_task(std::shared_ptr<H2Connection> self, std::uint32_t id, std::size_t n,
-                                               bool stream_alive) {
-        self->append_frame(0, H2FrameType::WindowUpdate, 0, encode_u32(static_cast<std::uint32_t>(n)));
-        if (stream_alive && self->m_streams.contains(id)) {
-            self->append_frame(id, H2FrameType::WindowUpdate, 0, encode_u32(static_cast<std::uint32_t>(n)));
+    void send_window_update(std::uint32_t id, std::size_t bytes) {
+        constexpr std::size_t kMaxIncrement = 0x7FFFFFFF;
+        while (bytes != 0) {
+            const auto chunk = static_cast<std::uint32_t>(std::min(bytes, kMaxIncrement));
+            append_frame(id, H2FrameType::WindowUpdate, 0, encode_u32(chunk));
+            bytes -= chunk;
         }
-        co_return;
+    }
+
+    void flush_connection_credit() {
+        if (m_pending_conn_credit == 0) {
+            return;
+        }
+        const std::size_t credit = m_pending_conn_credit;
+        m_pending_conn_credit = 0;
+        send_window_update(0, credit);
+    }
+
+    void flush_stream_credit(std::uint32_t id) {
+        const auto it = m_pending_stream_credit.find(id);
+        if (it == m_pending_stream_credit.end()) {
+            return;
+        }
+        const std::size_t credit = it->second;
+        m_pending_stream_credit.erase(it);
+        if (credit != 0 && m_streams.contains(id)) {
+            send_window_update(id, credit);
+        }
     }
 
     capy::task<void> dispatch_stream(std::shared_ptr<H2Stream> stream) {
@@ -1485,6 +1524,10 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     capy::task<void> finish_stream(std::shared_ptr<H2Stream> stream) {
         const std::uint32_t id = stream->id;
         m_streams.erase(id);
+        m_pending_stream_credit.erase(id);
+        if (!m_closing) {
+            flush_connection_credit();
+        }
         if (m_active > 0) {
             --m_active;
         }
@@ -1638,8 +1681,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     bool m_header_is_trailer = false;
     std::uint32_t m_last_stream_id = 0;
     std::size_t m_active = 0;
+    static constexpr std::size_t kWindowUpdateThreshold = 16 * 1024;
     std::int64_t m_send_window = h2_default_window;
     std::int64_t m_recv_window = h2_default_window;
+    std::size_t m_pending_conn_credit = 0;
+    std::unordered_map<std::uint32_t, std::size_t> m_pending_stream_credit;
     std::uint32_t m_peer_max_frame_size = h2_default_max_frame_size;
     std::uint32_t m_peer_initial_window = static_cast<std::uint32_t>(h2_default_window);
     std::chrono::steady_clock::time_point m_last_activity = std::chrono::steady_clock::now();

@@ -42,6 +42,7 @@
 #include <boost/corosio/timeout.hpp>
 #include <boost/corosio/tls_context.hpp>
 
+#include "simple_http/client.h" // detail::read_body (chunked refusal bodies)
 #include "simple_http/core/base64.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_status.h"
@@ -232,6 +233,29 @@ struct WsTunnel {
     std::string initial; // tunnel bytes the backend sent after a 101 head
 };
 
+// Rebuilds a refusal response head after the body was decoded: the upstream
+// Transfer-Encoding no longer describes the bytes we forward.
+inline std::string build_ws_refusal_head(int status, const Headers &headers, std::size_t body_size) {
+    std::string out = "HTTP/1.1 " + std::to_string(status) + " " + std::string{reason_phrase(status)} + "\r\n";
+    for (const auto &[name, value] : headers) {
+        if (is_hop_by_hop_field(name) || name == "content-length" || name == "transfer-encoding" ||
+            !is_http_token(name) || contains_ctl(name) || contains_ctl(value)) {
+            continue;
+        }
+        out += name;
+        out += ": ";
+        out += value;
+        out += "\r\n";
+    }
+    if (status != status::no_content && status != status::not_modified) {
+        out += "content-length: ";
+        out += std::to_string(body_size);
+        out += "\r\n";
+    }
+    out += "\r\n";
+    return out;
+}
+
 inline capy::task<WsTunnel> open_ws_tunnel(corosio::io_context &context, const Request &req,
                                            const WsProxyTarget &target) {
     WsTunnel out;
@@ -343,10 +367,37 @@ inline capy::task<WsTunnel> open_ws_tunnel(corosio::io_context &context, const R
         co_return out;
     }
 
-    // A refusal. Read a Content-Length body up to a cap; a chunked or
-    // close-delimited body is relayed as far as what already arrived, which is
-    // enough for the status/headers the browser acts on.
+    // A refusal. Decode a chunked body, read a Content-Length body up to a cap,
+    // or read a close-delimited body to EOF.
     out.body = std::move(after);
+    if (const auto te = out.headers.get("transfer-encoding"); te.has_value() && value_has_token(*te, "chunked")) {
+        auto [body_ec, body] =
+            co_await read_body(*backend, std::move(out.body), 0, true, kMaxWsProxyRefusalBody, target.connect_timeout);
+        if (body_ec) {
+            out.ec = body_ec;
+            co_return out;
+        }
+        out.body = std::move(body);
+        out.head = build_ws_refusal_head(out.status, out.headers, out.body.size());
+        co_return out;
+    }
+    if (!out.headers.contains("content-length")) {
+        for (;;) {
+            if (out.body.size() >= kMaxWsProxyRefusalBody) {
+                break;
+            }
+            std::array<char, 4096> buffer{};
+            auto [read_ec, n] =
+                co_await tunnel_read_some(*backend, buffer.data(), buffer.size(), target.connect_timeout);
+            if (read_ec || n == 0) {
+                break;
+            }
+            const std::size_t room = kMaxWsProxyRefusalBody - out.body.size();
+            out.body.append(buffer.data(), std::min(n, room));
+        }
+        out.head = build_ws_refusal_head(out.status, out.headers, out.body.size());
+        co_return out;
+    }
     std::size_t want = 0;
     if (const auto length = parser.head().headers.get("content-length"); length.has_value()) {
         for (const char c : *length) {
@@ -369,6 +420,7 @@ inline capy::task<WsTunnel> open_ws_tunnel(corosio::io_context &context, const R
         }
         out.body.append(buffer.data(), n);
     }
+    out.head = build_ws_refusal_head(out.status, out.headers, out.body.size());
     co_return out;
 }
 
