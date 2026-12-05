@@ -497,6 +497,26 @@ capy::task<bool> write_frame(Stream &stream, h2::H2FrameType type, std::uint8_t 
     co_return co_await write_all(stream, frame);
 }
 
+// Runs one boolean write with an optional deadline. A peer that stops reading
+// while we upload must not park the client forever.
+template <ByteStream Stream>
+capy::task<Result<bool>> write_frame_result(Stream &stream, h2::H2FrameType type, std::uint8_t flags, std::uint32_t id,
+                                            std::string_view payload) {
+    co_return Result<bool>{Error{}, co_await write_frame(stream, type, flags, id, payload)};
+}
+
+template <typename Awaitable>
+capy::task<Result<bool>> io_with_timeout(Awaitable op, std::chrono::milliseconds timeout) {
+    if (timeout.count() <= 0) {
+        co_return co_await std::move(op);
+    }
+    auto [ec, ok] = co_await corosio::timeout(std::move(op), timeout);
+    if (ec == capy::cond::timeout) {
+        co_return Result<bool>{make_client_error(ClientErrc::body_idle_timeout), false};
+    }
+    co_return Result<bool>{ec, ok};
+}
+
 // Reads h2 frames from a connection, preferring bytes already buffered (the
 // h2c-Upgrade path reads the 101 head first, so the server preface may already
 // be in that buffer).
@@ -862,8 +882,14 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
             }
             const std::size_t chunk = std::min<std::size_t>(static_cast<std::size_t>(allowed), body.size() - offset);
             const bool last = offset + chunk == body.size();
-            if (!co_await write_frame(stream, h2::H2FrameType::Data, last ? h2::H2_FLAG_END_STREAM : 0, 1,
-                                      std::string_view{body}.substr(offset, chunk))) {
+            auto [write_ec, written] = co_await io_with_timeout(
+                write_frame_result(stream, h2::H2FrameType::Data, last ? h2::H2_FLAG_END_STREAM : 0, 1,
+                                   std::string_view{body}.substr(offset, chunk)),
+                options.idle_timeout);
+            if (write_ec) {
+                co_return Result<ClientResponse>{write_ec, {}};
+            }
+            if (!written) {
                 co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
             }
             conn_window -= static_cast<std::int64_t>(chunk);
@@ -1601,12 +1627,10 @@ class Client {
             co_return co_await detail::websocket_handshake(std::move(socket), *parsed, std::move(headers));
         }
 
-        corosio::tls_context tls_context;
-        if (const auto ec = detail::configure_client_tls(tls_context, m_config)) {
+        if (const auto ec = ensure_tls_context(false)) {
             co_return WebSocketResult{ec, nullptr};
         }
-        (void)tls_context.set_alpn({"http/1.1"});
-        corosio::openssl_stream tls(std::move(socket), tls_context);
+        corosio::openssl_stream tls(std::move(socket), *m_tls_h1);
         tls.set_hostname(parsed->host);
         if (auto [handshake_ec] = co_await tls.handshake(corosio::tls_role::client); handshake_ec) {
             co_return WebSocketResult{handshake_ec, nullptr};
@@ -1658,12 +1682,10 @@ class Client {
             co_return co_await detail::sse_handshake(std::move(socket), *parsed, std::move(options));
         }
 
-        corosio::tls_context tls_context;
-        if (const auto ec = detail::configure_client_tls(tls_context, m_config)) {
+        if (const auto ec = ensure_tls_context(false)) {
             co_return SseResult{ec, nullptr};
         }
-        (void)tls_context.set_alpn({"http/1.1"});
-        corosio::openssl_stream tls(std::move(socket), tls_context);
+        corosio::openssl_stream tls(std::move(socket), *m_tls_h1);
         tls.set_hostname(parsed->host);
         if (auto [handshake_ec] = co_await tls.handshake(corosio::tls_role::client); handshake_ec) {
             co_return SseResult{handshake_ec, nullptr};
@@ -1701,12 +1723,10 @@ class Client {
             co_return co_await detail::stream_handshake(std::move(socket), *parsed, std::move(options));
         }
 
-        corosio::tls_context tls_context;
-        if (const auto ec = detail::configure_client_tls(tls_context, m_config)) {
+        if (const auto ec = ensure_tls_context(false)) {
             co_return StreamResult{ec, nullptr};
         }
-        (void)tls_context.set_alpn({"http/1.1"});
-        corosio::openssl_stream tls(std::move(socket), tls_context);
+        corosio::openssl_stream tls(std::move(socket), *m_tls_h1);
         tls.set_hostname(parsed->host);
         if (auto [handshake_ec] = co_await tls.handshake(corosio::tls_role::client); handshake_ec) {
             co_return StreamResult{handshake_ec, nullptr};
@@ -1722,6 +1742,25 @@ class Client {
     }
 
   private:
+    // One TLS context per ALPN profile; the Client is single-executor, so a
+    // shared SSL_CTX never races with another handshake.
+    [[nodiscard]] Error ensure_tls_context(bool h2) {
+        auto &slot = h2 ? m_tls_h2 : m_tls_h1;
+        if (slot) {
+            return Error{};
+        }
+        auto ctx = std::make_unique<corosio::tls_context>();
+        if (const auto ec = detail::configure_client_tls(*ctx, m_config)) {
+            return ec;
+        }
+        const Error alpn_ec = h2 ? ctx->set_alpn({"h2", "http/1.1"}) : ctx->set_alpn({"http/1.1"});
+        if (alpn_ec) {
+            return alpn_ec;
+        }
+        slot = std::move(ctx);
+        return Error{};
+    }
+
     static bool same_origin(const detail::ParsedUrl &a, const detail::ParsedUrl &b) {
         return a.tls == b.tls && a.port == b.port && iequals_ci(a.host, b.host);
     }
@@ -1927,15 +1966,10 @@ class Client {
             co_return co_await detail::exchange(socket, method, url, std::move(headers), body, m_config, options);
         }
 
-        corosio::tls_context tls_context;
-        if (const auto ec = detail::configure_client_tls(tls_context, m_config)) {
+        if (const auto ec = ensure_tls_context(h2)) {
             co_return Result<ClientResponse>{ec, {}};
         }
-        if (h2) {
-            (void)tls_context.set_alpn({"h2", "http/1.1"});
-        } else {
-            (void)tls_context.set_alpn({"http/1.1"});
-        }
+        auto &tls_context = h2 ? *m_tls_h2 : *m_tls_h1;
         corosio::openssl_stream tls(std::move(socket), tls_context);
         tls.set_hostname(url.host);
         if (auto [handshake_ec] = co_await tls.handshake(corosio::tls_role::client); handshake_ec) {
@@ -1950,6 +1984,8 @@ class Client {
     corosio::io_context &m_context;
     ClientConfig m_config;
     CookieJar m_cookies;
+    std::unique_ptr<corosio::tls_context> m_tls_h1;
+    std::unique_ptr<corosio::tls_context> m_tls_h2;
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3) && defined(__linux__)
     // Per-Client resumption state; a null pointer in the exchange config makes
     // a request stateless.

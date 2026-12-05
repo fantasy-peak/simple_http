@@ -300,10 +300,16 @@ template <ByteStream Stream> class H1BodyPump {
         : m_input(input), m_stream(stream), m_mode(mode), m_remaining(length), m_limits(limits), m_trailers(trailers) {}
 
     [[nodiscard]] bool done() const noexcept { return m_done; }
+    [[nodiscard]] bool continue_sent() const noexcept { return m_continue_sent; }
 
     // Reads then report operation_canceled instead of a clean EOF once the
     // request's stop token is signalled.
     void set_cancelled(std::stop_token token) noexcept { m_cancelled = std::move(token); }
+
+    // Sent lazily on the first body read (Go's expectContinueReader). The
+    // callback must not emit 100 after a final response has started.
+    void set_continue_handler(std::function<capy::task<Error>()> handler) { m_continue_handler = std::move(handler); }
+    void disable_continue() noexcept { m_continue_allowed = false; }
 
     // Whether a response head can promise keep-alive right now. Go's rule
     // (net/http maxPostHandlerReadBytes): a fixed body with at least the drain
@@ -316,6 +322,12 @@ template <ByteStream Stream> class H1BodyPump {
     capy::task<Result<ReadResult>> read() {
         if (m_cancelled.stop_requested()) {
             co_return Result<ReadResult>{make_error_code(std::errc::operation_canceled), {}};
+        }
+        if (m_continue_handler && m_continue_allowed && !m_continue_sent) {
+            m_continue_sent = true;
+            if (auto ec = co_await m_continue_handler()) {
+                co_return Result<ReadResult>{ec, {}};
+            }
         }
         for (;;) {
             switch (m_mode) {
@@ -505,6 +517,9 @@ template <ByteStream Stream> class H1BodyPump {
     Headers *m_trailers = nullptr;
     std::size_t m_trailer_bytes = 0;
     std::stop_token m_cancelled;
+    std::function<capy::task<Error>()> m_continue_handler;
+    bool m_continue_sent = false;
+    bool m_continue_allowed = true;
     Error m_error;
     bool m_done = false;
 };
@@ -884,18 +899,13 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             }
         }
 
-        // Send 100-continue eagerly: the handler may otherwise wait for a body
-        // the client refuses to send until it sees the interim response.
-        if (version == Version::Http11 && mode != BodyMode::none) {
-            bool expect_continue = false;
+        // 100-continue is sent when the handler first reads the body, so a
+        // rejection can be answered without inviting the upload.
+        bool expect_continue = false;
+        if (version == Version::Http11 && mode != BodyMode::none && !(mode == BodyMode::fixed && body_length == 0)) {
             head.headers.for_each("expect", [&expect_continue](std::string_view value) {
                 expect_continue = expect_continue || value_has_token(value, "100-continue");
             });
-            if (expect_continue) {
-                if (auto ec = co_await detail::write_all_raw(stream, "HTTP/1.1 100 Continue\r\n\r\n")) {
-                    break;
-                }
-            }
         }
 
         auto trailers = std::make_shared<Headers>();
@@ -920,9 +930,22 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         });
         H1Sink<Stream> sink(
             stream, version, head_request, keep_alive,
-            [&pump, limit = limits.drain_limit_bytes] { return pump.body_allows_keep_alive(limit); },
+            [&pump, limit = limits.drain_limit_bytes, expect_continue] {
+                if (expect_continue && !pump.continue_sent() && !pump.done()) {
+                    return false;
+                }
+                return pump.body_allows_keep_alive(limit);
+            },
             request.stop_token());
         Response response(sink, head_request);
+        if (expect_continue) {
+            pump.set_continue_handler([&stream, &response]() -> capy::task<Error> {
+                if (response.started()) {
+                    co_return Error{};
+                }
+                co_return co_await detail::write_all_raw(stream, "HTTP/1.1 100 Continue\r\n\r\n");
+            });
+        }
 
         bool threw = false;
         try {
@@ -932,6 +955,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             // exception escaping here would skip finish_stream and terminate.
             threw = true;
         }
+        pump.disable_continue();
         // The token is signalled synchronously even when the transport action
         // is still queued on this executor.
         cancel_state->active = false;
@@ -958,9 +982,14 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         }
 
         if (sink.keep_alive() && !pump.done()) {
-            const auto drain_ec = co_await detail::drain(pump, limits.drain_limit_bytes);
-            if (drain_ec) {
+            if (expect_continue && !pump.continue_sent()) {
+                // The client is waiting for 100 and will not send the body.
                 sink.close_after();
+            } else {
+                const auto drain_ec = co_await detail::drain(pump, limits.drain_limit_bytes);
+                if (drain_ec) {
+                    sink.close_after();
+                }
             }
         }
 

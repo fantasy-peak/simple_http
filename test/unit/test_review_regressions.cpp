@@ -197,6 +197,54 @@ TEST_CASE("client: h2 response trailers complete the stream", "[review][client][
     CHECK(response.status == 200);
 }
 
+TEST_CASE("h1: 100-continue is sent lazily, on the first body read", "[review][h1]") {
+    SECTION("handler rejects without reading the body") {
+        ScriptedStream stream;
+        stream.in = "POST /t HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n";
+        const auto out = stream.out;
+
+        Router router;
+        router.post("/t", [](Request &, Response &res) -> capy::task<void> {
+            res.status(status::payload_too_large);
+            co_await res.send("too large");
+        });
+        H1Limits limits;
+        limits.idle_timeout = std::chrono::milliseconds{0};
+        corosio::io_context context{1};
+        auto task = h1::session(std::move(stream), router, limits, "peer", {}, false, std::nullopt, &context);
+        capy::run_async(context.get_executor())(std::move(task));
+        context.run();
+
+        CHECK(out->find("100 Continue") == std::string::npos);
+        CHECK(out->find("413") != std::string::npos);
+    }
+
+    SECTION("handler reads the body") {
+        ScriptedStream stream;
+        stream.in = "POST /t HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\nhello";
+        const auto out = stream.out;
+
+        Router router;
+        router.post("/t", [](Request &req, Response &res) -> capy::task<void> {
+            auto [ec, body] = co_await req.body().read_all();
+            (void)ec;
+            co_await res.send(body);
+        });
+        H1Limits limits;
+        limits.idle_timeout = std::chrono::milliseconds{0};
+        corosio::io_context context{1};
+        auto task = h1::session(std::move(stream), router, limits, "peer", {}, false, std::nullopt, &context);
+        capy::run_async(context.get_executor())(std::move(task));
+        context.run();
+
+        const auto continue_pos = out->find("100 Continue");
+        const auto ok_pos = out->find("200 OK");
+        CHECK(continue_pos != std::string::npos);
+        CHECK(ok_pos != std::string::npos);
+        CHECK(continue_pos < ok_pos);
+    }
+}
+
 TEST_CASE("error body: invalid UTF-8 is replaced, valid UTF-8 is kept", "[review][json]") {
     std::string out;
     simple_http::detail::json_escape_into(out, std::string_view{"\xFF", 1});
