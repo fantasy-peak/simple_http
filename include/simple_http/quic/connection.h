@@ -360,7 +360,7 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
         if (!m_crypto.init(ssl_ctx, /*client=*/false, {}, m_config.enable_0rtt)) {
             m_init_failed = true;
         } else if (SSL *ssl = m_crypto.ssl(); ssl != nullptr) {
-            (void)SSL_set_ex_data(ssl, session_owner_ex_index(), this);
+            (void)SSL_set_ex_data(ssl, session_owner_ex_index(), static_cast<ConnectionCryptoBase *>(this));
         }
     }
 
@@ -407,7 +407,7 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
             // Route OpenSSL's new-session callback back to this connection. The
             // callback is installed once on the client SSL_CTX; h1/h2 SSLs that
             // share that context simply have no owner here.
-            (void)SSL_set_ex_data(ssl, session_owner_ex_index(), this);
+            (void)SSL_set_ex_data(ssl, session_owner_ex_index(), static_cast<ConnectionCryptoBase *>(this));
         }
     }
 
