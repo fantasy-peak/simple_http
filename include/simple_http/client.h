@@ -2,9 +2,15 @@
 
 // Coroutine-native client: HTTP/1.1, h2c/ALPN h2 and HTTP/3 (Linux builds with
 // SIMPLE_HTTP_ENABLE_HTTP3), buffered requests and responses with redirects.
-// One connection per request — there is no pool yet.
+// Idle HTTP/1.1 connections are kept per (scheme, authority, proxy) and reused,
+// mirroring Go's net/http Transport and hyper-util's legacy pool: a request
+// takes one connection exclusively, concurrent requests open more, and at most
+// `max_idle_connections_per_host` are retained once they go idle.
 
 #include <boost/capy/cond.hpp>
+#include <boost/capy/ex/async_event.hpp>
+#include <boost/capy/ex/async_mutex.hpp>
+#include <boost/capy/ex/run_async.hpp>
 #include <boost/corosio/timeout.hpp>
 
 #include <algorithm>
@@ -13,13 +19,17 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <deque>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -50,6 +60,7 @@
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/openssl_stream.hpp>
 #include <boost/corosio/resolver.hpp>
+#include <boost/corosio/socket_option.hpp>
 #include <boost/corosio/tcp_socket.hpp>
 #include <boost/corosio/tls_context.hpp>
 #include <boost/corosio/tls_stream.hpp>
@@ -106,6 +117,21 @@ struct ClientConfig {
     std::chrono::milliseconds request_timeout{0};
     std::size_t max_header_bytes = 64 * 1024;
     std::size_t max_body_bytes = 64 * 1024 * 1024;
+    // TCP_NODELAY; matches the server default.
+    bool tcp_no_delay = true;
+    // Reuse idle connections (HTTP/1.1 pool and persistent HTTP/2 session).
+    bool keep_alive = true;
+    // Idle connections kept per origin (Go DefaultMaxIdleConnsPerHost = 2).
+    std::size_t max_idle_connections_per_host = 2;
+    // Live connections per origin, dialing/active/idle included; 0 = unlimited
+    // (Go MaxConnsPerHost). Over the limit, requests wait FIFO for a slot.
+    std::size_t max_connections_per_host = 0;
+    // Idle timeout (Go IdleConnTimeout = 90s); 0 = never expires.
+    std::chrono::milliseconds idle_connection_timeout{90000};
+    // Global idle cap with LRU eviction (Go MaxIdleConns = 100; 0 = unlimited).
+    std::size_t max_idle_connections = 100;
+    // SO_KEEPALIVE on client connections.
+    bool tcp_keep_alive = true;
     // What HTTP/3 advertises as its UDP payload size (and sizes receive
     // buffers from); 1200 is QUIC's minimum and the Go client's default.
     std::uint32_t quic_max_udp_payload_size = 1200;
@@ -159,6 +185,33 @@ template <ByteStream Stream> capy::task<bool> write_all(Stream &stream, std::str
     co_return true;
 }
 
+// Errors that mean the connection failed under us, as opposed to a request the
+// peer rejected. Only these are retried on a fresh connection.
+inline bool is_retryable_transport_error(const std::error_code &ec) noexcept {
+    return ec == std::errc::broken_pipe || ec == std::errc::connection_reset || ec == std::errc::connection_aborted ||
+           ec == std::errc::not_connected || ec == capy::cond::eof;
+}
+
+// write_all plus the byte count actually written, including on failure.
+template <ByteStream Stream>
+capy::task<bool> write_all_counted(Stream &stream, std::string_view bytes, std::size_t &written) {
+    written = 0;
+    while (!bytes.empty()) {
+        auto [ec, n] = co_await stream.write_some(capy::const_buffer(bytes.data(), bytes.size()));
+        if (ec || n == 0) {
+            co_return false;
+        }
+        written += n;
+        bytes.remove_prefix(n);
+    }
+    co_return true;
+}
+
+// Go's Transport notices a closed idle connection from its per-connection
+// readLoop. Without that loop, a stale pool entry is discovered by the failed
+// exchange and retried (see send_once); a checkout-time file-descriptor peek
+// would bypass corosio's socket abstraction and is deliberately avoided.
+
 // One socket read appended to `out`. With a positive `idle_timeout`, silence
 // beyond it completes with `idle_ec` instead of blocking forever; n == 0 still
 // means EOF.
@@ -186,13 +239,15 @@ capy::task<Result<std::size_t>> read_some(Stream &stream, std::string &out, std:
     co_return Result<std::size_t>{Error{}, n};
 }
 
-inline bool chunked(std::string_view value) {
+// Case-insensitive membership test for a comma-separated header value (the
+// Connection header is a list of tokens, e.g. "keep-alive, Upgrade").
+inline bool has_header_token(std::string_view value, std::string_view token) {
     std::size_t pos = 0;
     while (pos <= value.size()) {
         const std::size_t comma = value.find(',', pos);
         const std::string_view item =
             trim_ows(value.substr(pos, comma == std::string_view::npos ? value.size() - pos : comma - pos));
-        if (iequals_ci(item, "chunked")) {
+        if (iequals_ci(item, token)) {
             return true;
         }
         if (comma == std::string_view::npos) {
@@ -202,6 +257,8 @@ inline bool chunked(std::string_view value) {
     }
     return false;
 }
+
+inline bool chunked(std::string_view value) { return has_header_token(value, "chunked"); }
 
 template <ByteStream Stream>
 capy::task<Result<std::string>> read_body(Stream &stream, std::string initial, std::size_t content_length,
@@ -387,19 +444,19 @@ capy::task<Result<ClientResponse>> finish_h1_response(Stream &stream, const h1::
     co_return Result<ClientResponse>{Error{}, std::move(response)};
 }
 
-template <ByteStream Stream>
-capy::task<Result<ClientResponse>> exchange(Stream &stream, Method method, const detail::ParsedUrl &url,
-                                            Headers headers, const std::string &body, const ClientConfig &config,
-                                            const RequestOptions &options = {}) {
+// Builds the HTTP/1.1 request head and body. Shared by the one-shot exchange
+// and the persistent connection's writer.
+inline Result<std::string> build_h1_request(Method method, std::string_view path_query, std::string_view authority,
+                                            const Headers &headers, std::string_view body, bool keep_alive) {
     std::string request;
     request.reserve(256 + body.size());
     request += to_string(method);
     request += ' ';
-    request += url.path_query;
+    request += path_query;
     request += " HTTP/1.1\r\n";
     if (!headers.contains("host")) {
         request += "host: ";
-        request += url.authority;
+        request += authority;
         request += "\r\n";
     }
     for (const auto &header : headers.fields()) {
@@ -408,14 +465,16 @@ capy::task<Result<ClientResponse>> exchange(Stream &stream, Method method, const
             continue;
         }
         if (!is_http_token(header.first) || contains_invalid_field_value(header.second)) {
-            co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
+            return Result<std::string>{make_error_code(std::errc::invalid_argument), {}};
         }
         request += header.first;
         request += ": ";
         request += header.second;
         request += "\r\n";
     }
-    request += "connection: close\r\n";
+    if (!keep_alive) {
+        request += "connection: close\r\n";
+    }
     if (!body.empty() || method == Method::Post || method == Method::Put || method == Method::Patch) {
         request += "content-length: ";
         request += std::to_string(body.size());
@@ -423,15 +482,24 @@ capy::task<Result<ClientResponse>> exchange(Stream &stream, Method method, const
     }
     request += "\r\n";
     request += body;
-    if (!co_await detail::write_all(stream, request)) {
-        co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
-    }
+    return Result<std::string>{Error{}, std::move(request)};
+}
 
+// Reads and parses one HTTP/1.1 response. `initial` carries bytes already read
+// by a persistent connection's idle read loop.
+template <ByteStream Stream>
+capy::task<Result<ClientResponse>> read_h1_response(Stream &stream, Method method, const ClientConfig &config,
+                                                    const RequestOptions &options, std::string initial = {},
+                                                    bool *reusable = nullptr) {
+    if (reusable != nullptr) {
+        *reusable = false;
+    }
     h1::H1ResponseParser parser{true};
+    if (!initial.empty()) {
+        parser.feed(initial);
+    }
     const auto head_deadline = std::chrono::steady_clock::now() + options.head_timeout;
     for (;;) {
-        // parse_head() is only idempotent while it returns NeedMore; parsing a
-        // completed head again re-appends every field. Keep the final state.
         auto state = parser.parse_head();
         while (state == h1::H1ResponseParser::State::NeedMore) {
             if (parser.buffered() >= config.max_header_bytes) {
@@ -469,9 +537,6 @@ capy::task<Result<ClientResponse>> exchange(Stream &stream, Method method, const
         if (state == h1::H1ResponseParser::State::Error) {
             co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
         }
-        // 1xx is informational (103 Early Hints, 100 Continue, ...). Consume it
-        // and parse the final head that follows; 101 is left as final for the
-        // WebSocket path, which never reaches here.
         if (parser.head().status >= 200 || parser.head().status == 101) {
             break;
         }
@@ -482,9 +547,301 @@ capy::task<Result<ClientResponse>> exchange(Stream &stream, Method method, const
     if (options.max_body_bytes != 0) {
         effective.max_body_bytes = options.max_body_bytes;
     }
-    co_return co_await detail::finish_h1_response(stream, parser.head(), std::string(parser.remainder()), method,
-                                                  effective, options.idle_timeout);
+
+    const auto &head = parser.head();
+    bool can_reuse = config.keep_alive && head.version == Version::Http11 && head.status != 101;
+    if (const auto connection = head.headers.get("connection"); connection.has_value()) {
+        can_reuse = can_reuse && !detail::has_header_token(*connection, "close");
+    }
+    const bool no_body = method == Method::Head || head.status == 204 || head.status == 304 || head.status == 101;
+    if (!no_body) {
+        const auto transfer_encoding = head.headers.get("transfer-encoding");
+        const bool body_chunked = transfer_encoding.has_value() && detail::chunked(*transfer_encoding);
+        if (!body_chunked && !head.headers.contains("content-length")) {
+            can_reuse = false;
+        }
+    }
+
+    auto [response_ec, response] = co_await detail::finish_h1_response(stream, head, std::string(parser.remainder()),
+                                                                       method, effective, options.idle_timeout);
+    if (!response_ec && can_reuse && reusable != nullptr) {
+        *reusable = true;
+    }
+    co_return Result<ClientResponse>{response_ec, std::move(response)};
 }
+
+template <ByteStream Stream>
+capy::task<Result<ClientResponse>> exchange(Stream &stream, Method method, const detail::ParsedUrl &url,
+                                            Headers headers, const std::string &body, const ClientConfig &config,
+                                            const RequestOptions &options = {}, bool *reusable = nullptr,
+                                            std::size_t *bytes_written = nullptr) {
+    if (reusable != nullptr) {
+        *reusable = false;
+    }
+    if (bytes_written != nullptr) {
+        *bytes_written = 0;
+    }
+    auto [build_ec, request] =
+        detail::build_h1_request(method, url.path_query, url.authority, headers, body, config.keep_alive);
+    if (build_ec) {
+        co_return Result<ClientResponse>{build_ec, {}};
+    }
+    std::size_t written = 0;
+    const bool request_written = co_await detail::write_all_counted(stream, request, written);
+    if (bytes_written != nullptr) {
+        *bytes_written = written;
+    }
+    if (!request_written) {
+        co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
+    }
+    co_return co_await detail::read_h1_response(stream, method, config, options, {}, reusable);
+}
+
+// Persistent HTTP/1.1 connection driven by two long-lived coroutines, following
+// Go's persistConn readLoop/writeLoop. The reader is always parked on the
+// socket, so a peer FIN on an idle connection is noticed immediately; the
+// writer owns request construction. A request is handed over as a job and both
+// sides rendezvous on its completion event. Reads are only cancelled when the
+// connection is being closed, never to hand the stream to someone else.
+class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnection> {
+  public:
+    H1ClientConnection(corosio::io_context &context, std::unique_ptr<capy::any_stream> stream, ClientConfig config,
+                       std::string authority)
+        : m_context(context), m_stream(std::move(stream)), m_config(std::move(config)),
+          m_authority(std::move(authority)) {}
+
+    void start() {
+        m_started = true;
+        m_running = 3;
+        const auto token = m_stop.get_token();
+        capy::run_async(m_context.get_executor(), token)(read_loop(shared_from_this()));
+        capy::run_async(m_context.get_executor(), token)(write_loop(shared_from_this()));
+        capy::run_async(m_context.get_executor(), token)(timer_loop(shared_from_this()));
+    }
+
+    [[nodiscard]] bool usable() const noexcept { return m_started && !m_closed && !m_dead; }
+
+    [[nodiscard]] bool idle_expired(std::chrono::milliseconds timeout) const noexcept {
+        return !m_job && timeout.count() > 0 && std::chrono::steady_clock::now() - m_last_used >= timeout;
+    }
+
+    void close() noexcept {
+        if (!m_closed) {
+            m_closed = true;
+            m_stop.request_stop();
+        }
+    }
+
+    // Submits one request. The connection is exclusive: the pool only hands out
+    // idle connections, so there is at most one job in flight.
+    capy::task<Result<ClientResponse>> send(Method method, std::string path_query, Headers headers, std::string body,
+                                            RequestOptions options, std::size_t *bytes_written = nullptr) {
+        [[maybe_unused]] auto keep = shared_from_this();
+        if (bytes_written != nullptr) {
+            *bytes_written = 0;
+        }
+        if (!usable() || m_job) {
+            co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
+        }
+        auto job = std::make_shared<Job>();
+        job->method = method;
+        job->path_query = std::move(path_query);
+        job->headers = std::move(headers);
+        job->body = std::move(body);
+        job->options = options;
+        job->started = std::chrono::steady_clock::now();
+        m_job = job;
+        m_awaiting_response = false;
+        m_job_ready.set();
+
+        auto [ec] = co_await job->done.wait();
+        if (bytes_written != nullptr) {
+            *bytes_written = job->written;
+        }
+        if (ec) {
+            cancel_job(job);
+            co_return Result<ClientResponse>{ec, {}};
+        }
+        if (job->error) {
+            co_return Result<ClientResponse>{job->error, {}};
+        }
+        co_return Result<ClientResponse>{Error{}, std::move(job->response)};
+    }
+
+  private:
+    static constexpr std::chrono::milliseconds kIdlePoll{1000};
+
+    struct Job {
+        Method method = Method::Get;
+        std::string path_query;
+        Headers headers;
+        std::string body;
+        RequestOptions options;
+        capy::async_event done;
+        ClientResponse response;
+        Error error;
+        std::size_t written = 0;
+        std::chrono::steady_clock::time_point started{};
+    };
+
+    void complete_job(Error ec) {
+        auto job = std::move(m_job);
+        m_job.reset();
+        if (!job) {
+            return;
+        }
+        job->error = ec;
+        job->done.set();
+    }
+
+    void fail_job(Error ec) {
+        if (m_job) {
+            complete_job(ec);
+        }
+    }
+
+    void cancel_job(const std::shared_ptr<Job> &job) {
+        if (m_job == job) {
+            close();
+            complete_job(make_error_code(std::errc::operation_canceled));
+        }
+    }
+
+    // Parks on the socket for the connection's whole life. It is never
+    // cancelled to hand the stream to another request; only close() stops it,
+    // so a TLS stream is never resumed after an abandoned read.
+    capy::task<void> read_loop(std::shared_ptr<H1ClientConnection> self) {
+        while (!m_closed) {
+            std::array<char, io_buffer_size> buffer{};
+            auto [ec, n] = co_await m_stream->read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+            if (ec) {
+                fail_job(ec);
+                break;
+            }
+            if (n == 0) {
+                fail_job(make_error_code(std::errc::connection_reset));
+                break;
+            }
+            if (!m_awaiting_response || !m_job) {
+                fail_job(make_error_code(std::errc::connection_reset));
+                break;
+            }
+            auto job = m_job;
+            bool reusable = false;
+            auto [response_ec, response] = co_await read_h1_response(*m_stream, job->method, m_config, job->options,
+                                                                     std::string(buffer.data(), n), &reusable);
+            job->response = std::move(response);
+            m_awaiting_response = false;
+            m_last_used = std::chrono::steady_clock::now();
+            complete_job(response_ec);
+            if (response_ec || !reusable) {
+                break;
+            }
+        }
+        finish_loops();
+        loop_exited();
+    }
+
+    capy::task<void> write_loop(std::shared_ptr<H1ClientConnection> self) {
+        while (!m_closed) {
+            m_job_ready.clear();
+            if (!m_job) {
+                auto [ec] = co_await m_job_ready.wait();
+                if (ec) {
+                    break;
+                }
+                continue;
+            }
+            auto job = m_job;
+            auto [build_ec, request] =
+                build_h1_request(job->method, job->path_query, m_authority, job->headers, job->body, true);
+            if (build_ec) {
+                complete_job(build_ec);
+                continue;
+            }
+            // Set before writing: the reader may receive the response as soon
+            // as the request hits the wire.
+            m_awaiting_response = true;
+            job->started = std::chrono::steady_clock::now();
+            std::size_t written = 0;
+            if (!co_await write_all_counted(*m_stream, request, written)) {
+                job->written = written;
+                complete_job(make_error_code(std::errc::broken_pipe));
+                finish_loops();
+                break;
+            }
+            job->written = written;
+            if (job->options.head_timeout.count() > 0) {
+                auto [ec] = co_await corosio::timeout(job->done.wait(), job->options.head_timeout);
+                if (ec == capy::cond::timeout) {
+                    fail_job(make_client_error(ClientErrc::response_head_timeout));
+                    finish_loops();
+                    break;
+                }
+                if (ec) {
+                    break;
+                }
+            } else {
+                auto [ec] = co_await job->done.wait();
+                if (ec) {
+                    break;
+                }
+            }
+        }
+        finish_loops();
+        loop_exited();
+    }
+
+    // Idle expiry only: keeping it out of the read loop means no socket read is
+    // ever cancelled while the connection stays open.
+    capy::task<void> timer_loop(std::shared_ptr<H1ClientConnection> self) {
+        while (!m_closed) {
+            auto [ec] = co_await corosio::delay(kIdlePoll);
+            if (ec || m_closed) {
+                break;
+            }
+            if (!m_awaiting_response && !m_job && idle_expired(m_config.idle_connection_timeout)) {
+                close();
+                break;
+            }
+        }
+        loop_exited();
+    }
+
+    // The last of the three loops closes the stream. That is the only point
+    // where no read/write can still reference it.
+    void loop_exited() noexcept {
+        if (m_running == 0) {
+            return;
+        }
+        if (--m_running == 0) {
+            m_stream.reset();
+            m_dead = true;
+        }
+    }
+
+    void finish_loops() {
+        m_dead = true;
+        close();
+        if (m_job) {
+            complete_job(make_error_code(std::errc::connection_reset));
+        }
+    }
+
+    corosio::io_context &m_context;
+    std::unique_ptr<capy::any_stream> m_stream;
+    ClientConfig m_config;
+    std::string m_authority;
+    std::stop_source m_stop;
+    capy::async_event m_job_ready;
+    std::shared_ptr<Job> m_job;
+    std::chrono::steady_clock::time_point m_last_used{std::chrono::steady_clock::now()};
+    std::uint32_t m_running = 0;
+    bool m_awaiting_response = false;
+    bool m_started = false;
+    bool m_closed = false;
+    bool m_dead = false;
+};
 
 template <ByteStream Stream>
 capy::task<bool> write_frame(Stream &stream, h2::H2FrameType type, std::uint8_t flags, std::uint32_t id,
@@ -1526,6 +1883,661 @@ capy::task<Result<std::unique_ptr<SseStream>>> sse_handshake(Stream stream, cons
                                                                                       std::move(initial))};
 }
 
+// Persistent HTTP/2 connection: one socket, many concurrent streams. The read
+// loop dispatches frames and owns the connection-scoped HPACK table; writes are
+// serialized by an async mutex. Modelled on Go's http2 ClientConn. The read loop
+// polls with a 1s timeout, so close() never needs to cancel a pending read.
+class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
+  public:
+    H2ClientSession(corosio::io_context &context, std::unique_ptr<capy::any_stream> stream, ClientConfig config,
+                    std::string authority, std::string scheme)
+        : m_context(context), m_stream(std::move(stream)), m_config(std::move(config)),
+          m_authority(std::move(authority)), m_scheme(std::move(scheme)) {
+        m_decoder.set_max_list_size(m_config.max_header_bytes);
+    }
+
+    void start() {
+        m_started = true;
+        const auto token = m_stop.get_token();
+        capy::run_async(m_context.get_executor(), token)(write_preface(shared_from_this()));
+        capy::run_async(m_context.get_executor(), token)(read_loop(shared_from_this()));
+        capy::run_async(m_context.get_executor(), token)(timer_loop(shared_from_this()));
+    }
+
+    [[nodiscard]] bool usable() const noexcept { return m_started && !m_closed && !m_goaway; }
+
+    [[nodiscard]] bool idle_expired(std::chrono::milliseconds timeout) const noexcept {
+        return m_active == 0 && timeout.count() > 0 && std::chrono::steady_clock::now() - m_last_used >= timeout;
+    }
+
+    void close() noexcept {
+        if (!m_closed) {
+            m_closed = true;
+            m_stop.request_stop();
+        }
+    }
+
+    capy::task<Result<ClientResponse>> request(Method method, std::string path_query, Headers headers, std::string body,
+                                               RequestOptions options) {
+        // Keep the session alive for the whole exchange even if the pool drops
+        // its reference while the request is in flight.
+        [[maybe_unused]] auto keep = shared_from_this();
+        if (const auto ready_ec = co_await wait_ready()) {
+            co_return Result<ClientResponse>{ready_ec, {}};
+        }
+        if (!usable()) {
+            co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
+        }
+
+        // Wait for a stream slot under the peer's SETTINGS_MAX_CONCURRENT_STREAMS.
+        for (;;) {
+            m_slot_event.clear();
+            if (!usable()) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
+            }
+            if (m_peer_max_concurrent == kUnlimitedStreams || m_active < m_peer_max_concurrent) {
+                break;
+            }
+            auto [ec] = co_await m_slot_event.wait();
+            if (ec) {
+                co_return Result<ClientResponse>{ec, {}};
+            }
+        }
+        ++m_active;
+        m_last_used = std::chrono::steady_clock::now();
+
+        auto state = std::make_shared<StreamState>();
+        state->id = m_next_stream_id;
+        m_next_stream_id += 2;
+        state->send_window = m_peer_initial_window;
+        state->max_body = options.max_body_bytes != 0 ? options.max_body_bytes : m_config.max_body_bytes;
+        m_streams[state->id] = state;
+        struct Cleanup {
+            H2ClientSession *session;
+            std::uint32_t id;
+            ~Cleanup() { session->finish_stream(id); }
+        } cleanup{this, state->id};
+
+        std::string block;
+        h2::hpack_append_literal(block, ":method", to_string(method));
+        h2::hpack_append_literal(block, ":path", path_query);
+        h2::hpack_append_literal(block, ":scheme", m_scheme);
+        h2::hpack_append_literal(block, ":authority", m_authority);
+        for (const auto &field : headers.fields()) {
+            if (is_hop_by_hop_field(field.first) || field.first == "host" || field.first == "content-length" ||
+                field.first == "connection") {
+                continue;
+            }
+            if (!is_http_token(field.first) || contains_invalid_field_value(field.second)) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
+            }
+            h2::hpack_append_literal(block, field.first, field.second);
+        }
+        if (!body.empty()) {
+            h2::hpack_append_literal(block, "content-length", std::to_string(body.size()));
+        }
+        if (const auto ec = co_await send_header_block(state->id, block, body.empty())) {
+            co_return Result<ClientResponse>{ec, {}};
+        }
+
+        std::size_t offset = 0;
+        while (offset < body.size()) {
+            for (;;) {
+                if (!usable()) {
+                    co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
+                }
+                const auto allowed =
+                    std::min({m_conn_send_window, state->send_window, static_cast<std::int64_t>(m_peer_max_frame)});
+                if (allowed > 0) {
+                    break;
+                }
+                state->window.clear();
+                if (m_conn_send_window > 0 && state->send_window > 0) {
+                    continue; // the frame size, not the window, was the limit
+                }
+                auto [ec] = co_await state->window.wait();
+                if (ec) {
+                    co_return Result<ClientResponse>{ec, {}};
+                }
+            }
+            const auto allowed =
+                std::min({m_conn_send_window, state->send_window, static_cast<std::int64_t>(m_peer_max_frame)});
+            const std::size_t chunk = std::min<std::size_t>(static_cast<std::size_t>(allowed), body.size() - offset);
+            const bool last = offset + chunk == body.size();
+            if (const auto ec = co_await send_control(h2::H2FrameType::Data, last ? h2::H2_FLAG_END_STREAM : 0,
+                                                      state->id, std::string_view{body}.substr(offset, chunk))) {
+                co_return Result<ClientResponse>{ec, {}};
+            }
+            m_conn_send_window -= static_cast<std::int64_t>(chunk);
+            state->send_window -= static_cast<std::int64_t>(chunk);
+            offset += chunk;
+        }
+
+        auto [done_ec] = co_await state->done.wait();
+        if (done_ec) {
+            // Cancelled while waiting. Do not send RST_STREAM here: the write
+            // would inherit the same stop token, and a half-written frame would
+            // poison the session. The peer times the abandoned stream out.
+            co_return Result<ClientResponse>{done_ec, {}};
+        }
+        if (state->error) {
+            co_return Result<ClientResponse>{state->error, {}};
+        }
+        co_return Result<ClientResponse>{Error{}, std::move(state->response)};
+    }
+
+  private:
+    static constexpr std::uint32_t kUnlimitedStreams = 0xffffffffu;
+    static constexpr std::int64_t kDefaultWindow = 65535;
+    static constexpr std::int64_t kMaxWindow = 0x7fffffff;
+    static constexpr std::chrono::milliseconds kIdlePoll{1000};
+
+    struct StreamState {
+        std::uint32_t id = 0;
+        capy::async_event done;
+        capy::async_event window;
+        bool finished = false;
+        bool headers_done = false;
+        Error error;
+        ClientResponse response;
+        std::int64_t send_window = kDefaultWindow;
+        std::size_t max_body = 0;
+    };
+
+    capy::task<Error> wait_ready() {
+        auto [ec] = co_await m_ready.wait();
+        if (ec) {
+            co_return ec;
+        }
+        if (m_start_error) {
+            co_return m_start_error;
+        }
+        if (!m_started || m_closed) {
+            co_return make_error_code(std::errc::connection_reset);
+        }
+        co_return Error{};
+    }
+
+    capy::task<void> write_preface(std::shared_ptr<H2ClientSession> self) {
+        Error lock_ec;
+        bool ok = false;
+        {
+            auto [ec, guard] = co_await m_write.scoped_lock();
+            lock_ec = ec;
+            if (!ec) {
+                ok = co_await write_all(*m_stream, h2::kH2ClientPreface);
+                if (ok) {
+                    // SETTINGS_ENABLE_PUSH = 0: this client cannot consume a
+                    // promised stream, and a compliant server may push unless
+                    // told not to.
+                    std::string settings;
+                    settings.push_back(0);
+                    settings.push_back(static_cast<char>(h2::H2_SETTINGS_ENABLE_PUSH));
+                    h2::append_u32(settings, 0);
+                    ok = co_await write_frame(*m_stream, h2::H2FrameType::Settings, 0, 0, settings);
+                }
+            }
+        }
+        if (lock_ec) {
+            m_start_error = lock_ec;
+            m_closed = true;
+        } else if (!ok) {
+            m_start_error = make_error_code(std::errc::broken_pipe);
+            m_closed = true;
+        }
+        m_ready.set();
+        (void)self;
+    }
+
+    // Blocks until `size` bytes are buffered. close() cancels the read through
+    // the session stop token; a healthy session never has its read cancelled.
+    capy::task<Result<std::string>> read_exact(std::size_t size) {
+        while (m_read_buffer.size() < size) {
+            std::array<char, io_buffer_size> chunk{};
+            auto [ec, n] = co_await m_stream->read_some(capy::mutable_buffer(chunk.data(), chunk.size()));
+            if (ec) {
+                co_return Result<std::string>{ec, {}};
+            }
+            if (n == 0) {
+                co_return Result<std::string>{make_error_code(std::errc::connection_reset), {}};
+            }
+            m_read_buffer.append(chunk.data(), n);
+        }
+        std::string out = m_read_buffer.substr(0, size);
+        m_read_buffer.erase(0, size);
+        co_return Result<std::string>{Error{}, std::move(out)};
+    }
+
+    capy::task<void> read_loop(std::shared_ptr<H2ClientSession> self) {
+        for (;;) {
+            if (m_closed) {
+                break;
+            }
+            auto [head_ec, head] = co_await read_exact(h2::kH2FrameHeaderSize);
+            if (head_ec) {
+                if (head_ec != make_error_code(std::errc::operation_canceled)) {
+                    fail_all(head_ec);
+                }
+                break;
+            }
+            h2::H2FrameHeader frame;
+            if (!h2::parse_frame_header(head, frame) || frame.length > max_h2_frame_size) {
+                fail_all(make_error_code(std::errc::protocol_error));
+                break;
+            }
+            auto [payload_ec, payload] = co_await read_exact(frame.length);
+            if (payload_ec) {
+                if (payload_ec != make_error_code(std::errc::operation_canceled)) {
+                    fail_all(payload_ec);
+                }
+                break;
+            }
+            if (const auto ec = co_await dispatch(frame, payload)) {
+                fail_all(ec);
+                break;
+            }
+        }
+        m_closed = true;
+        fail_all(make_error_code(std::errc::connection_reset));
+        (void)self;
+    }
+
+    // Idle/GOAWAY reclamation. Kept out of the read loop so a healthy read is
+    // never cancelled.
+    capy::task<void> timer_loop(std::shared_ptr<H2ClientSession> self) {
+        while (!m_closed) {
+            auto [ec] = co_await corosio::delay(kIdlePoll);
+            if (ec || m_closed) {
+                break;
+            }
+            if (m_streams.empty() && m_active == 0 && (m_goaway || idle_expired(m_config.idle_connection_timeout))) {
+                close();
+                break;
+            }
+        }
+        (void)self;
+    }
+
+    capy::task<Error> dispatch(const h2::H2FrameHeader &frame, std::string_view payload) {
+        switch (static_cast<h2::H2FrameType>(frame.type)) {
+        case h2::H2FrameType::Settings:
+            co_return co_await on_settings(frame, payload);
+        case h2::H2FrameType::Ping:
+            if (frame.length != 8) {
+                co_return make_error_code(std::errc::protocol_error);
+            }
+            if ((frame.flags & h2::H2_FLAG_ACK) == 0) {
+                co_return co_await send_control(h2::H2FrameType::Ping, h2::H2_FLAG_ACK, 0, payload);
+            }
+            co_return Error{};
+        case h2::H2FrameType::WindowUpdate:
+            co_return on_window_update(frame, payload);
+        case h2::H2FrameType::Headers:
+        case h2::H2FrameType::Continuation:
+            co_return co_await on_headers(frame, payload);
+        case h2::H2FrameType::Data:
+            co_return co_await on_data(frame, payload);
+        case h2::H2FrameType::RstStream:
+            co_return on_rst_stream(frame, payload);
+        case h2::H2FrameType::Goaway:
+            co_return on_goaway(frame, payload);
+        case h2::H2FrameType::PushPromise:
+            // Push is disabled in our SETTINGS, so a promised stream is a
+            // protocol error.
+            co_return make_error_code(std::errc::protocol_error);
+        default:
+            co_return Error{};
+        }
+    }
+
+    capy::task<Error> on_settings(const h2::H2FrameHeader &frame, std::string_view payload) {
+        if ((frame.flags & h2::H2_FLAG_ACK) != 0) {
+            co_return Error{};
+        }
+        if (payload.size() % 6 != 0) {
+            co_return make_error_code(std::errc::protocol_error);
+        }
+        for (std::size_t pos = 0; pos < payload.size(); pos += 6) {
+            const auto id = static_cast<std::uint16_t>((static_cast<unsigned char>(payload[pos]) << 8) |
+                                                       static_cast<unsigned char>(payload[pos + 1]));
+            const std::uint32_t value = h2::read_u32(payload, pos + 2);
+            if (id == h2::H2_SETTINGS_INITIAL_WINDOW_SIZE) {
+                if (value > static_cast<std::uint32_t>(kMaxWindow)) {
+                    co_return make_error_code(std::errc::protocol_error);
+                }
+                const auto delta = static_cast<std::int64_t>(value) - m_peer_initial_window;
+                for (auto &entry : m_streams) {
+                    auto &state = entry.second;
+                    state->send_window += delta;
+                    if (state->send_window > kMaxWindow) {
+                        co_return make_error_code(std::errc::protocol_error);
+                    }
+                    state->window.set();
+                }
+                m_peer_initial_window = value;
+            } else if (id == h2::H2_SETTINGS_MAX_FRAME_SIZE) {
+                if (value < 16384 || value > 16777215) {
+                    co_return make_error_code(std::errc::protocol_error);
+                }
+                m_peer_max_frame = value;
+            } else if (id == h2::H2_SETTINGS_MAX_CONCURRENT_STREAMS) {
+                m_peer_max_concurrent = value;
+                m_slot_event.set();
+            }
+        }
+        co_return co_await send_control(h2::H2FrameType::Settings, h2::H2_FLAG_ACK, 0, {});
+    }
+
+    Error on_window_update(const h2::H2FrameHeader &frame, std::string_view payload) {
+        if (frame.length != 4) {
+            return make_error_code(std::errc::protocol_error);
+        }
+        const std::uint32_t increment = h2::read_u32(payload, 0) & 0x7fffffffu;
+        if (increment == 0) {
+            return make_error_code(std::errc::protocol_error);
+        }
+        if (frame.stream_id == 0) {
+            m_conn_send_window += increment;
+            if (m_conn_send_window > kMaxWindow) {
+                return make_error_code(std::errc::protocol_error);
+            }
+            for (auto &entry : m_streams) {
+                entry.second->window.set();
+            }
+            return Error{};
+        }
+        const auto it = m_streams.find(frame.stream_id);
+        if (it == m_streams.end()) {
+            return Error{}; // a closed stream: the credit is irrelevant
+        }
+        it->second->send_window += increment;
+        if (it->second->send_window > kMaxWindow) {
+            return make_error_code(std::errc::protocol_error);
+        }
+        it->second->window.set();
+        return Error{};
+    }
+
+    capy::task<Error> on_headers(const h2::H2FrameHeader &frame, std::string_view payload) {
+        std::string_view block = payload;
+        if ((frame.flags & h2::H2_FLAG_PADDED) != 0) {
+            if (block.empty()) {
+                co_return make_error_code(std::errc::protocol_error);
+            }
+            const std::size_t padding = static_cast<unsigned char>(block.front());
+            block.remove_prefix(1);
+            if (block.size() < padding) {
+                co_return make_error_code(std::errc::protocol_error);
+            }
+            block.remove_suffix(padding);
+        }
+        if ((frame.flags & h2::H2_FLAG_PRIORITY) != 0) {
+            if (block.size() < 5) {
+                co_return make_error_code(std::errc::protocol_error);
+            }
+            block.remove_prefix(5);
+        }
+        if (frame.type == static_cast<std::uint8_t>(h2::H2FrameType::Headers)) {
+            if (m_header_in_progress) {
+                co_return make_error_code(std::errc::protocol_error);
+            }
+            m_header_in_progress = true;
+            m_pending_stream = frame.stream_id;
+            m_pending_block.assign(block);
+            if (m_config.max_header_bytes != 0 && m_pending_block.size() > m_config.max_header_bytes) {
+                co_return make_error_code(std::errc::message_size);
+            }
+        } else {
+            if (!m_header_in_progress || m_pending_stream != frame.stream_id) {
+                co_return make_error_code(std::errc::protocol_error);
+            }
+            m_pending_block.append(block);
+            if (m_config.max_header_bytes != 0 && m_pending_block.size() > m_config.max_header_bytes) {
+                co_return make_error_code(std::errc::message_size);
+            }
+        }
+        if ((frame.flags & h2::H2_FLAG_END_HEADERS) == 0) {
+            co_return Error{};
+        }
+        m_header_in_progress = false;
+        const std::uint32_t stream_id = m_pending_stream;
+        std::string block_bytes = std::move(m_pending_block);
+        m_pending_block.clear();
+
+        // Decode even for a stream the caller cancelled: the dynamic table is
+        // connection-scoped, so skipping a block would desynchronise HPACK.
+        std::vector<h2::HpackHeader> fields;
+        if (!m_decoder.decode(block_bytes, fields)) {
+            co_return make_error_code(std::errc::protocol_error);
+        }
+        const auto it = m_streams.find(stream_id);
+        if (it == m_streams.end()) {
+            co_return Error{};
+        }
+        auto &state = *it->second;
+        if (!state.headers_done) {
+            int status = -1;
+            for (const auto &field : fields) {
+                if (field.name == ":status") {
+                    const auto parsed = parse_int(field.value);
+                    status = parsed.has_value() ? *parsed : -1;
+                }
+            }
+            // Like the h1 parser, accept any three-digit status: Go's net/http
+            // and the reference server surface codes outside 100..599 (600).
+            if (status < 100 || status > 999) {
+                co_return make_error_code(std::errc::protocol_error);
+            }
+            if (status < 200) {
+                co_return Error{}; // 1xx informational; the final head follows
+            }
+            state.response.status = status;
+            state.response.version = Version::Http2;
+            for (const auto &field : fields) {
+                if (!field.name.empty() && field.name.front() != ':') {
+                    state.response.headers.add(field.name, field.value);
+                }
+            }
+            state.headers_done = true;
+        }
+        if ((frame.flags & h2::H2_FLAG_END_STREAM) != 0) {
+            finish_state(state, Error{});
+        }
+        co_return Error{};
+    }
+
+    capy::task<Error> on_data(const h2::H2FrameHeader &frame, std::string_view payload) {
+        std::string_view data = payload;
+        if ((frame.flags & h2::H2_FLAG_PADDED) != 0) {
+            if (data.empty()) {
+                co_return make_error_code(std::errc::protocol_error);
+            }
+            const std::size_t padding = static_cast<unsigned char>(data.front());
+            data.remove_prefix(1);
+            if (data.size() < padding) {
+                co_return make_error_code(std::errc::protocol_error);
+            }
+            data.remove_suffix(padding);
+        }
+        const auto it = m_streams.find(frame.stream_id);
+        if (!data.empty()) {
+            if (it != m_streams.end() && !it->second->finished) {
+                auto &state = *it->second;
+                if (state.max_body != 0 && state.response.body.size() + data.size() > state.max_body) {
+                    finish_state(state, make_error_code(std::errc::message_size));
+                    (void)co_await send_rst_stream(state.id);
+                } else {
+                    state.response.body.append(data);
+                    if ((frame.flags & h2::H2_FLAG_END_STREAM) != 0) {
+                        finish_state(state, Error{});
+                    }
+                }
+            }
+            // Flow-control credit is returned for the connection even when the
+            // stream is gone, otherwise the peer's window drains forever.
+            if (const auto ec =
+                    co_await send_control(h2::H2FrameType::WindowUpdate, 0, 0, make_window_increment(data.size()))) {
+                co_return ec;
+            }
+            if (it != m_streams.end()) {
+                if (const auto ec = co_await send_control(h2::H2FrameType::WindowUpdate, 0, frame.stream_id,
+                                                          make_window_increment(data.size()))) {
+                    co_return ec;
+                }
+            }
+        } else if ((frame.flags & h2::H2_FLAG_END_STREAM) != 0 && it != m_streams.end()) {
+            finish_state(*it->second, Error{});
+        }
+        co_return Error{};
+    }
+
+    Error on_rst_stream(const h2::H2FrameHeader &frame, std::string_view payload) {
+        if (frame.length != 4) {
+            return make_error_code(std::errc::protocol_error);
+        }
+        (void)payload;
+        const auto it = m_streams.find(frame.stream_id);
+        if (it != m_streams.end()) {
+            finish_state(*it->second, make_error_code(std::errc::connection_reset));
+        }
+        return Error{};
+    }
+
+    Error on_goaway(const h2::H2FrameHeader &frame, std::string_view payload) {
+        if (frame.length < 8) {
+            return make_error_code(std::errc::protocol_error);
+        }
+        const std::uint32_t last_stream = h2::read_u32(payload, 0) & 0x7fffffffu;
+        m_goaway = true;
+        m_goaway_last = last_stream;
+        for (auto &[stream_id, state] : m_streams) {
+            if (stream_id > last_stream) {
+                finish_state(*state, make_error_code(std::errc::connection_reset));
+            }
+        }
+        m_slot_event.set();
+        return Error{};
+    }
+
+    static void finish_state(StreamState &state, Error ec) {
+        if (state.finished) {
+            return;
+        }
+        state.finished = true;
+        state.error = ec;
+        state.done.set();
+    }
+
+    void fail_all(Error ec) {
+        for (auto &entry : m_streams) {
+            finish_state(*entry.second, ec);
+        }
+    }
+
+    void finish_stream(std::uint32_t id) {
+        if (m_streams.erase(id) > 0) {
+            if (m_active > 0) {
+                --m_active;
+            }
+            m_last_used = std::chrono::steady_clock::now();
+            m_slot_event.set();
+        }
+    }
+
+    static std::string make_window_increment(std::size_t n) {
+        std::string payload;
+        h2::append_u32(payload, static_cast<std::uint32_t>(n));
+        return payload;
+    }
+
+    // A co_return does not run the destructors of frame locals; only leaving an
+    // inner scope does. The lock guard therefore lives in a nested block, so it
+    // unlocks before the coroutine suspends at co_return.
+    // A failed or cancelled frame write may have left the frame only partly on
+    // the wire. HTTP/2 has no way to resynchronise, so the session dies; it is
+    // never handed out again.
+    capy::task<Error> send_control(h2::H2FrameType type, std::uint8_t flags, std::uint32_t id,
+                                   std::string_view payload) {
+        Error lock_ec;
+        bool written = false;
+        {
+            auto [ec, guard] = co_await m_write.scoped_lock();
+            lock_ec = ec;
+            if (!ec) {
+                written = co_await write_frame(*m_stream, type, flags, id, payload);
+            }
+        }
+        if (lock_ec) {
+            close();
+            co_return lock_ec;
+        }
+        if (!written) {
+            close();
+            co_return make_error_code(std::errc::broken_pipe);
+        }
+        co_return Error{};
+    }
+
+    capy::task<Error> send_header_block(std::uint32_t id, std::string_view block, bool end_stream) {
+        Error lock_ec;
+        bool written = false;
+        {
+            auto [ec, guard] = co_await m_write.scoped_lock();
+            lock_ec = ec;
+            if (!ec) {
+                written = co_await write_header_block(*m_stream, block, id, end_stream);
+            }
+        }
+        if (lock_ec) {
+            close();
+            co_return lock_ec;
+        }
+        if (!written) {
+            close();
+            co_return make_error_code(std::errc::broken_pipe);
+        }
+        co_return Error{};
+    }
+
+    capy::task<Error> send_rst_stream(std::uint32_t id) {
+        std::string payload;
+        h2::append_u32(payload, 0x8); // CANCEL
+        co_return co_await send_control(h2::H2FrameType::RstStream, 0, id, payload);
+    }
+
+    corosio::io_context &m_context;
+    std::unique_ptr<capy::any_stream> m_stream;
+    ClientConfig m_config;
+    std::string m_authority;
+    std::string m_scheme;
+
+    h2::HpackDecoder m_decoder;
+    capy::async_mutex m_write;
+    capy::async_event m_ready;
+    capy::async_event m_slot_event;
+
+    std::unordered_map<std::uint32_t, std::shared_ptr<StreamState>> m_streams;
+    std::string m_read_buffer;
+    std::string m_pending_block;
+    std::uint32_t m_pending_stream = 0;
+    bool m_header_in_progress = false;
+
+    std::uint32_t m_next_stream_id = 1;
+    std::uint32_t m_active = 0;
+    std::uint32_t m_peer_max_concurrent = kUnlimitedStreams;
+    std::int64_t m_peer_initial_window = kDefaultWindow;
+    std::uint32_t m_peer_max_frame = h2_default_max_frame_payload;
+    std::int64_t m_conn_send_window = kDefaultWindow;
+
+    std::stop_source m_stop;
+    bool m_started = false;
+    bool m_closed = false;
+    bool m_goaway = false;
+    std::uint32_t m_goaway_last = 0;
+    Error m_start_error;
+    std::chrono::steady_clock::time_point m_last_used{std::chrono::steady_clock::now()};
+};
+
 } // namespace detail
 
 class Client;
@@ -1590,6 +2602,16 @@ class Client {
     explicit Client(corosio::io_context &context, ClientConfig config = {})
         : m_context(context), m_config(std::move(config)) {}
 
+    // Sessions may outlive the pool entry while their read loop holds a
+    // reference; close() makes that loop exit at its next poll.
+    ~Client() {
+        for (auto &entry : m_h2_sessions) {
+            if (entry.second.session) {
+                entry.second.session->close();
+            }
+        }
+    }
+
     Client(const Client &) = delete;
     Client &operator=(const Client &) = delete;
     Client(Client &&) = delete;
@@ -1620,6 +2642,7 @@ class Client {
             co_return WebSocketResult{resolve_ec ? resolve_ec : make_error_code(std::errc::host_unreachable), nullptr};
         }
         corosio::tcp_socket socket(m_context);
+        configure_socket(socket);
         if (auto [connect_ec] = co_await socket.connect(endpoints.front()); connect_ec) {
             co_return WebSocketResult{connect_ec, nullptr};
         }
@@ -1675,6 +2698,7 @@ class Client {
             co_return SseResult{resolve_ec ? resolve_ec : make_error_code(std::errc::host_unreachable), nullptr};
         }
         corosio::tcp_socket socket(m_context);
+        configure_socket(socket);
         if (auto [connect_ec] = co_await socket.connect(endpoints.front()); connect_ec) {
             co_return SseResult{connect_ec, nullptr};
         }
@@ -1716,6 +2740,7 @@ class Client {
             co_return StreamResult{resolve_ec ? resolve_ec : make_error_code(std::errc::host_unreachable), nullptr};
         }
         corosio::tcp_socket socket(m_context);
+        configure_socket(socket);
         if (auto [connect_ec] = co_await socket.connect(endpoints.front()); connect_ec) {
             co_return StreamResult{connect_ec, nullptr};
         }
@@ -1742,6 +2767,422 @@ class Client {
     }
 
   private:
+    // Applied before connect() on every client-owned TCP socket. Failure is
+    // ignored: TCP_NODELAY is a latency optimisation, not a correctness
+    // requirement, and a socket that rejects it can still carry the exchange.
+    void configure_socket(corosio::tcp_socket &socket) const {
+        if (m_config.tcp_no_delay) {
+            (void)socket.set_option(corosio::socket_option::no_delay{true});
+        }
+    }
+
+    // Enable keepalive through corosio's socket option; no native descriptor
+    // access is needed.
+    void configure_keepalive(corosio::tcp_socket &socket) const {
+        if (m_config.tcp_keep_alive) {
+            (void)socket.set_option(corosio::socket_option::keep_alive{true});
+        }
+    }
+
+    // Idle HTTP/1.1 connections keyed by connect method (Go net/http model).
+    // The Client is single-executor, so no mutex is needed: requests either take
+    // an idle stream, dial, or park on an async_event until a slot frees.
+    struct ConnectionKey {
+        bool tls = false;
+        std::string host;
+        std::uint16_t port = 0;
+        bool via_proxy = false;
+        ProxyKind proxy_kind = ProxyKind::None;
+        std::string proxy_host;
+        std::uint16_t proxy_port = 0;
+
+        bool operator==(const ConnectionKey &) const = default;
+    };
+
+    struct ConnectionKeyHash {
+        std::size_t operator()(const ConnectionKey &key) const noexcept {
+            std::size_t h = std::hash<std::string>{}(key.host);
+            const auto mix = [&h](std::size_t value) { h ^= value + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+            mix(key.tls ? 1u : 0u);
+            mix(key.port);
+            mix(key.via_proxy ? 1u : 0u);
+            mix(static_cast<std::size_t>(key.proxy_kind));
+            mix(std::hash<std::string>{}(key.proxy_host));
+            mix(key.proxy_port);
+            return h;
+        }
+    };
+
+    // An idle connection owned by its reader/writer coroutines.
+    struct IdleConnection {
+        std::shared_ptr<detail::H1ClientConnection> conn;
+        std::chrono::steady_clock::time_point idle_since{};
+        std::uint64_t order = 0; // global LRU order for the MaxIdleConns cap
+    };
+
+    struct PoolState {
+        std::vector<IdleConnection> idle;
+        std::size_t conns = 0; // dialing + active + idle
+        std::deque<capy::async_event *> waiters;
+    };
+
+    struct PoolLease {
+        std::shared_ptr<detail::H1ClientConnection> conn; // null: caller holds a slot to dial
+        bool reused = false;
+    };
+
+    ConnectionKey connection_key(const detail::ParsedUrl &url) const {
+        ConnectionKey key;
+        key.tls = url.tls;
+        key.host = url.host;
+        key.port = url.port;
+        if (!detail::proxy_bypassed(m_config, url)) {
+            key.via_proxy = true;
+            key.proxy_kind = m_config.proxy.kind;
+            key.proxy_host = m_config.proxy.host;
+            key.proxy_port = m_config.proxy.port;
+        }
+        return key;
+    }
+
+    [[nodiscard]] bool idle_expired(const IdleConnection &conn) const {
+        return m_config.idle_connection_timeout.count() > 0 &&
+               std::chrono::steady_clock::now() - conn.idle_since >= m_config.idle_connection_timeout;
+    }
+
+    // Pops the most recently used live connection. Expired or dead ones close
+    // here and give their slot back.
+    std::shared_ptr<detail::H1ClientConnection> pop_idle(PoolState &state) {
+        while (!state.idle.empty()) {
+            IdleConnection candidate = std::move(state.idle.back());
+            state.idle.pop_back();
+            if (m_idle_total > 0) {
+                --m_idle_total;
+            }
+            if (!candidate.conn || idle_expired(candidate) || !candidate.conn->usable()) {
+                if (candidate.conn) {
+                    candidate.conn->close();
+                }
+                if (state.conns > 0) {
+                    --state.conns;
+                }
+                continue;
+            }
+            return std::move(candidate.conn);
+        }
+        return nullptr;
+    }
+
+    static void wake_one(PoolState &state) {
+        if (state.waiters.empty()) {
+            return;
+        }
+        capy::async_event *event = state.waiters.front();
+        state.waiters.pop_front();
+        event->set();
+    }
+
+    void release_slot(const ConnectionKey &key) {
+        auto it = m_pool.find(key);
+        if (it == m_pool.end()) {
+            return;
+        }
+        PoolState &state = it->second;
+        if (state.conns > 0) {
+            --state.conns;
+        }
+        wake_one(state);
+        if (state.conns == 0 && state.idle.empty() && state.waiters.empty()) {
+            m_pool.erase(it);
+        }
+    }
+
+    // Closes the globally least recently idle connection (Go's MaxIdleConns
+    // eviction).
+    void drop_oldest_idle() {
+        PoolState *victim = nullptr;
+        std::size_t index = 0;
+        std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
+        for (auto &entry : m_pool) {
+            auto &state = entry.second;
+            for (std::size_t i = 0; i < state.idle.size(); ++i) {
+                if (state.idle[i].order < oldest) {
+                    oldest = state.idle[i].order;
+                    victim = &state;
+                    index = i;
+                }
+            }
+        }
+        if (victim != nullptr) {
+            if (victim->idle[index].conn) {
+                victim->idle[index].conn->close();
+            }
+            victim->idle.erase(victim->idle.begin() + static_cast<std::ptrdiff_t>(index));
+            if (m_idle_total > 0) {
+                --m_idle_total;
+            }
+            if (victim->conns > 0) {
+                --victim->conns;
+            }
+        }
+    }
+
+    // Returns a connection to the pool (or closes it) and wakes one waiter.
+    void release(const ConnectionKey &key, std::shared_ptr<detail::H1ClientConnection> conn, bool reusable) {
+        auto it = m_pool.find(key);
+        if (it == m_pool.end()) {
+            if (conn) {
+                conn->close();
+            }
+            return;
+        }
+        PoolState &state = it->second;
+        if (reusable && conn && m_config.keep_alive && state.idle.size() < m_config.max_idle_connections_per_host) {
+            if (m_config.max_idle_connections != 0 && m_idle_total >= m_config.max_idle_connections) {
+                drop_oldest_idle();
+            }
+            state.idle.push_back(IdleConnection{std::move(conn), std::chrono::steady_clock::now(), ++m_idle_order});
+            ++m_idle_total;
+        } else {
+            if (conn) {
+                conn->close();
+            }
+            if (state.conns > 0) {
+                --state.conns;
+            }
+        }
+        wake_one(state);
+        if (state.conns == 0 && state.idle.empty() && state.waiters.empty()) {
+            m_pool.erase(it);
+        }
+    }
+
+    // Closes every idle connection for one origin after a pooled request
+    // failed; without a probe, its siblings are suspect too.
+    void drop_idle_for(const ConnectionKey &key) {
+        auto it = m_pool.find(key);
+        if (it == m_pool.end()) {
+            return;
+        }
+        PoolState &state = it->second;
+        for (auto &idle : state.idle) {
+            if (idle.conn) {
+                idle.conn->close();
+            }
+        }
+        const auto count = state.idle.size();
+        state.idle.clear();
+        state.conns -= std::min(state.conns, count);
+        m_idle_total -= std::min(m_idle_total, count);
+        if (state.conns == 0 && state.waiters.empty()) {
+            m_pool.erase(it);
+        }
+    }
+
+    // Drops expired or already-dead idle connections.
+    void sweep_idle() {
+        for (auto it = m_pool.begin(); it != m_pool.end();) {
+            PoolState &state = it->second;
+            for (auto jt = state.idle.begin(); jt != state.idle.end();) {
+                if (idle_expired(*jt) || !jt->conn || !jt->conn->usable()) {
+                    if (jt->conn) {
+                        jt->conn->close();
+                    }
+                    jt = state.idle.erase(jt);
+                    if (m_idle_total > 0) {
+                        --m_idle_total;
+                    }
+                    if (state.conns > 0) {
+                        --state.conns;
+                    }
+                } else {
+                    ++jt;
+                }
+            }
+            if (state.conns == 0 && state.idle.empty() && state.waiters.empty()) {
+                it = m_pool.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    // Takes a live connection, or claims a slot to dial, or parks FIFO until a
+    // connection is returned or a slot is freed. `avoid_idle` forces a dial,
+    // used after a pooled request failed.
+    capy::task<Result<PoolLease>> acquire(const ConnectionKey &key, bool avoid_idle = false) {
+        for (;;) {
+            PoolState &state = m_pool[key];
+            if (!avoid_idle) {
+                if (auto conn = pop_idle(state)) {
+                    co_return Result<PoolLease>{Error{}, PoolLease{std::move(conn), true}};
+                }
+            }
+            if (m_config.max_connections_per_host == 0 || state.conns < m_config.max_connections_per_host) {
+                ++state.conns;
+                co_return Result<PoolLease>{Error{}, PoolLease{nullptr, false}};
+            }
+            capy::async_event event;
+            state.waiters.push_back(&event);
+            struct WaiterGuard {
+                std::deque<capy::async_event *> &waiters;
+                capy::async_event &event;
+                void remove() { waiters.erase(std::remove(waiters.begin(), waiters.end(), &event), waiters.end()); }
+                ~WaiterGuard() { remove(); }
+            } guard{state.waiters, event};
+            auto [ec] = co_await event.wait();
+            if (ec) {
+                guard.remove();
+                if (state.conns == 0 && state.idle.empty() && state.waiters.empty()) {
+                    m_pool.erase(key);
+                }
+                co_return Result<PoolLease>{ec, PoolLease{}};
+            }
+        }
+    }
+
+    // Connects a fresh socket (through the proxy when configured) but does not
+    // start TLS. h2c Upgrade needs the raw socket because it reads the 101
+    // response and the server preface from the same byte stream.
+    capy::task<Error> dial_socket(const detail::ParsedUrl &url, corosio::tcp_socket &socket) {
+        configure_socket(socket);
+        if (!detail::proxy_bypassed(m_config, url)) {
+            const bool http_proxy = m_config.proxy.kind == ProxyKind::Http;
+            auto [proxy_ec, proxy_endpoints] =
+                co_await resolve_endpoints(m_context, m_config.resolve, m_config.proxy.host, m_config.proxy.port);
+            if (proxy_ec || proxy_endpoints.empty()) {
+                co_return make_client_error(ClientErrc::proxy_error);
+            }
+            if (auto [connect_ec] = co_await socket.connect(proxy_endpoints.front()); connect_ec) {
+                co_return make_client_error(ClientErrc::proxy_error);
+            }
+            configure_keepalive(socket);
+            const auto tunnel_ec = http_proxy ? co_await detail::http_connect_tunnel(socket, url.authority)
+                                              : co_await detail::socks5_tunnel(socket, url, m_config.proxy);
+            if (tunnel_ec) {
+                co_return tunnel_ec;
+            }
+            co_return Error{};
+        }
+        auto [resolve_ec, endpoints] = co_await resolve_endpoints(m_context, m_config.resolve, url.host, url.port);
+        if (resolve_ec) {
+            co_return resolve_ec;
+        }
+        if (endpoints.empty()) {
+            co_return make_error_code(std::errc::host_unreachable);
+        }
+        if (auto [connect_ec] = co_await socket.connect(endpoints.front()); connect_ec) {
+            co_return connect_ec;
+        }
+        configure_keepalive(socket);
+        co_return Error{};
+    }
+
+    // Dial + (for https) TLS handshake, type-erased so the same value can feed
+    // the h1 exchange and then sit in the pool.
+    capy::task<Error> connect_stream(const detail::ParsedUrl &url, bool want_h2, std::unique_ptr<capy::any_stream> &out,
+                                     bool &alpn_h2) {
+        alpn_h2 = false;
+        corosio::tcp_socket socket(m_context);
+        if (const auto ec = co_await dial_socket(url, socket)) {
+            co_return ec;
+        }
+        if (!url.tls) {
+            out = std::make_unique<capy::any_stream>(std::move(socket));
+            co_return Error{};
+        }
+        if (const auto ec = ensure_tls_context(want_h2)) {
+            co_return ec;
+        }
+        auto tls = std::make_unique<corosio::openssl_stream>(std::move(socket), want_h2 ? *m_tls_h2 : *m_tls_h1);
+        tls->set_hostname(url.host);
+        if (auto [handshake_ec] = co_await tls->handshake(corosio::tls_role::client); handshake_ec) {
+            co_return handshake_ec;
+        }
+        alpn_h2 = want_h2 && tls->alpn_protocol() == "h2";
+        out = std::make_unique<capy::any_stream>(std::move(*tls));
+        co_return Error{};
+    }
+
+    // One persistent h2 session per (scheme, authority, proxy). Concurrent
+    // first requests for a key wait for the single dial (`connecting`) instead
+    // of each opening a connection, like hyper's `connecting` set.
+    struct H2PoolEntry {
+        std::shared_ptr<detail::H2ClientSession> session;
+        bool connecting = false;
+        std::deque<capy::async_event *> waiters;
+    };
+
+    static void wake_h2_waiters(H2PoolEntry &entry) {
+        while (!entry.waiters.empty()) {
+            capy::async_event *event = entry.waiters.front();
+            entry.waiters.pop_front();
+            event->set();
+        }
+    }
+
+    // Returns a usable session in `out`. An empty `out` with no error means a
+    // TLS peer selected http/1.1 during ALPN: the caller falls back to h1.
+    capy::task<Error> acquire_h2_session(const ConnectionKey &key, const detail::ParsedUrl &url,
+                                         std::shared_ptr<detail::H2ClientSession> &out, bool &alpn_h2) {
+        alpn_h2 = false;
+        for (;;) {
+            H2PoolEntry &entry = m_h2_sessions[key];
+            if (entry.session) {
+                if (entry.session->usable() && !entry.session->idle_expired(m_config.idle_connection_timeout)) {
+                    out = entry.session;
+                    alpn_h2 = true;
+                    co_return Error{};
+                }
+                // An idle session is safe to close; a GOAWAY/dead one may still
+                // have streams in flight, so only drop the pool's reference and
+                // let those requests finish on the old connection.
+                if (entry.session->idle_expired(m_config.idle_connection_timeout)) {
+                    entry.session->close();
+                }
+                entry.session.reset();
+            }
+            if (!entry.connecting) {
+                entry.connecting = true;
+                std::unique_ptr<capy::any_stream> stream;
+                bool negotiated_h2 = false;
+                const auto ec = co_await connect_stream(url, true, stream, negotiated_h2);
+                if (ec || !stream) {
+                    entry.connecting = false;
+                    wake_h2_waiters(entry);
+                    co_return ec ? ec : make_error_code(std::errc::connection_reset);
+                }
+                if (url.tls && !negotiated_h2) {
+                    entry.connecting = false;
+                    wake_h2_waiters(entry);
+                    co_return Error{}; // out stays empty: ALPN chose h1
+                }
+                auto session = std::make_shared<detail::H2ClientSession>(m_context, std::move(stream), m_config,
+                                                                         url.authority, url.scheme);
+                entry.session = session;
+                session->start();
+                entry.connecting = false;
+                wake_h2_waiters(entry);
+                out = session;
+                alpn_h2 = true;
+                co_return Error{};
+            }
+            capy::async_event event;
+            entry.waiters.push_back(&event);
+            struct WaiterGuard {
+                std::deque<capy::async_event *> &waiters;
+                capy::async_event &event;
+                void remove() { waiters.erase(std::remove(waiters.begin(), waiters.end(), &event), waiters.end()); }
+                ~WaiterGuard() { remove(); }
+            } guard{entry.waiters, event};
+            auto [ec] = co_await event.wait();
+            if (ec) {
+                guard.remove();
+                co_return ec;
+            }
+        }
+    }
+
     // One TLS context per ALPN profile; the Client is single-executor, so a
     // shared SSL_CTX never races with another handshake.
     [[nodiscard]] Error ensure_tls_context(bool h2) {
@@ -1767,6 +3208,7 @@ class Client {
 
     capy::task<Result<ClientResponse>> send_impl(Method method, std::string url, Headers headers, std::string body,
                                                  RequestOptions options) {
+        sweep_idle();
         // Inject the negotiation header once, for the whole redirect chain, and
         // only remember whether we own the decoding. An explicit
         // Accept-Encoding or a Range request disables both, like Go.
@@ -1920,65 +3362,116 @@ class Client {
             co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
         }
 
-        corosio::tcp_socket socket(m_context);
-        if (!detail::proxy_bypassed(m_config, url)) {
-            const bool http_proxy = m_config.proxy.kind == ProxyKind::Http;
-            auto [proxy_ec, proxy_endpoints] =
-                co_await resolve_endpoints(m_context, m_config.resolve, m_config.proxy.host, m_config.proxy.port);
-            if (proxy_ec || proxy_endpoints.empty()) {
-                co_return Result<ClientResponse>{make_client_error(ClientErrc::proxy_error), {}};
-            }
-            if (auto [connect_ec] = co_await socket.connect(proxy_endpoints.front()); connect_ec) {
-                co_return Result<ClientResponse>{make_client_error(ClientErrc::proxy_error), {}};
-            }
-            const auto tunnel_ec = http_proxy ? co_await detail::http_connect_tunnel(socket, url.authority)
-                                              : co_await detail::socks5_tunnel(socket, url, m_config.proxy);
-            if (tunnel_ec) {
-                co_return Result<ClientResponse>{tunnel_ec, {}};
-            }
-        } else {
-            auto [resolve_ec, endpoints] = co_await resolve_endpoints(m_context, m_config.resolve, url.host, url.port);
-            if (resolve_ec) {
-                co_return Result<ClientResponse>{resolve_ec, {}};
-            }
-            if (endpoints.empty()) {
-                co_return Result<ClientResponse>{make_error_code(std::errc::host_unreachable), {}};
-            }
-            if (auto [connect_ec] = co_await socket.connect(endpoints.front()); connect_ec) {
-                co_return Result<ClientResponse>{connect_ec, {}};
-            }
-        }
-
         ClientConfig effective = m_config;
         if (options.max_body_bytes != 0) {
             effective.max_body_bytes = options.max_body_bytes;
         }
         const bool h2 = policy == HttpVersionPolicy::Http2 || (policy == HttpVersionPolicy::Auto && m_config.http2);
-        if (!url.tls) {
-            if (policy == HttpVersionPolicy::Http2Upgrade) {
-                co_return co_await detail::h2c_upgrade_exchange(socket, method, url, std::move(headers), body,
-                                                                effective, options);
+
+        if (policy == HttpVersionPolicy::Http2Upgrade) {
+            // The 101 response and the server's h2 preface share this byte
+            // stream, so Upgrade never runs on a pooled connection.
+            corosio::tcp_socket upgrade_socket(m_context);
+            if (const auto connect_ec = co_await dial_socket(url, upgrade_socket)) {
+                co_return Result<ClientResponse>{connect_ec, {}};
             }
-            if (h2) {
-                co_return co_await detail::h2_exchange(socket, method, url, std::move(headers), body, effective,
-                                                       options);
-            }
-            co_return co_await detail::exchange(socket, method, url, std::move(headers), body, m_config, options);
+            co_return co_await detail::h2c_upgrade_exchange(upgrade_socket, method, url, std::move(headers), body,
+                                                            effective, options);
         }
 
-        if (const auto ec = ensure_tls_context(h2)) {
-            co_return Result<ClientResponse>{ec, {}};
+        // Persistent HTTP/2 session: one connection carries concurrent streams.
+        // keep_alive=false keeps the old one-shot h2_exchange below.
+        if (h2 && m_config.keep_alive) {
+            const ConnectionKey h2_key = connection_key(url);
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                std::shared_ptr<detail::H2ClientSession> session;
+                bool alpn_h2 = false;
+                if (const auto ec = co_await acquire_h2_session(h2_key, url, session, alpn_h2)) {
+                    co_return Result<ClientResponse>{ec, {}};
+                }
+                if (!session) {
+                    // A TLS peer negotiated http/1.1 even though the client
+                    // prefers h2: fall back to a one-shot h1 exchange.
+                    std::unique_ptr<capy::any_stream> stream;
+                    bool ignored = false;
+                    if (const auto connect_ec = co_await connect_stream(url, false, stream, ignored)) {
+                        co_return Result<ClientResponse>{connect_ec, {}};
+                    }
+                    co_return co_await detail::exchange(*stream, method, url, headers, body, m_config, options);
+                }
+                auto [request_ec, response] = co_await session->request(method, url.path_query, headers, body, options);
+                // A dead/draining session or a reset stream: idempotent requests
+                // may be replayed; acquire_h2_session rebuilds when necessary.
+                if (request_ec && attempt == 0 && is_idempotent(method) &&
+                    detail::is_retryable_transport_error(request_ec)) {
+                    continue;
+                }
+                co_return Result<ClientResponse>{request_ec, std::move(response)};
+            }
+            co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
         }
-        auto &tls_context = h2 ? *m_tls_h2 : *m_tls_h1;
-        corosio::openssl_stream tls(std::move(socket), tls_context);
-        tls.set_hostname(url.host);
-        if (auto [handshake_ec] = co_await tls.handshake(corosio::tls_role::client); handshake_ec) {
-            co_return Result<ClientResponse>{handshake_ec, {}};
+
+        // HTTP/1.1 connections are pooled by origin (+ proxy); a one-shot h2
+        // exchange (keep_alive=false or an ALPN h1 fallback) uses a fresh
+        // connection.
+        const bool pooled = m_config.keep_alive && !h2;
+        const ConnectionKey key = pooled ? connection_key(url) : ConnectionKey{};
+
+        if (pooled) {
+            std::shared_ptr<detail::H1ClientConnection> conn;
+            bool reused = false;
+            bool force_fresh = false;
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                if (!conn) {
+                    auto [lease_ec, lease] = co_await acquire(key, force_fresh);
+                    if (lease_ec) {
+                        co_return Result<ClientResponse>{lease_ec, {}};
+                    }
+                    conn = std::move(lease.conn);
+                    reused = lease.reused;
+                    if (!conn) {
+                        std::unique_ptr<capy::any_stream> stream;
+                        bool alpn_h2 = false;
+                        if (const auto connect_ec = co_await connect_stream(url, h2, stream, alpn_h2)) {
+                            release_slot(key);
+                            co_return Result<ClientResponse>{connect_ec, {}};
+                        }
+                        conn = std::make_shared<detail::H1ClientConnection>(m_context, std::move(stream), m_config,
+                                                                            url.authority);
+                        conn->start();
+                    }
+                }
+                std::size_t written = 0;
+                auto [request_ec, response] =
+                    co_await conn->send(method, url.path_query, headers, body, options, &written);
+                if (request_ec && reused && attempt == 0 && detail::is_retryable_transport_error(request_ec) &&
+                    (is_idempotent(method) || written == 0)) {
+                    conn->close();
+                    drop_idle_for(key);
+                    release_slot(key);
+                    conn.reset();
+                    reused = false;
+                    force_fresh = true;
+                    continue;
+                }
+                const bool reusable = !request_ec && conn->usable();
+                release(key, std::move(conn), reusable);
+                co_return Result<ClientResponse>{request_ec, std::move(response)};
+            }
+            co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
         }
-        if (h2 && tls.alpn_protocol() == "h2") {
-            co_return co_await detail::h2_exchange(tls, method, url, std::move(headers), body, effective, options);
+
+        // One-shot path: keep_alive=false, or an h2 exchange when the ALPN
+        // fallback below prefers h1.
+        std::unique_ptr<capy::any_stream> stream;
+        bool alpn_h2 = false;
+        if (const auto connect_ec = co_await connect_stream(url, h2, stream, alpn_h2)) {
+            co_return Result<ClientResponse>{connect_ec, {}};
         }
-        co_return co_await detail::exchange(tls, method, url, std::move(headers), body, m_config, options);
+        if (h2 && (!url.tls || alpn_h2)) {
+            co_return co_await detail::h2_exchange(*stream, method, url, std::move(headers), body, effective, options);
+        }
+        co_return co_await detail::exchange(*stream, method, url, headers, body, m_config, options);
     }
 
     corosio::io_context &m_context;
@@ -1986,6 +3479,10 @@ class Client {
     CookieJar m_cookies;
     std::unique_ptr<corosio::tls_context> m_tls_h1;
     std::unique_ptr<corosio::tls_context> m_tls_h2;
+    std::unordered_map<ConnectionKey, PoolState, ConnectionKeyHash> m_pool;
+    std::unordered_map<ConnectionKey, H2PoolEntry, ConnectionKeyHash> m_h2_sessions;
+    std::size_t m_idle_total = 0;   // idle h1 streams across all keys
+    std::uint64_t m_idle_order = 0; // global LRU clock
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3) && defined(__linux__)
     // Per-Client resumption state; a null pointer in the exchange config makes
     // a request stateless.

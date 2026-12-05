@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -457,6 +458,57 @@ func runDeclarative(path string) error {
 	return nil
 }
 
+// runBasicExtra mirrors the C++ probe's h2 concurrency check: eight goroutines
+// share one x/net/http2 connection to the h2c reference server.
+func runBasicExtra() {
+	const count = 8
+	transport := &http2.Transport{
+		AllowHTTP: true,
+		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
+			var dialer net.Dialer
+			return dialer.DialContext(ctx, network, addr)
+		},
+	}
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	ok := 0
+	for i := 0; i < count; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := client.Get("http://127.0.0.1:7812/version")
+			if err != nil {
+				return
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err == nil && resp.StatusCode == 200 && string(body) == "HTTP/2.0" {
+				mu.Lock()
+				ok++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	status := 200
+	obs := observation{
+		Case:         "basic.h2_concurrent",
+		Target:       "go",
+		Status:       &status,
+		Version:      "HTTP/2",
+		Headers:      map[string][]string{},
+		Body:         "HTTP/2.0",
+		BodyEncoding: "utf8",
+		Notes:        map[string]string{"responses": fmt.Sprintf("%d/%d", ok, count)},
+	}
+	if ok != count {
+		reason := fmt.Sprintf("only %d/%d concurrent h2 requests succeeded", ok, count)
+		obs.Error = &reason
+	}
+	emit(obs)
+}
+
 func runOne(c testCase) observation {
 	client, base, cleanup, err := newClient(c.Client)
 	defer cleanup()
@@ -828,6 +880,9 @@ func main() {
 			break
 		}
 		err = runDeclarative(*casesFile)
+		if err == nil && *group == "basic" {
+			runBasicExtra()
+		}
 	case "policy":
 		if *casesFile != "" {
 			if err = runDeclarative(*casesFile); err != nil {

@@ -120,10 +120,54 @@ http::capy::task<> run_retry(corosio::io_context &ioc, std::uint16_t port, bool 
     ioc.stop();
 }
 
+// Serial requests must share one keep-alive connection: the server side counts
+// accepts, so a fresh dial per request shows up as more than one.
+http::capy::task<> run_keep_alive(corosio::io_context &ioc, std::uint16_t port, bool &ok) {
+    http::Client client(ioc, http::ClientConfig{});
+    const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/hello";
+    for (int i = 0; i < 5; ++i) {
+        auto [ec, response] = co_await client.get(url).send();
+        if (ec || !response.ok() || response.body != "hello") {
+            std::fprintf(stderr, "keep-alive request %d failed: %s body=[%s]\n", i, ec.message().c_str(),
+                         response.body.c_str());
+            ok = false;
+            ioc.stop();
+            co_return;
+        }
+    }
+    ok = true;
+    ioc.stop();
+}
+
+// A keep-alive connection the server closed while idle must be retried on a
+// fresh connection for idempotent requests.
+http::capy::task<> run_stale_retry(corosio::io_context &ioc, std::uint16_t port, bool &ok) {
+    http::Client client(ioc, http::ClientConfig{});
+    const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/hello";
+    auto [first_ec, first] = co_await client.get(url).send();
+    if (first_ec || first.body != "hello") {
+        ok = false;
+        ioc.stop();
+        co_return;
+    }
+    co_await corosio::delay(std::chrono::milliseconds{200});
+    auto [second_ec, second] = co_await client.get(url).send();
+    ok = !second_ec && second.status == 200 && second.body == "hello";
+    if (!ok) {
+        std::fprintf(stderr, "stale connection retry failed: %s\n", second_ec.message().c_str());
+    }
+    ioc.stop();
+}
+
 } // namespace
 
 int main() {
     http::ServerConfig config;
+    std::atomic<int> accepted{0};
+    http::TcpListenerConfig listener;
+    listener.listen = corosio::endpoint(corosio::ipv4_address::loopback(), 0);
+    listener.socket_setup = [&accepted](corosio::tcp_socket &) { accepted.fetch_add(1); };
+    config.listeners.push_back(std::move(listener));
     http::Server server(std::move(config));
     std::atomic<int> retry_count{0};
     server.router()
@@ -186,8 +230,37 @@ int main() {
         http::capy::run_async(ioc.get_executor())(run_retry(ioc, server.port(), retry_ok));
         ioc.run();
     }
+    bool stale_ok = false;
+    {
+        http::ServerConfig stale_config;
+        stale_config.limits.idle_timeout = std::chrono::milliseconds{100};
+        http::Server stale_server(std::move(stale_config));
+        stale_server.router().get(
+            "/hello", [](http::Request &, http::Response &response) -> http::Task { co_await response.send("hello"); });
+        if (auto ec = stale_server.start()) {
+            std::fprintf(stderr, "stale server: %s\n", ec.message().c_str());
+            return 1;
+        }
+        corosio::io_context ioc(1);
+        http::capy::run_async(ioc.get_executor())(run_stale_retry(ioc, stale_server.port(), stale_ok));
+        ioc.run();
+        stale_server.stop();
+    }
+
+    bool keep_alive_ok = false;
+    {
+        const int before = accepted.load();
+        corosio::io_context ioc(1);
+        http::capy::run_async(ioc.get_executor())(run_keep_alive(ioc, server.port(), keep_alive_ok));
+        ioc.run();
+        const int dialed = accepted.load() - before;
+        keep_alive_ok = keep_alive_ok && dialed == 1;
+        if (!keep_alive_ok) {
+            std::fprintf(stderr, "keep-alive dialed %d connections, want 1\n", dialed);
+        }
+    }
     server.stop();
-    if (!plain_ok || !retry_ok) {
+    if (!plain_ok || !retry_ok || !stale_ok || !keep_alive_ok) {
         std::fprintf(stderr, "plaintext client test FAILED\n");
         return 1;
     }
@@ -260,6 +333,12 @@ int main() {
     // h2c prior knowledge.
     http::ServerConfig h2_config;
     h2_config.h2c = true;
+    std::atomic<int> h2_accepted{0};
+    http::TcpListenerConfig h2_listener;
+    h2_listener.listen = corosio::endpoint(corosio::ipv4_address::loopback(), 0);
+    h2_listener.plaintext = http::PlaintextProtocols::Both;
+    h2_listener.socket_setup = [&h2_accepted](corosio::tcp_socket &) { h2_accepted.fetch_add(1); };
+    h2_config.listeners.push_back(std::move(h2_listener));
     http::Server h2_server(std::move(h2_config));
     h2_server.router()
         .get("/hello", [](http::Request &, http::Response &response) -> http::Task { co_await response.send("hello"); })
@@ -277,14 +356,17 @@ int main() {
         return 1;
     }
     bool h2_ok = false;
+    int h2_dials = 0;
     {
+        const int before = h2_accepted.load();
         corosio::io_context ioc(1);
         http::capy::run_async(ioc.get_executor())(run_h2_client(ioc, h2_server.port(), false, h2_ok));
         ioc.run();
+        h2_dials = h2_accepted.load() - before;
     }
     h2_server.stop();
-    if (!h2_ok) {
-        std::fprintf(stderr, "h2c client test FAILED\n");
+    if (!h2_ok || h2_dials != 1) {
+        std::fprintf(stderr, "h2c client test FAILED (dials=%d, want 1)\n", h2_dials);
         return 1;
     }
 

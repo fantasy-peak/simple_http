@@ -1114,6 +1114,45 @@ constexpr std::string_view kGroup = "h3";
 constexpr std::string_view kGroup = "basic";
 #endif
 
+// Several concurrent requests over one h2c session: the reference server
+// reports HTTP/2.0 for each, and the client is expected to multiplex them on a
+// single connection. The Go probe runs the same case through x/net/http2.
+capy::task<> h2_concurrent_worker(http::Client &client, int &ok, int &remaining, capy::async_event &done) {
+    auto [ec, response] =
+        co_await client.get("http://127.0.0.1:7812/version").header("user-agent", "diff-probe").send();
+    if (!ec && response.status == 200 && response.body == "HTTP/2.0") {
+        ++ok;
+    }
+    if (--remaining == 0) {
+        done.set();
+    }
+}
+
+capy::task<> run_basic_extra(corosio::io_context &ioc) {
+    http::ClientConfig cfg;
+    cfg.default_version = http::HttpVersionPolicy::Http2;
+    http::Client client{ioc, cfg};
+    constexpr int kCount = 8;
+    int ok = 0;
+    int remaining = kCount;
+    capy::async_event done;
+    for (int i = 0; i < kCount; ++i) {
+        capy::run_async(ioc.get_executor())(h2_concurrent_worker(client, ok, remaining, done));
+    }
+    co_await done.wait();
+    Observation obs;
+    obs.case_id = "basic.h2_concurrent";
+    obs.status = 200;
+    obs.version = "HTTP/2";
+    obs.body_encoding = "utf8";
+    obs.body = "HTTP/2.0";
+    obs.notes["responses"] = std::to_string(ok) + "/" + std::to_string(kCount);
+    if (ok != kCount) {
+        obs.error = "only " + std::to_string(ok) + "/" + std::to_string(kCount) + " concurrent h2 requests succeeded";
+    }
+    emit(std::move(obs));
+}
+
 capy::task<> run_group(corosio::io_context &ioc, std::string cases_path) {
     if (kGroup == "body") {
         co_await run_body_group(ioc);
@@ -1126,6 +1165,9 @@ capy::task<> run_group(corosio::io_context &ioc, std::string cases_path) {
         co_await run_policy_group(ioc);
     } else {
         co_await run_declarative(ioc, cases_path);
+        if (kGroup == "basic") {
+            co_await run_basic_extra(ioc);
+        }
     }
 }
 

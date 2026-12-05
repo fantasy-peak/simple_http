@@ -59,8 +59,14 @@ token API。
 - 没有 HTTP/2 / HTTP/3 server push。
 - HTTP/3 没有 WebSocket、请求 trailers、`Expect: 100-continue`；
   客户端 h3 没有代理、请求 trailers、1xx。
-- 客户端没有传统连接池；每个交换通常使用一条连接，`Client` 只缓存 h3
-  会话票据（按 origin、单次使用）。
+- 客户端复用连接（`keep_alive`，默认开）：HTTP/1.1 每条连接由常驻
+  reader/writer/timer 协程驱动（对标 Go `persistConn`），reader 始终停在
+  socket 读上，空闲期对端关闭立即可见；请求以 job 交给 writer，完成事件会合。
+  连接按 scheme/authority/proxy 分桶（默认每桶 2 条空闲、90s 超时、全局
+  100 条 LRU），`Connection: close`、EOF 或非自描述 framing 时不再复用。
+  传输错误仍保留一次安全重试（幂等，或 0 字节写出）。HTTP/2 每个 key 一个
+  持久会话，一条连接并发多流（HPACK 解码表与流控都是连接级的），GOAWAY/EOF
+  后新请求重建会话。h3 只缓存会话票据（按 origin、单次使用）。
 - 服务端没有 UNIX-domain listener。
 
 ---
@@ -332,7 +338,21 @@ auto [sse_ec, sse] = co_await client.open_sse(url);
   `private_key_file`、`max_redirects`、`http2`、`default_version`、
   `auto_decompress`、`accept_encodings`、`cookies`、`retry_statuses`、
   `max_retries`、`request_timeout`、`max_header_bytes`、`max_body_bytes`、
-  `proxy`、`no_proxy`、`resolve`、`h3_enable_0rtt`。
+  `tcp_no_delay`、`tcp_keep_alive`、`keep_alive`、
+  `max_idle_connections_per_host`、`max_idle_connections`、
+  `max_connections_per_host`、`idle_connection_timeout`、`proxy`、`no_proxy`、
+  `resolve`、`h3_enable_0rtt`。
+- 连接复用（对标 Go `net/http` / hyper）：HTTP/1.1 连接由 reader/writer/timer
+  三个常驻协程驱动。reader 始终停在 socket 读上，空闲期 FIN 立即可见；
+  writer 构帧并在 job 完成事件上等待；读只在关闭或空闲超时时取消，之后连接
+  不再复用，因此不存在"取消读后继续使用 TLS 流"的路径。空闲连接按
+  `(scheme, authority, proxy)` 分桶，LIFO 取用、独占；超过
+  `max_connections_per_host` 时 FIFO 等待。空闲总量受 `max_idle_connections`
+  约束（默认 100，全局 LRU 淘汰），idle timer 主动回收过期连接。HTTP/2 每个
+  key 一个持久会话，请求在会话上并发开流；读循环统一分发帧、共享 HPACK
+  解码表并按连接/流归还窗口，写帧由 `capy::async_mutex` 串行化。`Client`
+  绑定单个 executor，池与会话不做线程同步。流式接口、SSE、WebSocket 仍用
+  独立长连接。
 - `RequestBuilder`：`header`、`content_type`、`basic_auth`、`bearer_auth`、
   `body`、`max_body_bytes`、`timeout`、`version`、`allow_0rtt`、`send`。
 - `send()` 返回 `Result<ClientResponse>`；自动跟随重定向、Cookie、状态码重试、
@@ -633,7 +653,8 @@ clang-tidy、CMake 构建。
   `known_diffs.json` 的 `h3raw.*` 登记了这些差异。
 - 客户端 h2c Upgrade 需显式 `HttpVersionPolicy::Http2Upgrade`，仅明文，
   且请求体必须在发请求前就绪。
-- 重定向默认跟随 10 次；客户端没有传统连接池；`RetryPolicy::condition` /
+- 重定向默认跟随 10 次；客户端 h1 有闲置连接池、h2 有持久多流会话；h2 会话
+  在 GOAWAY 后不自动重放已发出的请求；`RetryPolicy::condition` /
   `require_replayable` 未实现（只有状态码重试）。
 - `NO_PROXY` 不支持 CIDR/通配；`CookieJar` 不内置 PSL。
 - CORS 不覆盖 WebSocket 升级；Host 路由只作用于 HTTP dispatch。

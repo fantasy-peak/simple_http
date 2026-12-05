@@ -93,7 +93,7 @@ HTTP/3，以及 WebSocket —— 服务器端与客户端都覆盖。
 | 流式上传/下载 | 支持 |
 | Cookie、重定向、状态码重试、gzip/br | 支持 |
 | 出站代理（HTTP CONNECT、SOCKS5） | 支持 |
-| 连接池 | 无（每个交换一条连接；缓存 h3 票据） |
+| 连接池 | HTTP/1.1 按 host 复用空闲连接；h2 每 host 一个持久多流会话；h3 缓存票据 |
 
 ## 依赖与构建
 
@@ -369,7 +369,9 @@ test/run.sh doctor
   `Client`，不跨进程共享。
 - HTTP/3 的畸形字段由 nghttp3 定夺，与 quic-go 的错误粒度不同；差异记录在
   `test/diff/known_diffs.json`。
-- 客户端没有连接池：每个交换一条连接（h3 会话票据按 origin 缓存）。
+- 客户端复用空闲 HTTP/1.1 连接（默认每 host 2 条、90s 空闲超时），并为每个
+  host 维持一个持久的多流 HTTP/2 会话；h3 会话票据按 origin 缓存。设置
+  `keep_alive = false` 可退回每个交换新建连接。
 - h2c Upgrade 需显式选择，仅限明文，且请求体必须在发请求前完整就绪。
 - `NO_PROXY` 不支持 CIDR/通配；`CookieJar` 不内置 PSL。
 - CORS 不覆盖 WebSocket 升级（用 `ws_origin`）；Host 路由只作用于 HTTP

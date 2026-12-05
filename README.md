@@ -104,7 +104,7 @@ include the concrete `boost/corosio/...` header you use.
 | Streaming upload/download | Yes |
 | Cookies, redirects, status retries, gzip/br | Yes |
 | Outbound proxies (HTTP CONNECT, SOCKS5) | Yes |
-| Connection pool | No (one connection per exchange; h3 tickets are cached) |
+| Connection pool | HTTP/1.1 idle connections and a persistent multiplexed h2 session per host; h3 tickets cached |
 
 ## Requirements
 
@@ -389,8 +389,10 @@ Also: `test/run.sh sanitize asan|tsan|ubsan`, `test/coverage.sh`,
 - Malformed HTTP/3 fields are judged by nghttp3, so the error granularity
   differs from quic-go; the differences are recorded in
   `test/diff/known_diffs.json`.
-- The client keeps no connection pool: each exchange uses its own connection
-  (h3 session tickets are cached per origin).
+- The client reuses idle HTTP/1.1 connections (two per host by default, 90s
+  idle timeout) and keeps one persistent multiplexed HTTP/2 session per host;
+  h3 caches session tickets per origin. Set `keep_alive = false` to dial per
+  exchange.
 - h2c Upgrade is explicit, plaintext-only, and needs a fully buffered request
   body.
 - `NO_PROXY` does not support CIDR or wildcards; `CookieJar` has no built-in
