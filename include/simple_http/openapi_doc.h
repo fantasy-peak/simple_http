@@ -558,6 +558,39 @@ class Operation; // defined in openapi.h
 inline void record_operation(OpenApiSpec &spec, const Operation &op, const std::vector<Method> &methods,
                              const std::string &path);
 
+// Escape a value spliced into a <script> string literal.
+inline std::string js_escape(std::string_view text) {
+    std::string out;
+    for (const char c : text) {
+        switch (c) {
+        case '\\':
+            out += "\\\\";
+            break;
+        case '"':
+            out += "\\\"";
+            break;
+        case '\n':
+            out += "\\n";
+            break;
+        case '\r':
+            out += "\\r";
+            break;
+        case '<':
+            out += "\\u003c";
+            break;
+        case '>':
+            out += "\\u003e";
+            break;
+        case '&':
+            out += "\\u0026";
+            break;
+        default:
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
 // The page Server::serve_swagger_ui serves: it loads swagger-ui-dist from a CDN
 // and points it at `spec_url`. Zero bundled assets; swap in a local
 // static_files site when an offline deployment needs them.
@@ -571,7 +604,7 @@ inline std::string swagger_ui_html(std::string_view spec_url) {
                        "src=\"https://unpkg.com/swagger-ui-dist@5/"
                        "swagger-ui-bundle.js\"></script>"
                        "<script>SwaggerUIBundle({url: \""} +
-           std::string{spec_url} + std::string{"\", dom_id: \"#swagger-ui\"});</script></body></html>"};
+           js_escape(spec_url) + std::string{"\", dom_id: \"#swagger-ui\"});</script></body></html>"};
 }
 
 // The path parameters a `{name}` template implies, in path order — utoipa

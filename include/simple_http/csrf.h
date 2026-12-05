@@ -74,9 +74,14 @@ inline Middleware csrf(CsrfConfig config = {}) {
         const bool safe =
             method == Method::Get || method == Method::Head || method == Method::Options || method == Method::Trace;
 
+        // Use the canonical path so `..` and encoded segments cannot bypass an
+        // exemption.
+        PathError path_error = PathError::None;
+        const auto normalized = decode_and_normalize(req.path(), path_error);
+        const std::string_view check_path = normalized ? std::string_view{*normalized} : req.path();
         bool exempt = false;
         for (const auto &prefix : config.exempt_paths) {
-            if (req.path() == prefix || (prefix.ends_with('/') && req.path().starts_with(prefix))) {
+            if (check_path == prefix || (prefix.ends_with('/') && check_path.starts_with(prefix))) {
                 exempt = true;
                 break;
             }

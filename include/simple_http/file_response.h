@@ -60,6 +60,7 @@ class FixedLengthSink final : public ResponseSink {
     capy::task<Error> finish_body(std::string_view last, Headers trailers) override {
         co_return co_await m_inner.finish_body(last, std::move(trailers));
     }
+    [[nodiscard]] bool supports_trailers() const noexcept override { return m_inner.supports_trailers(); }
     [[nodiscard]] bool head_request() const noexcept override { return m_inner.head_request(); }
     [[nodiscard]] bool keep_alive() const noexcept override { return m_inner.keep_alive(); }
     void close_after() noexcept override { m_inner.close_after(); }
@@ -110,7 +111,9 @@ inline capy::task<Error> async_send_file(Response &response, std::string path, s
             }
         }
     } guard;
-    guard.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    // O_NONBLOCK keeps a FIFO from blocking the executor before fstat can
+    // reject it; it is a no-op for regular files.
+    guard.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (guard.fd < 0) {
         co_return make_error_code(std::errc::no_such_file_or_directory);
     }

@@ -47,6 +47,7 @@
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/resolve.h"
 #include "simple_http/core/types.h"
+#include "simple_http/core/url_parse.h" // http_port / https_port
 #include "simple_http/engine/h1/h1_parser.h"
 #include "simple_http/proto/headers.h"
 #include "simple_http/proto/ws_frame.h"
@@ -56,6 +57,10 @@ namespace simple_http::detail {
 
 inline constexpr std::size_t kMaxWsProxyHeaderBytes = 64 * 1024;
 inline constexpr std::size_t kMaxWsProxyRefusalBody = 4 * 1024 * 1024;
+
+inline std::uint16_t ws_tunnel_port(const WsProxyTarget &target) noexcept {
+    return target.port != 0 ? target.port : (target.tls ? https_port : http_port);
+}
 
 inline std::string ws_tunnel_authority(const WsProxyTarget &target) {
     std::string out;
@@ -67,7 +72,7 @@ inline std::string ws_tunnel_authority(const WsProxyTarget &target) {
         out.append(target.host);
     }
     out.push_back(':');
-    out.append(std::to_string(target.port));
+    out.append(std::to_string(ws_tunnel_port(target)));
     return out;
 }
 
@@ -92,7 +97,7 @@ inline std::optional<std::string> ws_tunnel_request_target(const Request &req, c
         out.push_back('?');
         out.append(req.query());
     }
-    if (contains_ctl(out)) {
+    if (contains_invalid_url_byte(out) || out.find('#') != std::string::npos) {
         return std::nullopt;
     }
     return out;
@@ -144,6 +149,15 @@ inline std::string build_ws_tunnel_head(const Request &req, const WsProxyTarget 
             continue;
         }
         if (std::find(tokens.begin(), tokens.end(), name) != tokens.end()) {
+            continue;
+        }
+        out.append(name);
+        out.append(": ");
+        out.append(value);
+        out.append("\r\n");
+    }
+    for (const auto &[name, value] : target.headers) {
+        if (is_hop_by_hop_field(name) || contains_ctl(name) || contains_ctl(value) || !is_http_token(name)) {
             continue;
         }
         out.append(name);
@@ -232,7 +246,8 @@ inline capy::task<WsTunnel> open_ws_tunnel(corosio::io_context &context, const R
         key.assign(*inbound_key);
     }
 
-    auto [resolve_ec, endpoints] = co_await resolve_endpoints(context, target.resolve, target.host, target.port);
+    auto [resolve_ec, endpoints] =
+        co_await resolve_endpoints(context, target.resolve, target.host, ws_tunnel_port(target));
     if (resolve_ec) {
         out.ec = resolve_ec;
         co_return out;

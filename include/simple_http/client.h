@@ -51,7 +51,6 @@
 #include <boost/corosio/openssl_stream.hpp>
 #include <boost/corosio/resolver.hpp>
 #include <boost/corosio/tcp_socket.hpp>
-#include <boost/corosio/timeout.hpp>
 #include <boost/corosio/tls_context.hpp>
 #include <boost/corosio/tls_stream.hpp>
 
@@ -148,11 +147,6 @@ struct RequestOptions {
 };
 
 namespace detail {
-
-inline std::string read_file(std::string_view path) {
-    std::ifstream input(std::string(path), std::ios::binary);
-    return std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-}
 
 template <ByteStream Stream> capy::task<bool> write_all(Stream &stream, std::string_view bytes) {
     while (!bytes.empty()) {
@@ -291,6 +285,10 @@ capy::task<Result<std::string>> read_body(Stream &stream, std::string initial, s
                 }
                 const bool empty = trailer_end == pos;
                 pos = trailer_end + 2;
+                // Compact per line: an unterminated trailer section must not
+                // grow the buffer without bound.
+                out.erase(0, pos);
+                pos = 0;
                 if (empty) {
                     co_return Result<std::string>{Error{}, std::move(decoded)};
                 }
@@ -488,22 +486,6 @@ capy::task<Result<ClientResponse>> exchange(Stream &stream, Method method, const
                                                   effective, options.idle_timeout);
 }
 
-template <ByteStream Stream> capy::task<Result<std::string>> read_exact(Stream &stream, std::size_t size) {
-    std::string out(size, '\0');
-    std::size_t have = 0;
-    while (have < size) {
-        auto [ec, n] = co_await stream.read_some(capy::mutable_buffer(out.data() + have, size - have));
-        if (ec) {
-            co_return Result<std::string>{ec, {}};
-        }
-        if (n == 0) {
-            co_return Result<std::string>{make_error_code(std::errc::connection_reset), {}};
-        }
-        have += n;
-    }
-    co_return Result<std::string>{Error{}, std::move(out)};
-}
-
 template <ByteStream Stream>
 capy::task<bool> write_frame(Stream &stream, h2::H2FrameType type, std::uint8_t flags, std::uint32_t id,
                              std::string_view payload) {
@@ -556,7 +538,28 @@ class H2ResponseReader {
         if (frame.stream_id != 1) {
             return 0;
         }
-        m_header_block.append(payload);
+        std::string_view block = payload;
+        if ((frame.flags & h2::H2_FLAG_PADDED) != 0) {
+            if (block.empty()) {
+                m_error = make_error_code(std::errc::protocol_error);
+                return -1;
+            }
+            const std::size_t padding = static_cast<unsigned char>(block.front());
+            block.remove_prefix(1);
+            if (block.size() < padding) {
+                m_error = make_error_code(std::errc::protocol_error);
+                return -1;
+            }
+            block.remove_suffix(padding);
+        }
+        if ((frame.flags & h2::H2_FLAG_PRIORITY) != 0) {
+            if (block.size() < 5) {
+                m_error = make_error_code(std::errc::protocol_error);
+                return -1;
+            }
+            block.remove_prefix(5);
+        }
+        m_header_block.append(block);
         // A compressed block is not a body: bound it before the next read so
         // an endless HEADERS/CONTINUATION run cannot grow the buffer.
         if (m_max_header_bytes != 0 && m_header_block.size() > m_max_header_bytes) {
@@ -573,7 +576,12 @@ class H2ResponseReader {
         }
         m_header_block.clear();
         if (m_headers_done) {
-            return 0; // trailers after the final head are valid but unused
+            // Trailing HEADERS carries END_STREAM; ignoring it hangs the read.
+            if ((frame.flags & h2::H2_FLAG_END_STREAM) != 0) {
+                m_complete = true;
+                return 1;
+            }
+            return 0;
         }
         std::optional<int> block_status;
         for (const auto &field : fields) {
@@ -600,6 +608,12 @@ class H2ResponseReader {
             if (field.name.empty() || field.name.front() == ':') {
                 continue;
             }
+            if (!is_http_token(field.name) || contains_invalid_field_value(field.value) ||
+                std::any_of(field.name.begin(), field.name.end(),
+                            [](unsigned char c) { return c >= 'A' && c <= 'Z'; })) {
+                m_error = make_error_code(std::errc::protocol_error);
+                return -1;
+            }
             m_response.headers.add(field.name, field.value);
         }
         m_response_headers = true;
@@ -615,11 +629,25 @@ class H2ResponseReader {
         if (frame.stream_id != 1) {
             return 0;
         }
-        if (m_response.body.size() + payload.size() > m_max_body_bytes) {
+        std::string_view data = payload;
+        if ((frame.flags & h2::H2_FLAG_PADDED) != 0) {
+            if (data.empty()) {
+                m_error = make_error_code(std::errc::protocol_error);
+                return -1;
+            }
+            const std::size_t padding = static_cast<unsigned char>(data.front());
+            data.remove_prefix(1);
+            if (data.size() < padding) {
+                m_error = make_error_code(std::errc::protocol_error);
+                return -1;
+            }
+            data.remove_suffix(padding);
+        }
+        if (m_response.body.size() + data.size() > m_max_body_bytes) {
             m_error = make_error_code(std::errc::message_size);
             return -1;
         }
-        m_response.body.append(payload);
+        m_response.body.append(data);
         if ((frame.flags & h2::H2_FLAG_END_STREAM) != 0) {
             if (!m_response_headers) {
                 m_error = make_error_code(std::errc::protocol_error);
@@ -1359,6 +1387,9 @@ capy::task<Result<std::unique_ptr<SseStream>>> sse_handshake(Stream stream, cons
     request += url.authority;
     request += "\r\naccept: text/event-stream\r\ncache-control: no-cache\r\n";
     if (!options.last_event_id.empty()) {
+        if (contains_invalid_field_value(options.last_event_id)) {
+            co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::invalid_argument), nullptr};
+        }
         request += "last-event-id: ";
         request += options.last_event_id;
         request += "\r\n";

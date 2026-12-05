@@ -313,6 +313,10 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
             }
         }
         if (stream_id == m_stream_id && !m_end) {
+            if (!m_head_seen) {
+                fail(make_error_code(std::errc::connection_reset));
+                return;
+            }
             m_end = true;
             maybe_complete();
         }
@@ -856,7 +860,12 @@ inline SSL_CTX *make_client_ssl_ctx(const H3ClientConfig &config) {
         return nullptr;
     }
     SSL_CTX_set_verify(ctx, config.verify_peer ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, nullptr);
-    if (!config.ca_file.empty() && SSL_CTX_load_verify_locations(ctx, config.ca_file.c_str(), nullptr) != 1) {
+    if (!config.ca_file.empty()) {
+        if (SSL_CTX_load_verify_locations(ctx, config.ca_file.c_str(), nullptr) != 1) {
+            SSL_CTX_free(ctx);
+            return nullptr;
+        }
+    } else if (config.verify_peer && SSL_CTX_set_default_verify_paths(ctx) != 1) {
         SSL_CTX_free(ctx);
         return nullptr;
     }

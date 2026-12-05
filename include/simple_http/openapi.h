@@ -256,7 +256,7 @@ struct BodyError {
 template <typename TReq> capy::task<std::optional<TReq>> async_read_body(Request &req, BodyError &err) {
     auto [ec, raw] = co_await req.body().read_all();
     if (ec) {
-        err = {400, "request body unreadable"};
+        err = {ec == std::errc::message_size ? 413 : 400, "request body unreadable"};
         co_return std::nullopt;
     }
     TReq out{};

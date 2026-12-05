@@ -345,7 +345,8 @@ inline Middleware session(std::shared_ptr<SessionStore> store, SessionConfig con
         SessionData data;
         if (cookie && !cookie->empty()) {
             auto [ec, loaded] = co_await store->load(*cookie);
-            if (!ec && loaded) {
+            // Stores are not required to enforce expiry; do it here as well.
+            if (!ec && loaded && (loaded->expires_unix == 0 || loaded->expires_unix > now_unix())) {
                 id.assign(*cookie);
                 data = std::move(*loaded);
             }

@@ -400,7 +400,7 @@ class H1Parser {
         }
         for (char ch : target) {
             const auto c = static_cast<unsigned char>(ch);
-            if (c <= 0x20 || c == 0x7F) { // SP is the delimiter; TAB/other C0/DEL invalid
+            if (c <= 0x20 || c == 0x7F || c == '\\') { // SP is the delimiter; C0/DEL/backslash invalid
                 m_error = 40006;
                 return false;
             }

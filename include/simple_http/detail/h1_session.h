@@ -526,7 +526,9 @@ inline bool request_keep_alive(const ParsedHead &head) {
 
 inline std::string peer_string(const corosio::tcp_socket &socket) {
     const corosio::endpoint peer = socket.remote_endpoint();
-    return peer.address().to_string() + ":" + std::to_string(peer.port());
+    const std::string address = peer.address().to_string();
+    const bool v6 = address.find(':') != std::string::npos;
+    return (v6 ? "[" + address + "]" : address) + ":" + std::to_string(peer.port());
 }
 
 // RFC 9113 §3.2: h2c Upgrade requires HTTP/1.1, `Connection: Upgrade,
@@ -703,7 +705,7 @@ template <ByteStream Stream> struct H1CancelState {
 
 template <ByteStream Stream>
 capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::string peer, std::string initial = {},
-                         bool secure = false, const H2cUpgradeConfig *h2c = nullptr,
+                         bool secure = false, std::optional<H2cUpgradeConfig> h2c = std::nullopt,
                          corosio::io_context *context = nullptr) {
     std::string input = std::move(initial);
     for (;;) {
@@ -722,6 +724,12 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         const Version version = head.version;
         const bool head_request = method == Method::Head;
         const bool keep_alive = detail::request_keep_alive(head);
+
+        // RFC 9112 §3.2.2: absolute-form overrides the Host field.
+        if (head.absolute_form) {
+            head.headers.erase("host");
+            head.headers.add_lower("host", head.authority);
+        }
 
         // RFC 9112 §3.2: HTTP/1.1 requires exactly one Host; duplicates are a
         // smuggling vector on every version.
@@ -745,7 +753,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         // stream 1. Only bodyless requests are upgraded; a request with a body
         // must have been sent before the 101, and this server does not replay
         // bodies across the switch.
-        if (h2c != nullptr && h2c->context != nullptr && mode == BodyMode::none && detail::is_h2c_upgrade(head)) {
+        if (h2c.has_value() && h2c->context != nullptr && mode == BodyMode::none && detail::is_h2c_upgrade(head)) {
             h2::H2UpgradeRequest replay;
             replay.method = method;
             replay.method_token = head.method_token;

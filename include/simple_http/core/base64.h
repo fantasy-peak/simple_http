@@ -144,6 +144,7 @@ namespace detail {
 // service reads it as a different string.
 inline std::optional<std::string> base64_decode_strict_alphabet(const std::array<int, 256> &rev, std::string_view in) {
     std::size_t padding = 0;
+    std::size_t chars = 0;
     bool padding_seen = false;
     for (const unsigned char c : in) {
         if (c == '=') {
@@ -156,6 +157,11 @@ inline std::optional<std::string> base64_decode_strict_alphabet(const std::array
         if (padding_seen || rev[c] == -1) {
             return std::nullopt;
         }
+        ++chars;
+    }
+    // A single leftover symbol cannot encode a byte (RFC 4648 §3.2).
+    if (chars % 4 == 1) {
+        return std::nullopt;
     }
     if (padding != 0 && in.size() % 4 != 0) {
         return std::nullopt;

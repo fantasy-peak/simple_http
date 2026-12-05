@@ -138,6 +138,10 @@ class ClientStream {
         m_request_finished = true;
         std::string frame = "0\r\n";
         for (const auto &field : fields.fields()) {
+            if (is_forbidden_trailer_field(field.first) || !is_http_token(field.first) ||
+                contains_invalid_field_value(field.second)) {
+                co_return make_error_code(std::errc::invalid_argument);
+            }
             frame += field.first;
             frame += ": ";
             frame += field.second;

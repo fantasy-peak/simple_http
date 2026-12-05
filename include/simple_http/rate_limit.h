@@ -238,7 +238,18 @@ namespace detail {
 // The default per-request key: the peer address. real_ip() writes the
 // forwarded client back into Request::peer(), so a proxied address throttles
 // together wherever it appears.
-inline std::string request_key(const Request &req) { return std::string{req.peer()}; }
+inline std::string request_key(const Request &req) {
+    const std::string_view peer = req.peer();
+    if (!peer.empty() && peer.front() == '[') {
+        const auto close = peer.find(']');
+        return close == std::string_view::npos ? std::string{peer} : std::string{peer.substr(1, close - 1)};
+    }
+    const auto colon = peer.rfind(':');
+    if (colon != std::string_view::npos && peer.find(':') == colon) {
+        return std::string{peer.substr(0, colon)};
+    }
+    return std::string{peer};
+}
 
 // The one rejection shape both forms share.
 inline capy::task<void> reject(Response &res, std::int64_t retry_after) {

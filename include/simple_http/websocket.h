@@ -267,10 +267,13 @@ class WebSocket {
             m_closed = true;
             co_return Error{};
         }
-        std::string payload = ws_close_payload(code);
-        if (reason.size() > 123) {
-            reason = reason.substr(0, 123);
+        if (!ws_valid_close_code(code) || !valid_utf8(reason)) {
+            co_return make_error_code(std::errc::invalid_argument);
         }
+        if (reason.size() > 123) {
+            reason = truncate_utf8(reason, 123);
+        }
+        std::string payload = ws_close_payload(code);
         payload.append(reason);
         const auto ec = co_await send_close(payload);
         m_closed = true;
@@ -281,6 +284,18 @@ class WebSocket {
     static bool valid_utf8(std::string_view bytes) {
         Utf8Validator validator;
         return validator.feed(bytes) && validator.complete();
+    }
+
+    // Longest prefix of `text` no longer than `max`, ending on a codepoint.
+    static std::string_view truncate_utf8(std::string_view text, std::size_t max) {
+        if (text.size() <= max) {
+            return text;
+        }
+        std::size_t end = max;
+        while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) {
+            --end;
+        }
+        return text.substr(0, end);
     }
 
     static std::uint16_t inflate_close_code(WsInflateStatus status) {
@@ -334,7 +349,7 @@ class WebSocket {
         frame.append(header.data(), header_size);
         if (m_options.mask_frames) {
             unsigned char key[4]{};
-            if (RAND_bytes(key, static_cast<int>(sizeof(key))) != 1) {
+            if (!ws_fill_mask_key(key)) {
                 co_return make_error_code(std::errc::io_error);
             }
             frame[1] = static_cast<char>(static_cast<unsigned char>(frame[1]) | 0x80U);
@@ -368,7 +383,7 @@ class WebSocket {
     capy::task<void> acknowledge_close(std::string_view payload) {
         std::uint16_t code = ws_close::normal;
         if (payload.size() == 1) {
-            m_closed = true;
+            co_await fail(ws_close::protocol_error, make_error_code(std::errc::protocol_error));
             co_return;
         }
         if (payload.size() >= 2) {

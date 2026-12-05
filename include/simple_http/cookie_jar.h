@@ -83,6 +83,10 @@ class CookieJar {
     // pass a real PSL-backed predicate for that.
     using PublicSuffixFn = std::function<bool(std::string_view)>;
 
+    // Bound the jar: a hostile origin must not grow it without limit.
+    static constexpr std::size_t kMaxCookies = 1024;
+    static constexpr std::size_t kMaxCookieBytes = 4096;
+
     CookieJar() = default;
     explicit CookieJar(PublicSuffixFn is_public_suffix) : m_public_suffix(std::move(is_public_suffix)) {}
 
@@ -130,7 +134,9 @@ class CookieJar {
                                                       existing.path == incoming.path;
                                            }),
                             m_cookies.end());
-            if (!expired(incoming)) {
+            const std::size_t cookie_bytes =
+                incoming.name.size() + incoming.value.size() + incoming.domain.size() + incoming.path.size();
+            if (!expired(incoming) && cookie_bytes <= kMaxCookieBytes && m_cookies.size() < kMaxCookies) {
                 m_cookies.push_back(std::move(*cookie));
             }
         }

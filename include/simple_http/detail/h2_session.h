@@ -18,7 +18,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -172,6 +171,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     H2Connection &operator=(const H2Connection &) = delete;
 
     [[nodiscard]] std::uint32_t peer_max_frame_size() const noexcept { return m_peer_max_frame_size; }
+    [[nodiscard]] std::uint32_t effective_max_frame_size() const noexcept {
+        return std::clamp(m_limits.max_frame_size, h2_default_max_frame_size, h2_max_frame_size_limit);
+    }
     [[nodiscard]] bool closing() const noexcept { return m_closing; }
 
     capy::task<Error> send_response_head(std::uint32_t id, std::string block, bool end_stream) {
@@ -192,9 +194,17 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     }
 
     capy::task<Error> send_response_data(std::uint32_t id, std::string_view data, bool end_stream) {
+        if (m_closing) {
+            co_return make_error_code(std::errc::operation_canceled);
+        }
+        auto it = m_streams.find(id);
+        if (it == m_streams.end() || it->second->reset) {
+            co_return make_error_code(std::errc::operation_canceled);
+        }
         if (data.empty()) {
             if (end_stream) {
                 append_frame(id, H2FrameType::Data, H2_FLAG_END_STREAM, {});
+                it->second->local_end = true;
             }
             co_return Error{};
         }
@@ -254,7 +264,6 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     }
 
     capy::task<Error> reset_stream(std::uint32_t id, std::uint32_t code) {
-        m_reset_streams.insert(id);
         const auto it = m_streams.find(id);
         if (it != m_streams.end()) {
             it->second->reset = true;
@@ -370,7 +379,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             if (!parse_frame_header(in_view(0, kH2FrameHeaderSize), frame)) {
                 break;
             }
-            if (frame.length > m_limits.max_frame_size) {
+            if (frame.length > effective_max_frame_size()) {
                 co_await send_goaway(H2_FRAME_SIZE_ERROR);
                 break;
             }
@@ -392,7 +401,6 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             m_dispatch.clear();
         }
         m_waiting.clear();
-        m_queued = 0;
         m_dispatch_ready.set();
         m_out_ready.set();
         for (auto &[id, stream] : m_streams) {
@@ -496,7 +504,6 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 co_await send_goaway(H2_PROTOCOL_ERROR);
                 co_return false;
             }
-            m_reset_streams.insert(frame.stream_id);
             // Bytes received but never delivered to a handler are discarded with
             // the stream; their connection-level credit must still come back.
             const auto return_unread = [this](const std::shared_ptr<H2Stream> &stream) {
@@ -530,9 +537,6 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             if (waiting != m_waiting.end()) {
                 return_unread(*waiting);
                 m_waiting.erase(waiting);
-                if (m_queued > 0) {
-                    --m_queued;
-                }
             }
             co_return true;
         }
@@ -934,12 +938,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         // wait in a bounded queue; overflowing it is ENHANCE_YOUR_CALM (not a
         // per-stream refusal), which is what the h2raw probe asserts.
         if (m_active >= m_limits.max_concurrent_streams) {
-            if (m_queued >= m_limits.effective_max_queued_streams()) {
+            if (m_waiting.size() >= m_limits.effective_max_queued_streams()) {
                 co_await send_goaway(H2_ENHANCE_YOUR_CALM);
                 co_return false;
             }
             m_waiting.push_back(std::move(stream));
-            ++m_queued;
             co_return true;
         }
         m_active++;
@@ -951,6 +954,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     capy::task<void> handle_data(const H2FrameHeader &frame, std::string_view payload) {
         if (frame.stream_id == 0 || frame.stream_id > m_last_stream_id) {
             (void)co_await send_goaway(H2_PROTOCOL_ERROR);
+            m_closing = true;
             co_return;
         }
         const auto it = m_streams.find(frame.stream_id);
@@ -976,6 +980,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         stream.recv_window -= flow;
         if (m_recv_window < 0) {
             (void)co_await send_goaway(H2_FLOW_CONTROL_ERROR);
+            m_closing = true;
             co_return;
         }
         if (stream.recv_window < 0) {
@@ -987,12 +992,14 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         if ((frame.flags & H2_FLAG_PADDED) != 0) {
             if (data.empty()) {
                 (void)co_await send_goaway(H2_PROTOCOL_ERROR);
+                m_closing = true;
                 co_return;
             }
             const std::size_t padding = static_cast<unsigned char>(data.front());
             data.remove_prefix(1);
             if (data.size() < padding) {
                 (void)co_await send_goaway(H2_PROTOCOL_ERROR);
+                m_closing = true;
                 co_return;
             }
             data.remove_suffix(padding);
@@ -1119,7 +1126,6 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             return;
         }
         stream.reset = true;
-        m_reset_streams.insert(id);
         if (stream.body) {
             stream.body->fail(make_error_code(std::errc::operation_canceled));
         }
@@ -1200,6 +1206,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             stream->recv_unconsumed = 0;
             m_recv_window += static_cast<std::int64_t>(restore);
             append_frame(0, H2FrameType::WindowUpdate, 0, encode_u32(static_cast<std::uint32_t>(restore)));
+        }
+        // A handler that began a response but returned without finishing it
+        // must not leave the stream open forever.
+        if (!stream->reset && !response.finished() && !stream->local_end) {
+            (void)co_await sink.reset(H2_INTERNAL_ERROR);
         }
     }
 
@@ -1450,9 +1461,6 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             while (!m_waiting.empty()) {
                 auto next = std::move(m_waiting.front());
                 m_waiting.pop_front();
-                if (m_queued > 0) {
-                    --m_queued;
-                }
                 if (next->reset) {
                     continue;
                 }
@@ -1516,7 +1524,6 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                     touch_activity();
                 }
                 if (ec) {
-                    m_write_failed = true;
                     m_closing = true;
                     m_out_ready.set();
                     m_writer_done.set();
@@ -1553,7 +1560,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         };
         put(H2_SETTINGS_MAX_CONCURRENT_STREAMS, m_limits.max_concurrent_streams);
         put(H2_SETTINGS_INITIAL_WINDOW_SIZE, static_cast<std::uint32_t>(m_limits.initial_window));
-        put(H2_SETTINGS_MAX_FRAME_SIZE, h2_default_max_frame_size);
+        put(H2_SETTINGS_MAX_FRAME_SIZE, effective_max_frame_size());
         put(H2_SETTINGS_MAX_HEADER_LIST_SIZE, static_cast<std::uint32_t>(m_limits.max_header_list_size));
         // RFC 8441: advertise that this endpoint accepts extended CONNECT.
         put(H2_SETTINGS_ENABLE_CONNECT_PROTOCOL, m_limits.enable_connect_protocol ? 1U : 0U);
@@ -1582,18 +1589,15 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     std::string m_writing;
     capy::async_event m_out_ready;
     capy::async_event m_writer_done;
-    bool m_write_failed = false;
     capy::async_event m_send_ready;
     capy::async_event m_out_drained;
     capy::async_event m_idle;
     std::unordered_map<std::uint32_t, std::shared_ptr<H2Stream>> m_streams;
-    std::unordered_set<std::uint32_t> m_reset_streams;
     std::string m_in;
     std::size_t m_in_off = 0;
     std::deque<std::shared_ptr<H2Stream>> m_dispatch;
     // Streams past the executing-handler cap wait here (Rapid Reset defense).
     std::deque<std::shared_ptr<H2Stream>> m_waiting;
-    std::size_t m_queued = 0;
     std::optional<H2UpgradeRequest> m_upgrade;
     capy::async_event m_dispatch_ready;
     std::string m_header_block;

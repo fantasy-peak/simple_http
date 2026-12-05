@@ -45,10 +45,7 @@
 #include "simple_http/quic/ngtcp2_config.h"
 #include "simple_http/quic/ngtcp2_crypto.h"
 #include "simple_http/quic/protocol.h"
-#include "simple_http/quic/tls.h"
 #include <boost/capy/cond.hpp>
-#include <boost/corosio/delay.hpp>
-#include <boost/corosio/io_context.hpp>
 
 #include <algorithm>
 #include <array>
@@ -538,8 +535,10 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
                                          span<const std::uint8_t>{event.data.data(), event.data.size()});
             }
         }
-        if (m_closed)
+        if (m_closed && !m_closed_notified) {
+            m_closed_notified = true;
             protocol->on_connection_closed();
+        }
         poke();
     }
 
@@ -753,6 +752,7 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
     bool m_in_read_pkt{false};
     bool m_close_deferred{false};
     ngtcp2_ccerr m_last_error{};
+    std::string m_close_reason;
     ngtcp2_cid m_scid{};
     // The endpoint's reset secret. The advertised stateless reset token and the
     // endpoint's answers to stale packets must both be derived from it.
@@ -800,6 +800,7 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
     std::vector<std::uint8_t> m_flush_scratch;
 
     bool m_closed{false};
+    bool m_closed_notified{false};
     // Guards run(): the endpoint creates a connection and the server's serve
     // callback starts it exactly once. A second run would install a second
     // loop over the same ngtcp2 connection.
@@ -1288,10 +1289,12 @@ inline void QuicConnection::close(std::uint64_t app_error_code, std::string_view
         close_now();
         return;
     }
-    // An application close carries the HTTP/3 error code; ngtcp2 frames it as
-    // CONNECTION_CLOSE with error code 0x1d (RFC 9000 §19.19).
+    // ngtcp2 keeps the reason pointer, so the connection must own the bytes
+    // until finish_close() writes them.
+    m_close_reason.assign(reason);
     ngtcp2_ccerr_set_application_error(&m_last_error, app_error_code,
-                                       reinterpret_cast<const std::uint8_t *>(reason.data()), reason.size());
+                                       reinterpret_cast<const std::uint8_t *>(m_close_reason.data()),
+                                       m_close_reason.size());
     m_has_error = true;
     close_now();
 }
@@ -1357,6 +1360,9 @@ inline ngtcp2_ssize QuicConnection::write_pkt(ngtcp2_path *path, ngtcp2_pkt_info
     // exceptions are the close and shutdown calls — which is exactly what the
     // block/stop paths below need. Everything here is therefore either a local
     // computation or one of those few allowed calls.
+    // Once an error keeps the packet build open, ngtcp2 forbids other calls
+    // until writev_stream returns 0, a positive length, or another error.
+    bool write_more{false};
     for (;;) {
         std::int64_t stream_id = -1;
         int fin = 0;
@@ -1364,7 +1370,7 @@ inline ngtcp2_ssize QuicConnection::write_pkt(ngtcp2_path *path, ngtcp2_pkt_info
 
         std::uint64_t engine_error = 0;
         const std::shared_ptr<Protocol> proto = protocol();
-        if (proto != nullptr && ngtcp2_conn_get_max_data_left2(m_conn) > 0) {
+        if (proto != nullptr && (write_more || ngtcp2_conn_get_max_data_left2(m_conn) > 0)) {
             const StreamData sd = proto->next_stream_data();
             engine_error = sd.error;
             if (sd.error == 0 && sd.stream_id >= 0) {
@@ -1411,17 +1417,25 @@ inline ngtcp2_ssize QuicConnection::write_pkt(ngtcp2_path *path, ngtcp2_pkt_info
             case NGTCP2_ERR_STREAM_DATA_BLOCKED:
                 // The peer's stream window is full. nghttp3 has to stop
                 // offering this stream until MAX_STREAM_DATA arrives.
+                write_more = true;
                 proto->on_stream_blocked(stream_id);
                 continue;
             case NGTCP2_ERR_STREAM_SHUT_WR:
                 // The stream is gone from the sending side — the peer reset
                 // it, or we did. nghttp3 has to stop writing to it.
+                write_more = true;
+                proto->on_stream_shut_wr(stream_id);
+                continue;
+            case NGTCP2_ERR_STREAM_NOT_FOUND:
+                // ngtcp2 already dropped the stream; tell nghttp3 the same.
+                write_more = true;
                 proto->on_stream_shut_wr(stream_id);
                 continue;
             case NGTCP2_ERR_WRITE_MORE:
                 // Accepted into a packet that is already being built. The
                 // offset has to advance by exactly what ngtcp2 took, or the
                 // same bytes are offered again forever.
+                write_more = true;
                 proto->on_stream_data_written(stream_id, static_cast<std::size_t>(datalen));
                 continue;
             default:
@@ -1543,8 +1557,10 @@ inline void QuicConnection::finish_close() {
     }
 
     // Release the engine and anyone waiting: nothing will feed them again.
-    if (auto proto = protocol())
+    if (const auto proto = protocol(); proto != nullptr && !m_closed_notified) {
+        m_closed_notified = true;
         proto->on_connection_closed();
+    }
     // The closed event is a latch: every current and future await_closed()
     // returns. The wake event ends the run loop.
     m_closed_event.set();
@@ -1621,11 +1637,10 @@ inline int QuicConnection::cb_acked_stream_data_offset(ngtcp2_conn *, std::int64
 inline int QuicConnection::cb_stream_close(ngtcp2_conn *conn, std::uint32_t flags, std::int64_t stream_id,
                                            std::uint64_t app_error_code, void *user_data, void *) noexcept {
     auto *self = from(user_data);
-    // Hand the stream slot back. `ngtcp2_is_bidi_stream` and bit 0 together
-    // spell "the client opened this one" — this is a server, so streams we
-    // initiate are the other parity, and crediting those would be crediting
-    // ourselves.
-    if (ngtcp2_is_bidi_stream(stream_id) != 0 && (stream_id & 0x1) == 0) {
+    // Credit only streams the peer initiated: client streams are even,
+    // server streams odd.
+    const bool peer_initiated = self->m_client ? (stream_id & 0x1) != 0 : (stream_id & 0x1) == 0;
+    if (ngtcp2_is_bidi_stream(stream_id) != 0 && peer_initiated) {
         ngtcp2_conn_extend_max_streams_bidi(conn, 1);
     }
     if (auto proto = self->protocol()) {

@@ -72,7 +72,9 @@ class HpackDecoder {
 
     // True when the last decode() stopped because the decoded list exceeded the
     // cap (a stream error, not a compression error). Reset at each decode().
-    bool header_list_too_large() const { return m_list_too_large; }
+    // A malformed block that also crossed the cap is a compression error, so
+    // the connection-level error takes precedence.
+    bool header_list_too_large() const { return m_list_too_large && !m_compression_error; }
 
     // True when the last decode() returned false because the block itself was
     // malformed (truncated integer/string, bad index, ...). This is distinct

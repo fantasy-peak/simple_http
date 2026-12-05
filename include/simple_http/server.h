@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <semaphore>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -26,6 +27,7 @@
 #include <utility>
 
 #include "simple_http/config.h"
+#include "simple_http/core/logging.h"
 #include "simple_http/detail/h1_session.h"
 #include "simple_http/detail/h2_session.h"
 #include "simple_http/middleware.h"
@@ -40,7 +42,6 @@
 #include <boost/corosio/socket_option.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
 #include <boost/corosio/tcp_socket.hpp>
-#include <boost/corosio/timeout.hpp>
 #include <boost/corosio/tls_context.hpp>
 #include <boost/corosio/tls_stream.hpp>
 
@@ -146,9 +147,8 @@ capy::task<> plain_session(Stream stream, Router &router, const TcpListenerConfi
     if (initial == h2::kH2ClientPreface) {
         co_await h2::session(std::move(stream), router, config.h2, std::move(peer), context, std::move(initial));
     } else {
-        h1::H2cUpgradeConfig h2c{config.h2, &context};
-        co_await h1::session(std::move(stream), router, config.limits, std::move(peer), std::move(initial), false, &h2c,
-                             &context);
+        co_await h1::session(std::move(stream), router, config.limits, std::move(peer), std::move(initial), false,
+                             h1::H2cUpgradeConfig{config.h2, &context}, &context);
     }
 }
 
@@ -163,7 +163,8 @@ inline capy::task<> tls_session(corosio::tcp_socket socket, const corosio::tls_c
     if (alpn == "h2" && config.tls.has_value() && config.tls->h2) {
         co_await h2::session(std::move(tls), router, config.h2, std::move(peer), io_context, {}, true);
     } else if (alpn.empty() || alpn == "http/1.1") {
-        co_await h1::session(std::move(tls), router, config.limits, std::move(peer), {}, true, nullptr, &io_context);
+        co_await h1::session(std::move(tls), router, config.limits, std::move(peer), {}, true, std::nullopt,
+                             &io_context);
     }
 }
 
@@ -224,18 +225,19 @@ inline capy::task<> accept_loop(corosio::io_context &context, corosio::tcp_accep
                 counted_session(plain_session(std::move(peer), router, listener.config, std::move(peer_text), context),
                                 &runtime, listener.active.get()));
             break;
-        case PlaintextProtocols::Http1WithH2cUpgrade: {
-            h1::H2cUpgradeConfig h2c{listener.config.h2, &context};
-            capy::run_async(executor)(counted_session(h1::session(std::move(peer), router, listener.config.limits,
-                                                                  std::move(peer_text), {}, false, &h2c, &context),
-                                                      &runtime, listener.active.get()));
+        case PlaintextProtocols::Http1WithH2cUpgrade:
+            // By value: the coroutine frame must own it across suspension.
+            capy::run_async(executor)(
+                counted_session(h1::session(std::move(peer), router, listener.config.limits, std::move(peer_text), {},
+                                            false, h1::H2cUpgradeConfig{listener.config.h2, &context}, &context),
+                                &runtime, listener.active.get()));
             break;
-        }
         case PlaintextProtocols::Http1:
         default:
-            capy::run_async(executor)(counted_session(h1::session(std::move(peer), router, listener.config.limits,
-                                                                  std::move(peer_text), {}, false, nullptr, &context),
-                                                      &runtime, listener.active.get()));
+            capy::run_async(executor)(
+                counted_session(h1::session(std::move(peer), router, listener.config.limits, std::move(peer_text), {},
+                                            false, std::nullopt, &context),
+                                &runtime, listener.active.get()));
             break;
         }
     }
@@ -336,6 +338,7 @@ class Server {
                 return ec;
             }
 #endif
+            m_router.freeze_state();
             for (auto &worker : m_workers) {
                 worker->thread = std::thread([context = &worker->context] { context->run(); });
             }
@@ -349,6 +352,16 @@ class Server {
 
     void stop() noexcept {
         if (!m_started) {
+            return;
+        }
+        // A handler may call stop(); joining its own thread would terminate.
+        // Request the stop and let the owning thread finish the teardown.
+        if (on_worker_thread()) {
+            m_runtime.draining.store(true, std::memory_order_relaxed);
+            for (auto &worker : m_workers) {
+                worker->context.stop();
+            }
+            SIMPLE_HTTP_ERROR_LOG("Server::stop() from a worker thread; deferring shutdown");
             return;
         }
         m_started = false;
@@ -467,7 +480,11 @@ class Server {
     }
 
     template <typename T> Server &state(std::shared_ptr<T> value) {
-        m_router.state<T>(std::move(value));
+        if (m_started) {
+            SIMPLE_HTTP_ERROR_LOG("Server::state() after start() ignored");
+        } else {
+            m_router.state<T>(std::move(value));
+        }
         return *this;
     }
 
@@ -517,9 +534,24 @@ class Server {
     // The first worker's io_context. Valid after start(); with
     // worker_threads == 1 this is the executor handlers run on, which is what
     // a handler needs to construct a Client or timer without hopping threads.
-    [[nodiscard]] corosio::io_context &context() noexcept { return m_workers.front()->context; }
+    [[nodiscard]] corosio::io_context &context() {
+        if (m_workers.empty()) {
+            throw std::logic_error("Server::context() requires a started server");
+        }
+        return m_workers.front()->context;
+    }
 
   private:
+    [[nodiscard]] bool on_worker_thread() const noexcept {
+        const auto self = std::this_thread::get_id();
+        for (const auto &worker : m_workers) {
+            if (worker->thread.get_id() == self) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     struct Worker {
         corosio::io_context context{1};
         std::vector<std::optional<corosio::tcp_acceptor>> acceptors;

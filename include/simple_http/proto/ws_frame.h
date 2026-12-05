@@ -234,6 +234,9 @@ class WsFrameParser {
         // (std::length_error escaping an io_context handler).
         if (len7 == 127 && (payload_len & (std::uint64_t{1} << 63)) != 0)
             return Status::Error;
+        // RFC 6455 §5.2: the minimal length encoding MUST be used.
+        if ((len7 == 126 && payload_len < 126) || (len7 == 127 && payload_len <= 0xFFFF))
+            return Status::Error;
         if (payload_len > m_max_payload)
             return Status::Error;
 

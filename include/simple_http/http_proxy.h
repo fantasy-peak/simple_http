@@ -152,6 +152,10 @@ inline capy::task<void> run_http_proxy(Request &req, Response &res, const HttpPr
             co_return;
         }
     }
+    if (code < 100 || code > 599) {
+        co_await fail(status::bad_gateway, make_error_code(std::errc::protocol_error), "bad gateway");
+        co_return;
+    }
 
     const auto outbound_tokens = connection_tokens(headers);
     std::vector<std::pair<std::string, std::string>> seen;

@@ -177,6 +177,22 @@ TEST_CASE("client: an h2 1xx header block is not latched as final", "[review][cl
     CHECK(response.status == 200);
 }
 
+TEST_CASE("client: h2 response trailers complete the stream", "[review][client][h2]") {
+    ScriptedStream stream;
+    stream.in = h2_frame(4, 0, 0, {});
+    stream.in += h2_frame(1, 0x4, 1, std::string_view("\x88", 1)); // 200, END_HEADERS
+    std::string trailers;
+    h2::hpack_append_literal(trailers, "x-trailer", "v");
+    stream.in += h2_frame(1, 0x5, 1, trailers); // trailers, END_HEADERS|END_STREAM
+
+    ClientConfig config;
+    detail::H2FrameReader<ScriptedStream> reader(stream, {});
+    auto result = run_result(detail::read_h2_stream1(stream, reader, config));
+    auto [ec, response] = std::move(result);
+    CHECK(ec == Error{});
+    CHECK(response.status == 200);
+}
+
 TEST_CASE("client: h2 response header accumulation is bounded", "[review][client][h2]") {
     ScriptedStream stream;
     stream.in = h2_frame(4, 0, 0, {});
@@ -506,7 +522,7 @@ TEST_CASE("h1: a non-std exception from a handler still produces 500", "[review]
     bool escaped = false;
     auto runner = [&]() -> capy::task<> {
         try {
-            co_await h1::session(std::move(stream), router, limits, "peer", {}, false, nullptr, &context);
+            co_await h1::session(std::move(stream), router, limits, "peer", {}, false, std::nullopt, &context);
         } catch (int) {
             escaped = true;
         }
@@ -1051,4 +1067,15 @@ TEST_CASE("h2: an early response returns unread connection credit", "[review][h2
     }
     CHECK(ran);
     CHECK(credited);
+}
+
+TEST_CASE("app state: frozen registry ignores late writes", "[review][state]") {
+    AppStateRegistry registry;
+    auto first = std::make_shared<int>(1);
+    registry.set(first);
+    registry.freeze();
+
+    auto second = std::make_shared<int>(2);
+    registry.set(second);
+    CHECK(registry.get<int>() == first);
 }

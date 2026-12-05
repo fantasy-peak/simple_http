@@ -409,7 +409,6 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine>, public qui
         if (auto it = m_streams.find(stream_id); it != m_streams.end()) {
             Stream &stream = *it->second;
             stream.out_aborted = true;
-            stream.reset_by_peer = true;
             stream.reset = true; // a queued stream must not be dispatched
             drop_queued(stream_id);
             if (stream.body)
@@ -852,7 +851,6 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine>, public qui
         if (it != m_streams.end())
             return it->second;
         auto stream = std::make_shared<Stream>();
-        stream->id = stream_id;
         stream->body = std::make_shared<ByteQueue>(kBodyQueueFrames);
         // Credit inbound request-body bytes back as the handler consumes them;
         // without this the connection receive window is spent exactly once.

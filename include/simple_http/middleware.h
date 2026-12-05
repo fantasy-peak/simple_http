@@ -50,7 +50,6 @@
 #include "simple_http/response.h"
 #include "simple_http/router.h" // Middleware, Next
 #include <boost/capy/cond.hpp>
-#include <boost/corosio/timeout.hpp>
 
 namespace simple_http {
 
@@ -585,17 +584,6 @@ inline bool ip_covered_with_host(std::string_view entry, std::string_view ip, co
     return true;
 }
 
-inline bool ip_covered(std::string_view entry, std::string_view ip) {
-    if (entry.find('/') == std::string_view::npos) {
-        return iequals_ci(entry, ip);
-    }
-    IpAddress host;
-    if (!parse_ip(ip, host)) {
-        return false;
-    }
-    return ip_covered_with_host(entry, ip, host);
-}
-
 inline bool peer_is_trusted(std::string_view peer, const std::vector<std::string> &trusted) {
     // Parse the peer at most once instead of once per trusted entry.
     bool have_peer = false;
@@ -683,117 +671,6 @@ inline Middleware real_ip(std::vector<std::string> trusted_proxies = {}) {
 
 namespace detail {
 
-// Why a path was refused.
-enum class PathError {
-    None,
-    Malformed, // not an origin-form path, a control byte, or a bad escape
-    Traversal, // a ".." segment survived decoding
-    TooLong,   // length/segment-count bound exceeded
-};
-
-// Bounds, deliberately independent of any header-size budget: an HPACK-decoded
-// `:path` is not subject to the header block limit.
-inline constexpr std::size_t kMaxPathBytes = 2048;
-inline constexpr std::size_t kMaxSegmentBytes = 255;
-inline constexpr std::size_t kMaxSegments = 32;
-
-// Decodes a request path and reduces it to a canonical lookup key: always
-// starts with '/', never ends with '/' except for the root, and carries no
-// empty, "." or ".." segments. Percent-encoded separators are refused outright
-// so no escape can create a segment boundary after the ".." test.
-inline std::optional<std::string> decode_and_normalize(std::string_view raw, PathError &err) {
-    err = PathError::None;
-
-    if (raw.empty() || raw.front() != '/') {
-        err = PathError::Malformed;
-        return std::nullopt;
-    }
-    if (raw.size() > kMaxPathBytes) {
-        err = PathError::TooLong;
-        return std::nullopt;
-    }
-
-    std::vector<std::string> segments;
-    std::string cur;
-    cur.reserve(64);
-
-    auto push_segment = [&]() -> bool {
-        if (cur.empty() || cur == ".") {
-            cur.clear();
-            return true; // collapse "//" and "/./"
-        }
-        if (cur == "..") {
-            err = PathError::Traversal;
-            return false;
-        }
-        if (cur.size() > kMaxSegmentBytes || segments.size() >= kMaxSegments) {
-            err = PathError::TooLong;
-            return false;
-        }
-        segments.push_back(cur);
-        cur.clear();
-        return true;
-    };
-
-    for (std::size_t i = 0; i < raw.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(raw[i]);
-
-        // Space and every control byte, plus DEL, must arrive escaped.
-        if (c <= 0x20 || c == 0x7F) {
-            err = PathError::Malformed;
-            return std::nullopt;
-        }
-        if (c == '\\') {
-            err = PathError::Malformed; // backslash confusion
-            return std::nullopt;
-        }
-
-        if (c != '%') {
-            if (c == '/') {
-                if (!push_segment()) {
-                    return std::nullopt;
-                }
-            } else {
-                cur.push_back(static_cast<char>(c));
-            }
-            continue;
-        }
-
-        if (i + 2 >= raw.size()) {
-            err = PathError::Malformed;
-            return std::nullopt;
-        }
-        const int hi = hex_digit_value(raw[i + 1]);
-        const int lo = hex_digit_value(raw[i + 2]);
-        if (hi < 0 || lo < 0) {
-            err = PathError::Malformed;
-            return std::nullopt;
-        }
-        i += 2;
-        const unsigned char decoded = static_cast<unsigned char>((hi << 4) | lo);
-
-        // An escaped separator would let one segment become two after the ".."
-        // check has already run on the raw text.
-        if (decoded == '/' || decoded == '\\' || decoded == 0x00 || decoded < 0x20 || decoded == 0x7F) {
-            err = PathError::Malformed;
-            return std::nullopt;
-        }
-        cur.push_back(static_cast<char>(decoded));
-    }
-    if (!push_segment()) {
-        return std::nullopt;
-    }
-
-    std::string out{"/"};
-    for (std::size_t i = 0; i < segments.size(); ++i) {
-        if (i != 0) {
-            out.push_back('/');
-        }
-        out += segments[i];
-    }
-    return out;
-}
-
 // Re-encodes the bytes that would otherwise change the meaning of the
 // request-target (or split the request line).
 inline std::string reencode_clean_path(std::string_view normalized) {
@@ -823,8 +700,8 @@ inline Middleware clean_path() {
         const std::size_t qmark = raw.find('?');
         const std::string_view path = raw.substr(0, qmark);
         const std::string_view query = qmark == std::string_view::npos ? std::string_view{} : raw.substr(qmark);
-        detail::PathError err = detail::PathError::None;
-        auto normalized = detail::decode_and_normalize(path, err);
+        PathError err = PathError::None;
+        auto normalized = decode_and_normalize(path, err);
         if (!normalized) {
             res.status(status::bad_request);
             co_await res.send({});

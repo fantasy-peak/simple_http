@@ -208,6 +208,9 @@ inline std::optional<std::vector<MultipartPart>> parse_multipart(std::string_vie
             return std::nullopt;
         }
         pos += delim.size();
+        while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t')) {
+            ++pos;
+        }
         if (body.substr(pos, 2) == "--") {
             break; // closing delimiter
         }
@@ -223,10 +226,25 @@ inline std::optional<std::vector<MultipartPart>> parse_multipart(std::string_vie
         const std::string_view head = body.substr(pos, head_end - pos);
         pos = head_end + 4;
 
-        // The break prefix is shared with the closing delimiter.
-        const std::size_t body_end = body.find(break_delim, pos);
-        if (body_end == std::string_view::npos) {
-            return std::nullopt;
+        // The break prefix is shared with the closing delimiter. RFC 2046
+        // §5.1.1: only a delimiter followed by CRLF or "--" is framing.
+        std::size_t body_end = pos;
+        std::size_t next_pos = 0;
+        for (;;) {
+            body_end = body.find(break_delim, body_end);
+            if (body_end == std::string_view::npos) {
+                return std::nullopt;
+            }
+            std::size_t tail = body_end + break_delim.size();
+            while (tail < body.size() && (body[tail] == ' ' || body[tail] == '\t')) {
+                ++tail;
+            }
+            const std::string_view marker = body.substr(tail, 2);
+            if (marker == "\r\n" || marker == "--") {
+                next_pos = body_end + 2;
+                break;
+            }
+            ++body_end;
         }
         const std::string_view data = body.substr(pos, body_end - pos);
         if (data.size() > max_part_bytes) {
@@ -244,9 +262,8 @@ inline std::optional<std::vector<MultipartPart>> parse_multipart(std::string_vie
         if (parts.size() > max_parts) {
             return std::nullopt;
         }
-        // `body_end` points at the framing CRLF; skip it so the next iteration
-        // starts at "--boundary".
-        pos = body_end + 2;
+        // `next_pos` points at "--boundary" of the next part.
+        pos = next_pos;
     }
     return parts;
 }

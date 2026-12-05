@@ -119,6 +119,9 @@ class Router {
 
     template <typename T> void state(std::shared_ptr<T> value) { m_app_state->set<T>(std::move(value)); }
 
+    // Handlers hold raw pointers into app state; reject late replacement.
+    void freeze_state() { m_app_state->freeze(); }
+
     Router &get(std::string pattern, Handler handler) {
         return add(Method::Get, std::move(pattern), std::move(handler));
     }
@@ -305,7 +308,11 @@ class Router {
     // ws proxy stage, matching the Asio tree's local exact -> proxy -> regex
     // order.
     Router &ws_regex(std::string pattern, WsHandler handler, std::function<bool(const Request &)> guard = {}) {
-        auto full = scoped(std::move(pattern)).first;
+        auto [full, middleware] = scoped(std::move(pattern));
+        if (!middleware.empty()) {
+            SIMPLE_HTTP_ERROR_LOG("ws_regex [{}] registered inside a group with middleware; refusing", full);
+            return *this;
+        }
         try {
             WsRegexRoute route;
             route.pattern = std::move(full);
@@ -378,9 +385,9 @@ class Router {
     [[nodiscard]] bool ws_proxy_ready() const noexcept { return m_ws_proxy_registered; }
 
     // Whether the WebSocket route matching `req.path()` accepts this upgrade.
-    [[nodiscard]] bool ws_allowed(const Request &req) const {
-        std::vector<std::pair<std::string, std::string>> params;
-        if (const WsRoute *route = find_ws(req.path(), params)) {
+    [[nodiscard]] bool ws_allowed(Request &req) const {
+        req.clear_params();
+        if (const WsRoute *route = find_ws(req.path(), req.params_mutable())) {
             return !route->guard || route->guard(req);
         }
         if (const WsRegexRoute *route = find_ws_regex(req.path())) {
@@ -500,11 +507,17 @@ class Router {
         }
         if (full.empty()) {
             full = std::move(path);
-        } else if (path.empty() || path.front() == '/') {
-            full += path;
-        } else {
-            full.push_back('/');
-            full += path;
+        } else if (!path.empty()) {
+            if (path.front() == '/') {
+                if (full.back() == '/') {
+                    full.append(path.substr(1));
+                } else {
+                    full += path;
+                }
+            } else {
+                full.push_back('/');
+                full += path;
+            }
         }
         if (full.empty()) {
             full = "/";
@@ -718,17 +731,23 @@ class Router {
             }
         };
         bool has_get = false;
+        bool has_head = false;
+        bool has_options = false;
         for (const Method method : methods) {
             const std::string_view name = token(method);
             if (!name.empty()) {
                 append(name);
             }
             has_get = has_get || method == Method::Get;
+            has_head = has_head || method == Method::Head;
+            has_options = has_options || method == Method::Options;
         }
-        if (has_get) {
+        if (has_get && !has_head) {
             append("HEAD");
         }
-        append("OPTIONS");
+        if (!has_options) {
+            append("OPTIONS");
+        }
         return out;
     }
 
@@ -975,20 +994,30 @@ class Router {
         std::uint64_t last = size == 0 ? 0 : size - 1;
         int code = status::ok;
         if (const auto range_header = req.header(field::range); range_header) {
-            bool unsatisfiable = false;
-            auto range = parse_range(*range_header, size, unsatisfiable);
-            if (unsatisfiable) {
-                res.header(std::string{field::content_range}, "bytes */" + std::to_string(size));
-                res.status(status::range_not_satisfiable);
-                co_await res.send({});
-                co_return true;
+            // RFC 9110 §13.1.5: a mismatched If-Range makes Range ignored. The
+            // static ETag is weak, so only a matching date can enable a range.
+            bool range_allowed = true;
+            if (const auto if_range = req.header(field::if_range); if_range) {
+                const auto date = parse_http_date(*if_range);
+                range_allowed = date.has_value() && modified <= *date;
             }
-            if (range) {
-                first = range->first;
-                last = range->last;
-                code = status::partial_content;
-                res.header(std::string{field::content_range},
-                           "bytes " + std::to_string(first) + "-" + std::to_string(last) + "/" + std::to_string(size));
+            if (range_allowed) {
+                bool unsatisfiable = false;
+                auto range = parse_range(*range_header, size, unsatisfiable);
+                if (unsatisfiable) {
+                    res.header(std::string{field::content_range}, "bytes */" + std::to_string(size));
+                    res.status(status::range_not_satisfiable);
+                    co_await res.send({});
+                    co_return true;
+                }
+                if (range) {
+                    first = range->first;
+                    last = range->last;
+                    code = status::partial_content;
+                    res.header(std::string{field::content_range}, "bytes " + std::to_string(first) + "-" +
+                                                                      std::to_string(last) + "/" +
+                                                                      std::to_string(size));
+                }
             }
         }
 

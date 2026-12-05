@@ -229,7 +229,6 @@ inline bool verify_hmac(std::string_view secret, std::string_view input, std::st
     return constant_time_equal(std::string_view{reinterpret_cast<const char *>(digest.data()), length}, signature);
 }
 
-using PkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
 using SharedKey = std::shared_ptr<EVP_PKEY>;
 
 inline SharedKey load_public_key(const std::string &pem) {

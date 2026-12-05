@@ -16,7 +16,6 @@
 #include <string>
 #include <string_view>
 
-#include "simple_http/core/compat.h"     // starts_with
 #include "simple_http/core/http_field.h" // trim_ows
 
 namespace simple_http {
@@ -52,7 +51,7 @@ inline std::string make_etag(std::int64_t mtime_unix, std::uint64_t size, std::s
 inline bool etag_matches(std::string_view header_value, std::string_view etag) {
     auto strip = [](std::string_view v) {
         v = trim_ows(v);
-        if (starts_with(v, "W/"))
+        if (v.starts_with("W/"))
             v.remove_prefix(2);
         return v;
     };
@@ -103,7 +102,7 @@ struct ByteRange {
 inline std::optional<ByteRange> parse_range(std::string_view header, std::uint64_t size, bool &unsatisfiable) {
     unsatisfiable = false;
     constexpr std::string_view kPrefix = "bytes=";
-    if (!starts_with(header, kPrefix))
+    if (!header.starts_with(kPrefix))
         return std::nullopt;
     std::string_view spec = header.substr(kPrefix.size());
 

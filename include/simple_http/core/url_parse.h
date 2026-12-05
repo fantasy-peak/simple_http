@@ -10,6 +10,8 @@
 #include <string>
 #include <string_view>
 
+#include "simple_http/core/types.h" // ascii_lower_copy
+
 namespace simple_http {
 
 inline constexpr std::uint16_t http_port = 80;
@@ -54,6 +56,10 @@ inline std::optional<std::size_t> parse_hex_size(std::string_view text) {
 }
 
 inline std::optional<ParsedUrl> parse_url(std::string_view url) {
+    // The fragment is never sent (RFC 9112 §3.2); strip it before validating.
+    if (const auto fragment = url.find('#'); fragment != std::string_view::npos) {
+        url = url.substr(0, fragment);
+    }
     // SP, CTL and DEL are not URI bytes (RFC 3986 §2), and a raw backslash is
     // not a path separator. Accepting them also produces a malformed request
     // line, so reject the whole URL before it reaches the wire.
@@ -67,7 +73,7 @@ inline std::optional<ParsedUrl> parse_url(std::string_view url) {
         return std::nullopt;
     }
     ParsedUrl out;
-    out.scheme = std::string(url.substr(0, scheme_end));
+    out.scheme = ascii_lower_copy(url.substr(0, scheme_end)); // RFC 3986 §3.1
     if (out.scheme == "https" || out.scheme == "wss") {
         out.tls = true;
         out.port = https_port;
@@ -77,9 +83,10 @@ inline std::optional<ParsedUrl> parse_url(std::string_view url) {
         return std::nullopt;
     }
     const std::string_view rest = url.substr(scheme_end + 3);
-    const std::size_t slash = rest.find_first_of("/?#");
+    const std::size_t slash = rest.find_first_of("/?");
     const std::string_view authority = rest.substr(0, slash);
-    if (authority.empty()) {
+    if (authority.empty() || authority.find('@') != std::string_view::npos) {
+        // RFC 9110 §4.2.4: userinfo must not be generated in http(s) targets.
         return std::nullopt;
     }
     out.authority = std::string(authority);
@@ -89,7 +96,10 @@ inline std::optional<ParsedUrl> parse_url(std::string_view url) {
             return std::nullopt;
         }
         out.host = std::string(authority.substr(1, close - 1));
-        if (close + 1 < authority.size() && authority[close + 1] == ':') {
+        if (close + 1 < authority.size()) {
+            if (authority[close + 1] != ':') {
+                return std::nullopt; // junk after the IP literal
+            }
             const auto port = parse_port(authority.substr(close + 2));
             if (!port.has_value()) {
                 return std::nullopt;
@@ -119,9 +129,6 @@ inline std::optional<ParsedUrl> parse_url(std::string_view url) {
         if (out.path_query.front() != '/') {
             out.path_query.insert(0, "/");
         }
-    }
-    if (out.path_query.find('#') != std::string::npos) {
-        return std::nullopt;
     }
     return out;
 }

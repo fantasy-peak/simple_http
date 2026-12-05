@@ -42,8 +42,6 @@ inline constexpr std::uint64_t kOutLowWatermark = 256u << 10; // 256 KiB: wake i
 inline constexpr std::size_t kBodyQueueFrames = 16;
 
 struct H3Stream {
-    std::int64_t id{-1};
-
     // --- request head -------------------------------------------------------
     Method method{Method::Unknown};
     std::string method_token;
@@ -63,7 +61,6 @@ struct H3Stream {
     bool request_complete{false};
     // The request's header section (or body) arrived in QUIC 0-RTT data.
     bool used_0rtt{false};
-    bool reset_by_peer{false};
     bool reset{false};
     bool read_stopped{false};
 
