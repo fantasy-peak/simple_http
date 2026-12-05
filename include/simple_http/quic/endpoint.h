@@ -539,49 +539,64 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
             return;
         }
 
-        auto self = this->shared_from_this();
-        auto conn = std::make_shared<Connection>(m_context, m_ssl_ctx, m_config.connection, bootstrap,
-                                                 m_config.supported_versions, local, remote,
-                                                 span<const std::uint8_t>{m_secret.data(), m_secret.size()},
-                                                 [weak = std::weak_ptr<QuicEndpoint>(self)](SendItem &&item) {
-                                                     if (auto endpoint = weak.lock()) {
-                                                         endpoint->queue_datagram(std::move(item));
-                                                     }
-                                                 });
+        std::shared_ptr<Connection> conn;
+        try {
+            auto self = this->shared_from_this();
+            conn = std::make_shared<Connection>(m_context, m_ssl_ctx, m_config.connection, bootstrap,
+                                                m_config.supported_versions, local, remote,
+                                                span<const std::uint8_t>{m_secret.data(), m_secret.size()},
+                                                [weak = std::weak_ptr<QuicEndpoint>(self)](SendItem &&item) {
+                                                    if (auto endpoint = weak.lock()) {
+                                                        endpoint->queue_datagram(std::move(item));
+                                                    }
+                                                });
+        } catch (const std::bad_alloc &) {
+            release_connection();
+            SIMPLE_HTTP_ERROR_LOG("quic: allocation failed for a new connection");
+            return;
+        }
         if (conn->init_failed()) {
             release_connection();
             SIMPLE_HTTP_ERROR_LOG("quic: could not set up TLS for a new connection");
             return;
         }
-        // Every CID ngtcp2 may hand out later has to route here too. Without
-        // this a client that migrates to a fresh connection ID becomes
-        // unreachable — and its packets look exactly like those of a connection
-        // that never existed.
-        conn->set_cid_callbacks(
-            [self, weak = std::weak_ptr<Connection>(conn)](span<const std::uint8_t> cid, span<const std::uint8_t>) {
-                self->associate_cid(cid, weak);
-            },
-            [self](span<const std::uint8_t> cid) { self->dissociate_cid(cid); });
+        auto self = this->shared_from_this();
+        try {
+            // Every CID ngtcp2 may hand out later has to route here too. Without
+            // this a client that migrates to a fresh connection ID becomes
+            // unreachable — and its packets look exactly like those of a
+            // connection that never existed.
+            conn->set_cid_callbacks(
+                [self, weak = std::weak_ptr<Connection>(conn)](span<const std::uint8_t> cid, span<const std::uint8_t>) {
+                    self->associate_cid(cid, weak);
+                },
+                [self](span<const std::uint8_t> cid) { self->dissociate_cid(cid); });
 
-        if (!conn->init()) {
+            if (!conn->init()) {
+                release_connection();
+                SIMPLE_HTTP_ERROR_LOG("quic: ngtcp2 could not create a connection");
+                return;
+            }
+            // The Initial itself still has to be delivered — it carries the
+            // ClientHello. Our own Source Connection ID is already in the table:
+            // `init()` walks the IDs ngtcp2 pre-allocated and registers each one.
+            //
+            // The client's initial DCID must route here too. A ClientHello that
+            // carries a large PSK (or many extensions) is split across several
+            // Initial packets; all of them — and any Initial retransmission —
+            // use the same client-chosen DCID, not one of our server SCIDs yet.
+            // Without this entry each fragment looks like a new connection, the
+            // ClientHello is never reassembled, and no session ticket is ever
+            // decrypted.
+            associate_cid(span<const std::uint8_t>{vc.dcid, vc.dcidlen}, std::weak_ptr<Connection>(conn));
+            conn->on_datagram(data, remote);
+
+            serve(conn);
+        } catch (const std::bad_alloc &) {
             release_connection();
-            SIMPLE_HTTP_ERROR_LOG("quic: ngtcp2 could not create a connection");
-            return;
+            forget_cids(conn.get());
+            SIMPLE_HTTP_ERROR_LOG("quic: allocation failed while starting a connection");
         }
-        // The Initial itself still has to be delivered — it carries the
-        // ClientHello. Our own Source Connection ID is already in the table:
-        // `init()` walks the IDs ngtcp2 pre-allocated and registers each one.
-        //
-        // The client's initial DCID must route here too. A ClientHello that
-        // carries a large PSK (or many extensions) is split across several
-        // Initial packets; all of them — and any Initial retransmission — use
-        // the same client-chosen DCID, not one of our server SCIDs yet. Without
-        // this entry each fragment looks like a new connection, the ClientHello
-        // is never reassembled, and no session ticket is ever decrypted.
-        associate_cid(span<const std::uint8_t>{vc.dcid, vc.dcidlen}, std::weak_ptr<Connection>(conn));
-        conn->on_datagram(data, remote);
-
-        serve(conn);
     }
 
     // Wait for a connection to finish, then drop its bookkeeping. The old tree

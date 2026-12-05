@@ -132,6 +132,8 @@ struct H3ClientConfig {
     std::string session_key;
     // Offer the cached ticket as 0-RTT early data (GET/HEAD only).
     bool allow_0rtt{false};
+    // Whole-exchange deadline; 0 = rely on the caller's timeout.
+    std::chrono::milliseconds timeout{30000};
 };
 
 struct H3Response {
@@ -990,7 +992,10 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
     conn->set_protocol(engine);
     engine->begin();
 
-    auto [wait_ec, response] = co_await corosio::timeout(engine->wait(), std::chrono::seconds(30));
+    const Result<H3Response> waited = config.timeout.count() > 0
+                                          ? co_await corosio::timeout(engine->wait(), config.timeout)
+                                          : co_await engine->wait();
+    auto [wait_ec, response] = std::move(waited);
     const Error engine_error = engine->error();
     if (session_cache) {
         // One loop turn so the connection can flush a NewSessionTicket that

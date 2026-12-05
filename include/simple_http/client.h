@@ -1855,6 +1855,10 @@ class Client {
             h3_config.session_cache = m_h3_sessions;
             h3_config.session_key = "https://" + url.authority;
             h3_config.allow_0rtt = options.allow_0rtt && m_config.h3_enable_0rtt;
+            h3_config.timeout =
+                options.head_timeout.count() > 0
+                    ? options.head_timeout
+                    : (m_config.request_timeout.count() > 0 ? m_config.request_timeout : std::chrono::seconds{30});
             auto [h3_ec, h3_response] =
                 co_await h3::exchange(m_context, url.host, url.port, std::move(request), std::move(h3_config));
             if (h3_ec) {

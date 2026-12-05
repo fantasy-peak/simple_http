@@ -628,8 +628,9 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
                                    const std::uint8_t *data, std::size_t datalen, void *user_data, void *) noexcept;
     static int cb_acked_stream_data_offset(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t, std::uint64_t datalen,
                                            void *user_data, void *) noexcept;
-    static int cb_stream_close(ngtcp2_conn *, std::uint32_t flags, std::int64_t stream_id, std::uint64_t app_error_code,
-                               void *user_data, void *) noexcept;
+    static int cb_stream_close2(ngtcp2_conn *, std::uint32_t flags, std::int64_t stream_id,
+                                std::uint64_t rx_app_error_code, std::uint64_t tx_app_error_code, void *user_data,
+                                void *) noexcept;
     static int cb_stream_reset(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t final_size,
                                std::uint64_t app_error_code, void *user_data, void *) noexcept;
     static int cb_recv_stop_sending(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t app_error_code,
@@ -865,7 +866,7 @@ inline bool QuicConnection::init() {
             cb.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
             cb.recv_stream_data = &QuicConnection::cb_recv_stream_data;
             cb.acked_stream_data_offset = &QuicConnection::cb_acked_stream_data_offset;
-            cb.stream_close = &QuicConnection::cb_stream_close;
+            cb.stream_close2 = &QuicConnection::cb_stream_close2;
             cb.stream_reset = &QuicConnection::cb_stream_reset;
             cb.recv_stop_sending = &QuicConnection::cb_recv_stop_sending;
             cb.extend_max_stream_data = &QuicConnection::cb_extend_max_stream_data;
@@ -977,7 +978,7 @@ inline bool QuicConnection::init() {
         // Ours: the things only the application can answer.
         cb.recv_stream_data = &QuicConnection::cb_recv_stream_data;
         cb.acked_stream_data_offset = &QuicConnection::cb_acked_stream_data_offset;
-        cb.stream_close = &QuicConnection::cb_stream_close;
+        cb.stream_close2 = &QuicConnection::cb_stream_close2;
         cb.stream_reset = &QuicConnection::cb_stream_reset;
         cb.recv_stop_sending = &QuicConnection::cb_recv_stop_sending;
         cb.extend_max_stream_data = &QuicConnection::cb_extend_max_stream_data;
@@ -1634,8 +1635,9 @@ inline int QuicConnection::cb_acked_stream_data_offset(ngtcp2_conn *, std::int64
     return 0;
 }
 
-inline int QuicConnection::cb_stream_close(ngtcp2_conn *conn, std::uint32_t flags, std::int64_t stream_id,
-                                           std::uint64_t app_error_code, void *user_data, void *) noexcept {
+inline int QuicConnection::cb_stream_close2(ngtcp2_conn *conn, std::uint32_t flags, std::int64_t stream_id,
+                                            std::uint64_t rx_app_error_code, std::uint64_t tx_app_error_code,
+                                            void *user_data, void *) noexcept {
     auto *self = from(user_data);
     // Credit only streams the peer initiated: client streams are even,
     // server streams odd.
@@ -1644,11 +1646,10 @@ inline int QuicConnection::cb_stream_close(ngtcp2_conn *conn, std::uint32_t flag
         ngtcp2_conn_extend_max_streams_bidi(conn, 1);
     }
     if (auto proto = self->protocol()) {
-        // ngtcp2 1.24 reports a single application error code, and only when it
-        // is meaningful; the flag says which.
-        const bool has_code = (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) != 0;
-        proto->on_stream_close(stream_id, has_code ? std::optional<std::uint64_t>{app_error_code} : std::nullopt,
-                               std::nullopt);
+        const bool has_rx = (flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET) != 0;
+        const bool has_tx = (flags & NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET) != 0;
+        proto->on_stream_close(stream_id, has_rx ? std::optional<std::uint64_t>{rx_app_error_code} : std::nullopt,
+                               has_tx ? std::optional<std::uint64_t>{tx_app_error_code} : std::nullopt);
     }
     return 0;
 }
