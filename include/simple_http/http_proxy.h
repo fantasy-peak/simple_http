@@ -3,6 +3,7 @@
 // Buffered HTTP reverse proxy (not a CONNECT tunnel).
 
 #include <algorithm>
+#include <charconv>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -176,6 +177,18 @@ inline capy::task<void> run_http_proxy(Request &req, Response &res, const HttpPr
         res.header(name, value);
     }
     res.status(code);
+    if (req.method() == Method::Head) {
+        std::optional<std::size_t> length;
+        if (const auto cl = headers.get("content-length"); cl.has_value()) {
+            std::size_t parsed = 0;
+            const auto [ptr, ec] = std::from_chars(cl->data(), cl->data() + cl->size(), parsed);
+            if (ec == std::errc{} && ptr == cl->data() + cl->size()) {
+                length = parsed;
+            }
+        }
+        co_await res.send_head_only(length);
+        co_return;
+    }
     co_await res.send(std::move(upstream.body));
 }
 

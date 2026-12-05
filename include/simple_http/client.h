@@ -209,7 +209,7 @@ capy::task<Result<std::string>> read_body(Stream &stream, std::string initial, s
                                           std::chrono::milliseconds idle_timeout = {}) {
     const auto idle_ec = make_client_error(ClientErrc::body_idle_timeout);
     std::string out = std::move(initial);
-    if (!chunked_body && out.size() > max_bytes) {
+    if (!chunked_body && max_bytes != 0 && out.size() > max_bytes) {
         co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
     }
     if (!chunked_body) {
@@ -222,7 +222,7 @@ capy::task<Result<std::string>> read_body(Stream &stream, std::string initial, s
             if (n == 0 || out.size() == before) {
                 co_return Result<std::string>{make_error_code(std::errc::connection_reset), {}};
             }
-            if (out.size() > max_bytes) {
+            if (max_bytes != 0 && out.size() > max_bytes) {
                 co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
             }
         }
@@ -261,7 +261,7 @@ capy::task<Result<std::string>> read_body(Stream &stream, std::string initial, s
         // the `pos + size + 2` below overflow-free: a declared size near
         // SIZE_MAX must not wrap the completeness check and reach
         // `out[pos + size]` with an out-of-range index.
-        if (decoded.size() > max_bytes || size > max_bytes - decoded.size() ||
+        if ((max_bytes != 0 && (decoded.size() > max_bytes || size > max_bytes - decoded.size())) ||
             size > std::numeric_limits<std::size_t>::max() - 2 - pos) {
             co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
         }
@@ -370,7 +370,7 @@ capy::task<Result<ClientResponse>> finish_h1_response(Stream &stream, const h1::
             if (n == 0) {
                 break;
             }
-            if (all.size() > config.max_body_bytes) {
+            if (config.max_body_bytes != 0 && all.size() > config.max_body_bytes) {
                 co_return Result<ClientResponse>{make_error_code(std::errc::message_size), {}};
             }
         }
@@ -502,13 +502,18 @@ capy::task<bool> write_frame(Stream &stream, h2::H2FrameType type, std::uint8_t 
 // be in that buffer).
 template <ByteStream Stream> class H2FrameReader {
   public:
-    H2FrameReader(Stream &stream, std::string initial) : m_stream(stream), m_buf(std::move(initial)) {}
+    H2FrameReader(Stream &stream, std::string initial, std::chrono::milliseconds head_timeout = {},
+                  std::chrono::milliseconds idle_timeout = {})
+        : m_stream(stream), m_buf(std::move(initial)), m_head_timeout(head_timeout), m_idle_timeout(idle_timeout) {}
 
     capy::task<Result<std::string>> read_exact(std::size_t size) {
         while (m_buf.size() < size) {
             std::array<char, io_buffer_size> buffer{};
-            auto [ec, n] = co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
-            if (ec || n == 0) {
+            auto [ec, n] = co_await read_some(buffer);
+            if (ec) {
+                co_return Result<std::string>{ec, {}};
+            }
+            if (n == 0) {
                 co_return Result<std::string>{make_error_code(std::errc::connection_reset), {}};
             }
             m_buf.append(buffer.data(), n);
@@ -518,9 +523,28 @@ template <ByteStream Stream> class H2FrameReader {
         co_return Result<std::string>{Error{}, std::move(out)};
     }
 
+    void head_done() noexcept { m_head_done = true; }
+
   private:
+    capy::task<Result<std::size_t>> read_some(std::array<char, io_buffer_size> &buffer) {
+        const auto timeout = m_head_done ? m_idle_timeout : m_head_timeout;
+        if (timeout.count() <= 0) {
+            co_return co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+        }
+        auto [ec, n] =
+            co_await corosio::timeout(m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size())), timeout);
+        if (ec == capy::cond::timeout) {
+            co_return Result<std::size_t>{
+                make_client_error(m_head_done ? ClientErrc::body_idle_timeout : ClientErrc::response_head_timeout), 0};
+        }
+        co_return Result<std::size_t>{ec, n};
+    }
+
     Stream &m_stream;
     std::string m_buf;
+    std::chrono::milliseconds m_head_timeout;
+    std::chrono::milliseconds m_idle_timeout;
+    bool m_head_done{false};
 };
 
 // Accumulates the response to stream 1 from HEADERS/CONTINUATION/DATA frames.
@@ -532,6 +556,8 @@ class H2ResponseReader {
         : m_max_header_bytes(config.max_header_bytes), m_max_body_bytes(config.max_body_bytes) {
         m_response.version = Version::Http2;
     }
+
+    [[nodiscard]] bool headers_done() const noexcept { return m_headers_done; }
 
     // 0 = need more, 1 = complete, -1 = error (error()).
     int on_headers(const h2::H2FrameHeader &frame, std::string_view payload) {
@@ -643,7 +669,7 @@ class H2ResponseReader {
             }
             data.remove_suffix(padding);
         }
-        if (m_response.body.size() + data.size() > m_max_body_bytes) {
+        if (m_max_body_bytes != 0 && m_response.body.size() + data.size() > m_max_body_bytes) {
             m_error = make_error_code(std::errc::message_size);
             return -1;
         }
@@ -716,6 +742,9 @@ capy::task<Result<ClientResponse>> read_h2_stream1(Stream &stream, Reader &reade
             if (rc > 0) {
                 co_return Result<ClientResponse>{Error{}, response.take()};
             }
+            if (response.headers_done()) {
+                reader.head_done();
+            }
             break;
         }
         case h2::H2FrameType::Data: {
@@ -779,7 +808,8 @@ capy::task<bool> write_header_block(Stream &stream, std::string_view block, std:
 
 template <ByteStream Stream>
 capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, const ParsedUrl &url, Headers headers,
-                                               const std::string &body, const ClientConfig &config) {
+                                               const std::string &body, const ClientConfig &config,
+                                               const RequestOptions &options = {}) {
     if (!co_await write_all(stream, h2::kH2ClientPreface)) {
         co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
     }
@@ -814,7 +844,7 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
     // that grant more credit. A body larger than the initial 65535-byte window
     // must not be pushed out in one burst: the peer would answer with
     // FLOW_CONTROL_ERROR.
-    H2FrameReader<Stream> reader(stream, {});
+    H2FrameReader<Stream> reader(stream, {}, options.head_timeout, options.idle_timeout);
     H2ResponseReader response(config);
     constexpr std::int64_t kDefaultWindow = 65535;
     constexpr std::int64_t kMaxWindow = 0x7fffffff;
@@ -927,6 +957,9 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
             if (rc > 0) {
                 co_return Result<ClientResponse>{Error{}, response.take()};
             }
+            if (response.headers_done()) {
+                reader.head_done();
+            }
             break;
         }
         case h2::H2FrameType::Data: {
@@ -963,9 +996,9 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
 // ignored Upgrade) or, after 101, continue with the original request as
 // HTTP/2 stream 1. No HEADERS frame is sent for stream 1.
 template <ByteStream Stream>
-capy::task<Result<ClientResponse>> h2c_upgrade_exchange(Stream &stream, Method method, const ParsedUrl &url,
-                                                        Headers headers, const std::string &body,
-                                                        const ClientConfig &config) {
+capy::task<Result<ClientResponse>>
+h2c_upgrade_exchange(Stream &stream, Method method, const ParsedUrl &url, Headers headers, const std::string &body,
+                     const ClientConfig &config, const RequestOptions &options = {}) {
     std::string request;
     request.reserve(320 + body.size());
     request += to_string(method);
@@ -1036,7 +1069,7 @@ capy::task<Result<ClientResponse>> h2c_upgrade_exchange(Stream &stream, Method m
     if (!co_await detail::write_frame(stream, h2::H2FrameType::Settings, 0, 0, {})) {
         co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
     }
-    H2FrameReader<Stream> reader(stream, std::move(initial));
+    H2FrameReader<Stream> reader(stream, std::move(initial), options.head_timeout, options.idle_timeout);
     co_return co_await read_h2_stream1(stream, reader, config);
 }
 
@@ -1873,14 +1906,19 @@ class Client {
             }
         }
 
+        ClientConfig effective = m_config;
+        if (options.max_body_bytes != 0) {
+            effective.max_body_bytes = options.max_body_bytes;
+        }
         const bool h2 = policy == HttpVersionPolicy::Http2 || (policy == HttpVersionPolicy::Auto && m_config.http2);
         if (!url.tls) {
             if (policy == HttpVersionPolicy::Http2Upgrade) {
                 co_return co_await detail::h2c_upgrade_exchange(socket, method, url, std::move(headers), body,
-                                                                m_config);
+                                                                effective, options);
             }
             if (h2) {
-                co_return co_await detail::h2_exchange(socket, method, url, std::move(headers), body, m_config);
+                co_return co_await detail::h2_exchange(socket, method, url, std::move(headers), body, effective,
+                                                       options);
             }
             co_return co_await detail::exchange(socket, method, url, std::move(headers), body, m_config, options);
         }
@@ -1900,7 +1938,7 @@ class Client {
             co_return Result<ClientResponse>{handshake_ec, {}};
         }
         if (h2 && tls.alpn_protocol() == "h2") {
-            co_return co_await detail::h2_exchange(tls, method, url, std::move(headers), body, m_config);
+            co_return co_await detail::h2_exchange(tls, method, url, std::move(headers), body, effective, options);
         }
         co_return co_await detail::exchange(tls, method, url, std::move(headers), body, m_config, options);
     }

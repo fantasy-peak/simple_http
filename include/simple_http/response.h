@@ -139,6 +139,19 @@ class Response {
         co_return co_await sink().finish_body({}, std::move(m_trailers));
     }
 
+    // Sends a HEAD response head with an explicit Content-Length.
+    capy::task<Error> send_head_only(std::optional<std::size_t> content_length = std::nullopt) {
+        if (m_started || m_bad_status || !m_head_request) {
+            co_return make_error_code(std::errc::invalid_argument);
+        }
+        m_started = true;
+        if (auto ec = co_await sink().send_head(m_status, std::move(m_headers), content_length, true, Headers{})) {
+            co_return ec;
+        }
+        m_finished = true;
+        co_return Error{};
+    }
+
     capy::task<Error> begin() {
         if (m_started || m_bad_status)
             co_return make_error_code(std::errc::invalid_argument);

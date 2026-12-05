@@ -30,6 +30,8 @@
 #include <simple_http/detail/h1_session.h>
 #include <simple_http/detail/h2_session.h>
 #include <simple_http/file_response.h>
+
+#include "coro_test_support.h"
 #include <simple_http/jwt.h>
 #include <simple_http/middleware.h>
 #include <simple_http/multipart.h>
@@ -191,6 +193,37 @@ TEST_CASE("client: h2 response trailers complete the stream", "[review][client][
     auto [ec, response] = std::move(result);
     CHECK(ec == Error{});
     CHECK(response.status == 200);
+}
+
+TEST_CASE("response: send_head_only preserves an explicit content length", "[review][response]") {
+    coro_test::CaptureSink sink;
+    sink.head = true;
+    Response res{sink, true};
+    res.status(200).header("x-a", "b");
+
+    const Error ec = run_result(res.send_head_only(1234));
+    CHECK(ec == Error{});
+    CHECK(sink.begun);
+    CHECK(sink.sent_bodyless);
+    CHECK(sink.content_length == 1234);
+    CHECK(sink.last_body.empty());
+}
+
+TEST_CASE("client: h2 max_body_bytes 0 means unlimited", "[review][client][h2]") {
+    ScriptedStream stream;
+    stream.in = h2_frame(4, 0, 0, {});
+    stream.in += h2_frame(1, 0x4, 1, std::string_view("\x88", 1)); // 200, END_HEADERS
+    stream.in += h2_frame(0, 0x1, 1, std::string_view("hello"));   // DATA, END_STREAM
+
+    const auto url = detail::parse_url("http://example.com/");
+    REQUIRE(url.has_value());
+    ClientConfig config;
+    config.max_body_bytes = 0;
+    auto result = run_result(detail::h2_exchange(stream, Method::Get, *url, Headers{}, "", config));
+    auto [ec, response] = std::move(result);
+    CHECK(ec == Error{});
+    CHECK(response.status == 200);
+    CHECK(response.body == "hello");
 }
 
 TEST_CASE("client: h2 response header accumulation is bounded", "[review][client][h2]") {
@@ -942,6 +975,43 @@ TEST_CASE("h2: te: trailers is accepted", "[review][h2][server]") {
     capy::run_async(context.get_executor())(std::move(task));
     context.run();
     CHECK(ran);
+}
+
+TEST_CASE("h2: trailers split across CONTINUATION are accepted", "[review][h2][server]") {
+    ScriptedStream stream;
+    stream.in = std::string(h2::kH2ClientPreface);
+    stream.in += h2_frame(4, 0, 0, {});
+    std::string block;
+    h2::hpack_append_literal(block, ":method", "POST");
+    h2::hpack_append_literal(block, ":scheme", "http");
+    h2::hpack_append_literal(block, ":path", "/t");
+    h2::hpack_append_literal(block, ":authority", "example.com");
+    stream.in += h2_frame(1, 0x4, 1, block); // END_HEADERS, no END_STREAM
+
+    std::string trailers;
+    h2::hpack_append_literal(trailers, "x-trailer", "v");
+    REQUIRE(trailers.size() > 1);
+    stream.in += h2_frame(1, 0x1, 1, trailers.substr(0, 1)); // END_STREAM, no END_HEADERS
+    stream.in += h2_frame(9, 0x4, 1, trailers.substr(1));    // END_HEADERS
+
+    Router router;
+    bool ran = false;
+    std::string seen;
+    router.post("/t", [&](Request &req, Response &res) -> capy::task<void> {
+        (void)co_await req.body().read_all();
+        seen = std::string{req.trailers().get("x-trailer").value_or("")};
+        ran = true;
+        res.status(200);
+        co_await res.send("ok");
+    });
+    H2Limits limits;
+    limits.idle_timeout = std::chrono::milliseconds{0};
+    corosio::io_context context{1};
+    auto task = h2::session(std::move(stream), router, limits, "peer", context);
+    capy::run_async(context.get_executor())(std::move(task));
+    context.run();
+    CHECK(ran);
+    CHECK(seen == "v");
 }
 
 TEST_CASE("h2: DATA padding is returned to both flow-control windows", "[review][h2][server]") {

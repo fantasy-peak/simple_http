@@ -622,7 +622,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             }
             if ((frame.flags & H2_FLAG_END_HEADERS) != 0) {
                 m_expect_continuation = false;
-                if (!co_await finish_headers()) {
+                if (m_header_is_trailer) {
+                    if (!co_await finish_trailers()) {
+                        co_return false;
+                    }
+                } else if (!co_await finish_headers()) {
                     co_return false;
                 }
             }
@@ -678,8 +682,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 
         if (frame.stream_id <= m_last_stream_id) {
             const auto it = m_streams.find(frame.stream_id);
-            if (it == m_streams.end() || (frame.flags & H2_FLAG_END_STREAM) == 0 ||
-                (frame.flags & H2_FLAG_END_HEADERS) == 0) {
+            if (it == m_streams.end() || (frame.flags & H2_FLAG_END_STREAM) == 0) {
                 co_await send_goaway(H2_PROTOCOL_ERROR);
                 co_return false;
             }
@@ -691,36 +694,22 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 (void)co_await reset_stream(frame.stream_id, H2_STREAM_CLOSED);
                 co_return true;
             }
-            std::vector<h2::HpackHeader> trailers;
-            if (!m_decoder.decode(block, trailers)) {
-                if (m_decoder.header_list_too_large()) {
-                    (void)co_await reset_stream(frame.stream_id, H2_ENHANCE_YOUR_CALM);
-                    co_return true;
+            m_header_stream = frame.stream_id;
+            m_header_flags = frame.flags;
+            m_header_is_trailer = true;
+            m_header_block.assign(block);
+            if ((frame.flags & H2_FLAG_END_HEADERS) == 0) {
+                if (m_header_block.size() > header_block_limit()) {
+                    co_await send_goaway(H2_ENHANCE_YOUR_CALM);
+                    co_return false;
                 }
-                co_await send_goaway(H2_COMPRESSION_ERROR);
-                co_return false;
+                m_expect_continuation = true;
+                co_return true;
             }
-            for (const auto &field : trailers) {
-                // Forbidden trailer fields are ignored (RFC 9110 §6.5.1), but
-                // a trailer section is still a field section: a non-token or
-                // uppercase name, CTL in the value, or leading/trailing
-                // whitespace is a stream-level PROTOCOL_ERROR (RFC 9113
-                // §8.2.1).
-                if (field.name.empty() || field.name.front() == ':' || is_forbidden_trailer_field(field.name)) {
-                    continue;
-                }
-                if (!detail::h2_valid_header_name(field.name) || !detail::h2_valid_header_value(field.value)) {
-                    (void)co_await reset_stream(frame.stream_id, H2_PROTOCOL_ERROR);
-                    co_return true;
-                }
-                it->second->trailers->add(field.name, field.value);
-            }
-            it->second->remote_end = true;
-            it->second->finish_pending = true;
-            it->second->drain_pending();
-            co_return true;
+            co_return co_await finish_trailers();
         }
         m_last_stream_id = frame.stream_id;
+        m_header_is_trailer = false;
 
         m_header_stream = frame.stream_id;
         m_header_flags = frame.flags;
@@ -733,6 +722,45 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             co_return co_await finish_headers();
         }
         m_expect_continuation = true;
+        co_return true;
+    }
+
+    capy::task<bool> finish_trailers() {
+        std::vector<h2::HpackHeader> trailers;
+        const std::uint32_t id = m_header_stream;
+        if (!m_decoder.decode(m_header_block, trailers)) {
+            m_header_block.clear();
+            m_expect_continuation = false;
+            m_header_is_trailer = false;
+            if (m_decoder.header_list_too_large()) {
+                (void)co_await reset_stream(id, H2_ENHANCE_YOUR_CALM);
+                co_return true;
+            }
+            co_await send_goaway(H2_COMPRESSION_ERROR);
+            co_return false;
+        }
+        m_header_block.clear();
+        m_expect_continuation = false;
+        m_header_is_trailer = false;
+        const auto it = m_streams.find(id);
+        if (it == m_streams.end()) {
+            co_return true;
+        }
+        for (const auto &field : trailers) {
+            // Forbidden trailer fields are ignored (RFC 9110 §6.5.1), but a
+            // trailer section is still a field section (RFC 9113 §8.2.1).
+            if (field.name.empty() || field.name.front() == ':' || is_forbidden_trailer_field(field.name)) {
+                continue;
+            }
+            if (!detail::h2_valid_header_name(field.name) || !detail::h2_valid_header_value(field.value)) {
+                (void)co_await reset_stream(id, H2_PROTOCOL_ERROR);
+                co_return true;
+            }
+            it->second->trailers->add(field.name, field.value);
+        }
+        it->second->remote_end = true;
+        it->second->finish_pending = true;
+        it->second->drain_pending();
         co_return true;
     }
 
@@ -1603,6 +1631,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     std::string m_header_block;
     std::uint32_t m_header_stream = 0;
     std::uint8_t m_header_flags = 0;
+    bool m_header_is_trailer = false;
     std::uint32_t m_last_stream_id = 0;
     std::size_t m_active = 0;
     std::int64_t m_send_window = h2_default_window;

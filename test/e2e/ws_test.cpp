@@ -49,10 +49,26 @@ http::capy::task<> client(corosio::io_context &ioc, std::uint16_t port, bool &ok
         co_return;
     }
 
-    std::string handshake = "GET /echo HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n";
+    std::string handshake = "GET /echo HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                            "Content-Length: 0\r\n";
     handshake += "Sec-WebSocket-Key: ";
     handshake.append(kKey);
     handshake += "\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+    // Send a complete masked text frame in the same write as the handshake:
+    // bytes already buffered after the head must reach the WebSocket.
+    const std::array<unsigned char, 4> mask{0x37, 0xfa, 0x21, 0x3d};
+    std::string frame;
+    frame.push_back(static_cast<char>(0x81));
+    frame.push_back(static_cast<char>(0x80 | 5));
+    for (const unsigned char byte : mask) {
+        frame.push_back(static_cast<char>(byte));
+    }
+    constexpr std::string_view payload = "hello";
+    for (std::size_t i = 0; i < payload.size(); ++i) {
+        frame.push_back(static_cast<char>(payload[i] ^ mask[i % 4]));
+    }
+    handshake.append(frame);
     if (!co_await write_all(socket, handshake)) {
         ioc.stop();
         co_return;
@@ -69,23 +85,6 @@ http::capy::task<> client(corosio::io_context &ioc, std::uint16_t port, bool &ok
         response.append(chunk, n);
     }
     if (response.find("HTTP/1.1 101") != 0 || response.find(kAccept) == std::string::npos) {
-        ioc.stop();
-        co_return;
-    }
-
-    // Masked client text frame "hello".
-    const std::array<unsigned char, 4> mask{0x37, 0xfa, 0x21, 0x3d};
-    std::string frame;
-    frame.push_back(static_cast<char>(0x81));
-    frame.push_back(static_cast<char>(0x80 | 5));
-    for (const unsigned char byte : mask) {
-        frame.push_back(static_cast<char>(byte));
-    }
-    constexpr std::string_view payload = "hello";
-    for (std::size_t i = 0; i < payload.size(); ++i) {
-        frame.push_back(static_cast<char>(payload[i] ^ mask[i % 4]));
-    }
-    if (!co_await write_all(socket, frame)) {
         ioc.stop();
         co_return;
     }

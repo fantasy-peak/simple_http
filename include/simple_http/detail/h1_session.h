@@ -749,11 +749,15 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             break;
         }
 
+        // A `Content-Length: 0` request has no body to replay; treat it like
+        // bodyless for upgrade purposes.
+        const bool no_request_body = mode == BodyMode::none || (mode == BodyMode::fixed && body_length == 0);
+
         // RFC 9113 §3.2 h2c Upgrade: answer 101 and replay this request as
         // stream 1. Only bodyless requests are upgraded; a request with a body
         // must have been sent before the 101, and this server does not replay
         // bodies across the switch.
-        if (h2c.has_value() && h2c->context != nullptr && mode == BodyMode::none && detail::is_h2c_upgrade(head)) {
+        if (h2c.has_value() && h2c->context != nullptr && no_request_body && detail::is_h2c_upgrade(head)) {
             h2::H2UpgradeRequest replay;
             replay.method = method;
             replay.method_token = head.method_token;
@@ -771,7 +775,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             co_return;
         }
 
-        if (mode == BodyMode::none && detail::is_websocket_upgrade(head)) {
+        if (no_request_body && detail::is_websocket_upgrade(head)) {
             const std::size_t query = head.target.find('?');
             const std::string_view path = std::string_view{head.target}.substr(0, query);
             const auto plan = router.ws_upgrade_plan(path);
@@ -860,7 +864,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                 WsOptions ws_options;
                 ws_options.max_message_bytes = limits.ws_max_message_bytes;
                 ws_options.deflate = deflate;
-                WebSocket ws(capy::any_stream(&stream), std::move(ws_options));
+                WebSocket ws(capy::any_stream(&stream), std::move(ws_options), std::move(input));
                 bool ws_threw = false;
                 try {
                     co_await router.dispatch_ws(ws_request, ws);
