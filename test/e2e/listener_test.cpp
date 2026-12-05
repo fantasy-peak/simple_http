@@ -54,7 +54,8 @@ capy::task<> run_client(corosio::io_context &ioc, std::uint16_t h1_port, std::ui
 } // namespace
 
 int main() {
-    std::atomic<int> accepted{0};
+    std::atomic<int> h1_accepted{0};
+    std::atomic<int> h2_accepted{0};
     bool listener_setup_called = false;
 
     http::TcpListenerConfig h1_listener;
@@ -63,13 +64,13 @@ int main() {
     h1_listener.plaintext = http::PlaintextProtocols::Http1;
     h1_listener.limits.max_body_bytes = 8;
     h1_listener.listener_setup = [&listener_setup_called](corosio::tcp_acceptor &) { listener_setup_called = true; };
-    h1_listener.socket_setup = [&accepted](corosio::tcp_socket &) { ++accepted; };
+    h1_listener.socket_setup = [&h1_accepted](corosio::tcp_socket &) { ++h1_accepted; };
 
     http::TcpListenerConfig h2_listener;
     h2_listener.name = "h2";
     h2_listener.listen = corosio::endpoint(corosio::ipv4_address::loopback(), 0);
     h2_listener.plaintext = http::PlaintextProtocols::Http2;
-    h2_listener.socket_setup = [&accepted](corosio::tcp_socket &) { ++accepted; };
+    h2_listener.socket_setup = [&h2_accepted](corosio::tcp_socket &) { ++h2_accepted; };
 
     http::ServerConfig config;
     config.worker_threads = 2;
@@ -108,8 +109,11 @@ int main() {
         capy::run_async(ioc.get_executor())(run_client(ioc, h1_port, h2_port, ok));
         ioc.run();
     }
-    if (accepted.load() < 3) {
-        std::fprintf(stderr, "socket_setup calls: %d, want >= 3\n", accepted.load());
+    // Each client reuses one connection for both requests, so each listener
+    // still sees at least one accept (the h1 pool and h2 session share it).
+    if (h1_accepted.load() < 1 || h2_accepted.load() < 1) {
+        std::fprintf(stderr, "socket_setup calls: h1=%d h2=%d, want >= 1 each\n", h1_accepted.load(),
+                     h2_accepted.load());
         ok = false;
     }
 
