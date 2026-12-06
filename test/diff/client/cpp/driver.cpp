@@ -55,6 +55,7 @@ struct BodyPart {
 struct BodySpec {
     std::string kind;
     std::string value;
+    std::size_t size{};
     std::vector<BodyPart> parts;
 };
 
@@ -69,6 +70,7 @@ struct ClientSpec {
     std::optional<bool> auto_decompress;
     std::vector<std::string> accept_encodings;
     int request_timeout_ms{};
+    int tls_handshake_timeout_ms{};
     std::size_t max_body_bytes{};
     bool cookie_jar{};
     std::optional<RetrySpec> retry;
@@ -102,6 +104,8 @@ struct TestCase {
     std::string mode{"compare"};
     ClientSpec client;
     RequestSpec request;
+    std::string probe_method;
+    std::string probe_path;
     ExpectSpec expect;
 };
 
@@ -356,6 +360,12 @@ Endpoint endpoint_for(std::string_view version) {
     if (version == "tls") {
         return {"https://127.0.0.1:7811", HttpVersionPolicy::Http11, true};
     }
+    if (version == "silent-tls") {
+        return {"https://127.0.0.1:7818", HttpVersionPolicy::Http11, true};
+    }
+    if (version == "h2c-raw") {
+        return {"http://127.0.0.1:7819", HttpVersionPolicy::Http2, false};
+    }
     if (version == "h2c") {
         return {"http://127.0.0.1:7812", HttpVersionPolicy::Http2, false};
     }
@@ -406,6 +416,9 @@ http::ClientConfig make_config(const diff_client::ClientSpec &spec) {
         cfg.max_retries = std::max(0, spec.retry->max_retries);
         cfg.retry_statuses = spec.retry->retry_statuses;
         cfg.retry_initial_backoff = std::chrono::milliseconds{1};
+    }
+    if (spec.tls_handshake_timeout_ms > 0) {
+        cfg.tls_handshake_timeout = std::chrono::milliseconds{spec.tls_handshake_timeout_ms};
     }
     if (spec.request_timeout_ms > 0) {
         cfg.request_timeout = std::chrono::milliseconds{spec.request_timeout_ms};
@@ -558,6 +571,15 @@ capy::task<Observation> run_case(corosio::io_context &ioc, const TestCase &c) {
         if (!has_content_type) {
             builder.content_type(multipart_content_type());
         }
+    } else if (c.request.body && c.request.body->kind == "repeat") {
+        const std::string unit = c.request.body->value.empty() ? std::string(1, 'x') : c.request.body->value;
+        std::string repeated;
+        repeated.reserve(c.request.body->size);
+        while (repeated.size() < c.request.body->size) {
+            repeated += unit;
+        }
+        repeated.resize(c.request.body->size);
+        builder.body(std::move(repeated));
     } else if (c.request.body && c.request.body->kind != "none") {
         builder.body(c.request.body->value);
         if (c.request.body->kind == "json" && !has_content_type) {
@@ -572,6 +594,14 @@ capy::task<Observation> run_case(corosio::io_context &ioc, const TestCase &c) {
     obs = observe(response);
     obs.case_id = c.id;
     obs.mode = c.mode;
+    if (!c.probe_path.empty()) {
+        auto probe = client.request(method_for(c.probe_method), endpoint.base + c.probe_path);
+        probe.header("user-agent", "diff-probe");
+        auto [probe_ec, probe_response] = co_await probe.send();
+        obs.notes["probe.error"] = probe_ec ? classify(probe_ec) : "";
+        obs.notes["probe.status"] = std::to_string(probe_response.status);
+        obs.notes["probe.body"] = probe_response.body;
+    }
     co_return obs;
 }
 
@@ -983,20 +1013,78 @@ capy::task<> run_policy_group(corosio::io_context &ioc) {
     // Outbound proxies: CONNECT, SOCKS5, and a NO_PROXY bypass. The origin is
     // the TLS reference listener.
     auto proxy_case = [&](std::string case_id, http::ProxyKind kind, std::uint16_t proxy_port,
-                          std::vector<std::string> no_proxy) -> capy::task<> {
+                          std::vector<std::string> no_proxy, std::string url, std::string username = {},
+                          std::string password = {}) -> capy::task<> {
         http::ClientConfig cfg;
         cfg.default_version = http::HttpVersionPolicy::Http11;
         cfg.proxy.kind = kind;
         cfg.proxy.host = "127.0.0.1";
         cfg.proxy.port = proxy_port;
+        cfg.proxy.username = std::move(username);
+        cfg.proxy.password = std::move(password);
         cfg.no_proxy = std::move(no_proxy);
         cfg.verify_peer = false;
         http::Client client{ioc, cfg};
-        emit(co_await get_observation(ioc, client, "https://127.0.0.1:7811/echo", case_id));
+        emit(co_await get_observation(ioc, client, std::move(url), case_id));
     };
-    co_await proxy_case("policy.proxy_connect", http::ProxyKind::Http, 7816, {});
-    co_await proxy_case("policy.proxy_socks5", http::ProxyKind::Socks5, 7817, {});
-    co_await proxy_case("policy.no_proxy", http::ProxyKind::Http, 7816, {"127.0.0.1"});
+    co_await proxy_case("policy.proxy_connect", http::ProxyKind::Http, 7816, {}, "https://127.0.0.1:7811/echo");
+    co_await proxy_case("policy.proxy_socks5", http::ProxyKind::Socks5, 7817, {}, "https://127.0.0.1:7811/echo");
+    co_await proxy_case("policy.no_proxy", http::ProxyKind::Http, 7816, {"127.0.0.1"}, "https://127.0.0.1:7811/echo");
+    co_await proxy_case("policy.proxy_absolute", http::ProxyKind::Http, 7816, {}, "http://127.0.0.1:7810/echo");
+    co_await proxy_case("policy.proxy_absolute_auth", http::ProxyKind::Http, 7816, {}, "http://127.0.0.1:7810/echo",
+                        "user", "pass");
+    {
+        // Streaming requests use absolute-form too.
+        http::ClientConfig cfg;
+        cfg.default_version = http::HttpVersionPolicy::Http11;
+        cfg.proxy.kind = http::ProxyKind::Http;
+        cfg.proxy.host = "127.0.0.1";
+        cfg.proxy.port = 7816;
+        http::Client client{ioc, cfg};
+        Observation obs;
+        obs.case_id = "policy.proxy_absolute_stream";
+        http::StreamOptions options;
+        options.method = http::Method::Get;
+        options.headers.add("user-agent", "diff-probe");
+        auto [open_ec, stream] = co_await client.open_stream("http://127.0.0.1:7810/echo", std::move(options));
+        if (open_ec || !stream) {
+            obs.error = classify(open_ec ? open_ec : std::make_error_code(std::errc::connection_reset));
+        } else {
+            (void)co_await stream->finish();
+            if (auto head_ec = co_await stream->read_head()) {
+                obs.error = classify(head_ec);
+            } else {
+                obs = observe_head(stream->head());
+                obs.case_id = "policy.proxy_absolute_stream";
+                auto [body_ec, body] = co_await stream->read_all();
+                if (body_ec) {
+                    obs.error = classify(body_ec);
+                } else {
+                    set_body(obs, std::move(body));
+                }
+            }
+        }
+        emit(std::move(obs));
+    }
+    {
+        // A second request on the same pooled proxy connection must use its own
+        // path in the absolute target.
+        http::ClientConfig cfg;
+        cfg.default_version = http::HttpVersionPolicy::Http11;
+        cfg.proxy.kind = http::ProxyKind::Http;
+        cfg.proxy.host = "127.0.0.1";
+        cfg.proxy.port = 7816;
+        http::Client client{ioc, cfg};
+        auto obs = co_await get_observation(ioc, client, "http://127.0.0.1:7810/echo", "policy.proxy_absolute_reuse");
+        auto [second_ec, second] =
+            co_await client.get("http://127.0.0.1:7810/echo?two=1").header("user-agent", "diff-probe").send();
+        if (second_ec) {
+            obs.error = classify(second_ec);
+        } else {
+            obs.notes["second.body"] = second.body;
+        }
+        emit(std::move(obs));
+    }
 
     // Default: no retry; the 429 reaches the caller.
     {
@@ -1005,6 +1093,27 @@ capy::task<> run_policy_group(corosio::io_context &ioc) {
         http::Client client{ioc, cfg};
         (void)co_await client.get(base + "/retry/reset").send();
         emit(co_await get_observation(ioc, client, base + "/retry/2", "policy.retry_default_off"));
+    }
+
+    // Non-idempotent requests are not replayed by default, like Go.
+    {
+        http::ClientConfig cfg;
+        cfg.default_version = http::HttpVersionPolicy::Http11;
+        cfg.max_retries = 2;
+        cfg.retry_statuses = {429};
+        cfg.retry_initial_backoff = std::chrono::milliseconds{1};
+        http::Client client{ioc, cfg};
+        (void)co_await client.get(base + "/retry/reset").send();
+        auto [ec, response] = co_await client.post(base + "/retry/2").body("x").send();
+        Observation obs;
+        obs.case_id = "policy.retry_post_no_replay";
+        if (ec) {
+            obs.error = classify(ec);
+        } else {
+            obs = observe(response);
+            obs.case_id = "policy.retry_post_no_replay";
+        }
+        emit(std::move(obs));
     }
 
     // C++ extension: opt-in status retries (Go net/http has no equivalent).
@@ -1094,6 +1203,28 @@ capy::task<> run_ws_group(corosio::io_context &ioc) {
     });
     co_await round_trip("ws.large",
                         [&ws]() -> capy::task<http::Error> { return ws.write_text(std::string(64 * 1024, 'x')); });
+
+    {
+        // The raw fixture reports whether the client actually sent RSV1.
+        http::WsOptions options;
+        options.deflate.enabled = true;
+        auto [open_ec, ws_ptr] = co_await client.open_websocket("ws://127.0.0.1:7820/ws", options);
+        Observation obs;
+        obs.case_id = "ws.compressed";
+        if (open_ec || !ws_ptr) {
+            obs.error = classify(open_ec ? open_ec : std::make_error_code(std::errc::connection_reset));
+        } else if (const auto write_ec = co_await ws_ptr->write_text(std::string(1024, 'x'))) {
+            obs.error = classify(write_ec);
+        } else {
+            auto [read_ec, message] = co_await ws_ptr->read();
+            if (read_ec || !message) {
+                obs.error = classify(read_ec ? read_ec : std::make_error_code(std::errc::connection_reset));
+            } else {
+                set_body(obs, message->data);
+            }
+        }
+        emit(std::move(obs));
+    }
 }
 
 // ---------------------------------------------------------------------------

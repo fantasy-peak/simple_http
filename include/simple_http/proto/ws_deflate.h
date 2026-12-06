@@ -165,6 +165,43 @@ inline std::optional<WsDeflateConfig> ws_parse_one_deflate_part(std::string_view
     return cfg;
 }
 
+enum class WsDeflateClientNegotiation { none, accepted, invalid };
+
+// Client side: gorilla offers both no_context_takeover parameters and requires
+// both in the response (otherwise the handshake fails).
+inline WsDeflateClientNegotiation ws_client_deflate_negotiation(std::string_view extensions) {
+    std::size_t pos = 0;
+    while (pos <= extensions.size()) {
+        const std::size_t comma = extensions.find(',', pos);
+        const std::string_view part =
+            trim_ows(extensions.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos));
+        pos = comma == std::string_view::npos ? extensions.size() + 1 : comma + 1;
+        if (part.empty() || !detail::ws_part_is_permessage_deflate(part)) {
+            continue;
+        }
+        bool server_no_takeover = false;
+        bool client_no_takeover = false;
+        const std::size_t semi = part.find(';');
+        std::size_t p = semi == std::string_view::npos ? part.size() : semi + 1;
+        while (p <= part.size()) {
+            const std::size_t next_semi = part.find(';', p);
+            const std::string_view token =
+                trim_ows(part.substr(p, next_semi == std::string_view::npos ? std::string_view::npos : next_semi - p));
+            p = next_semi == std::string_view::npos ? part.size() + 1 : next_semi + 1;
+            const std::size_t eq = token.find('=');
+            const std::string_view name = trim_ows(token.substr(0, eq));
+            if (iequals_ci(name, "server_no_context_takeover")) {
+                server_no_takeover = true;
+            } else if (iequals_ci(name, "client_no_context_takeover")) {
+                client_no_takeover = true;
+            }
+        }
+        return server_no_takeover && client_no_takeover ? WsDeflateClientNegotiation::accepted
+                                                        : WsDeflateClientNegotiation::invalid;
+    }
+    return WsDeflateClientNegotiation::none;
+}
+
 // Sec-WebSocket-Extensions response value, empty when nothing was negotiated.
 [[nodiscard]] inline std::string ws_deflate_response_value(const WsDeflateConfig &cfg) {
     if (!cfg.enabled) {

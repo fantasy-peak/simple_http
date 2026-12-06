@@ -96,7 +96,7 @@ include/
     engine/h1/  engine/h2/  engine/h3/   解析器与协议引擎
     quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（udp.h，宏门控）
 test/
-  unit/                             Catch2 单测（423 个 TEST_CASE）
+  unit/                             Catch2 单测（448 个 TEST_CASE）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/…）
   fixtures/conformance_server.cpp   外部合规/压力夹具
@@ -317,7 +317,10 @@ server.router().ws("/chat", [](Request &, WebSocket &ws) -> capy::task<> {
 - `write_text` / `write_binary` 按值收 payload；`close(code, reason)`。
 - 服务端支持 h1 Upgrade 与 h2 extended CONNECT；h3 不支持。
 - permessage-deflate 由 `H1Limits::ws_compression` / `H2Limits::ws_compression`
-  开启；客户端可用 `ClientConfig`/`WsOptions` 协商。
+  开启；客户端用 `open_websocket(url, WsOptions{.deflate.enabled = true})` 协商。
+  与 gorilla 一致：offer 同时带 `server_no_context_takeover` 和
+  `client_no_context_takeover`，响应缺任一参数则握手失败；服务端未回该扩展时
+  按未压缩继续。
 
 ### 4.6 Client
 
@@ -331,13 +334,17 @@ auto [ec, r] = co_await client.get(url).send();
 auto [ec2, r2] = co_await client.post(url).content_type("application/json")
                                      .body(json).bearer_auth(token).send();
 auto [ws_ec, ws] = co_await client.open_websocket("wss://host/chat");
+WsOptions ws_options;
+ws_options.deflate.enabled = true;
+auto [z_ec, zws] = co_await client.open_websocket("wss://host/chat", ws_options);
 auto [sse_ec, sse] = co_await client.open_sse(url);
 ```
 
 - `ClientConfig`：`verify_peer`、`ca_file`、`cert_chain_file`、
   `private_key_file`、`max_redirects`、`http2`、`default_version`、
   `auto_decompress`、`accept_encodings`、`cookies`、`retry_statuses`、
-  `max_retries`、`request_timeout`、`max_header_bytes`、`max_body_bytes`、
+  `max_retries`、`retry_non_idempotent`、`request_timeout`、`connect_timeout`、`tls_handshake_timeout`、
+  `max_header_bytes`、`max_body_bytes`、
   `tcp_no_delay`、`tcp_keep_alive`、`keep_alive`、
   `max_idle_connections_per_host`、`max_idle_connections`、
   `max_connections_per_host`、`idle_connection_timeout`、`proxy`、`no_proxy`、
@@ -350,15 +357,20 @@ auto [sse_ec, sse] = co_await client.open_sse(url);
   `max_connections_per_host` 时 FIFO 等待。空闲总量受 `max_idle_connections`
   约束（默认 100，全局 LRU 淘汰），idle timer 主动回收过期连接。HTTP/2 每个
   key 一个持久会话，请求在会话上并发开流；读循环统一分发帧、共享 HPACK
-  解码表并按连接/流归还窗口，写帧由 `capy::async_mutex` 串行化。`Client`
-  绑定单个 executor，池与会话不做线程同步。流式接口、SSE、WebSocket 仍用
+  解码表并按连接/流归还窗口，写帧由 `capy::async_mutex` 串行化。h2 响应按 Go
+  语义校验 `Content-Length`（非法/重复视为不存在）；取消与提前响应分别由
+  会话级任务写 `RST_STREAM(CANCEL)`/`RST_STREAM(NO_ERROR)`。`Client` 绑定
+  单个 executor，池与会话不做线程同步。流式接口、SSE、WebSocket 仍用
   独立长连接。
 - `RequestBuilder`：`header`、`content_type`、`basic_auth`、`bearer_auth`、
   `body`、`max_body_bytes`、`timeout`、`version`、`allow_0rtt`、`send`。
 - `send()` 返回 `Result<ClientResponse>`；自动跟随重定向、Cookie、状态码重试、
   自动解压（默认只 gzip）。
 - 没有 `.json(...)`；流式入口是 `Client::open_stream`/`ClientStream`，
-  SSE 是 `open_sse`，WebSocket 是 `open_websocket`。
+  SSE 是 `open_sse`，WebSocket 是 `open_websocket`。`open_stream` 在自动注入
+  `Accept-Encoding` 时会增量解压 gzip/br 并从响应头剥离
+  `content-encoding`/`content-length`（与 Go Transport 一致）；调用方自己设置
+  `Accept-Encoding` 时按原始字节返回。
 - 取消：请求绑定调用方的 `std::stop_token`；被中止的连接不复用。
 
 ### 4.7 OpenAPI / 数据
@@ -513,7 +525,7 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（423 个 `TEST_CASE`，59,184 断言） |
+| `unit` | fast | Catch2 单测（448 个 `TEST_CASE`，59,311 断言） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |
@@ -656,7 +668,8 @@ clang-tidy、CMake 构建。
 - 重定向默认跟随 10 次；客户端 h1 有闲置连接池、h2 有持久多流会话；h2 会话
   在 GOAWAY 后不自动重放已发出的请求；`RetryPolicy::condition` /
   `require_replayable` 未实现（只有状态码重试）。
-- `NO_PROXY` 不支持 CIDR/通配；`CookieJar` 不内置 PSL。
+- `NO_PROXY` 不支持 CIDR/通配；`CookieJar` 不内置 PSL。明文 HTTP（含 SSE/stream）经 HTTP 代理走
+  absolute-form；TLS、h2、WS 走 CONNECT。
 - CORS 不覆盖 WebSocket 升级；Host 路由只作用于 HTTP dispatch。
 - JWT 只验证 HS256/RS256/ES256，`aud` 单字符串，无自动 JWKS 刷新。
 - 请求解压默认关闭；只支持单个 gzip/br coding。客户端自动解压默认只 gzip。

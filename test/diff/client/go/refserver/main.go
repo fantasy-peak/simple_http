@@ -14,10 +14,13 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
+	"crypto/sha1"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -37,6 +40,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
+	"golang.org/x/net/http2/hpack"
 )
 
 type echoResponse struct {
@@ -203,21 +207,38 @@ func splice(a, b net.Conn) {
 func serveHTTPConnect(conn net.Conn) {
 	defer conn.Close()
 	reader := bufio.NewReader(conn)
-	request, err := http.ReadRequest(reader)
-	if err != nil || request.Method != http.MethodConnect {
-		_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-		return
+	for {
+		request, err := http.ReadRequest(reader)
+		if err != nil {
+			_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+			return
+		}
+		if request.Method == http.MethodConnect {
+			upstream, err := net.DialTimeout("tcp", request.Host, 5*time.Second)
+			if err != nil {
+				_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+				return
+			}
+			if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+				_ = upstream.Close()
+				return
+			}
+			splice(&bufferedConn{Conn: conn, reader: reader}, upstream)
+			return
+		}
+		// Absolute-form plaintext proxying: echo the request target and
+		// Proxy-Authorization so the differential can assert Go's request shape.
+		_, _ = io.Copy(io.Discard, request.Body)
+		body := request.RequestURI
+		if auth := request.Header.Get("Proxy-Authorization"); auth != "" {
+			body += "\n" + auth
+		}
+		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s",
+			len(body), body)
+		if request.Close {
+			return
+		}
 	}
-	upstream, err := net.DialTimeout("tcp", request.Host, 5*time.Second)
-	if err != nil {
-		_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-		return
-	}
-	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
-		_ = upstream.Close()
-		return
-	}
-	splice(&bufferedConn{Conn: conn, reader: reader}, upstream)
 }
 
 func acceptLoop(listener net.Listener, handler func(net.Conn)) {
@@ -227,6 +248,214 @@ func acceptLoop(listener net.Listener, handler func(net.Conn)) {
 			return
 		}
 		go handler(conn)
+	}
+}
+
+// serveRawH2 is a minimal HTTP/2 server for response-shape fixtures that a
+// normal net/http handler cannot produce (a wrong Content-Length, an early
+// final response). It answers HEADERS-by-path and ignores request DATA.
+func serveRawH2(conn net.Conn) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	preface := make([]byte, len(http2.ClientPreface))
+	if _, err := io.ReadFull(conn, preface); err != nil || string(preface) != http2.ClientPreface {
+		return
+	}
+	framer := http2.NewFramer(conn, conn)
+	if err := framer.WriteSettings(); err != nil {
+		return
+	}
+	var encBuf bytes.Buffer
+	encoder := hpack.NewEncoder(&encBuf)
+	var block bytes.Buffer
+	path := ""
+	decoder := hpack.NewDecoder(4096, func(field hpack.HeaderField) {
+		if field.Name == ":path" {
+			path = field.Value
+		}
+	})
+	sawReset := false
+	for {
+		frame, err := framer.ReadFrame()
+		if err != nil {
+			return
+		}
+		switch f := frame.(type) {
+		case *http2.SettingsFrame:
+			if !f.IsAck() {
+				_ = framer.WriteSettingsAck()
+			}
+		case *http2.PingFrame:
+			if !f.IsAck() {
+				_ = framer.WritePing(true, f.Data)
+			}
+		case *http2.RSTStreamFrame:
+			sawReset = true
+		case *http2.HeadersFrame:
+			block.Reset()
+			_, _ = block.Write(f.HeaderBlockFragment())
+			if !f.HeadersEnded() {
+				continue
+			}
+			path = ""
+			if _, err := decoder.Write(block.Bytes()); err != nil {
+				return
+			}
+			if !handleRawH2(framer, encoder, &encBuf, conn, f.StreamID, path, &sawReset) {
+				return
+			}
+		case *http2.ContinuationFrame:
+			_, _ = block.Write(f.HeaderBlockFragment())
+			if !f.HeadersEnded() {
+				continue
+			}
+			path = ""
+			if _, err := decoder.Write(block.Bytes()); err != nil {
+				return
+			}
+			if !handleRawH2(framer, encoder, &encBuf, conn, f.StreamID, path, &sawReset) {
+				return
+			}
+		}
+	}
+}
+
+// serveRawWS performs one WebSocket echo and reports whether the client's
+// message was compressed (RSV1), so the differential can assert that
+// permessage-deflate was negotiated and actually used.
+func serveRawWS(conn net.Conn) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	reader := bufio.NewReader(conn)
+	request, err := http.ReadRequest(reader)
+	if err != nil {
+		return
+	}
+	key := request.Header.Get("Sec-WebSocket-Key")
+	if key == "" {
+		return
+	}
+	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	accept := base64.StdEncoding.EncodeToString(sum[:])
+	offered := strings.Contains(strings.ToLower(request.Header.Get("Sec-WebSocket-Extensions")), "permessage-deflate")
+	var response strings.Builder
+	response.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+		"Sec-WebSocket-Accept: ")
+	response.WriteString(accept)
+	response.WriteString("\r\n")
+	if offered {
+		response.WriteString("Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; " +
+			"client_no_context_takeover\r\n")
+	}
+	response.WriteString("\r\n")
+	if _, err := io.WriteString(conn, response.String()); err != nil {
+		return
+	}
+
+	header := make([]byte, 2)
+	if _, err := io.ReadFull(reader, header); err != nil {
+		return
+	}
+	rsv1 := header[0]&0x40 != 0
+	masked := header[1]&0x80 != 0
+	length := int64(header[1] & 0x7f)
+	switch length {
+	case 126:
+		extended := make([]byte, 2)
+		if _, err := io.ReadFull(reader, extended); err != nil {
+			return
+		}
+		length = int64(binary.BigEndian.Uint16(extended))
+	case 127:
+		extended := make([]byte, 8)
+		if _, err := io.ReadFull(reader, extended); err != nil {
+			return
+		}
+		length = int64(binary.BigEndian.Uint64(extended))
+	}
+	var mask [4]byte
+	if masked {
+		if _, err := io.ReadFull(reader, mask[:]); err != nil {
+			return
+		}
+	}
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(reader, payload); err != nil {
+		return
+	}
+	if masked {
+		for i := range payload {
+			payload[i] ^= mask[i%4]
+		}
+	}
+
+	report := fmt.Sprintf("plain:%d", len(payload))
+	if rsv1 {
+		// RFC 7692 tail plus a final empty block (gorilla's decompressNoContextTakeover).
+		inflater := flate.NewReader(bytes.NewReader(append(payload,
+			0x00, 0x00, 0xff, 0xff, 0x01, 0x00, 0x00, 0xff, 0xff)))
+		plain, err := io.ReadAll(inflater)
+		_ = inflater.Close()
+		if err != nil {
+			report = "bad-deflate"
+		} else {
+			report = fmt.Sprintf("compressed:%d", len(plain))
+		}
+	}
+	frame := []byte{0x81, byte(len(report))}
+	frame = append(frame, report...)
+	_, _ = conn.Write(frame)
+}
+
+func handleRawH2(framer *http2.Framer, encoder *hpack.Encoder, buf *bytes.Buffer, conn net.Conn, streamID uint32,
+	path string, sawReset *bool) bool {
+	writeHead := func(status int, contentLength string, endStream bool) bool {
+		buf.Reset()
+		if err := encoder.WriteField(hpack.HeaderField{Name: ":status", Value: strconv.Itoa(status)}); err != nil {
+			return false
+		}
+		if contentLength != "" {
+			if err := encoder.WriteField(hpack.HeaderField{Name: "content-length", Value: contentLength}); err != nil {
+				return false
+			}
+		}
+		return framer.WriteHeaders(http2.HeadersFrameParam{
+			StreamID: streamID, BlockFragment: buf.Bytes(), EndHeaders: true, EndStream: endStream,
+		}) == nil
+	}
+	writeBody := func(status int, body string) bool {
+		return writeHead(status, strconv.Itoa(len(body)), false) &&
+			framer.WriteData(streamID, true, []byte(body)) == nil
+	}
+	switch path {
+	case "/h2raw/cl-truncated":
+		return writeHead(200, "5", false) && framer.WriteData(streamID, true, []byte("hi")) == nil
+	case "/h2raw/cl-excess":
+		return writeHead(200, "2", false) && framer.WriteData(streamID, true, []byte("hello")) == nil
+	case "/h2raw/cl-invalid":
+		return writeHead(200, "5junk", false) && framer.WriteData(streamID, true, []byte("hi")) == nil
+	case "/h2raw/early413":
+		// Final response before the request body is complete.
+		return writeHead(413, "", true)
+	case "/h2raw/probe":
+		// Give a queued RST_STREAM a chance to arrive before answering.
+		_ = conn.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
+		for {
+			next, err := framer.ReadFrame()
+			if err != nil {
+				break
+			}
+			if _, ok := next.(*http2.RSTStreamFrame); ok {
+				*sawReset = true
+			}
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if *sawReset {
+			return writeBody(200, "reset")
+		}
+		return writeBody(200, "open")
+	default:
+		return writeBody(200, "raw")
 	}
 }
 
@@ -295,8 +524,11 @@ func main() {
 	h1Addr := flag.String("h1", "127.0.0.1:7810", "plaintext HTTP/1.1 address")
 	tlsAddr := flag.String("tls", "127.0.0.1:7811", "TLS h2/h1 address")
 	h2cAddr := flag.String("h2c", "127.0.0.1:7812", "h2c address")
+	h2rawAddr := flag.String("h2c-raw", "127.0.0.1:7819", "raw h2c fixtures address")
+	wsrawAddr := flag.String("ws-raw", "127.0.0.1:7820", "raw WebSocket fixtures address")
 	h3Addr := flag.String("h3", "127.0.0.1:7813", "HTTP/3 address")
 	mtlsAddr := flag.String("mtls", "127.0.0.1:7814", "mutual-TLS HTTP/1.1 address")
+	silentAddr := flag.String("silent", "127.0.0.1:7818", "silent TCP peer for handshake-timeout cases")
 	certFile := flag.String("cert", "./test/tls_certificates/server_cert.pem", "TLS certificate")
 	keyFile := flag.String("key", "./test/tls_certificates/server_key.pem", "TLS private key")
 	caFile := flag.String("ca", "./test/tls_certificates/ca_cert.pem", "CA used to verify client certificates")
@@ -349,6 +581,43 @@ func main() {
 		w.Header().Set("Location", fmt.Sprintf("/redirect-chain/%d", left-1))
 		w.WriteHeader(http.StatusFound)
 	})
+	mux.HandleFunc("/relative/start", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "target")
+		w.WriteHeader(http.StatusFound)
+	})
+	mux.HandleFunc("/relative/target", func(w http.ResponseWriter, r *http.Request) {
+		writeText(w, http.StatusOK, "relative-ok")
+	})
+	mux.HandleFunc("/relative/a/b/up", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "../target")
+		w.WriteHeader(http.StatusFound)
+	})
+	mux.HandleFunc("/relative/a/target", func(w http.ResponseWriter, r *http.Request) {
+		writeText(w, http.StatusOK, "dotdot-ok")
+	})
+	mux.HandleFunc("/redirect303", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "/method")
+		w.WriteHeader(http.StatusSeeOther)
+	})
+	mux.HandleFunc("/method", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Seen-Method", r.Method)
+		w.WriteHeader(http.StatusOK)
+	})
+	// A response Go's net/http must reject: chunked is not the sole coding.
+	mux.HandleFunc("/raw-te-not-chunked", func(w http.ResponseWriter, r *http.Request) {
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+			return
+		}
+		conn, buf, err := hijacker.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+		_ = buf.Flush()
+	})
 	mux.HandleFunc("/referer", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Referer") != "" {
 			writeText(w, http.StatusOK, "yes")
@@ -397,6 +666,28 @@ func main() {
 	mux.HandleFunc("/compress/identity", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = io.WriteString(w, r.URL.Query().Get("body"))
+	})
+	// Chunked gzip, so the client must decode while streaming rather than
+	// buffering the whole body.
+	mux.HandleFunc("/compress/stream", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			_, _ = io.WriteString(w, "streamed-gzip-body")
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Encoding", "gzip")
+		gz := gzip.NewWriter(w)
+		_, _ = io.WriteString(gz, "streamed-gzip-body")
+		_ = gz.Close()
+	})
+	// Ignores Accept-Encoding: a client that did not negotiate gzip must hand
+	// the bytes through untouched.
+	mux.HandleFunc("/compress/stream-always", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Encoding", "gzip")
+		gz := gzip.NewWriter(w)
+		_, _ = io.WriteString(gz, "streamed-gzip-body")
+		_ = gz.Close()
 	})
 	var retryMu sync.Mutex
 	retryCounters := map[string]int{}
@@ -627,6 +918,32 @@ func main() {
 	}
 	go acceptLoop(socksProxyListener, serveSOCKS5)
 
+	h2rawListener, err := net.Listen("tcp", *h2rawAddr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "h2c-raw listen: %v\n", err)
+		os.Exit(1)
+	}
+	go acceptLoop(h2rawListener, serveRawH2)
+
+	wsrawListener, err := net.Listen("tcp", *wsrawAddr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ws-raw listen: %v\n", err)
+		os.Exit(1)
+	}
+	go acceptLoop(wsrawListener, serveRawWS)
+
+	// Accepts TLS connections and never writes: only a handshake timeout can
+	// end the exchange.
+	silentListener, err := net.Listen("tcp", *silentAddr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "silent listen: %v\n", err)
+		os.Exit(1)
+	}
+	go acceptLoop(silentListener, func(conn net.Conn) {
+		defer conn.Close()
+		_, _ = io.Copy(io.Discard, conn)
+	})
+
 	var h3Server *http3.Server
 	var h3Conn net.PacketConn
 	if *enableH3 {
@@ -653,8 +970,9 @@ func main() {
 		}()
 	}
 
-	fmt.Printf("READY client-reference h1=%s tls=%s h2c=%s h3=%s mtls=%s alt=%s http-proxy=%s socks-proxy=%s\n",
-		*h1Addr, *tlsAddr, *h2cAddr, *h3Addr, *mtlsAddr, *altAddr, *httpProxyAddr, *socksProxyAddr)
+	fmt.Printf("READY client-reference h1=%s tls=%s h2c=%s h3=%s mtls=%s alt=%s http-proxy=%s socks-proxy=%s silent=%s h2c-raw=%s ws-raw=%s\n",
+		*h1Addr, *tlsAddr, *h2cAddr, *h3Addr, *mtlsAddr, *altAddr, *httpProxyAddr, *socksProxyAddr, *silentAddr,
+		*h2rawAddr, *wsrawAddr)
 	os.Stdout.Sync()
 
 	signalChannel := make(chan os.Signal, 1)
@@ -667,6 +985,9 @@ func main() {
 	_ = altServer.Close()
 	_ = httpProxyListener.Close()
 	_ = socksProxyListener.Close()
+	_ = silentListener.Close()
+	_ = h2rawListener.Close()
+	_ = wsrawListener.Close()
 	if h3Server != nil {
 		_ = h3Server.Close()
 	}

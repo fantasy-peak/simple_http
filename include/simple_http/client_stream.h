@@ -20,6 +20,7 @@
 #include "simple_http/body.h"
 #include "simple_http/client_errors.h"
 #include "simple_http/config.h"
+#include "simple_http/core/content_encoding.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/types.h"
@@ -32,6 +33,7 @@ namespace simple_http {
 // A chunk-size or trailer line is framing, not body; bound it so a peer that
 // never sends CRLF cannot grow the read buffer.
 inline constexpr std::size_t max_stream_chunk_line_bytes = 8 * 1024;
+inline constexpr std::size_t max_stream_trailer_bytes = 64 * 1024;
 
 // True only for a Transfer-Encoding value whose single coding is `chunked`.
 // A substring test would accept `xchunked`, and a different final coding means
@@ -68,15 +70,22 @@ struct StreamOptions {
     // Send `Expect: 100-continue` before the body and wait for the interim
     // response; a final response instead surfaces as expectation_failed.
     bool auto_expect_continue = false;
+    // Decode a gzip/br body while reading. Client::open_stream enables this
+    // only when it injected Accept-Encoding (Go transport semantics).
+    bool auto_decompress = false;
+    // Decoded-body cap; 0 leaves it to read_all()'s limit.
+    std::size_t max_body_bytes = 0;
+    std::size_t max_header_bytes = 64 * 1024;
 };
 
 class ClientStream {
   public:
     enum class Mode { chunked, length, eof, none };
 
-    ClientStream(capy::any_stream stream, Method method, bool request_chunked, bool expect_continue = false)
-        : m_stream(std::move(stream)), m_method(method), m_request_chunked(request_chunked), m_expect(expect_continue) {
-    }
+    ClientStream(capy::any_stream stream, Method method, bool request_chunked, bool expect_continue = false,
+                 bool auto_decompress = false, std::size_t max_body_bytes = 0, std::size_t max_header_bytes = 64 * 1024)
+        : m_stream(std::move(stream)), m_method(method), m_request_chunked(request_chunked), m_expect(expect_continue),
+          m_auto_decompress(auto_decompress), m_max_body_bytes(max_body_bytes), m_max_header_bytes(max_header_bytes) {}
 
     ClientStream(const ClientStream &) = delete;
     ClientStream &operator=(const ClientStream &) = delete;
@@ -161,7 +170,7 @@ class ClientStream {
         }
         auto state = parser.parse_head();
         while (state == h1::H1ResponseParser::State::NeedMore) {
-            if (parser.buffered() >= 64 * 1024) {
+            if (m_max_header_bytes != 0 && parser.buffered() >= m_max_header_bytes) {
                 co_return Result<h1::ParsedResponseHead>{make_error_code(std::errc::message_size), {}};
             }
             std::array<char, 8192> buffer{};
@@ -171,6 +180,9 @@ class ClientStream {
             }
             parser.feed(std::string_view(buffer.data(), n));
             state = parser.parse_head();
+        }
+        if (m_max_header_bytes != 0 && parser.consumed() > m_max_header_bytes) {
+            co_return Result<h1::ParsedResponseHead>{make_error_code(std::errc::message_size), {}};
         }
         if (state == h1::H1ResponseParser::State::Error) {
             co_return Result<h1::ParsedResponseHead>{make_error_code(std::errc::protocol_error), {}};
@@ -212,6 +224,20 @@ class ClientStream {
             m_mode = Mode::eof;
         }
         m_head_read = true;
+        if (m_auto_decompress && !no_body) {
+            if (const auto encoding = m_head.headers.get("content-encoding")) {
+                const auto coding = parse_content_coding(*encoding);
+                if (coding == ContentCoding::Gzip || coding == ContentCoding::Brotli) {
+                    m_decoder = make_decoder(coding == ContentCoding::Gzip ? kEncodingGzip : kEncodingBrotli);
+                    if (m_decoder) {
+                        // Mirror Go's Transport: the body is decoded and the
+                        // wire framing fields no longer describe it.
+                        m_head.headers.erase("content-encoding");
+                        m_head.headers.erase("content-length");
+                    }
+                }
+            }
+        }
         return Error{};
     }
 
@@ -269,6 +295,13 @@ class ClientStream {
         if (chunk.eof) {
             m_done = true;
         }
+        if (m_decoder) {
+            std::string decoded;
+            if (const auto decode_ec = decode_chunk(chunk.data, chunk.eof, decoded)) {
+                co_return Result<ReadResult>{decode_ec, {}};
+            }
+            chunk.data = std::move(decoded);
+        }
         if (!chunk.data.empty()) {
             co_return Result<ReadResult>{Error{}, ReadResult::chunk(std::move(chunk.data))};
         }
@@ -300,6 +333,34 @@ class ClientStream {
         std::string data;
         bool eof{false};
     };
+
+    Error decode_chunk(std::string_view input, bool eof, std::string &out) {
+        const std::size_t cap = m_max_body_bytes;
+        const auto remaining = [&]() noexcept {
+            return cap == 0 ? std::numeric_limits<std::size_t>::max() : cap - std::min(cap, m_decoded_bytes);
+        };
+        bool exceeded = false;
+        out = m_decoder->write_bounded(input, remaining(), exceeded);
+        if (exceeded) {
+            return make_error_code(std::errc::message_size);
+        }
+        m_decoded_bytes += out.size();
+        if (m_decoder->failed()) {
+            return make_error_code(std::errc::protocol_error);
+        }
+        if (eof) {
+            auto tail = m_decoder->finish_bounded(remaining(), exceeded);
+            if (exceeded) {
+                return make_error_code(std::errc::message_size);
+            }
+            m_decoded_bytes += tail.size();
+            out += tail;
+            if (m_decoder->failed()) {
+                return make_error_code(std::errc::protocol_error);
+            }
+        }
+        return Error{};
+    }
 
     static void append_hex(std::string &out, std::size_t size) {
         char digits[32];
@@ -388,15 +449,15 @@ class ClientStream {
     capy::task<Result<BodyChunk>> read_chunked() {
         for (;;) {
             if (m_phase == Phase::size) {
-                const std::size_t line_end = m_raw.find("\r\n");
-                if (line_end == std::string::npos) {
+                std::size_t line_end = m_raw.find("\r\n");
+                while (line_end == std::string::npos) {
                     if (!co_await fill_raw()) {
                         co_return Result<BodyChunk>{make_error_code(std::errc::connection_reset), {}};
                     }
-                    if (m_raw.size() > max_stream_chunk_line_bytes) {
+                    line_end = m_raw.find("\r\n");
+                    if (line_end == std::string::npos && m_raw.size() > max_stream_chunk_line_bytes) {
                         co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
                     }
-                    continue;
                 }
                 const std::string_view line{m_raw.data(), line_end};
                 const std::string_view size_text = line.substr(0, line.find(';'));
@@ -439,24 +500,33 @@ class ClientStream {
                 continue;
             }
             for (;;) {
-                const std::size_t line_end = m_raw.find("\r\n");
-                if (line_end == std::string::npos) {
+                std::size_t line_end = m_raw.find("\r\n");
+                while (line_end == std::string::npos) {
                     if (!co_await fill_raw()) {
                         co_return Result<BodyChunk>{make_error_code(std::errc::connection_reset), {}};
                     }
-                    if (m_raw.size() > max_stream_chunk_line_bytes) {
+                    line_end = m_raw.find("\r\n");
+                    if (line_end == std::string::npos && m_raw.size() > max_stream_chunk_line_bytes) {
                         co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
                     }
-                    continue;
                 }
                 const bool empty = line_end == 0;
                 if (!empty) {
+                    m_trailer_bytes += line_end + 2;
+                    if (m_trailer_bytes > max_stream_trailer_bytes) {
+                        co_return Result<BodyChunk>{make_error_code(std::errc::message_size), {}};
+                    }
                     const std::string_view line{m_raw.data(), line_end};
                     const std::size_t colon = line.find(':');
-                    if (colon != std::string_view::npos) {
-                        m_trailers.add(std::string{line.substr(0, colon)},
-                                       std::string{trim_ows(line.substr(colon + 1))});
+                    if (colon == std::string_view::npos) {
+                        co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
                     }
+                    const std::string_view name = line.substr(0, colon);
+                    const std::string_view value = trim_ows(line.substr(colon + 1));
+                    if (!is_http_token(name) || contains_invalid_field_value(value)) {
+                        co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
+                    }
+                    m_trailers.add(std::string{name}, std::string{value});
                 }
                 m_raw.erase(0, line_end + 2);
                 if (empty) {
@@ -492,6 +562,12 @@ class ClientStream {
     bool m_expect = false;
     bool m_continue_done = false;
     Headers m_trailers;
+    std::size_t m_trailer_bytes = 0;
+    bool m_auto_decompress = false;
+    std::size_t m_max_body_bytes = 0;
+    std::size_t m_max_header_bytes = 64 * 1024;
+    std::size_t m_decoded_bytes = 0;
+    std::unique_ptr<ContentDecoder> m_decoder;
     std::string m_raw;
 };
 
@@ -509,13 +585,14 @@ template <ByteStream Stream> capy::task<bool> cs_write_all(Stream &stream, std::
 }
 
 template <ByteStream Stream>
-capy::task<Result<std::unique_ptr<ClientStream>>> stream_handshake(Stream stream, const ParsedUrl &url,
-                                                                   StreamOptions options) {
+capy::task<Result<std::unique_ptr<ClientStream>>>
+stream_handshake(Stream stream, const ParsedUrl &url, StreamOptions options, std::string_view absolute_target = {},
+                 std::string_view proxy_authorization = {}) {
     std::string request;
     request.reserve(256);
     request += to_string(options.method);
     request += ' ';
-    request += url.path_query;
+    request += absolute_target.empty() ? url.path_query : absolute_target;
     request += " HTTP/1.1\r\nhost: ";
     request += url.authority;
     request += "\r\n";
@@ -532,6 +609,11 @@ capy::task<Result<std::unique_ptr<ClientStream>>> stream_handshake(Stream stream
         request += header.second;
         request += "\r\n";
     }
+    if (!proxy_authorization.empty()) {
+        request += "proxy-authorization: ";
+        request += proxy_authorization;
+        request += "\r\n";
+    }
     if (options.auto_expect_continue) {
         request += "expect: 100-continue\r\n";
     }
@@ -542,7 +624,9 @@ capy::task<Result<std::unique_ptr<ClientStream>>> stream_handshake(Stream stream
 
     auto owned = capy::any_stream(std::move(stream));
     co_return Result<std::unique_ptr<ClientStream>>{
-        Error{}, std::make_unique<ClientStream>(std::move(owned), options.method, true, options.auto_expect_continue)};
+        Error{},
+        std::make_unique<ClientStream>(std::move(owned), options.method, true, options.auto_expect_continue,
+                                       options.auto_decompress, options.max_body_bytes, options.max_header_bytes)};
 }
 
 } // namespace detail
