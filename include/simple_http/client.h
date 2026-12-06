@@ -3525,9 +3525,9 @@ class Client {
     }
 
   private:
-    // Applied before connect() on every client-owned TCP socket. Failure is
-    // ignored: TCP_NODELAY is a latency optimisation, not a correctness
-    // requirement, and a socket that rejects it can still carry the exchange.
+    // Applied after connect() on every client-owned TCP socket: set_option
+    // needs an open descriptor. Failure is ignored; TCP_NODELAY is a latency
+    // optimisation, not a correctness requirement.
     void configure_socket(corosio::tcp_socket &socket) const {
         if (m_config.tcp_no_delay) {
             (void)socket.set_option(corosio::socket_option::no_delay{true});
@@ -3921,7 +3921,6 @@ class Client {
 
     capy::task<Error> dial_socket_impl(const detail::ParsedUrl &url, corosio::tcp_socket &socket,
                                        bool tunnel_plaintext) {
-        configure_socket(socket);
         if (!detail::proxy_bypassed(m_config, url)) {
             const bool http_proxy = m_config.proxy.kind == ProxyKind::Http;
             auto [proxy_ec, proxy_endpoints] =
@@ -3935,6 +3934,7 @@ class Client {
             if (auto [connect_ec] = co_await socket.connect(proxy_endpoints.front()); connect_ec) {
                 co_return detail::proxy_failure(connect_ec);
             }
+            configure_socket(socket);
             configure_keepalive(socket);
             // Go sends plaintext HTTP through an HTTP proxy in absolute-form;
             // TLS and explicit tunnels (h2, WS, SSE, streams) use CONNECT.
@@ -3959,6 +3959,7 @@ class Client {
         if (auto [connect_ec] = co_await socket.connect(endpoints.front()); connect_ec) {
             co_return connect_ec;
         }
+        configure_socket(socket);
         configure_keepalive(socket);
         co_return Error{};
     }
