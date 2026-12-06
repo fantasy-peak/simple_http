@@ -1067,6 +1067,44 @@ capy::task<> run_policy_group(corosio::io_context &ioc) {
         emit(std::move(obs));
     }
     {
+        // SSE through the proxy also uses absolute-form.
+        http::ClientConfig cfg;
+        cfg.default_version = http::HttpVersionPolicy::Http11;
+        cfg.proxy.kind = http::ProxyKind::Http;
+        cfg.proxy.host = "127.0.0.1";
+        cfg.proxy.port = 7816;
+        http::Client client{ioc, cfg};
+        Observation obs;
+        obs.case_id = "policy.proxy_absolute_sse";
+        auto [open_ec, sse] = co_await client.open_sse("http://127.0.0.1:7810/sse");
+        if (open_ec || !sse) {
+            obs.error = classify(open_ec ? open_ec : std::make_error_code(std::errc::connection_reset));
+        } else {
+            obs.status = sse->status();
+            obs.version = "HTTP/1.1";
+            for (const auto &[name, value] : sse->headers()) {
+                obs.headers[name].push_back(value);
+            }
+            obs.framing = framing(obs.headers);
+            std::string data;
+            for (;;) {
+                auto [read_ec, event] = co_await sse->read();
+                if (read_ec) {
+                    obs.error = classify(read_ec);
+                    break;
+                }
+                if (!event) {
+                    break;
+                }
+                data += event->data;
+            }
+            if (!obs.error) {
+                set_body(obs, std::move(data));
+            }
+        }
+        emit(std::move(obs));
+    }
+    {
         // A second request on the same pooled proxy connection must use its own
         // path in the absolute target.
         http::ClientConfig cfg;

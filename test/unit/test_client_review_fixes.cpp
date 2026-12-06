@@ -582,18 +582,58 @@ TEST_CASE("client: SOCKS5 refuses an oversized domain name before writing", "[re
     CHECK(stream.out->empty());
 }
 
+TEST_CASE("client: NO_PROXY matches Go httpproxy rules", "[review][client][proxy]") {
+    ClientConfig config;
+    config.proxy.kind = ProxyKind::Http;
+    config.proxy.host = "proxy.example";
+    config.proxy.port = 3128;
+    const auto bypasses = [&](std::string_view url, std::initializer_list<std::string_view> entries) {
+        config.no_proxy.clear();
+        for (const auto entry : entries) {
+            config.no_proxy.emplace_back(entry);
+        }
+        const auto parsed = detail::parse_url(url);
+        REQUIRE(parsed.has_value());
+        return detail::proxy_bypassed(config, *parsed);
+    };
+
+    CHECK(bypasses("http://example.com/", {"*"}));
+    CHECK(bypasses("http://10.1.2.3/", {"10.0.0.0/8"}));
+    CHECK_FALSE(bypasses("http://11.1.2.3/", {"10.0.0.0/8"}));
+    CHECK(bypasses("http://192.168.1.7:8080/", {"192.168.1.0/24"}));
+    CHECK(bypasses("http://[::1]:80/", {"::1"}));
+    CHECK(bypasses("http://[::1]:8080/", {"[::1]:8080"}));
+    CHECK_FALSE(bypasses("http://[::1]:9090/", {"[::1]:8080"}));
+    CHECK(bypasses("http://[2001:db8::1]/", {"2001:db8::/32"}));
+    CHECK_FALSE(bypasses("http://[2001:db9::1]/", {"2001:db8::/32"}));
+
+    CHECK(bypasses("http://example.com/", {"example.com"}));
+    CHECK(bypasses("http://foo.example.com/", {"example.com"}));
+    CHECK_FALSE(bypasses("http://badexample.com/", {"example.com"}));
+    CHECK(bypasses("http://foo.example.com/", {".example.com"}));
+    CHECK_FALSE(bypasses("http://example.com/", {".example.com"}));
+    CHECK(bypasses("http://foo.example.com/", {"*.example.com"}));
+    CHECK_FALSE(bypasses("http://example.com/", {"*.example.com"}));
+    CHECK(bypasses("http://example.com:8080/", {"example.com:8080"}));
+    CHECK_FALSE(bypasses("http://example.com:80/", {"example.com:8080"}));
+    CHECK(bypasses("http://localhost/", {"localhost"}));
+    CHECK(bypasses("http://example.com/", {"EXAMPLE.com"}));
+    CHECK_FALSE(bypasses("http://10.1.2.3/", {"example.com"}));
+    CHECK_FALSE(bypasses("http://example.com/", {"10.0.0.0/8"}));
+}
+
 TEST_CASE("client: plaintext proxy requests use absolute-form", "[review][client][proxy]") {
     Headers headers;
     headers.add("accept", "*/*");
-    auto [ec, request] = detail::build_h1_request(Method::Get, "/echo?q=1", "example.com:80", headers, "", true,
-                                                  "http://example.com:80/echo?q=1", "Basic dXNlcjpwYXNz");
-    CHECK(ec == Error{});
+    std::string request;
+    CHECK(detail::build_h1_request(request, Method::Get, "/echo?q=1", "example.com:80", headers, "", true,
+                                   "http://example.com:80/echo?q=1", "Basic dXNlcjpwYXNz") == Error{});
     CHECK(request.starts_with("GET http://example.com:80/echo?q=1 HTTP/1.1\r\n"));
     CHECK(request.find("\r\nhost: example.com:80\r\n") != std::string::npos);
     CHECK(request.find("\r\nproxy-authorization: Basic dXNlcjpwYXNz\r\n") != std::string::npos);
 
-    auto [origin_ec, origin] = detail::build_h1_request(Method::Get, "/echo", "example.com", headers, "", true);
-    CHECK(origin_ec == Error{});
+    std::string origin;
+    CHECK(detail::build_h1_request(origin, Method::Get, "/echo", "example.com", headers, "", true) == Error{});
     CHECK(origin.starts_with("GET /echo HTTP/1.1\r\n"));
 
     {
@@ -757,16 +797,24 @@ TEST_CASE("client: an h2c upgrade also disables push in its SETTINGS", "[review]
 namespace {
 
 capy::task<> fetch_body(corosio::io_context &context, Client &client, std::string url, Error &ec, std::string &body) {
-    auto [error, response] = co_await client.get(std::move(url)).send();
-    ec = error;
-    body = std::move(response.body);
+    {
+        auto [error, response] = co_await client.get(std::move(url)).send();
+        ec = error;
+        body = std::move(response.body);
+    }
+    client.shutdown();
+    co_await corosio::delay(std::chrono::milliseconds{10});
     context.stop();
 }
 
 capy::task<> fetch_head(corosio::io_context &context, Client &client, std::string url, Error &ec, std::string &seen) {
-    auto [error, response] = co_await client.head(std::move(url)).send();
-    ec = error;
-    seen = std::string(response.headers.get("x-seen-method").value_or(""));
+    {
+        auto [error, response] = co_await client.head(std::move(url)).send();
+        ec = error;
+        seen = std::string(response.headers.get("x-seen-method").value_or(""));
+    }
+    client.shutdown();
+    co_await corosio::delay(std::chrono::milliseconds{10});
     context.stop();
 }
 

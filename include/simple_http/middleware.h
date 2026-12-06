@@ -862,51 +862,54 @@ inline Middleware decompress_request(RequestDecompressionConfig config = {},
             co_return;
         }
 
-        auto [read_ec, wire] = co_await req.body().read_all();
-        if (read_ec) {
-            res.status(status::bad_request);
-            co_await res.send("could not read request body");
-            co_return;
-        }
-
-        auto decoder = make_decoder(coding == ContentCoding::Gzip ? kEncodingGzip : kEncodingBrotli);
-        if (!decoder) {
-            res.status(status::unsupported_media_type);
-            co_await res.send("unsupported content-encoding");
-            co_return;
-        }
-        const std::size_t cap =
-            config.max_decoded_bytes == 0 ? std::numeric_limits<std::size_t>::max() : config.max_decoded_bytes;
-        bool exceeded = false;
-        std::string decoded = decoder->write_bounded(wire, cap, exceeded);
-        if (!exceeded) {
-            decoded += decoder->finish_bounded(cap - decoded.size(), exceeded);
-        }
-        if (exceeded) {
-            res.status(status::payload_too_large);
-            co_await res.send("decoded body too large");
-            co_return;
-        }
-        if (decoder->failed()) {
-            res.status(status::bad_request);
-            co_await res.send("malformed content-encoding");
-            co_return;
-        }
-
-        // Replace the body with the decoded bytes. Trailers decoded while the
-        // wire body was consumed are carried over.
-        auto payload = std::make_shared<std::string>(std::move(decoded));
-        auto consumed = std::make_shared<bool>(false);
-        auto trailers = std::make_shared<Headers>(req.body().trailers());
-        req.body() = Body(
-            [payload, consumed]() -> capy::task<Result<ReadResult>> {
-                if (*consumed) {
-                    co_return Result<ReadResult>{Error{}, ReadResult::end()};
+        std::optional<int> fail_status;
+        std::string fail_body;
+        {
+            auto [read_ec, wire] = co_await req.body().read_all();
+            std::unique_ptr<ContentDecoder> decoder;
+            if (read_ec) {
+                fail_status = status::bad_request;
+                fail_body = "could not read request body";
+            } else if ((decoder = make_decoder(coding == ContentCoding::Gzip ? kEncodingGzip : kEncodingBrotli))) {
+                const std::size_t cap =
+                    config.max_decoded_bytes == 0 ? std::numeric_limits<std::size_t>::max() : config.max_decoded_bytes;
+                bool exceeded = false;
+                std::string decoded = decoder->write_bounded(wire, cap, exceeded);
+                if (!exceeded) {
+                    decoded += decoder->finish_bounded(cap - decoded.size(), exceeded);
                 }
-                *consumed = true;
-                co_return Result<ReadResult>{Error{}, ReadResult::chunk(std::move(*payload))};
-            },
-            trailers);
+                if (exceeded) {
+                    fail_status = status::payload_too_large;
+                    fail_body = "decoded body too large";
+                } else if (decoder->failed()) {
+                    fail_status = status::bad_request;
+                    fail_body = "malformed content-encoding";
+                } else {
+                    // Replace the body with the decoded bytes. Trailers decoded
+                    // while the wire body was consumed are carried over.
+                    auto payload = std::make_shared<std::string>(std::move(decoded));
+                    auto consumed = std::make_shared<bool>(false);
+                    auto trailers = std::make_shared<Headers>(req.body().trailers());
+                    req.body() = Body(
+                        [payload, consumed]() -> capy::task<Result<ReadResult>> {
+                            if (*consumed) {
+                                co_return Result<ReadResult>{Error{}, ReadResult::end()};
+                            }
+                            *consumed = true;
+                            co_return Result<ReadResult>{Error{}, ReadResult::chunk(std::move(*payload))};
+                        },
+                        trailers);
+                }
+            } else {
+                fail_status = status::unsupported_media_type;
+                fail_body = "unsupported content-encoding";
+            }
+        }
+        if (fail_status) {
+            res.status(*fail_status);
+            co_await res.send(std::move(fail_body));
+            co_return;
+        }
 
         req.headers().erase(field::content_encoding);
         req.headers().erase(field::content_length);

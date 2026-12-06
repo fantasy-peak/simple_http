@@ -850,6 +850,27 @@ func runPolicyGroup() error {
 		emit(runProxyCase("policy.proxy_absolute_stream", transport, "http://127.0.0.1:7810/echo"))
 	}
 	{
+		// SSE through the proxy also uses absolute-form.
+		proxyURL, _ := url.Parse("http://127.0.0.1:7816")
+		transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+		client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+		request, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:7810/sse", nil)
+		request.Header.Set("User-Agent", "diff-probe")
+		resp, err := client.Do(request)
+		obs := observeResponse(resp, err, 0)
+		obs.Case = "policy.proxy_absolute_sse"
+		if obs.Error == nil {
+			var data strings.Builder
+			for _, line := range strings.Split(obs.Body, "\n") {
+				if strings.HasPrefix(line, "data: ") {
+					data.WriteString(strings.TrimPrefix(line, "data: "))
+				}
+			}
+			obs.Body = data.String()
+		}
+		emit(obs)
+	}
+	{
 		// The pooled proxy connection must render each request's own path.
 		proxyURL, _ := url.Parse("http://127.0.0.1:7816")
 		transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}

@@ -229,6 +229,15 @@ func serveHTTPConnect(conn net.Conn) {
 		// Absolute-form plaintext proxying: echo the request target and
 		// Proxy-Authorization so the differential can assert Go's request shape.
 		_, _ = io.Copy(io.Discard, request.Body)
+		if request.URL.Path == "/sse" {
+			body := "data: hello\n\n"
+			_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"+
+				"Cache-Control: no-cache\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+			if request.Close {
+				return
+			}
+			continue
+		}
 		body := request.RequestURI
 		if auth := request.Header.Get("Proxy-Authorization"); auth != "" {
 			body += "\n" + auth

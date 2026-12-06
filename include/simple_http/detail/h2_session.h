@@ -44,6 +44,7 @@
 #include <boost/capy/ex/async_event.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/io/any_stream.hpp>
+#include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/shutdown_type.hpp>
 #include <boost/corosio/timeout.hpp>
@@ -338,7 +339,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         if (!initial.empty()) {
             m_in.append(initial);
         }
-        if (!co_await fill_at_least(kH2ClientPreface.size())) {
+        if (available() < kH2ClientPreface.size() && !co_await fill_at_least(kH2ClientPreface.size())) {
             co_return;
         }
         if (in_view(0, kH2ClientPreface.size()) != kH2ClientPreface) {
@@ -356,6 +357,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             start_upgrade_stream(std::move(*m_upgrade));
             m_upgrade.reset();
         }
+        // A fully buffered burst must not turn into an unbounded synchronous
+        // await chain; yield so the stack is reused and other streams run.
+        std::size_t frames_since_yield = 0;
         while (!m_closing) {
             // Control frames (PING/HEADERS/RST/...) are not flow controlled. A
             // peer that stops reading must not make the unsent queue grow
@@ -372,7 +376,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                     break;
                 }
             }
-            if (!co_await fill_at_least(kH2FrameHeaderSize)) {
+            if (available() < kH2FrameHeaderSize && !co_await fill_at_least(kH2FrameHeaderSize)) {
                 break;
             }
             H2FrameHeader frame;
@@ -383,14 +387,33 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 co_await send_goaway(H2_FRAME_SIZE_ERROR);
                 break;
             }
-            if (!co_await fill_at_least(kH2FrameHeaderSize + frame.length)) {
+            if (available() < kH2FrameHeaderSize + frame.length &&
+                !co_await fill_at_least(kH2FrameHeaderSize + frame.length)) {
                 break;
             }
             const std::string_view payload = in_view(kH2FrameHeaderSize, frame.length);
-            if (!co_await handle_frame(frame, payload)) {
+            if (!m_expect_continuation && frame.type == static_cast<std::uint8_t>(H2FrameType::Ping)) {
+                // Control frames complete without suspending; handling them
+                // inline avoids a coroutine frame per PING.
+                if (frame.stream_id != 0) {
+                    co_await send_goaway(H2_PROTOCOL_ERROR);
+                    break;
+                }
+                if (frame.length != 8) {
+                    co_await send_goaway(H2_FRAME_SIZE_ERROR);
+                    break;
+                }
+                if ((frame.flags & H2_FLAG_ACK) == 0) {
+                    append_frame(0, H2FrameType::Ping, H2_FLAG_ACK, payload);
+                }
+            } else if (!co_await handle_frame(frame, payload)) {
                 break;
             }
             consume(kH2FrameHeaderSize + frame.length);
+            if (++frames_since_yield >= 256) {
+                frames_since_yield = 0;
+                (void)co_await corosio::delay(std::chrono::milliseconds{0});
+            }
         }
 
         m_closing = true;

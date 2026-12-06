@@ -17,6 +17,7 @@
 #include <optional>
 #include <semaphore>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -119,6 +120,9 @@ struct ServerRuntime {
     std::atomic<std::size_t> active_connections{0};
     std::atomic<std::size_t> active_requests{0};
     std::atomic<bool> draining{false};
+    // Cancels idle keep-alive sessions on stop so their coroutine frames and
+    // buffers are released instead of surviving until process exit.
+    std::stop_source stop;
 };
 
 struct ListenerRuntime {
@@ -183,6 +187,7 @@ inline capy::task<> counted_session(capy::task<> session, ServerRuntime *runtime
 
 inline capy::task<> accept_loop(corosio::io_context &context, corosio::tcp_acceptor &acceptor,
                                 ListenerRuntime &listener, Router &router, ServerRuntime &runtime) {
+    const std::stop_token token = runtime.stop.get_token();
     for (;;) {
         auto [ec, peer] = co_await acceptor.accept();
         if (ec) {
@@ -209,35 +214,35 @@ inline capy::task<> accept_loop(corosio::io_context &context, corosio::tcp_accep
 
         const auto executor = context.get_executor();
         if (listener.tls != nullptr) {
-            capy::run_async(executor)(counted_session(
+            capy::run_async(executor, token)(counted_session(
                 tls_session(std::move(peer), *listener.tls, router, listener.config, std::move(peer_text), context),
                 &runtime, listener.active.get()));
             continue;
         }
         switch (listener.config.plaintext) {
         case PlaintextProtocols::Http2:
-            capy::run_async(executor)(
+            capy::run_async(executor, token)(
                 counted_session(h2::session(std::move(peer), router, listener.config.h2, std::move(peer_text), context),
                                 &runtime, listener.active.get()));
             break;
         case PlaintextProtocols::Both:
-            capy::run_async(executor)(
+            capy::run_async(executor, token)(
                 counted_session(plain_session(std::move(peer), router, listener.config, std::move(peer_text), context),
                                 &runtime, listener.active.get()));
             break;
         case PlaintextProtocols::Http1WithH2cUpgrade:
             // By value: the coroutine frame must own it across suspension.
-            capy::run_async(executor)(
+            capy::run_async(executor, token)(
                 counted_session(h1::session(std::move(peer), router, listener.config.limits, std::move(peer_text), {},
                                             false, h1::H2cUpgradeConfig{listener.config.h2, &context}, &context),
                                 &runtime, listener.active.get()));
             break;
         case PlaintextProtocols::Http1:
         default:
-            capy::run_async(executor)(
-                counted_session(h1::session(std::move(peer), router, listener.config.limits, std::move(peer_text), {},
-                                            false, std::nullopt, &context),
-                                &runtime, listener.active.get()));
+            capy::run_async(executor,
+                            token)(counted_session(h1::session(std::move(peer), router, listener.config.limits,
+                                                               std::move(peer_text), {}, false, std::nullopt, &context),
+                                                   &runtime, listener.active.get()));
             break;
         }
     }
@@ -286,6 +291,7 @@ class Server {
             m_runtime.active_connections.store(0, std::memory_order_relaxed);
             m_runtime.active_requests.store(0, std::memory_order_relaxed);
             m_runtime.draining.store(false, std::memory_order_relaxed);
+            m_runtime.stop = std::stop_source{};
             m_router.set_request_counter(&m_runtime.active_requests);
             const unsigned count = std::max(1U, m_config.worker_threads);
             for (unsigned index = 0; index < count; ++index) {
@@ -326,7 +332,7 @@ class Server {
                     if (index == 0) {
                         listener.bound_port = acceptor->local_endpoint().port();
                     }
-                    capy::run_async(worker->context.get_executor())(
+                    capy::run_async(worker->context.get_executor(), m_runtime.stop.get_token())(
                         accept_loop(worker->context, *acceptor, listener, m_router, m_runtime));
                 }
                 m_workers.push_back(std::move(worker));
@@ -358,6 +364,7 @@ class Server {
         // Request the stop and let the owning thread finish the teardown.
         if (on_worker_thread()) {
             m_runtime.draining.store(true, std::memory_order_relaxed);
+            m_runtime.stop.request_stop();
             for (auto &worker : m_workers) {
                 worker->context.stop();
             }
@@ -366,18 +373,16 @@ class Server {
         }
         m_started = false;
         m_runtime.draining.store(true, std::memory_order_relaxed);
-        // In-flight requests get the full grace period. Idle keep-alive
-        // connections are not "work": give sessions whose peer already closed
-        // a short window to unwind, but do not make stop() wait the whole
-        // grace for a client that is still connected (their frames are
-        // released when the process exits; see the known-limitations note).
+        // In-flight requests get the full grace period; then idle keep-alive
+        // sessions are cancelled so their coroutine frames are released.
         const auto deadline = std::chrono::steady_clock::now() + m_config.shutdown_grace;
         while (m_runtime.active_requests.load(std::memory_order_relaxed) != 0 &&
                std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds{2});
         }
+        m_runtime.stop.request_stop();
         const auto drain_deadline =
-            std::chrono::steady_clock::now() + std::min(m_config.shutdown_grace, std::chrono::milliseconds{250});
+            std::chrono::steady_clock::now() + std::min(m_config.shutdown_grace, std::chrono::milliseconds{500});
         while (m_runtime.active_connections.load(std::memory_order_relaxed) != 0 &&
                std::chrono::steady_clock::now() < drain_deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds{2});
@@ -553,7 +558,9 @@ class Server {
     }
 
     struct Worker {
-        corosio::io_context context{1};
+        // 2 enables cross-thread cancellation (the worker still runs one
+        // thread); stop() cancels idle sessions from the owning thread.
+        corosio::io_context context{2};
         std::vector<std::optional<corosio::tcp_acceptor>> acceptors;
         std::thread thread;
     };

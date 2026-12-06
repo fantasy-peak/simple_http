@@ -443,15 +443,15 @@ capy::task<Result<ClientResponse>> finish_h1_response(Stream &stream, const h1::
 
 // Builds the HTTP/1.1 request head and body. Shared by the one-shot exchange
 // and the persistent connection's writer.
-inline Result<std::string> build_h1_request(Method method, std::string_view path_query, std::string_view authority,
-                                            const Headers &headers, std::string_view body, bool keep_alive,
-                                            std::string_view absolute_target = {},
-                                            std::string_view proxy_authorization = {}) {
+inline Error build_h1_request(std::string &request, Method method, std::string_view path_query,
+                              std::string_view authority, const Headers &headers, std::string_view body,
+                              bool keep_alive, std::string_view absolute_target = {},
+                              std::string_view proxy_authorization = {}) {
     const auto method_text = to_string(method);
     if (!is_http_token(method_text)) {
-        return Result<std::string>{make_error_code(std::errc::invalid_argument), {}};
+        return make_error_code(std::errc::invalid_argument);
     }
-    std::string request;
+    request.clear();
     request.reserve(256 + body.size());
     request += method_text;
     request += ' ';
@@ -468,7 +468,7 @@ inline Result<std::string> build_h1_request(Method method, std::string_view path
             continue;
         }
         if (!is_http_token(header.first) || contains_invalid_field_value(header.second)) {
-            return Result<std::string>{make_error_code(std::errc::invalid_argument), {}};
+            return make_error_code(std::errc::invalid_argument);
         }
         request += header.first;
         request += ": ";
@@ -490,7 +490,7 @@ inline Result<std::string> build_h1_request(Method method, std::string_view path
     }
     request += "\r\n";
     request += body;
-    return Result<std::string>{Error{}, std::move(request)};
+    return Error{};
 }
 
 // The bounded buffer can only overrun once the head is complete in one read;
@@ -599,9 +599,9 @@ capy::task<Result<ClientResponse>> exchange(Stream &stream, Method method, const
     if (bytes_written != nullptr) {
         *bytes_written = 0;
     }
-    auto [build_ec, request] = detail::build_h1_request(method, url.path_query, url.authority, headers, body,
-                                                        config.keep_alive, absolute_target, proxy_authorization);
-    if (build_ec) {
+    std::string request;
+    if (const auto build_ec = detail::build_h1_request(request, method, url.path_query, url.authority, headers, body,
+                                                       config.keep_alive, absolute_target, proxy_authorization)) {
         co_return Result<ClientResponse>{build_ec, {}};
     }
     std::size_t written = 0;
@@ -781,26 +781,29 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
                 continue;
             }
             auto job = m_job;
-            std::string target;
-            if (!m_absolute_prefix.empty()) {
-                target = m_absolute_prefix + job->path_query;
-            }
-            auto [build_ec, request] = build_h1_request(job->method, job->path_query, m_authority, job->headers,
-                                                        job->body, true, target, m_proxy_authorization);
-            if (build_ec) {
-                complete_job(build_ec);
-                continue;
-            }
-            // Set before writing: the reader may receive the response as soon
-            // as the request hits the wire.
-            m_awaiting_response = true;
-            job->started = std::chrono::steady_clock::now();
             std::size_t written = 0;
-            if (!co_await write_all_counted(*m_stream, request, written)) {
-                job->written = written;
-                complete_job(make_error_code(std::errc::broken_pipe));
-                finish_loops();
-                break;
+            {
+                std::string target;
+                if (!m_absolute_prefix.empty()) {
+                    target = m_absolute_prefix + job->path_query;
+                }
+                std::string request;
+                if (const auto build_ec =
+                        build_h1_request(request, job->method, job->path_query, m_authority, job->headers, job->body,
+                                         true, target, m_proxy_authorization)) {
+                    complete_job(build_ec);
+                    continue;
+                }
+                // Set before writing: the reader may receive the response as
+                // soon as the request hits the wire.
+                m_awaiting_response = true;
+                job->started = std::chrono::steady_clock::now();
+                if (!co_await write_all_counted(*m_stream, request, written)) {
+                    job->written = written;
+                    complete_job(make_error_code(std::errc::broken_pipe));
+                    finish_loops();
+                    break;
+                }
             }
             job->written = written;
             // The head budget only covers the wait for the first response
@@ -1683,16 +1686,137 @@ inline Error configure_client_tls(corosio::tls_context &tls, const ClientConfig 
     return Error{};
 }
 
-// Whether `url` bypasses the configured proxy. NO_PROXY entries are compared
-// verbatim against the host and host:port; "*" bypasses everything. CIDR and
-// wildcard matching is deliberately not interpreted (documented limitation).
+// Whether `url` bypasses the configured proxy, following Go's httpproxy
+// matchers: CIDR, IP, domain suffix, *.domain and host:port; "*" bypasses all.
+inline bool no_proxy_is_ip(std::string_view host) {
+    in_addr v4{};
+    in6_addr v6{};
+    return ::inet_pton(AF_INET, std::string(host).c_str(), &v4) == 1 ||
+           ::inet_pton(AF_INET6, std::string(host).c_str(), &v6) == 1;
+}
+
+inline bool no_proxy_ip_equal(std::string_view entry, std::string_view host) {
+    in_addr a4{};
+    in_addr b4{};
+    if (::inet_pton(AF_INET, std::string(entry).c_str(), &a4) == 1 &&
+        ::inet_pton(AF_INET, std::string(host).c_str(), &b4) == 1) {
+        return a4.s_addr == b4.s_addr;
+    }
+    in6_addr a6{};
+    in6_addr b6{};
+    return ::inet_pton(AF_INET6, std::string(entry).c_str(), &a6) == 1 &&
+           ::inet_pton(AF_INET6, std::string(host).c_str(), &b6) == 1 && std::memcmp(&a6, &b6, sizeof(a6)) == 0;
+}
+
+inline bool no_proxy_cidr_match(std::string_view cidr, std::string_view host) {
+    const auto slash = cidr.find('/');
+    if (slash == std::string_view::npos) {
+        return false;
+    }
+    const std::string network(cidr.substr(0, slash));
+    const auto prefix_text = cidr.substr(slash + 1);
+    unsigned prefix = 0;
+    const auto [ptr, ec] = std::from_chars(prefix_text.data(), prefix_text.data() + prefix_text.size(), prefix);
+    if (ec != std::errc{} || ptr != prefix_text.data() + prefix_text.size()) {
+        return false;
+    }
+    const std::string host_text(host);
+    std::array<unsigned char, 16> net{};
+    std::array<unsigned char, 16> addr{};
+    const auto same_prefix = [prefix](const std::array<unsigned char, 16> &a, const std::array<unsigned char, 16> &b) {
+        for (unsigned bit = 0; bit < prefix; ++bit) {
+            const auto mask = static_cast<unsigned char>(0x80u >> (bit % 8));
+            if ((a[bit / 8] & mask) != (b[bit / 8] & mask)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (::inet_pton(AF_INET, network.c_str(), net.data()) == 1 &&
+        ::inet_pton(AF_INET, host_text.c_str(), addr.data()) == 1) {
+        return prefix <= 32 && same_prefix(net, addr);
+    }
+    if (::inet_pton(AF_INET6, network.c_str(), net.data()) == 1 &&
+        ::inet_pton(AF_INET6, host_text.c_str(), addr.data()) == 1) {
+        return prefix <= 128 && same_prefix(net, addr);
+    }
+    return false;
+}
+
+inline void no_proxy_split(std::string &host, std::string &port, std::string_view entry) {
+    host.clear();
+    port.clear();
+    if (!entry.empty() && entry.front() == '[') {
+        const auto close = entry.find(']');
+        if (close != std::string_view::npos) {
+            host.assign(entry.substr(1, close - 1));
+            if (close + 1 < entry.size() && entry[close + 1] == ':') {
+                port.assign(entry.substr(close + 2));
+            }
+            return;
+        }
+    }
+    const auto colon = entry.rfind(':');
+    if (colon != std::string_view::npos && entry.find(':') == colon) {
+        host.assign(entry.substr(0, colon));
+        port.assign(entry.substr(colon + 1));
+        return;
+    }
+    host.assign(entry);
+}
+
+// Go's httpproxy matchers: CIDR and IP entries only match IP-literal hosts;
+// domain entries match the host and its subdomains (a leading '.' or '*.'
+// restricts them to subdomains); an optional :port narrows the match.
 inline bool proxy_bypassed(const ClientConfig &config, const ParsedUrl &url) {
     if (config.proxy.kind == ProxyKind::None) {
         return true;
     }
-    const std::string host_port = url.host + ":" + std::to_string(url.port);
-    for (const auto &entry : config.no_proxy) {
-        if (entry == "*" || iequals_ci(entry, url.host) || entry == host_port) {
+    if (config.no_proxy.empty()) {
+        return false;
+    }
+    const std::string host = ascii_lower_copy(url.host);
+    const std::string port = std::to_string(url.port);
+    const bool host_is_ip = no_proxy_is_ip(host);
+    for (const auto &raw : config.no_proxy) {
+        const std::string entry = ascii_lower_copy(trim_ows(raw));
+        if (entry.empty()) {
+            continue;
+        }
+        if (entry == "*") {
+            return true;
+        }
+        if (entry.find('/') != std::string::npos) {
+            if (host_is_ip && no_proxy_cidr_match(entry, host)) {
+                return true;
+            }
+            continue;
+        }
+        std::string entry_host;
+        std::string entry_port;
+        no_proxy_split(entry_host, entry_port, entry);
+        if (entry_host.empty() || (!entry_port.empty() && entry_port != port)) {
+            continue;
+        }
+        if (no_proxy_is_ip(entry_host)) {
+            if (host_is_ip && no_proxy_ip_equal(entry_host, host)) {
+                return true;
+            }
+            continue;
+        }
+        if (host_is_ip) {
+            continue;
+        }
+        std::string_view domain = entry_host;
+        if (domain.starts_with("*.")) {
+            domain.remove_prefix(1);
+        }
+        const bool match_host = !domain.starts_with(".");
+        const std::string suffix = domain.starts_with(".") ? std::string(domain) : "." + std::string(domain);
+        if (host.size() >= suffix.size() && host.compare(host.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            return true;
+        }
+        if (match_host && host == suffix.substr(1)) {
             return true;
         }
     }
@@ -3095,11 +3219,10 @@ class Client {
 
     // Sessions may outlive the pool entry while their read loop holds a
     // reference; close() makes that loop exit at its next poll.
-    ~Client() {
-        // Idle h1 connections are driven by reader/writer/timer coroutines that
-        // hold their own reference. Nothing else can reach them once the pool is
-        // gone, so close them here or they keep the io_context alive until the
-        // idle timeout (forever when it is disabled).
+    // Closes pooled connections and persistent sessions. Call while the bound
+    // io_context is still running so their coroutines can unwind; the
+    // destructor does the same but cannot wait for that to happen.
+    void shutdown() noexcept {
         for (auto &entry : m_pool) {
             if (!entry.second) {
                 continue;
@@ -3117,7 +3240,10 @@ class Client {
                 entry.second.session->close();
             }
         }
+        m_h2_sessions.clear();
     }
+
+    ~Client() { shutdown(); }
 
     Client(const Client &) = delete;
     Client &operator=(const Client &) = delete;

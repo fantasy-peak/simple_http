@@ -96,7 +96,7 @@ include/
     engine/h1/  engine/h2/  engine/h3/   解析器与协议引擎
     quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（udp.h，宏门控）
 test/
-  unit/                             Catch2 单测（448 个 TEST_CASE）
+  unit/                             Catch2 单测（449 个 TEST_CASE）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/…）
   fixtures/conformance_server.cpp   外部合规/压力夹具
@@ -414,6 +414,8 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 - 响应 trailers：trailing HEADERS + END_STREAM。
 - Rapid Reset：并发 handler 上限 + 排队上限，溢出 GOAWAY(ENHANCE_YOUR_CALM)。
 - RFC 8441 extended CONNECT 默认开启；不做 server push。
+- PING 等同步控制帧直接在 read loop 内联处理，并每 256 帧 yield 一次，避免
+  可读突发形成无界同步协程链（GCC 下曾导致栈耗尽）。
 
 ### 5.3 HTTP/3
 
@@ -525,7 +527,7 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（448 个 `TEST_CASE`，59,311 断言） |
+| `unit` | fast | Catch2 单测（449 个 `TEST_CASE`，59,355 断言） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |
@@ -588,8 +590,8 @@ test/fuzz/run.sh --libfuzzer --time 60
 - sanitizer 默认 suites：asan `unit openapi client-diff server-diff 0rtt
   concurrency`；tsan `unit concurrency server-diff`；ubsan `unit client-diff
   server-diff 0rtt`。
-- ASan/LSan 请用 clang（本机 `/usr/lib/llvm-24`）：GCC 16 对 `capy::task`
-  非 void 协程帧会报 LSan 假阳性，`test/sanitize.py` 默认沿用当前 toolchain。
+- ASan/LSan 优先 clang（本机 `/usr/lib/llvm-24`）：GCC 16 对部分 `capy::task`
+  协程帧仍可能报 LSan 假阳性；`test/sanitize.py` 默认沿用当前 toolchain。
   手工验证：
   `xmake f -c -o build-asan-clang -m debug --toolchain=llvm --sdk=/usr/lib/llvm-24 --cxxflags="-fsanitize=address,undefined -g -O1" --ldflags="-fsanitize=address,undefined" -y`。
 - fuzz 目标：`fuzz_h1`、`fuzz_h2`、`fuzz_ws`、`fuzz_ws_deflate`、
@@ -668,7 +670,8 @@ clang-tidy、CMake 构建。
 - 重定向默认跟随 10 次；客户端 h1 有闲置连接池、h2 有持久多流会话；h2 会话
   在 GOAWAY 后不自动重放已发出的请求；`RetryPolicy::condition` /
   `require_replayable` 未实现（只有状态码重试）。
-- `NO_PROXY` 不支持 CIDR/通配；`CookieJar` 不内置 PSL。明文 HTTP（含 SSE/stream）经 HTTP 代理走
+- `NO_PROXY` 支持 CIDR、`*.domain`/`.domain` 后缀和 `host:port`（对齐 Go
+  `httpproxy`）；`CookieJar` 不内置 PSL。明文 HTTP（含 SSE/stream）经 HTTP 代理走
   absolute-form；TLS、h2、WS 走 CONNECT。
 - CORS 不覆盖 WebSocket 升级；Host 路由只作用于 HTTP dispatch。
 - JWT 只验证 HS256/RS256/ES256，`aud` 单字符串，无自动 JWKS 刷新。
@@ -677,9 +680,9 @@ clang-tidy、CMake 构建。
   是同步 I/O。
 - 反代是缓冲式（响应 cap 64 MiB）。
 - 不支持 UNIX-domain 服务端监听。
-- `Server::stop()` 会等待 `shutdown_grace` 内已进入 handler 的请求和已关闭对端
-  的连接完成清理，但不主动关闭仍存活的 keep-alive 连接；这类连接上的挂起协程
-  要等进程退出才释放（LSan 会报 indirect leak）。测试在 stop 前先关闭客户端。
+- `Server::stop()` 会等待 `shutdown_grace` 内已进入 handler 的请求，然后用共享
+  stop token 取消仍存活的 keep-alive 会话并等待其协程退出；超过 grace 的 handler
+  仍可能被 `context.stop()` 强制停止。
 - CMake 未纳入 CI；h3 需要显式 `SIMPLE_HTTP_ENABLE_HTTP3=ON`。
 
 ---
