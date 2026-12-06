@@ -56,6 +56,24 @@ class ResponseSink {
         co_return co_await finish_body(last);
     }
 
+    // One-shot response path. A sink whose framing does not require the head to
+    // reach the wire before the body may override this to emit both in a single
+    // write (HTTP/1.x uses one vectored write). The default keeps the
+    // head-then-body sequence needed by streaming framings.
+    virtual capy::task<Error> send_head_and_body(int status, Headers headers,
+                                                 std::optional<std::size_t> content_length, bool bodyless,
+                                                 const Headers &trailers, std::string body) {
+        if (auto ec = co_await send_head(status, std::move(headers), content_length, bodyless, trailers)) {
+            co_return ec;
+        }
+        if (!bodyless && !body.empty()) {
+            if (auto ec = co_await write_body(body)) {
+                co_return ec;
+            }
+        }
+        co_return Error{};
+    }
+
     // False when the protocol cannot carry a trailer section (HTTP/1.0). The
     // facade then keeps one-shot framing and drops the fields.
     [[nodiscard]] virtual bool supports_trailers() const noexcept { return true; }
@@ -129,12 +147,9 @@ class Response {
         else if (m_head_request && m_status != 204 && m_status != 304)
             length = body.size(); // HEAD reports the length a GET would produce
 
-        if (auto ec = co_await sink().send_head(m_status, std::move(m_headers), length, bodyless, m_trailers))
+        if (auto ec = co_await sink().send_head_and_body(m_status, std::move(m_headers), length, bodyless, m_trailers,
+                                                         std::move(body)))
             co_return ec;
-        if (!bodyless && !body.empty()) {
-            if (auto ec = co_await sink().write_body(body))
-                co_return ec;
-        }
         m_finished = true;
         co_return co_await sink().finish_body({}, std::move(m_trailers));
     }

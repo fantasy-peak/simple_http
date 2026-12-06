@@ -36,6 +36,7 @@
 #include "simple_http/websocket.h"
 #include <boost/capy/cond.hpp>
 #include <boost/capy/io/any_stream.hpp>
+#include <boost/capy/write.hpp>
 #include <boost/corosio/endpoint.hpp>
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/shutdown_type.hpp>
@@ -91,6 +92,40 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
         if (m_cancelled.stop_requested()) {
             co_return make_error_code(std::errc::operation_canceled);
         }
+        co_return co_await write_all(build_head(status_code, std::move(headers), content_length, bodyless, trailers));
+    }
+
+    // One-shot fixed-length responses go out as one vectored write: corosio
+    // unrolls the two-buffer sequence into iovecs, so the head and body never
+    // need to be concatenated. Streaming framing (no content_length) still
+    // sends the head before the first body byte.
+    capy::task<Error> send_head_and_body(int status_code, Headers headers, std::optional<std::size_t> content_length,
+                                         bool bodyless, const Headers &trailers, std::string body) override {
+        if (m_cancelled.stop_requested()) {
+            co_return make_error_code(std::errc::operation_canceled);
+        }
+        if (!content_length.has_value()) {
+            if (auto ec = co_await send_head(status_code, std::move(headers), content_length, bodyless, trailers)) {
+                co_return ec;
+            }
+            if (!bodyless && !body.empty()) {
+                co_return co_await write_body(body);
+            }
+            co_return Error{};
+        }
+        std::string out = build_head(status_code, std::move(headers), content_length, bodyless, trailers);
+        if (bodyless || body.empty()) {
+            co_return co_await write_all(out);
+        }
+        co_return co_await write_all(capy::const_buffer(out.data(), out.size()),
+                                     capy::const_buffer(body.data(), body.size()));
+    }
+
+  private:
+    // Builds the response head. Kept separate so the one-shot path can append
+    // the body before the single write.
+    std::string build_head(int status_code, Headers headers, std::optional<std::size_t> content_length,
+                           bool bodyless, const Headers &trailers) {
         m_bodyless = bodyless;
         // Decide reuse before the head goes out: an unread fixed body at or over
         // the drain limit is not drained (Go's maxPostHandlerReadBytes), so the
@@ -174,9 +209,10 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
             append_header(out, header.first, header.second);
         }
         out.append("\r\n");
-        co_return co_await write_all(out);
+        return out;
     }
 
+  public:
     capy::task<Error> write_body(std::string_view data) override {
         if (m_cancelled.stop_requested()) {
             co_return make_error_code(std::errc::operation_canceled);
@@ -271,6 +307,15 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
             out.push_back(digits[--count]);
         }
         out.append("\r\n");
+    }
+
+    // Writes two buffers as one sequence: corosio's epoll backend unrolls it
+    // into iovecs and calls sendmsg once, so the head and body need no
+    // concatenation. capy::write loops over any short write.
+    capy::task<Error> write_all(capy::const_buffer first, capy::const_buffer second) {
+        auto [ec, written] = co_await capy::write(m_stream, std::array<capy::const_buffer, 2>{first, second});
+        (void)written;
+        co_return ec;
     }
 
     capy::task<Error> write_all(std::string_view bytes) {

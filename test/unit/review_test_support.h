@@ -87,6 +87,12 @@ class ScriptedStream {
     capy::task<std::tuple<std::error_code, std::size_t>> write_some(std::span<capy::const_buffer const> bufs) {
         return write_impl(std::vector<capy::const_buffer>(bufs.begin(), bufs.end()));
     }
+    // capy::write forwards a sliced sequence rather than a span; accept any
+    // ConstBufferSequence, like the corosio streams do.
+    template <capy::ConstBufferSequence Buffers>
+    capy::task<std::tuple<std::error_code, std::size_t>> write_some(Buffers bufs) {
+        return write_impl(std::vector<capy::const_buffer>(bufs.begin(), bufs.end()));
+    }
     ShutdownOp shutdown() { return {}; }
 
   private:
