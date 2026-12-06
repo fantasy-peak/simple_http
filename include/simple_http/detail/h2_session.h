@@ -79,18 +79,26 @@ template <ByteStream Stream> capy::task<Error> h2_write_all(Stream &stream, std:
     co_return Error{};
 }
 
-template <ByteStream Stream> capy::task<Result<std::string>> h2_read_exact(Stream &stream, std::size_t size) {
-    std::string out(size, '\0');
-    std::size_t have = 0;
-    while (have < size) {
-        auto [ec, n] = co_await stream.read_some(capy::mutable_buffer(out.data() + have, size - have));
+// Read only until the bytes differ from the h2 preface. Waiting for all 24
+// bytes deadlocks short HTTP/1.x requests; the partial prefix is returned so
+// the caller can hand it to h1. The buffer never exceeds the missing length.
+template <ByteStream Stream> capy::task<Result<std::string>> h2_read_preface_prefix(Stream &stream) {
+    std::string out;
+    out.reserve(kH2ClientPreface.size());
+    while (out.size() < kH2ClientPreface.size()) {
+        const std::size_t want = kH2ClientPreface.size() - out.size();
+        std::string chunk(want, '\0');
+        auto [ec, n] = co_await stream.read_some(capy::mutable_buffer(chunk.data(), want));
         if (ec) {
             co_return Result<std::string>{ec, {}};
         }
         if (n == 0) {
             co_return Result<std::string>{make_error_code(std::errc::connection_reset), {}};
         }
-        have += n;
+        out.append(chunk.data(), n);
+        if (std::string_view{out} != kH2ClientPreface.substr(0, out.size())) {
+            co_return Result<std::string>{Error{}, std::move(out)};
+        }
     }
     co_return Result<std::string>{Error{}, std::move(out)};
 }
@@ -268,6 +276,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         const auto it = m_streams.find(id);
         if (it != m_streams.end()) {
             it->second->reset = true;
+            // Unblock a handler parked in Body::read(); otherwise the stream
+            // slot never unwinds.
+            if (it->second->body) {
+                it->second->body->fail(make_error_code(std::errc::operation_canceled));
+            }
         }
         append_frame(id, H2FrameType::RstStream, 0, encode_u32(code));
         // A handler may be parked waiting for send-window credit. The reset is
@@ -1259,7 +1272,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                         m_router.state_ptr());
         const auto self = this->shared_from_this();
         request.set_cancel_handler([self, id = stream->id] { self->cancel_stream(id); });
-        H2Sink<Stream> sink(this->shared_from_this(), stream, stream->head_request, request.stop_token());
+        H2Sink<Stream> sink(this->shared_from_this(), stream, stream->head_request, request.stop_token(),
+                            m_limits.alt_svc);
         Response response(sink, stream->head_request);
 
         bool threw = false;
@@ -1402,7 +1416,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 
         const auto send_status =
             [this, stream, token = request.stop_token()](int status_code, std::string_view text) -> capy::task<void> {
-            H2Sink<Stream> sink(this->shared_from_this(), stream, false, token);
+            H2Sink<Stream> sink(this->shared_from_this(), stream, false, token, m_limits.alt_svc);
             Response response(sink, false);
             response.status(status_code).content_type("text/plain; charset=utf-8");
             co_await response.send(std::string(text));
@@ -1467,6 +1481,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             h2::hpack_append_status(block, status::ok);
             h2::hpack_append_literal(block, "date", http_date_now());
             h2::hpack_append_literal(block, "server", server_product);
+            if (!m_limits.alt_svc.empty()) {
+                h2::hpack_append_literal(block, "alt-svc", m_limits.alt_svc);
+            }
             if (const auto protocol = tunnel.headers.get("sec-websocket-protocol"); protocol.has_value()) {
                 h2::hpack_append_literal(block, "sec-websocket-protocol", *protocol);
             }
@@ -1500,6 +1517,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         h2::hpack_append_status(block, status::ok);
         h2::hpack_append_literal(block, "date", http_date_now());
         h2::hpack_append_literal(block, "server", server_product);
+        if (!m_limits.alt_svc.empty()) {
+            h2::hpack_append_literal(block, "alt-svc", m_limits.alt_svc);
+        }
         if (const auto key = request.header("sec-websocket-key")) {
             h2::hpack_append_literal(block, "sec-websocket-accept", ws_accept_key(*key));
         }
@@ -1721,9 +1741,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 template <ByteStream Stream> class H2Sink final : public ResponseSink {
   public:
     H2Sink(std::shared_ptr<H2Connection<Stream>> connection, std::shared_ptr<H2Stream> stream, bool head_request,
-           std::stop_token cancelled = {})
+           std::stop_token cancelled = {}, std::string alt_svc = {})
         : m_connection(std::move(connection)), m_stream(std::move(stream)), m_head_request(head_request),
-          m_cancelled(std::move(cancelled)) {}
+          m_cancelled(std::move(cancelled)), m_alt_svc(std::move(alt_svc)) {}
 
     capy::task<Error> send_head(int status_code, Headers headers, std::optional<std::size_t> content_length,
                                 bool bodyless, const Headers &trailers) override {
@@ -1743,6 +1763,9 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
         }
         if (!headers.contains("server")) {
             h2::hpack_append_literal(block, "server", server_product);
+        }
+        if (!m_alt_svc.empty() && !headers.contains("alt-svc")) {
+            h2::hpack_append_literal(block, "alt-svc", m_alt_svc);
         }
         if (content_length.has_value()) {
             h2::hpack_append_literal(block, "content-length", std::to_string(*content_length));
@@ -1807,6 +1830,7 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
     std::shared_ptr<H2Stream> m_stream;
     bool m_head_request;
     std::stop_token m_cancelled;
+    std::string m_alt_svc;
     bool m_finished = false;
 };
 

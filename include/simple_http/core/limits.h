@@ -26,6 +26,8 @@ struct H1Limits {
     std::size_t ws_max_message_bytes = 16 * 1024 * 1024;
     // Negotiate permessage-deflate on WebSocket upgrades.
     bool ws_compression{false};
+    // Rendered Alt-Svc value (RFC 7838); empty disables advertisement.
+    std::string alt_svc;
 };
 
 inline constexpr std::int64_t h2_default_window = 65535;
@@ -52,6 +54,8 @@ struct H2Limits {
     bool enable_connect_protocol = true;
     // Negotiate permessage-deflate on RFC 8441 WebSocket streams.
     bool ws_compression{false};
+    // Rendered Alt-Svc value; see H1Limits::alt_svc.
+    std::string alt_svc;
 
     // Rapid Reset defense (CVE-2023-44487); 0 follows max_concurrent_streams.
     [[nodiscard]] std::size_t effective_max_queued_streams() const noexcept {

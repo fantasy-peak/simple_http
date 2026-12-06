@@ -179,6 +179,7 @@ config.listeners.push_back(http::TcpListenerConfig{
 config.tls = http::TlsConfig{
     .certificate_chain_file = "server_cert.pem",
     .private_key_file = "server_key.pem",
+    .handshake_timeout = std::chrono::seconds{10}, // <= 0 禁用
 };
 
 // HTTP/3（需要 SIMPLE_HTTP_ENABLE_HTTP3）：

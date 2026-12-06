@@ -80,9 +80,11 @@ enum class BodyMode { none, fixed, chunked };
 template <ByteStream Stream> class H1Sink final : public ResponseSink {
   public:
     H1Sink(Stream &stream, Version version, bool head_request, bool keep_alive,
-           std::function<bool()> body_keep_alive = {}, std::stop_token cancelled = {}) noexcept
+           std::function<bool()> body_keep_alive = {}, std::stop_token cancelled = {},
+           std::string alt_svc = {}) noexcept
         : m_stream(stream), m_version(version), m_head_request(head_request), m_keep_alive(keep_alive),
-          m_body_keep_alive(std::move(body_keep_alive)), m_cancelled(std::move(cancelled)) {}
+          m_body_keep_alive(std::move(body_keep_alive)), m_cancelled(std::move(cancelled)),
+          m_alt_svc(std::move(alt_svc)) {}
 
     capy::task<Error> send_head(int status_code, Headers headers, std::optional<std::size_t> content_length,
                                 bool bodyless, const Headers &trailers) override {
@@ -119,6 +121,9 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
             out.append("server: ");
             out.append(server_product.data(), server_product.size());
             out.append("\r\n");
+        }
+        if (!m_alt_svc.empty() && !headers.contains("alt-svc")) {
+            append_header(out, "alt-svc", m_alt_svc);
         }
 
         if (bodyless) {
@@ -288,6 +293,7 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
     bool m_keep_alive;
     std::function<bool()> m_body_keep_alive;
     std::stop_token m_cancelled;
+    std::string m_alt_svc;
     bool m_bodyless = false;
     bool m_chunked = false;
 };
@@ -936,7 +942,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                 }
                 return pump.body_allows_keep_alive(limit);
             },
-            request.stop_token());
+            request.stop_token(), limits.alt_svc);
         Response response(sink, head_request);
         if (expect_continue) {
             pump.set_continue_handler([&stream, &response]() -> capy::task<Error> {

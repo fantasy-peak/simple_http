@@ -969,9 +969,14 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine>, public qui
         auto it = m_streams.find(stream_id);
         if (it == m_streams.end())
             return;
-        it->second->end_stream_sent = true;
-        it->second->reset = true;
-        it->second->out_aborted = true;
+        Stream &stream = *it->second;
+        stream.end_stream_sent = true;
+        stream.reset = true;
+        stream.out_aborted = true;
+        // A locally generated reset must wake a handler parked in Body::read(),
+        // exactly like cancel_stream() and the peer-initiated paths do.
+        if (stream.body)
+            stream.body->fail(make_error_code(std::errc::operation_canceled));
         m_conn->reset_stream(stream_id, app_error_code);
     }
 

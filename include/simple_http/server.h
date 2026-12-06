@@ -66,6 +66,9 @@ struct TlsConfig {
     // after the fields above and before the listener starts. Exists so a
     // consumer can reach tls_context knobs this struct does not model.
     std::function<void(corosio::tls_context &)> setup;
+    // Bound the server-side handshake; <= 0 disables. A peer that connects and
+    // sends nothing must not hold a connection slot forever.
+    std::chrono::milliseconds handshake_timeout{10000};
 };
 
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
@@ -139,10 +142,9 @@ capy::task<> plain_session(Stream stream, Router &router, const TcpListenerConfi
                            corosio::io_context &context) {
     Result<std::string> head;
     if (config.limits.idle_timeout.count() > 0) {
-        head = co_await corosio::timeout(h2::detail::h2_read_exact(stream, h2::kH2ClientPreface.size()),
-                                         config.limits.idle_timeout);
+        head = co_await corosio::timeout(h2::detail::h2_read_preface_prefix(stream), config.limits.idle_timeout);
     } else {
-        head = co_await h2::detail::h2_read_exact(stream, h2::kH2ClientPreface.size());
+        head = co_await h2::detail::h2_read_preface_prefix(stream);
     }
     auto [ec, initial] = std::move(head);
     if (ec) {
@@ -159,7 +161,15 @@ capy::task<> plain_session(Stream stream, Router &router, const TcpListenerConfi
 inline capy::task<> tls_session(corosio::tcp_socket socket, const corosio::tls_context &context, Router &router,
                                 const TcpListenerConfig &config, std::string peer, corosio::io_context &io_context) {
     corosio::openssl_stream tls(std::move(socket), context);
-    auto [ec] = co_await tls.handshake(corosio::tls_role::server);
+    Error ec{};
+    if (config.tls->handshake_timeout.count() > 0) {
+        auto [handshake_ec] =
+            co_await corosio::timeout(tls.handshake(corosio::tls_role::server), config.tls->handshake_timeout);
+        ec = handshake_ec;
+    } else {
+        auto [handshake_ec] = co_await tls.handshake(corosio::tls_role::server);
+        ec = handshake_ec;
+    }
     if (ec) {
         co_return;
     }
@@ -696,6 +706,11 @@ class Server {
             m_quic_limits.h3_alt_svc = m_config.quic.alt_svc;
             m_quic_limits.h3_alt_svc_max_age = m_config.quic.alt_svc_max_age;
             m_quic_limits.alt_svc = m_quic_limits.render_alt_svc(port);
+            // Every TCP listener advertises the QUIC endpoint, not just h3.
+            for (auto &listener : m_listeners) {
+                listener.config.limits.alt_svc = m_quic_limits.alt_svc;
+                listener.config.h2.alt_svc = m_quic_limits.alt_svc;
+            }
             for (auto &endpoint : m_quic_endpoints) {
                 endpoint->start();
             }

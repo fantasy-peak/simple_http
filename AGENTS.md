@@ -440,9 +440,14 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 
 ### 5.5 TLS / ALPN
 
-- 服务端 TLS 默认最低 1.3；可降到 1.2；1.0/1.1 不允许。
-- TCP TLS ALPN 默认 `h2` + `http/1.1`；QUIC 固定 `h3`。
+- 服务端 TLS 默认最低 1.2（`TlsConfig::min_version`）；1.0/1.1 不允许。
+- 服务端握手默认 10s 超时（`TlsConfig::handshake_timeout`，≤ 0 禁用）。
+- TCP TLS ALPN 由 `TlsConfig::h2` 决定：开启时 `h2` + `http/1.1`，
+  默认只有 `http/1.1`；QUIC 固定 `h3`。
 - mTLS：`TlsConfig::mutual` + `ca_file`。
+- 启用 QUIC 时，Server 把实际绑定端口渲染成 Alt-Svc，并写入所有 TCP
+  listener 的 h1/h2 响应头；`H1Limits::alt_svc` / `H2Limits::alt_svc`
+  非空即通告。
 - OpenSSL 进程级初始化只做一次（`quic/tls.h` / 客户端 TLS 配置路径）。
 
 ### 5.6 上限默认值
