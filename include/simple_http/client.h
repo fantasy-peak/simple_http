@@ -705,6 +705,8 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
         ClientResponse response;
         Error error;
         std::size_t written = 0;
+        // True once the whole request is written; early responses must not reuse.
+        bool fully_written = false;
         std::chrono::steady_clock::time_point started{};
     };
 
@@ -761,6 +763,10 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
             job->response = std::move(response);
             m_awaiting_response = false;
             m_last_used = std::chrono::steady_clock::now();
+            // A half-written request must not be pooled (Go does the same).
+            if (!job->fully_written) {
+                reusable = false;
+            }
             complete_job(response_ec);
             if (response_ec || !reusable) {
                 break;
@@ -781,7 +787,8 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
                 continue;
             }
             auto job = m_job;
-            std::size_t written = 0;
+            // Publish progress so a read-first failure never replays a non-idempotent request.
+            std::size_t &written = job->written;
             {
                 std::string target;
                 if (!m_absolute_prefix.empty()) {
@@ -806,6 +813,7 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
                 }
             }
             job->written = written;
+            job->fully_written = true;
             // The head budget only covers the wait for the first response
             // bytes; `read_h1_response` applies it to the rest of the head and
             // `idle_timeout` to the body. Waiting on `done` here would make the
@@ -2344,6 +2352,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         if (!m_closed) {
             m_closed = true;
             m_stop.request_stop();
+            m_slot_event.set(); // wake requests parked for a stream slot
         }
     }
 
@@ -2435,7 +2444,12 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                         co_return Result<ClientResponse>{Error{}, std::move(state->response)};
                     }
                 }
-                if (!usable()) {
+                if (m_closed) {
+                    co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
+                }
+                // GOAWAY covers streams up to last-stream-id; keep uploading those.
+                if (m_goaway && state->id > m_goaway_last) {
+                    (void)co_await send_rst_stream(state->id);
                     co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
                 }
                 const auto allowed =
@@ -2485,14 +2499,16 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             // the same stale window and over-commit the connection.
             m_conn_send_window -= static_cast<std::int64_t>(chunk);
             state->send_window -= static_cast<std::int64_t>(chunk);
-            if (const auto ec = co_await send_control(h2::H2FrameType::Data, last ? h2::H2_FLAG_END_STREAM : 0,
-                                                      state->id, std::string_view{body}.substr(offset, chunk))) {
+            // Bound the write like the one-shot path.
+            auto [write_ec, wrote] =
+                co_await send_data(state->id, last, std::string_view{body}.substr(offset, chunk), options.idle_timeout);
+            if (write_ec || !wrote) {
                 m_conn_send_window += static_cast<std::int64_t>(chunk);
                 state->send_window += static_cast<std::int64_t>(chunk);
-                if (ec == capy::cond::canceled) {
+                if (write_ec == capy::cond::canceled) {
                     schedule_cancel_reset(*state);
                 }
-                co_return Result<ClientResponse>{ec, {}};
+                co_return Result<ClientResponse>{write_ec ? write_ec : make_error_code(std::errc::broken_pipe), {}};
             }
             offset += chunk;
         }
@@ -2617,12 +2633,11 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                 }
             }
         }
-        if (lock_ec) {
-            m_start_error = lock_ec;
+        if (lock_ec || !ok) {
+            m_start_error = lock_ec ? lock_ec : make_error_code(std::errc::broken_pipe);
             m_closed = true;
-        } else if (!ok) {
-            m_start_error = make_error_code(std::errc::broken_pipe);
-            m_closed = true;
+            // The read loop may already be parked on the socket; stop it too.
+            m_stop.request_stop();
         }
         m_ready.set();
         (void)self;
@@ -2963,7 +2978,9 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                     co_await send_control(h2::H2FrameType::WindowUpdate, 0, 0, make_window_increment(payload.size()))) {
                 co_return ec;
             }
-            if (it != m_streams.end()) {
+            // Re-find: send_rst_stream above may have erased the stream while
+            // this frame was suspended.
+            if (m_streams.find(frame.stream_id) != m_streams.end()) {
                 if (const auto ec = co_await send_control(h2::H2FrameType::WindowUpdate, 0, frame.stream_id,
                                                           make_window_increment(payload.size()))) {
                     co_return ec;
@@ -3004,6 +3021,8 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         for (auto &[stream_id, state] : m_streams) {
             if (stream_id > last_stream) {
                 finish_state(*state, make_error_code(std::errc::connection_reset));
+            } else {
+                state->window.set(); // wake uploads to re-check eligibility
             }
         }
         m_slot_event.set();
@@ -3028,6 +3047,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         for (auto &entry : m_streams) {
             finish_state(*entry.second, ec);
         }
+        m_slot_event.set(); // no stream may remain to wake a parked slot waiter
     }
 
     void finish_stream(std::uint32_t id) {
@@ -3074,6 +3094,29 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             co_return make_error_code(std::errc::broken_pipe);
         }
         co_return Error{};
+    }
+
+    capy::task<Result<bool>> send_control_result(h2::H2FrameType type, std::uint8_t flags, std::uint32_t id,
+                                                 std::string_view payload) {
+        const auto ec = co_await send_control(type, flags, id, payload);
+        co_return Result<bool>{ec, !ec};
+    }
+
+    // Upload DATA under the request's idle budget, like the one-shot path.
+    capy::task<Result<bool>> send_data(std::uint32_t id, bool end_stream, std::string_view payload,
+                                       std::chrono::milliseconds idle_timeout) {
+        const std::uint8_t flags = end_stream ? h2::H2_FLAG_END_STREAM : 0;
+        if (idle_timeout.count() > 0) {
+            auto [ec, ok] =
+                co_await corosio::timeout(send_control_result(h2::H2FrameType::Data, flags, id, payload), idle_timeout);
+            if (ec == capy::cond::timeout) {
+                close(); // a half-written frame leaves the session unusable
+                co_return Result<bool>{make_client_error(ClientErrc::body_idle_timeout), false};
+            }
+            co_return Result<bool>{ec, ok};
+        }
+        const auto ec = co_await send_control(h2::H2FrameType::Data, flags, id, payload);
+        co_return Result<bool>{ec, !ec};
     }
 
     capy::task<Error> send_header_block(std::uint32_t id, std::string_view block, bool end_stream) {
@@ -3223,9 +3266,18 @@ class Client {
     // io_context is still running so their coroutines can unwind; the
     // destructor does the same but cannot wait for that to happen.
     void shutdown() noexcept {
+        m_shutdown = true;
         for (auto &entry : m_pool) {
             if (!entry.second) {
                 continue;
+            }
+            for (auto *waiter : entry.second->waiters) {
+                waiter->set();
+            }
+            entry.second->waiters.clear();
+            if (entry.second->handoff) {
+                entry.second->handoff->close();
+                entry.second->handoff.reset();
             }
             for (auto &idle : entry.second->idle) {
                 if (idle.conn) {
@@ -3236,8 +3288,12 @@ class Client {
         m_pool.clear();
         m_idle_total = 0;
         for (auto &entry : m_h2_sessions) {
-            if (entry.second.session) {
-                entry.second.session->close();
+            if (!entry.second) {
+                continue;
+            }
+            wake_h2_waiters(*entry.second);
+            if (entry.second->session) {
+                entry.second->session->close();
             }
         }
         m_h2_sessions.clear();
@@ -3468,6 +3524,9 @@ class Client {
         std::vector<IdleConnection> idle;
         std::size_t conns = 0; // dialing + active + idle
         std::deque<capy::async_event *> waiters;
+        // A released connection reserved for the head waiter, so a new request
+        // cannot steal it before that waiter resumes.
+        std::shared_ptr<detail::H1ClientConnection> handoff;
     };
 
     struct PoolLease {
@@ -3612,12 +3671,23 @@ class Client {
             return;
         }
         std::shared_ptr<PoolState> state = it->second;
-        if (reusable && conn && m_config.keep_alive && state->idle.size() < m_config.max_idle_connections_per_host) {
-            if (m_config.max_idle_connections != 0 && m_idle_total >= m_config.max_idle_connections) {
-                drop_oldest_idle();
+        if (reusable && conn && m_config.keep_alive) {
+            if (!state->waiters.empty()) {
+                // Hand the connection straight to the head waiter.
+                state->handoff = std::move(conn);
+            } else if (state->idle.size() < m_config.max_idle_connections_per_host) {
+                if (m_config.max_idle_connections != 0 && m_idle_total >= m_config.max_idle_connections) {
+                    drop_oldest_idle();
+                }
+                state->idle.push_back(
+                    IdleConnection{std::move(conn), std::chrono::steady_clock::now(), ++m_idle_order});
+                ++m_idle_total;
+            } else {
+                conn->close();
+                if (state->conns > 0) {
+                    --state->conns;
+                }
             }
-            state->idle.push_back(IdleConnection{std::move(conn), std::chrono::steady_clock::now(), ++m_idle_order});
-            ++m_idle_total;
         } else {
             if (conn) {
                 conn->close();
@@ -3688,17 +3758,19 @@ class Client {
         // reference and finish on the old connection.
         for (auto it = m_h2_sessions.begin(); it != m_h2_sessions.end();) {
             auto &entry = it->second;
-            if (entry.connecting) {
+            if (!entry) {
+                it = m_h2_sessions.erase(it);
+            } else if (entry->connecting) {
                 ++it;
-            } else if (!entry.session) {
-                it = entry.h1_only ? std::next(it) : m_h2_sessions.erase(it);
+            } else if (!entry->session) {
+                it = entry->h1_only ? std::next(it) : m_h2_sessions.erase(it);
             } else {
-                const bool expired = entry.session->idle_expired(m_config.idle_connection_timeout);
+                const bool expired = entry->session->idle_expired(m_config.idle_connection_timeout);
                 if (expired) {
-                    entry.session->close();
+                    entry->session->close();
                 }
-                if (expired || !entry.session->usable()) {
-                    entry.session.reset();
+                if (expired || !entry->session->usable()) {
+                    entry->session.reset();
                     it = m_h2_sessions.erase(it);
                 } else {
                     ++it;
@@ -3711,20 +3783,35 @@ class Client {
     // connection is returned or a slot is freed. `avoid_idle` forces a dial,
     // used after a pooled request failed.
     capy::task<Result<PoolLease>> acquire(const ConnectionKey &key, bool avoid_idle = false) {
+        bool waited = false;
         for (;;) {
-            // Keep the state alive across the wait: a release path may erase the
-            // map entry after waking us, but the shared_ptr keeps this node valid
-            // until the guard and this coroutine are done with it.
+            if (m_shutdown) {
+                co_return Result<PoolLease>{make_error_code(std::errc::connection_reset), PoolLease{}};
+            }
             std::shared_ptr<PoolState> state = state_for(key);
-            if (!avoid_idle) {
+            bool park_now = false;
+            if (state->handoff) {
+                if (!waited) {
+                    // Reserved for the head waiter; do not steal it.
+                    park_now = true;
+                } else {
+                    co_return Result<PoolLease>{Error{}, PoolLease{std::move(state->handoff), true}};
+                }
+            }
+            if (!park_now && !waited && !state->waiters.empty()) {
+                park_now = true; // queue behind existing waiters (FIFO)
+            }
+            if (!park_now && !avoid_idle) {
                 if (auto conn = pop_idle(*state)) {
                     co_return Result<PoolLease>{Error{}, PoolLease{std::move(conn), true}};
                 }
             }
-            if (m_config.max_connections_per_host == 0 || state->conns < m_config.max_connections_per_host) {
+            if (!park_now &&
+                (m_config.max_connections_per_host == 0 || state->conns < m_config.max_connections_per_host)) {
                 ++state->conns;
                 co_return Result<PoolLease>{Error{}, PoolLease{nullptr, false}};
             }
+
             capy::async_event event;
             state->waiters.push_back(&event);
             struct WaiterGuard {
@@ -3733,8 +3820,26 @@ class Client {
                 void remove() { waiters.erase(std::remove(waiters.begin(), waiters.end(), &event), waiters.end()); }
                 ~WaiterGuard() { remove(); }
             } guard{state->waiters, event};
+            waited = true;
             auto [ec] = co_await event.wait();
             if (ec) {
+                guard.remove();
+                if (state->handoff) {
+                    auto conn = std::move(state->handoff);
+                    if (conn && m_config.keep_alive && state->idle.size() < m_config.max_idle_connections_per_host) {
+                        state->idle.push_back(
+                            IdleConnection{std::move(conn), std::chrono::steady_clock::now(), ++m_idle_order});
+                        ++m_idle_total;
+                    } else {
+                        if (conn) {
+                            conn->close();
+                        }
+                        if (state->conns > 0) {
+                            --state->conns;
+                        }
+                    }
+                    wake_one(*state);
+                }
                 co_return Result<PoolLease>{ec, PoolLease{}};
             }
         }
@@ -3866,59 +3971,70 @@ class Client {
         alpn_h2 = false;
         h1_stream.reset();
         for (;;) {
-            H2PoolEntry &entry = m_h2_sessions[key];
-            if (entry.h1_only) {
+            if (m_shutdown) {
+                co_return make_error_code(std::errc::connection_reset);
+            }
+            // Keep the entry alive across suspension; sweep/shutdown may erase the node.
+            std::shared_ptr<H2PoolEntry> entry;
+            {
+                auto &slot = m_h2_sessions[key];
+                if (!slot) {
+                    slot = std::make_shared<H2PoolEntry>();
+                }
+                entry = slot;
+            }
+            if (entry->h1_only) {
                 co_return Error{}; // caller falls back to the h1 pool
             }
-            if (entry.session) {
-                if (entry.session->usable() && !entry.session->idle_expired(m_config.idle_connection_timeout)) {
-                    out = entry.session;
+            if (entry->session) {
+                if (entry->session->usable() && !entry->session->idle_expired(m_config.idle_connection_timeout)) {
+                    out = entry->session;
                     alpn_h2 = true;
                     co_return Error{};
                 }
                 // An idle session is safe to close; a GOAWAY/dead one may still
                 // have streams in flight, so only drop the pool's reference and
                 // let those requests finish on the old connection.
-                if (entry.session->idle_expired(m_config.idle_connection_timeout)) {
-                    entry.session->close();
+                if (entry->session->idle_expired(m_config.idle_connection_timeout)) {
+                    entry->session->close();
                 }
-                entry.session.reset();
+                entry->session.reset();
             }
-            if (!entry.connecting) {
-                entry.connecting = true;
+            if (!entry->connecting) {
+                entry->connecting = true;
                 std::unique_ptr<capy::any_stream> stream;
                 bool negotiated_h2 = false;
                 const auto ec = co_await connect_stream(url, true, stream, negotiated_h2);
                 if (ec || !stream) {
-                    entry.connecting = false;
-                    wake_h2_waiters(entry);
+                    entry->connecting = false;
+                    wake_h2_waiters(*entry);
                     co_return ec ? ec : make_error_code(std::errc::connection_reset);
                 }
                 if (url.tls && !negotiated_h2) {
-                    entry.connecting = false;
-                    entry.h1_only = true;
+                    entry->connecting = false;
+                    entry->h1_only = true;
                     h1_stream = std::move(stream);
-                    wake_h2_waiters(entry);
+                    wake_h2_waiters(*entry);
                     co_return Error{}; // out stays empty: ALPN chose h1
                 }
                 auto session = std::make_shared<detail::H2ClientSession>(m_context, std::move(stream), m_config,
                                                                          url.authority, url.scheme);
-                entry.session = session;
+                entry->session = session;
                 session->start();
-                entry.connecting = false;
-                wake_h2_waiters(entry);
+                entry->connecting = false;
+                wake_h2_waiters(*entry);
                 out = session;
                 alpn_h2 = true;
                 co_return Error{};
             }
             capy::async_event event;
-            entry.waiters.push_back(&event);
+            entry->waiters.push_back(&event);
             struct WaiterGuard {
                 std::deque<capy::async_event *> &waiters;
                 capy::async_event &event;
                 void remove() { waiters.erase(std::remove(waiters.begin(), waiters.end(), &event), waiters.end()); }
                 ~WaiterGuard() { remove(); }
-            } guard{entry.waiters, event};
+            } guard{entry->waiters, event};
             auto [ec] = co_await event.wait();
             if (ec) {
                 guard.remove();
@@ -4113,7 +4229,7 @@ class Client {
         bool h2_h1_only = false;
         if (h2 && m_config.keep_alive) {
             const auto it = m_h2_sessions.find(connection_key(url));
-            h2_h1_only = it != m_h2_sessions.end() && it->second.h1_only;
+            h2_h1_only = it != m_h2_sessions.end() && it->second && it->second->h1_only;
         }
 
         if (policy == HttpVersionPolicy::Http2Upgrade) {
@@ -4257,8 +4373,10 @@ class Client {
     std::unique_ptr<corosio::tls_context> m_tls_h2;
     // PoolState is shared: a woken waiter keeps a reference while it resumes,
     // so erasing the map entry must not free the state it is still using.
+    bool m_shutdown = false;
     std::unordered_map<ConnectionKey, std::shared_ptr<PoolState>, ConnectionKeyHash> m_pool;
-    std::unordered_map<ConnectionKey, H2PoolEntry, ConnectionKeyHash> m_h2_sessions;
+    // In-flight requests hold their own shared_ptr; sweep/shutdown may erase the node.
+    std::unordered_map<ConnectionKey, std::shared_ptr<H2PoolEntry>, ConnectionKeyHash> m_h2_sessions;
     std::size_t m_idle_total = 0;   // idle h1 streams across all keys
     std::uint64_t m_idle_order = 0; // global LRU clock
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3) && defined(__linux__)
