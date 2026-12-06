@@ -111,6 +111,7 @@ local e2e = {
     { "h2", "h2_test.cpp" },
     { "static", "static_test.cpp" },
     { "client", "client_test.cpp" },
+    { "client_pool", "client_pool_test.cpp" },
     { "extract", "extract_test.cpp", packages = { "glaze" } },
     { "jwt", "jwt_test.cpp", packages = { "glaze" } },
     { "quic_udp", "quic_udp_test.cpp" },
