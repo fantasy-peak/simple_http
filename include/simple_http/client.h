@@ -1027,32 +1027,40 @@ class H2ResponseReader {
     }
 
     [[nodiscard]] bool headers_done() const noexcept { return m_headers_done; }
+    [[nodiscard]] bool in_header_block() const noexcept { return m_header_partial; }
 
     // 0 = need more, 1 = complete, -1 = error (error()).
     int on_headers(const h2::H2FrameHeader &frame, std::string_view payload) {
         if (frame.stream_id != 1) {
             return 0;
         }
-        std::string_view block = payload;
-        if ((frame.flags & h2::H2_FLAG_PADDED) != 0) {
-            if (block.empty()) {
-                m_error = make_error_code(std::errc::protocol_error);
-                return -1;
-            }
-            const std::size_t padding = static_cast<unsigned char>(block.front());
-            block.remove_prefix(1);
-            if (block.size() < padding) {
-                m_error = make_error_code(std::errc::protocol_error);
-                return -1;
-            }
-            block.remove_suffix(padding);
+        if (frame.type == static_cast<std::uint8_t>(h2::H2FrameType::Continuation) && !m_header_partial) {
+            m_error = make_error_code(std::errc::protocol_error);
+            return -1;
         }
-        if ((frame.flags & h2::H2_FLAG_PRIORITY) != 0) {
-            if (block.size() < 5) {
-                m_error = make_error_code(std::errc::protocol_error);
-                return -1;
+        std::string_view block = payload;
+        if (frame.type == static_cast<std::uint8_t>(h2::H2FrameType::Headers)) {
+            // PADDED/PRIORITY are undefined on CONTINUATION and must be ignored.
+            if ((frame.flags & h2::H2_FLAG_PADDED) != 0) {
+                if (block.empty()) {
+                    m_error = make_error_code(std::errc::protocol_error);
+                    return -1;
+                }
+                const std::size_t padding = static_cast<unsigned char>(block.front());
+                block.remove_prefix(1);
+                if (block.size() < padding) {
+                    m_error = make_error_code(std::errc::protocol_error);
+                    return -1;
+                }
+                block.remove_suffix(padding);
             }
-            block.remove_prefix(5);
+            if ((frame.flags & h2::H2_FLAG_PRIORITY) != 0) {
+                if (block.size() < 5) {
+                    m_error = make_error_code(std::errc::protocol_error);
+                    return -1;
+                }
+                block.remove_prefix(5);
+            }
         }
         m_header_block.append(block);
         // A compressed block is not a body: bound it before the next read so
@@ -1062,8 +1070,10 @@ class H2ResponseReader {
             return -1;
         }
         if ((frame.flags & h2::H2_FLAG_END_HEADERS) == 0) {
+            m_header_partial = true;
             return 0;
         }
+        m_header_partial = false;
         std::vector<h2::HpackHeader> fields;
         if (!m_decoder.decode(m_header_block, fields)) {
             m_error = make_error_code(std::errc::protocol_error);
@@ -1187,6 +1197,7 @@ class H2ResponseReader {
     h2::HpackDecoder m_decoder;
     ClientResponse m_response;
     std::string m_header_block;
+    bool m_header_partial{false};
     bool m_response_headers{false};
     bool m_headers_done{false};
     bool m_complete{false};
@@ -1212,6 +1223,21 @@ capy::task<Result<ClientResponse>> read_h2_stream1(Stream &stream, Reader &reade
         auto [payload_ec, payload] = co_await reader.read_exact(frame.length);
         if (payload_ec) {
             co_return Result<ClientResponse>{payload_ec, {}};
+        }
+        {
+            const auto type = static_cast<h2::H2FrameType>(frame.type);
+            if (response.in_header_block() && type != h2::H2FrameType::Continuation) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+            }
+            if ((type == h2::H2FrameType::Ping || type == h2::H2FrameType::Settings) && frame.stream_id != 0) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+            }
+            if ((type == h2::H2FrameType::Data || type == h2::H2FrameType::Headers ||
+                 type == h2::H2FrameType::RstStream || type == h2::H2FrameType::Priority ||
+                 type == h2::H2FrameType::PushPromise) &&
+                frame.stream_id == 0) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+            }
         }
         switch (static_cast<h2::H2FrameType>(frame.type)) {
         case h2::H2FrameType::Settings:
@@ -1389,6 +1415,21 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
         auto [payload_ec, payload] = co_await reader.read_exact(frame.length);
         if (payload_ec) {
             co_return Result<ClientResponse>{payload_ec, {}};
+        }
+        {
+            const auto type = static_cast<h2::H2FrameType>(frame.type);
+            if (response.in_header_block() && type != h2::H2FrameType::Continuation) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+            }
+            if ((type == h2::H2FrameType::Ping || type == h2::H2FrameType::Settings) && frame.stream_id != 0) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+            }
+            if ((type == h2::H2FrameType::Data || type == h2::H2FrameType::Headers ||
+                 type == h2::H2FrameType::RstStream || type == h2::H2FrameType::Priority ||
+                 type == h2::H2FrameType::PushPromise) &&
+                frame.stream_id == 0) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+            }
         }
         switch (static_cast<h2::H2FrameType>(frame.type)) {
         case h2::H2FrameType::Settings:
@@ -2713,7 +2754,20 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
     }
 
     capy::task<Error> dispatch(const h2::H2FrameHeader &frame, std::string_view payload) {
-        switch (static_cast<h2::H2FrameType>(frame.type)) {
+        const auto type = static_cast<h2::H2FrameType>(frame.type);
+        // Only CONTINUATION may follow a HEADERS frame without END_HEADERS.
+        if (m_header_in_progress && type != h2::H2FrameType::Continuation) {
+            co_return make_error_code(std::errc::protocol_error);
+        }
+        if ((type == h2::H2FrameType::Ping || type == h2::H2FrameType::Settings) && frame.stream_id != 0) {
+            co_return make_error_code(std::errc::protocol_error);
+        }
+        if ((type == h2::H2FrameType::Data || type == h2::H2FrameType::Headers || type == h2::H2FrameType::RstStream ||
+             type == h2::H2FrameType::Priority || type == h2::H2FrameType::PushPromise) &&
+            frame.stream_id == 0) {
+            co_return make_error_code(std::errc::protocol_error);
+        }
+        switch (type) {
         case h2::H2FrameType::Settings:
             co_return co_await on_settings(frame, payload);
         case h2::H2FrameType::Ping:
@@ -2746,6 +2800,9 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
 
     capy::task<Error> on_settings(const h2::H2FrameHeader &frame, std::string_view payload) {
         if ((frame.flags & h2::H2_FLAG_ACK) != 0) {
+            if (frame.length != 0) {
+                co_return make_error_code(std::errc::protocol_error);
+            }
             co_return Error{};
         }
         if (payload.size() % 6 != 0) {
@@ -2814,24 +2871,25 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
 
     capy::task<Error> on_headers(const h2::H2FrameHeader &frame, std::string_view payload) {
         std::string_view block = payload;
-        if ((frame.flags & h2::H2_FLAG_PADDED) != 0) {
-            if (block.empty()) {
-                co_return make_error_code(std::errc::protocol_error);
-            }
-            const std::size_t padding = static_cast<unsigned char>(block.front());
-            block.remove_prefix(1);
-            if (block.size() < padding) {
-                co_return make_error_code(std::errc::protocol_error);
-            }
-            block.remove_suffix(padding);
-        }
-        if ((frame.flags & h2::H2_FLAG_PRIORITY) != 0) {
-            if (block.size() < 5) {
-                co_return make_error_code(std::errc::protocol_error);
-            }
-            block.remove_prefix(5);
-        }
         if (frame.type == static_cast<std::uint8_t>(h2::H2FrameType::Headers)) {
+            // PADDED/PRIORITY are undefined on CONTINUATION and must be ignored.
+            if ((frame.flags & h2::H2_FLAG_PADDED) != 0) {
+                if (block.empty()) {
+                    co_return make_error_code(std::errc::protocol_error);
+                }
+                const std::size_t padding = static_cast<unsigned char>(block.front());
+                block.remove_prefix(1);
+                if (block.size() < padding) {
+                    co_return make_error_code(std::errc::protocol_error);
+                }
+                block.remove_suffix(padding);
+            }
+            if ((frame.flags & h2::H2_FLAG_PRIORITY) != 0) {
+                if (block.size() < 5) {
+                    co_return make_error_code(std::errc::protocol_error);
+                }
+                block.remove_prefix(5);
+            }
             if (m_header_in_progress) {
                 co_return make_error_code(std::errc::protocol_error);
             }

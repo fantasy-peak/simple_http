@@ -9,7 +9,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <coroutine>
 #include <cstddef>
+#include <cstring>
 #include <functional>
 #include <optional>
 #include <stop_token>
@@ -953,4 +955,108 @@ TEST_CASE("repro: a new request jumps a parked pool waiter", "[repro][client][h1
     CHECK(churn_done.load() == 5);
     // BUG before fix: the waiter is starved until the churn loop finishes.
     CHECK(waiter_done_at_churn_end.load());
+}
+
+namespace {
+
+struct MemStream {
+    std::string in;
+    std::shared_ptr<std::string> out = std::make_shared<std::string>();
+
+    struct ReadOp {
+        MemStream *self;
+        capy::mutable_buffer buf;
+        capy::continuation cont{};
+        bool await_ready() const noexcept { return false; }
+        void await_suspend(std::coroutine_handle<> h, const capy::await_context *env) {
+            if (env == nullptr) {
+                h.resume();
+                return;
+            }
+            cont.h = h;
+            cont.owner = env->owner;
+            env->executor.post(cont);
+        }
+        std::tuple<std::error_code, std::size_t> await_resume() {
+            if (self->in.empty()) {
+                return {std::error_code{}, 0};
+            }
+            const std::size_t n = std::min(self->in.size(), buf.size());
+            std::memcpy(buf.data(), self->in.data(), n);
+            self->in.erase(0, n);
+            return {std::error_code{}, n};
+        }
+    };
+    struct WriteOp {
+        MemStream *self;
+        capy::const_buffer buf;
+        bool await_ready() const noexcept { return true; }
+        void await_suspend(std::coroutine_handle<>, const capy::await_context * = nullptr) const noexcept {}
+        std::tuple<std::error_code, std::size_t> await_resume() {
+            self->out->append(static_cast<const char *>(buf.data()), buf.size());
+            return {std::error_code{}, buf.size()};
+        }
+    };
+    ReadOp read_some(capy::mutable_buffer b) {
+        return {this, b, {}};
+    }
+    WriteOp write_some(capy::const_buffer b) { return {this, b}; }
+};
+
+std::string make_frame(http::h2::H2FrameType type, std::uint8_t flags, std::uint32_t id, std::string_view payload) {
+    std::string out;
+    http::h2::serialize_frame_header(out, static_cast<std::uint32_t>(payload.size()), static_cast<std::uint8_t>(type),
+                                     flags, id);
+    out.append(payload);
+    return out;
+}
+
+template <class T> T run_task(capy::task<T> task) {
+    corosio::io_context ctx{1};
+    std::optional<T> slot;
+    auto wrapper = [&]() -> capy::task<> {
+        slot.emplace(co_await std::move(task));
+        co_return;
+    };
+    auto w = wrapper();
+    capy::run_async(ctx.get_executor())(std::move(w));
+    ctx.run();
+    return std::move(*slot);
+}
+
+} // namespace
+
+TEST_CASE("repro: h2 CONTINUATION ignores the undefined PADDED flag", "[repro][client][h2]") {
+    auto url = http::detail::parse_url("http://example.test/");
+    REQUIRE(url.has_value());
+    MemStream stream;
+    stream.in += make_frame(http::h2::H2FrameType::Settings, 0, 0, {});
+    stream.in += make_frame(http::h2::H2FrameType::Headers, 0, 1, {});
+    stream.in += make_frame(http::h2::H2FrameType::Continuation,
+                            http::h2::H2_FLAG_END_HEADERS | http::h2::H2_FLAG_PADDED, 1, std::string_view("\x88", 1));
+    stream.in += make_frame(http::h2::H2FrameType::Data, http::h2::H2_FLAG_END_STREAM, 1, {});
+
+    http::ClientConfig config;
+    auto [ec, response] =
+        run_task(http::detail::h2_exchange(stream, http::Method::Get, *url, http::Headers{}, {}, config));
+    INFO("ec=" << ec.message() << " status=" << response.status);
+    // Go ignores PADDED on CONTINUATION; the block decodes to :status 200.
+    CHECK_FALSE(ec);
+    CHECK(response.status == 200);
+}
+
+TEST_CASE("repro: h2 client rejects DATA on stream 0", "[repro][client][h2]") {
+    auto url = http::detail::parse_url("http://example.test/");
+    REQUIRE(url.has_value());
+    MemStream stream;
+    stream.in += make_frame(http::h2::H2FrameType::Settings, 0, 0, {});
+    stream.in += make_frame(http::h2::H2FrameType::Data, http::h2::H2_FLAG_END_STREAM, 0, {});
+
+    http::ClientConfig config;
+    auto [ec, response] =
+        run_task(http::detail::h2_exchange(stream, http::Method::Get, *url, http::Headers{}, {}, config));
+    (void)response;
+    INFO("ec=" << ec.message());
+    // Go: DATA on stream 0 is a connection-level PROTOCOL_ERROR.
+    CHECK(ec == std::make_error_code(std::errc::protocol_error));
 }
