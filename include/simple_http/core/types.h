@@ -67,6 +67,21 @@ inline bool valid_pseudo_path(std::string_view p) noexcept {
     return !contains_invalid_url_byte(p) && p.find('#') == std::string_view::npos;
 }
 
+// RFC 3986 §3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+// HTTP/2 and HTTP/3 carry the target URI's scheme verbatim; a space, CTL or
+// digit-first value would not survive a replay over HTTP/1.1. Non-http(s)
+// schemes remain valid (RFC 9113 §8.3.1 allows gateways to translate them).
+inline bool valid_scheme(std::string_view s) noexcept {
+    const auto is_alpha = [](char c) noexcept { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
+    if (s.empty() || !is_alpha(s.front()))
+        return false;
+    for (const char c : s) {
+        if (!is_alpha(c) && !(c >= '0' && c <= '9') && c != '+' && c != '-' && c != '.')
+            return false;
+    }
+    return true;
+}
+
 // RFC 9110 §5.5: a field value is *( HTAB / SP / VCHAR / obs-text ). Other
 // control characters, including DEL, cannot be serialized into an HTTP/1.1
 // field line and are not something HPACK peers expect either.

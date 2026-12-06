@@ -558,6 +558,10 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine>, public qui
                 }
                 stream.target = std::string{value};
             } else if (name == ":scheme") {
+                if (!valid_scheme(value)) {
+                    reject_stream(stream_id, stream, kH3MessageError);
+                    return;
+                }
                 stream.scheme = std::string{value};
             } else if (name == ":authority") {
                 if (value.empty() || contains_invalid_url_byte(value)) {

@@ -917,7 +917,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                     co_await send_goaway(H2_PROTOCOL_ERROR);
                     co_return false;
                 }
-                if (!has_scheme || scheme.empty() || !has_path || !valid_pseudo_path(stream->target)) {
+                if (!has_scheme || !valid_scheme(scheme) || !has_path || !valid_pseudo_path(stream->target)) {
                     (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
                     co_return true;
                 }
@@ -944,7 +944,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
                 co_return true;
             }
-            if (!has_path || !valid_pseudo_path(stream->target) || scheme.empty()) {
+            if (!has_path || !valid_pseudo_path(stream->target) || !valid_scheme(scheme)) {
                 (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
                 co_return true;
             }
