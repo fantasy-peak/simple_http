@@ -360,8 +360,9 @@ auto [sse_ec, sse] = co_await client.open_sse(url);
   解码表并按连接/流归还窗口，写帧由 `capy::async_mutex` 串行化。h2 响应按 Go
   语义校验 `Content-Length`（非法/重复视为不存在）；取消与提前响应分别由
   会话级任务写 `RST_STREAM(CANCEL)`/`RST_STREAM(NO_ERROR)`。`Client` 绑定
-  单个 executor，池与会话不做线程同步。流式接口、SSE、WebSocket 仍用
-  独立长连接。
+  单个 executor，池与会话不做线程同步；`Client::shutdown()` 关闭池化连接
+  和持久会话，调用时 io_context 应仍在运行以便常驻协程退出。流式接口、SSE、
+  WebSocket 仍用独立长连接。
 - `RequestBuilder`：`header`、`content_type`、`basic_auth`、`bearer_auth`、
   `body`、`max_body_bytes`、`timeout`、`version`、`allow_0rtt`、`send`。
 - `send()` 返回 `Result<ClientResponse>`；自动跟随重定向、Cookie、状态码重试、
