@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -170,6 +171,24 @@ class Router {
     Router &route(Method method, std::string pattern, std::vector<Middleware> middleware, Handler handler,
                   Doc doc = {}) {
         return route(std::vector<Method>{method}, std::move(pattern), std::move(middleware), std::move(handler),
+                     std::move(doc));
+    }
+
+    // Braced method lists: `route({Method::Get}, ...)` for one method and
+    // `route({Method::Get, Method::Post}, ...)` for several. Without these
+    // overloads a single-element braced list silently list-initialises the
+    // scalar `Method` overload above (clang warns -Wbraced-scalar-init), so
+    // the documented `{methods...}` spelling needs an initializer_list
+    // candidate to win overload resolution.
+    template <typename Doc = openapi::NoDoc>
+    Router &route(std::initializer_list<Method> methods, std::string pattern, Handler handler, Doc doc = {}) {
+        return route(std::vector<Method>(methods), std::move(pattern), std::move(handler), std::move(doc));
+    }
+
+    template <typename Doc = openapi::NoDoc>
+    Router &route(std::initializer_list<Method> methods, std::string pattern, std::vector<Middleware> middleware,
+                  Handler handler, Doc doc = {}) {
+        return route(std::vector<Method>(methods), std::move(pattern), std::move(middleware), std::move(handler),
                      std::move(doc));
     }
 
