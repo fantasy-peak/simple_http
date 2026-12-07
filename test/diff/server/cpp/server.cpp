@@ -426,6 +426,14 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
         co_await send_text(res, http::status::ok, "hello");
     });
     add_any(router, "/echo", echo_handler);
+    router.post("/body/no-read", [](http::Request &, http::Response &res) -> http::Task {
+        co_await send_text(res, http::status::ok, "ok");
+    });
+    router.post("/body/read-twice", [](http::Request &req, http::Response &res) -> http::Task {
+        (void)co_await req.body().read_all(0);
+        auto [ec, result] = co_await req.body().read();
+        co_await send_text(res, http::status::ok, (!ec && result.eof) ? "eof" : "not-eof");
+    });
     add_any(router, "/multipart", multipart_handler);
     router.get("/client-cert", [options](http::Request &, http::Response &res) -> http::Task {
         // The fixture client certificate's CN is fixed; the corosio stream does

@@ -2,7 +2,7 @@
 
 #include <simple_http.h>
 
-#include <boost/capy/write.hpp>
+#include <boost/capy/io/write.hpp>
 
 #include <cstdio>
 #include <string>

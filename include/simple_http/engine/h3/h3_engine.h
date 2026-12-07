@@ -550,7 +550,7 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine>, public qui
                 }
                 stream.method_token = std::string{value};
                 stream.method = method_from_string(value);
-                stream.is_head = iequals_ci(value, "HEAD");
+                stream.is_head = stream.method == Method::Head;
             } else if (name == ":path") {
                 if (!valid_pseudo_path(value)) {
                     reject_stream(stream_id, stream, kH3MessageError);
@@ -615,8 +615,12 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine>, public qui
 
     void on_data(std::int64_t stream_id, span<const std::uint8_t> data) noexcept override {
         auto it = m_streams.find(stream_id);
-        if (it == m_streams.end())
+        if (it == m_streams.end()) {
+            // The stream is already gone; the datagram still consumed the
+            // connection-level window, so return its credit.
+            m_conn->extend_connection_offset(data.size());
             return;
+        }
         Stream &stream = *it->second;
         if (stream.reset || stream.out_aborted) {
             // The stream is going away (local cancel or reset); do not park
@@ -684,13 +688,34 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine>, public qui
     }
 
     void on_stop_sending(std::int64_t stream_id, std::uint64_t app_error_code) noexcept override {
-        // nghttp3 asking us to send STOP_SENDING: stop reading the request.
+        // nghttp3 asking us to send STOP_SENDING: stop reading the request and
+        // wake a handler parked on response backpressure.
         m_conn->shutdown_stream_read(stream_id, app_error_code);
+        if (auto it = m_streams.find(stream_id); it != m_streams.end()) {
+            Stream &stream = *it->second;
+            stream.out_aborted = true;
+            if (!stream.dispatched) {
+                drop_queued(stream_id);
+                reset_stream(stream_id, app_error_code);
+                return;
+            }
+            stream.out_space.set();
+        }
     }
 
     void on_reset_stream(std::int64_t stream_id, std::uint64_t app_error_code) noexcept override {
-        // nghttp3 asking for the sending half to be shut down.
+        // The peer reset the stream: shut the write half and unblock a handler
+        // parked on either the request body or response backpressure.
         m_conn->shutdown_stream_write(stream_id, app_error_code);
+        if (auto it = m_streams.find(stream_id); it != m_streams.end()) {
+            Stream &stream = *it->second;
+            stream.out_aborted = true;
+            stream.reset = true;
+            drop_queued(stream_id);
+            if (stream.body)
+                stream.body->fail(make_error_code(std::errc::connection_reset));
+            stream.out_space.set();
+        }
     }
 
     void on_deferred_consume(std::int64_t stream_id, std::size_t nconsumed) noexcept override {
@@ -1189,11 +1214,11 @@ inline capy::task<> Http3Engine::run_handler(std::shared_ptr<Http3Engine> self, 
     Request request(stream->method, std::move(stream->method_token), Version::Http3, std::move(stream->target),
                     std::move(stream->headers), std::move(body), self->m_peer, /*keep_alive=*/true,
                     /*secure=*/true, &self->m_context, self->m_router->state_ptr());
-    // Recorded from QUIC's 0-RTT stream-data flag when the header section
-    // arrived. Sampling handshake_completed() here would misreport a request
-    // that was delayed behind the dispatch pump or reordered after the
-    // handshake, and connection-level "saw 0-RTT keys" would leak true onto a
-    // request that only arrived on a 1-RTT retransmission.
+    // ngtcp2 sets the 0-RTT flag when stream data is delivered before the
+    // handshake completes, not when the packet was originally sent. A 0-RTT
+    // request whose first packet was lost and retransmitted in 1-RTT can
+    // therefore report false; true always means "delivered early" and is the
+    // conservative signal. See AGENTS.md §10.
     request.set_used_0rtt(stream->used_0rtt);
     std::weak_ptr<Http3Engine> weak_self = self;
     request.set_cancel_handler([weak_self, stream_id] {
@@ -1216,6 +1241,7 @@ inline capy::task<> Http3Engine::run_handler(std::shared_ptr<Http3Engine> self, 
 
     if (threw && !request.cancelled()) {
         if (!response.started()) {
+            response.clear_bad_status();
             response.status(status::internal_server_error);
             (void)co_await response.send("internal server error\n");
         } else if (!response.finished()) {

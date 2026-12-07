@@ -354,6 +354,12 @@ func buildRequest(c testCase, base string) (*http.Request, error) {
 		return nil, err
 	}
 	for _, header := range c.Request.Headers {
+		// Go carries a custom Host in Request.Host, not the header map; this
+		// also gives the redirect path the same Host semantics as net/http.
+		if strings.EqualFold(header.Name, "Host") {
+			request.Host = header.Value
+			continue
+		}
 		request.Header.Add(header.Name, header.Value)
 	}
 	if contentType != "" && request.Header.Get("Content-Type") == "" {
@@ -1003,6 +1009,16 @@ func runWSGroup() error {
 	} else {
 		_, data, readErr := conn.ReadMessage()
 		wsObservation("ws.large", string(data), nil, readErr)
+	}
+
+	// A 101 without Upgrade/Connection must fail the handshake.
+	{
+		if _, _, err := websocket.DefaultDialer.Dial("ws://127.0.0.1:7820/ws/bad-101", nil); err != nil {
+			reason := "protocol_error"
+			emit(observation{Case: "ws.bad_upgrade", Target: "go", Error: &reason})
+		} else {
+			wsObservation("ws.bad_upgrade", "connected", nil, nil)
+		}
 	}
 
 	// compressed: the raw fixture reports whether RSV1 was set.

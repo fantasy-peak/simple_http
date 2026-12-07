@@ -1243,6 +1243,18 @@ capy::task<> run_ws_group(corosio::io_context &ioc) {
                         [&ws]() -> capy::task<http::Error> { return ws.write_text(std::string(64 * 1024, 'x')); });
 
     {
+        auto [bad_ec, bad_ptr] = co_await client.open_websocket("ws://127.0.0.1:7820/ws/bad-101");
+        Observation obs;
+        obs.case_id = "ws.bad_upgrade";
+        if (bad_ec || !bad_ptr) {
+            obs.error = "protocol_error";
+        } else {
+            set_body(obs, "connected");
+        }
+        emit(std::move(obs));
+    }
+
+    {
         // The raw fixture reports whether the client actually sent RSV1.
         http::WsOptions options;
         options.deflate.enabled = true;

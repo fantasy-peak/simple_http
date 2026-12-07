@@ -60,6 +60,23 @@ class CompressingSink final : public ResponseSink {
             co_return co_await m_inner.send_head(status, std::move(headers), content_length, bodyless, trailers);
         }
 
+        // A large known-length body (e.g. a streamed file) is not buffered
+        // whole; stream it compressed, or pass it through when streaming
+        // compression is disabled.
+        if (m_config.max_buffer_bytes != 0 && *content_length > m_config.max_buffer_bytes) {
+            if (m_config.compress_streamed) {
+                if (auto encoder = make_encoder(m_encoding, m_config)) {
+                    m_encoder = std::move(encoder);
+                    m_mode = Mode::Compressing;
+                    decorate(headers);
+                    headers.erase(field::content_length);
+                    co_return co_await m_inner.send_head(status, std::move(headers), std::nullopt, bodyless, trailers);
+                }
+            }
+            m_mode = Mode::Passthrough;
+            co_return co_await m_inner.send_head(status, std::move(headers), content_length, bodyless, trailers);
+        }
+
         // Buffered: the header is held back until finish_body() so an
         // incompressible body can still go out untouched.
         m_mode = Mode::Buffering;

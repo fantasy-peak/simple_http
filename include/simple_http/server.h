@@ -735,7 +735,7 @@ class Server {
             if (m_workers[i]->context.stopped()) {
                 continue;
             }
-            auto done = std::make_shared<std::binary_semaphore>(1);
+            auto done = std::make_shared<std::binary_semaphore>(0);
             capy::run_async(m_workers[i]->context.get_executor())(shutdown_quic_endpoint(m_quic_endpoints[i], done));
             (void)done->try_acquire_for(std::chrono::seconds(1));
         }

@@ -388,6 +388,8 @@ func bodyCases() []caseSpec {
 			Headers: map[string]string{"Expect": "100-continue"},
 			Body:    bytes.Repeat([]byte("x"), 2<<20)},
 		{ID: "body.chunked_echo", Method: "POST", Path: "/echo", Body: []byte("chunked body"), Chunked: true},
+		// A second Read after EOF must report EOF, not wait for the next request.
+		{ID: "body.read_twice", Method: "POST", Path: "/body/read-twice", Body: []byte("hello"), Chunked: true},
 		{ID: "body.expect_ok", Method: "POST", Path: "/expect-ok",
 			Headers: map[string]string{"Expect": "100-continue"}, Body: []byte("hello!")},
 		{ID: "body.expect_reject", Method: "POST", Path: "/expect-reject",
@@ -691,6 +693,9 @@ func rawCases() []rawCase {
 		{ID: "raw.cl_te", Request: "POST /plain HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"},
 		{ID: "raw.duplicate_cl", Request: "POST /plain HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nbody"},
 		{ID: "raw.bad_line", Request: "GARBAGE\r\n\r\n"},
+		{ID: "raw.host_space", Request: "GET /plain HTTP/1.1\r\nHost: a b\r\n\r\n"},
+		{ID: "raw.host_at", Request: "GET /plain HTTP/1.1\r\nHost: a@b\r\n\r\n"},
+		{ID: "raw.host_empty", Request: "GET /plain HTTP/1.1\r\nHost:\r\n\r\n"},
 		{ID: "raw.obs_fold", Request: "GET /plain HTTP/1.1\r\nHost: x\r\nX-Test: a\r\n b\r\n\r\n"},
 		{ID: "raw.large_head", Request: "GET /plain HTTP/1.1\r\nHost: x\r\nX-Big: " + big + "\r\n\r\n"},
 		// The handler (/plain) never reads the body. A Content-Length body with

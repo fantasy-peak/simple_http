@@ -316,6 +316,9 @@ server.router().ws("/chat", [](Request &, WebSocket &ws) -> capy::task<> {
   文本增量 UTF-8 校验、Close 处理。
 - `write_text` / `write_binary` 按值收 payload；`close(code, reason)`。
 - 服务端支持 h1 Upgrade 与 h2 extended CONNECT；h3 不支持。
+- 本地升级默认执行 gorilla 同源 Origin 校验（无 Origin 放行）；可用
+  `router.ws(path, handler, middleware::ws_origin({...}))` 覆盖。WS 反向代理
+  不应用该默认，仍使用 `HttpProxyTarget::guard`。
 - permessage-deflate 由 `H1Limits::ws_compression` / `H2Limits::ws_compression`
   开启；客户端用 `open_websocket(url, WsOptions{.deflate.enabled = true})` 协商。
   与 gorilla 一致：offer 同时带 `server_no_context_takeover` 和
@@ -455,6 +458,9 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 | 项 | 默认 |
 |---|---|
 | `H1Limits::idle_timeout` | 120 s（≤ 0 禁用） |
+| `H1Limits::read_header_timeout` | 10 s（单个请求头绝对截止，≤ 0 禁用） |
+| `H1Limits::read_timeout` | 30 s（单个请求含 body 的绝对截止，≤ 0 禁用） |
+| `H1Limits::write_timeout` | 30 s（单次响应写；≤ 0 禁用） |
 | `H1Limits::max_header_bytes` | 64 KiB（431） |
 | `H1Limits::max_body_bytes` | 64 MiB（413）；0 = 不限 |
 | `H1Limits::drain_limit_bytes` | 256 KiB |
@@ -465,6 +471,7 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 | `H2Limits::max_header_list_size` | 64 KiB |
 | `H2Limits::max_body_bytes` | 64 MiB |
 | `H2Limits::ws_compression` | false |
+| `H2Limits::ws_max_message_bytes` | 16 MiB（0 使用默认值） |
 
 ---
 
@@ -669,6 +676,8 @@ clang-tidy、CMake 构建。
 - HTTP/3 服务端不支持 WebSocket、请求 trailers、100-continue、push；
   客户端 h3 不支持代理、请求 trailers、1xx。
 - 0-RTT 无重放保护；被拒绝的早期请求不自动重试；服务端票据不跨进程重启。
+- `Request::used_0rtt()` 基于 ngtcp2 的交付时标志：数据在握手完成后才交付
+  （例如 0-RTT 首包丢失后以 1-RTT 重传）会报告 false；true 始终表示“早期交付”。
 - HTTP/3 的畸形字段由 nghttp3 定夺，与 quic-go 的流级 reset 粒度不同；
   `known_diffs.json` 的 `h3raw.*` 登记了这些差异。
 - 客户端 h2c Upgrade 需显式 `HttpVersionPolicy::Http2Upgrade`，仅明文，

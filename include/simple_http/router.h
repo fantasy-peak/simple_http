@@ -111,6 +111,26 @@ namespace detail {
 capy::task<void> run_http_proxy(Request &, Response &, const HttpProxyTarget &);
 } // namespace detail
 
+// gorilla's default CheckOrigin: an absent Origin is allowed (non-browser
+// client); otherwise the Origin's host[:port] must equal the request's Host.
+inline bool ws_default_origin_allowed(const Request &req) {
+    const auto origin = req.header(field::origin);
+    if (!origin.has_value()) {
+        return true;
+    }
+    const std::size_t scheme = origin->find("://");
+    if (scheme == std::string_view::npos) {
+        return false;
+    }
+    std::string_view host = *origin;
+    host.remove_prefix(scheme + 3);
+    if (const std::size_t slash = host.find('/'); slash != std::string_view::npos) {
+        host = host.substr(0, slash);
+    }
+    const auto request_host = req.header(field::host);
+    return request_host.has_value() && iequals_ci(host, *request_host);
+}
+
 class Router {
   public:
     Router() = default;
@@ -410,10 +430,10 @@ class Router {
     [[nodiscard]] bool ws_allowed(Request &req) const {
         req.clear_params();
         if (const WsRoute *route = find_ws(req.path(), req.params_mutable())) {
-            return !route->guard || route->guard(req);
+            return route->guard ? route->guard(req) : ws_default_origin_allowed(req);
         }
         if (const WsRegexRoute *route = find_ws_regex(req.path())) {
-            return !route->guard || route->guard(req);
+            return route->guard ? route->guard(req) : ws_default_origin_allowed(req);
         }
         return true;
     }

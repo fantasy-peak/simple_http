@@ -36,7 +36,7 @@
 #include "simple_http/websocket.h"
 #include <boost/capy/cond.hpp>
 #include <boost/capy/io/any_stream.hpp>
-#include <boost/capy/write.hpp>
+#include <boost/capy/io/write.hpp>
 #include <boost/corosio/endpoint.hpp>
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/shutdown_type.hpp>
@@ -81,11 +81,11 @@ enum class BodyMode { none, fixed, chunked };
 template <ByteStream Stream> class H1Sink final : public ResponseSink {
   public:
     H1Sink(Stream &stream, Version version, bool head_request, bool keep_alive,
-           std::function<bool()> body_keep_alive = {}, std::stop_token cancelled = {},
-           std::string alt_svc = {}) noexcept
+           std::function<bool()> body_keep_alive = {}, std::stop_token cancelled = {}, std::string alt_svc = {},
+           std::chrono::milliseconds write_timeout = {}) noexcept
         : m_stream(stream), m_version(version), m_head_request(head_request), m_keep_alive(keep_alive),
           m_body_keep_alive(std::move(body_keep_alive)), m_cancelled(std::move(cancelled)),
-          m_alt_svc(std::move(alt_svc)) {}
+          m_alt_svc(std::move(alt_svc)), m_write_timeout(write_timeout) {}
 
     capy::task<Error> send_head(int status_code, Headers headers, std::optional<std::size_t> content_length,
                                 bool bodyless, const Headers &trailers) override {
@@ -124,8 +124,8 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
   private:
     // Builds the response head. Kept separate so the one-shot path can append
     // the body before the single write.
-    std::string build_head(int status_code, Headers headers, std::optional<std::size_t> content_length,
-                           bool bodyless, const Headers &trailers) {
+    std::string build_head(int status_code, Headers headers, std::optional<std::size_t> content_length, bool bodyless,
+                           const Headers &trailers) {
         m_bodyless = bodyless;
         // Decide reuse before the head goes out: an unread fixed body at or over
         // the drain limit is not drained (Go's maxPostHandlerReadBytes), so the
@@ -313,14 +313,23 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
     // into iovecs and calls sendmsg once, so the head and body need no
     // concatenation. capy::write loops over any short write.
     capy::task<Error> write_all(capy::const_buffer first, capy::const_buffer second) {
-        auto [ec, written] = co_await capy::write(m_stream, std::array<capy::const_buffer, 2>{first, second});
+        const auto buffers = std::array<capy::const_buffer, 2>{first, second};
+        if (m_write_timeout.count() > 0) {
+            auto [ec, written] = co_await corosio::timeout(capy::write(m_stream, buffers), m_write_timeout);
+            if (ec == capy::cond::timeout) {
+                co_return make_error_code(std::errc::timed_out);
+            }
+            (void)written;
+            co_return ec;
+        }
+        auto [ec, written] = co_await capy::write(m_stream, buffers);
         (void)written;
         co_return ec;
     }
 
     capy::task<Error> write_all(std::string_view bytes) {
         while (!bytes.empty()) {
-            auto [ec, written] = co_await m_stream.write_some(capy::const_buffer(bytes.data(), bytes.size()));
+            auto [ec, written] = co_await write_some(capy::const_buffer(bytes.data(), bytes.size()));
             if (ec) {
                 co_return ec;
             }
@@ -332,6 +341,17 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
         co_return Error{};
     }
 
+    capy::task<std::tuple<Error, std::size_t>> write_some(capy::const_buffer buffer) {
+        if (m_write_timeout.count() <= 0) {
+            co_return co_await m_stream.write_some(buffer);
+        }
+        auto [ec, written] = co_await corosio::timeout(m_stream.write_some(buffer), m_write_timeout);
+        if (ec == capy::cond::timeout) {
+            co_return std::tuple<Error, std::size_t>{make_error_code(std::errc::timed_out), 0};
+        }
+        co_return std::tuple<Error, std::size_t>{ec, written};
+    }
+
     Stream &m_stream;
     Version m_version;
     bool m_head_request;
@@ -339,6 +359,7 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
     std::function<bool()> m_body_keep_alive;
     std::stop_token m_cancelled;
     std::string m_alt_svc;
+    std::chrono::milliseconds m_write_timeout;
     bool m_bodyless = false;
     bool m_chunked = false;
 };
@@ -347,8 +368,10 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
 template <ByteStream Stream> class H1BodyPump {
   public:
     H1BodyPump(std::string &input, Stream &stream, BodyMode mode, std::uint64_t length, H1Limits limits,
-               Headers *trailers = nullptr)
-        : m_input(input), m_stream(stream), m_mode(mode), m_remaining(length), m_limits(limits), m_trailers(trailers) {}
+               Headers *trailers = nullptr,
+               std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max())
+        : m_input(input), m_stream(stream), m_mode(mode), m_remaining(length), m_limits(limits), m_trailers(trailers),
+          m_deadline(deadline) {}
 
     [[nodiscard]] bool done() const noexcept { return m_done; }
     [[nodiscard]] bool continue_sent() const noexcept { return m_continue_sent; }
@@ -370,14 +393,28 @@ template <ByteStream Stream> class H1BodyPump {
         return m_mode != BodyMode::fixed || m_done || m_remaining < drain_limit;
     }
 
+    // Drops the consumed prefix before the next keep-alive request.
+    void compact() {
+        if (m_pos != 0) {
+            m_input.erase(0, m_pos);
+            m_pos = 0;
+        }
+    }
+
     capy::task<Result<ReadResult>> read() {
         if (m_cancelled.stop_requested()) {
             co_return Result<ReadResult>{make_error_code(std::errc::operation_canceled), {}};
         }
+        if (m_done) {
+            co_return Result<ReadResult>{Error{}, ReadResult::end()};
+        }
+        if (m_sticky_error) {
+            co_return Result<ReadResult>{m_sticky_error, {}};
+        }
         if (m_continue_handler && m_continue_allowed && !m_continue_sent) {
             m_continue_sent = true;
             if (auto ec = co_await m_continue_handler()) {
-                co_return Result<ReadResult>{ec, {}};
+                co_return failed(ec);
             }
         }
         for (;;) {
@@ -391,14 +428,14 @@ template <ByteStream Stream> class H1BodyPump {
                     m_done = true;
                     co_return Result<ReadResult>{Error{}, ReadResult::end()};
                 }
-                if (m_input.empty() && !co_await fill()) {
-                    co_return Result<ReadResult>{m_error, {}};
+                if (available() == 0 && !co_await fill()) {
+                    co_return failed(m_error);
                 }
                 {
                     const std::size_t take = static_cast<std::size_t>(
-                        std::min<std::uint64_t>(m_remaining, static_cast<std::uint64_t>(m_input.size())));
-                    std::string chunk = m_input.substr(0, take);
-                    m_input.erase(0, take);
+                        std::min<std::uint64_t>(m_remaining, static_cast<std::uint64_t>(available())));
+                    std::string chunk = m_input.substr(m_pos, take);
+                    drop_consumed(take);
                     m_remaining -= take;
                     co_return Result<ReadResult>{Error{}, ReadResult::chunk(std::move(chunk))};
                 }
@@ -407,10 +444,10 @@ template <ByteStream Stream> class H1BodyPump {
                 if (m_phase == Phase::size) {
                     auto [ec, line] = co_await read_line();
                     if (ec) {
-                        co_return Result<ReadResult>{ec, {}};
+                        co_return failed(ec);
                     }
                     if (!parse_chunk_size(line, m_remaining)) {
-                        co_return Result<ReadResult>{make_error_code(std::errc::protocol_error), {}};
+                        co_return failed(make_error_code(std::errc::protocol_error));
                     }
                     m_phase = m_remaining == 0 ? Phase::trailers : Phase::data;
                     continue;
@@ -420,37 +457,37 @@ template <ByteStream Stream> class H1BodyPump {
                         m_phase = Phase::data_crlf;
                         continue;
                     }
-                    if (m_input.empty() && !co_await fill()) {
-                        co_return Result<ReadResult>{m_error, {}};
+                    if (available() == 0 && !co_await fill()) {
+                        co_return failed(m_error);
                     }
                     const std::size_t take = static_cast<std::size_t>(
-                        std::min<std::uint64_t>(m_remaining, static_cast<std::uint64_t>(m_input.size())));
+                        std::min<std::uint64_t>(m_remaining, static_cast<std::uint64_t>(available())));
                     if (m_limits.max_body_bytes != 0 && m_delivered + take > m_limits.max_body_bytes) {
-                        co_return Result<ReadResult>{make_error_code(std::errc::message_size), {}};
+                        co_return failed(make_error_code(std::errc::message_size));
                     }
-                    std::string chunk = m_input.substr(0, take);
-                    m_input.erase(0, take);
+                    std::string chunk = m_input.substr(m_pos, take);
+                    drop_consumed(take);
                     m_remaining -= take;
                     m_delivered += take;
                     co_return Result<ReadResult>{Error{}, ReadResult::chunk(std::move(chunk))};
                 }
                 if (m_phase == Phase::data_crlf) {
-                    while (m_input.size() < 2) {
+                    while (available() < 2) {
                         if (!co_await fill()) {
-                            co_return Result<ReadResult>{m_error, {}};
+                            co_return failed(m_error);
                         }
                     }
-                    if (m_input[0] != '\r' || m_input[1] != '\n') {
-                        co_return Result<ReadResult>{make_error_code(std::errc::protocol_error), {}};
+                    if (m_input[m_pos] != '\r' || m_input[m_pos + 1] != '\n') {
+                        co_return failed(make_error_code(std::errc::protocol_error));
                     }
-                    m_input.erase(0, 2);
+                    drop_consumed(2);
                     m_phase = Phase::size;
                     continue;
                 }
                 for (;;) {
                     auto [ec, line] = co_await read_line();
                     if (ec) {
-                        co_return Result<ReadResult>{ec, {}};
+                        co_return failed(ec);
                     }
                     if (line.empty()) {
                         m_done = true;
@@ -458,10 +495,10 @@ template <ByteStream Stream> class H1BodyPump {
                     }
                     m_trailer_bytes += line.size();
                     if (m_trailer_bytes > m_limits.max_header_bytes) {
-                        co_return Result<ReadResult>{make_error_code(std::errc::message_size), {}};
+                        co_return failed(make_error_code(std::errc::message_size));
                     }
                     if (!store_trailer(line)) {
-                        co_return Result<ReadResult>{make_error_code(std::errc::protocol_error), {}};
+                        co_return failed(make_error_code(std::errc::protocol_error));
                     }
                 }
             }
@@ -471,10 +508,29 @@ template <ByteStream Stream> class H1BodyPump {
   private:
     enum class Phase { size, data, data_crlf, trailers };
 
+    // A completed body or a protocol error is terminal: later reads must see the
+    // same end/error instead of parsing the next request's bytes.
+    Result<ReadResult> failed(Error error) {
+        m_sticky_error = error;
+        return Result<ReadResult>{error, {}};
+    }
+
     capy::task<bool> fill() {
         std::array<char, body_read_buffer_size> buffer{};
-        auto [ec, n] = co_await detail::h1_read_some(m_stream, capy::mutable_buffer(buffer.data(), buffer.size()),
-                                                     m_limits.idle_timeout);
+        auto timeout = m_limits.idle_timeout;
+        if (m_deadline != std::chrono::steady_clock::time_point::max()) {
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(m_deadline - std::chrono::steady_clock::now());
+            if (remaining.count() <= 0) {
+                m_error = make_error_code(std::errc::timed_out);
+                co_return false;
+            }
+            if (timeout.count() <= 0 || remaining < timeout) {
+                timeout = remaining;
+            }
+        }
+        auto [ec, n] =
+            co_await detail::h1_read_some(m_stream, capy::mutable_buffer(buffer.data(), buffer.size()), timeout);
         if (ec) {
             m_error = ec;
             co_return false;
@@ -487,15 +543,27 @@ template <ByteStream Stream> class H1BodyPump {
         co_return true;
     }
 
+    [[nodiscard]] std::size_t available() const noexcept { return m_input.size() - m_pos; }
+
+    // A cursor keeps tiny chunks linear; compact only when the consumed prefix
+    // is large enough for the memmove to be amortised.
+    void drop_consumed(std::size_t n) noexcept {
+        m_pos += n;
+        if (m_pos >= 65536 || (m_pos >= 4096 && m_pos * 2 >= m_input.size())) {
+            m_input.erase(0, m_pos);
+            m_pos = 0;
+        }
+    }
+
     capy::task<Result<std::string>> read_line() {
         for (;;) {
-            const std::size_t pos = m_input.find("\r\n");
+            const std::size_t pos = m_input.find("\r\n", m_pos);
             if (pos != std::string::npos) {
-                std::string line = m_input.substr(0, pos);
-                m_input.erase(0, pos + 2);
+                std::string line = m_input.substr(m_pos, pos - m_pos);
+                drop_consumed(pos - m_pos + 2);
                 co_return Result<std::string>{Error{}, std::move(line)};
             }
-            if (m_input.size() > body_read_buffer_size) {
+            if (available() > body_read_buffer_size) {
                 co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
             }
             if (!co_await fill()) {
@@ -559,6 +627,7 @@ template <ByteStream Stream> class H1BodyPump {
     }
 
     std::string &m_input;
+    std::size_t m_pos = 0;
     Stream &m_stream;
     BodyMode m_mode;
     Phase m_phase = Phase::size;
@@ -566,16 +635,53 @@ template <ByteStream Stream> class H1BodyPump {
     std::size_t m_delivered = 0;
     H1Limits m_limits;
     Headers *m_trailers = nullptr;
+    std::chrono::steady_clock::time_point m_deadline;
     std::size_t m_trailer_bytes = 0;
     std::stop_token m_cancelled;
     std::function<capy::task<Error>()> m_continue_handler;
     bool m_continue_sent = false;
     bool m_continue_allowed = true;
     Error m_error;
+    Error m_sticky_error;
     bool m_done = false;
 };
 
 namespace detail {
+
+// RFC 9112 §3.2.2 / Go's httpguts.ValidHostHeader: a lenient byte set, because
+// the Host field historically carries zone ids and sub-delims.
+inline bool valid_host_bytes(std::string_view value) {
+    for (const unsigned char c : value) {
+        const bool alnum = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        if (alnum) {
+            continue;
+        }
+        switch (c) {
+        case '!':
+        case '$':
+        case '%':
+        case '&':
+        case '(':
+        case ')':
+        case '*':
+        case '+':
+        case ',':
+        case '-':
+        case '.':
+        case ':':
+        case ';':
+        case '=':
+        case '[':
+        case ']':
+        case '_':
+        case '~':
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
 
 inline bool request_keep_alive(const ParsedHead &head) {
     bool close = false;
@@ -775,7 +881,17 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                          corosio::io_context *context = nullptr) {
     std::string input = std::move(initial);
     for (;;) {
-        auto [head_ec, head] = co_await detail::read_head(stream, input, limits);
+        Result<ParsedHead> head_result;
+        if (limits.read_header_timeout.count() > 0) {
+            head_result =
+                co_await corosio::timeout(detail::read_head(stream, input, limits), limits.read_header_timeout);
+        } else {
+            head_result = co_await detail::read_head(stream, input, limits);
+        }
+        auto [head_ec, head] = std::move(head_result);
+        if (head_ec == capy::cond::timeout) {
+            head_ec = make_error_code(std::errc::timed_out);
+        }
         if (head_ec) {
             if (head_ec != std::errc::connection_reset && head_ec != std::errc::operation_canceled &&
                 head_ec != std::errc::timed_out) {
@@ -801,6 +917,10 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         // smuggling vector on every version.
         const std::size_t hosts = head.headers.count("host");
         if (hosts > 1 || (version == Version::Http11 && hosts == 0)) {
+            co_await detail::send_plain(stream, status::bad_request, "bad host\n");
+            break;
+        }
+        if (const auto host = head.headers.get("host"); host.has_value() && !detail::valid_host_bytes(*host)) {
             co_await detail::send_plain(stream, status::bad_request, "bad host\n");
             break;
         }
@@ -857,6 +977,16 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                 Request ws_request(method, std::move(head.method_token), version, std::move(head.target),
                                    std::move(head.headers), std::move(ws_body), peer, false, secure, context,
                                    router.state_ptr());
+                auto ws_cancel_state = std::make_shared<H1CancelState<Stream>>();
+                ws_cancel_state->stream = &stream;
+                ws_request.set_cancel_handler([ws_cancel_state] {
+                    if (!ws_cancel_state->active) {
+                        return;
+                    }
+                    if constexpr (requires { ws_cancel_state->stream->cancel(); }) {
+                        ws_cancel_state->stream->cancel();
+                    }
+                });
                 // Per-route upgrade guards (e.g. ws_origin) run before the
                 // handshake; a refusal is a plain 403, not a 101.
                 if (plan.kind == WsUpgradeKind::Local && !router.ws_allowed(ws_request)) {
@@ -933,6 +1063,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
 
                 WsOptions ws_options;
                 ws_options.max_message_bytes = limits.ws_max_message_bytes;
+                ws_options.idle_timeout = limits.idle_timeout;
                 ws_options.deflate = deflate;
                 WebSocket ws(capy::any_stream(&stream), std::move(ws_options), std::move(input));
                 bool ws_threw = false;
@@ -941,6 +1072,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                 } catch (...) {
                     ws_threw = true;
                 }
+                ws_cancel_state->active = false;
                 if (ws_threw) {
                     (void)co_await ws.close(ws_close::internal_error);
                 } else if (ws.is_open()) {
@@ -960,7 +1092,10 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         }
 
         auto trailers = std::make_shared<Headers>();
-        H1BodyPump<Stream> pump(input, stream, mode, body_length, limits, trailers.get());
+        const auto body_deadline = limits.read_timeout.count() > 0
+                                       ? std::chrono::steady_clock::now() + limits.read_timeout
+                                       : std::chrono::steady_clock::time_point::max();
+        H1BodyPump<Stream> pump(input, stream, mode, body_length, limits, trailers.get(), body_deadline);
         auto cancel_state = std::make_shared<H1CancelState<Stream>>();
         cancel_state->stream = &stream;
         Body body([&pump]() -> capy::task<Result<ReadResult>> { co_return co_await pump.read(); }, std::move(trailers));
@@ -987,7 +1122,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                 }
                 return pump.body_allows_keep_alive(limit);
             },
-            request.stop_token(), limits.alt_svc);
+            request.stop_token(), limits.alt_svc, limits.write_timeout);
         Response response(sink, head_request);
         if (expect_continue) {
             pump.set_continue_handler([&stream, &response]() -> capy::task<Error> {
@@ -1015,6 +1150,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         }
         if (threw) {
             if (!response.started()) {
+                response.clear_bad_status();
                 response.status(status::internal_server_error);
                 co_await response.send("internal server error\n");
             } else {
@@ -1023,6 +1159,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         }
 
         if (!response.started()) {
+            response.clear_bad_status();
             response.status(status::internal_server_error);
             co_await response.send("internal server error\n");
         }
@@ -1043,6 +1180,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                 }
             }
         }
+        pump.compact();
 
         if (!sink.keep_alive()) {
             break;

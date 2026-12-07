@@ -60,9 +60,8 @@ class ResponseSink {
     // reach the wire before the body may override this to emit both in a single
     // write (HTTP/1.x uses one vectored write). The default keeps the
     // head-then-body sequence needed by streaming framings.
-    virtual capy::task<Error> send_head_and_body(int status, Headers headers,
-                                                 std::optional<std::size_t> content_length, bool bodyless,
-                                                 const Headers &trailers, std::string body) {
+    virtual capy::task<Error> send_head_and_body(int status, Headers headers, std::optional<std::size_t> content_length,
+                                                 bool bodyless, const Headers &trailers, std::string body) {
         if (auto ec = co_await send_head(status, std::move(headers), content_length, bodyless, trailers)) {
             co_return ec;
         }
@@ -99,6 +98,9 @@ class Response {
         m_status = code;
         return *this;
     }
+    // The session's error fallback is allowed to override a handler that left
+    // an invalid status; ordinary code cannot unpoison by setting a valid one.
+    void clear_bad_status() noexcept { m_bad_status = false; }
     Response &header(std::string name, std::string value) {
         m_headers.add(std::move(name), std::move(value));
         return *this;
@@ -136,27 +138,30 @@ class Response {
     void reset_sink() noexcept { m_sink_override = nullptr; }
 
     capy::task<Error> send(std::string body) {
-        if (m_started || m_bad_status)
+        if (m_started || m_bad_status || (m_status >= 100 && m_status < 200))
             co_return make_error_code(std::errc::invalid_argument);
         m_started = true;
         const bool bodyless = m_head_request || m_status == 204 || m_status == 304;
-        const bool framed_trailers = !bodyless && !m_trailers.empty() && sink().supports_trailers();
+        // A bodyless message cannot carry trailers; drop them instead of
+        // handing sinks a section they cannot frame.
+        Headers trailers = bodyless ? Headers{} : m_trailers;
+        const bool framed_trailers = !bodyless && !trailers.empty() && sink().supports_trailers();
         std::optional<std::size_t> length;
         if (!bodyless && !framed_trailers)
             length = body.size(); // trailers require streaming framing
         else if (m_head_request && m_status != 204 && m_status != 304)
             length = body.size(); // HEAD reports the length a GET would produce
 
-        if (auto ec = co_await sink().send_head_and_body(m_status, std::move(m_headers), length, bodyless, m_trailers,
+        if (auto ec = co_await sink().send_head_and_body(m_status, std::move(m_headers), length, bodyless, trailers,
                                                          std::move(body)))
             co_return ec;
         m_finished = true;
-        co_return co_await sink().finish_body({}, std::move(m_trailers));
+        co_return co_await sink().finish_body({}, std::move(trailers));
     }
 
     // Sends a HEAD response head with an explicit Content-Length.
     capy::task<Error> send_head_only(std::optional<std::size_t> content_length = std::nullopt) {
-        if (m_started || m_bad_status || !m_head_request) {
+        if (m_started || m_bad_status || !m_head_request || (m_status >= 100 && m_status < 200)) {
             co_return make_error_code(std::errc::invalid_argument);
         }
         m_started = true;
@@ -174,7 +179,8 @@ class Response {
             co_return make_error_code(std::errc::invalid_argument);
         m_started = true;
         const bool bodyless = m_head_request;
-        if (auto ec = co_await sink().send_head(m_status, std::move(m_headers), std::nullopt, bodyless, m_trailers))
+        if (auto ec = co_await sink().send_head(m_status, std::move(m_headers), std::nullopt, bodyless,
+                                                bodyless ? Headers{} : m_trailers))
             co_return ec;
         if (bodyless)
             m_finished = true;
@@ -193,7 +199,8 @@ class Response {
         if (m_finished)
             co_return Error{};
         m_finished = true;
-        co_return co_await sink().finish_body(last, std::move(m_trailers));
+        const bool bodyless = m_head_request || m_status == 204 || m_status == 304;
+        co_return co_await sink().finish_body(last, bodyless ? Headers{} : std::move(m_trailers));
     }
 
   private:

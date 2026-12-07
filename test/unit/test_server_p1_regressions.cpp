@@ -126,7 +126,9 @@ TEST_CASE("server: h2 local reset wakes a parked body reader", "[review][server]
     std::string input = std::string(h2::kH2ClientPreface);
     input += h2_frame(4, 0, 0, {});      // SETTINGS
     input += h2_frame(1, 0x4, 1, block); // HEADERS, END_HEADERS
-    input += h2_frame(0, 0x1, 1, {});    // DATA with END_STREAM: CL mismatch
+    std::string increment;
+    h2::append_u32(increment, 0x7FFFFFFFU);
+    input += h2_frame(8, 0, 1, increment); // WU overflows the send window -> local reset
     stream.in = std::move(input);
 
     std::atomic<bool> woke{false};

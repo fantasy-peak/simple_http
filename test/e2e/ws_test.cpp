@@ -2,7 +2,7 @@
 
 #include <simple_http.h>
 
-#include <boost/capy/write.hpp>
+#include <boost/capy/io/write.hpp>
 
 #include <algorithm>
 #include <array>
@@ -123,14 +123,38 @@ http::capy::task<> client(corosio::io_context &ioc, std::uint16_t port, bool &ok
         co_return;
     }
 
-    ok = static_cast<unsigned char>(header[0]) == 0x81 && echoed == payload;
+    bool echoed_ok = static_cast<unsigned char>(header[0]) == 0x81 && echoed == payload;
+
+    // With no further traffic the server must enforce its upgrade idle timeout
+    // and close the socket (a Close frame may precede EOF).
+    bool closed = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    for (;;) {
+        const auto remaining = deadline - std::chrono::steady_clock::now();
+        if (remaining <= std::chrono::milliseconds{0}) {
+            break;
+        }
+        auto [ec, n] = co_await corosio::timeout(socket.read_some(http::capy::mutable_buffer(chunk, sizeof(chunk))),
+                                                 std::chrono::duration_cast<std::chrono::milliseconds>(remaining));
+        if (ec == http::capy::cond::timeout) {
+            break;
+        }
+        if (ec || n == 0) {
+            closed = true;
+            break;
+        }
+    }
+
+    ok = echoed_ok && closed;
     ioc.stop();
 }
 
 } // namespace
 
 int main() {
-    http::Server server;
+    http::ServerConfig config;
+    config.limits.idle_timeout = std::chrono::milliseconds{300};
+    http::Server server{config};
     server.router().ws("/echo", [](http::Request &, http::WebSocket &ws) -> http::Task {
         for (;;) {
             auto [ec, message] = co_await ws.read();

@@ -347,6 +347,12 @@ func serveRawWS(conn net.Conn) {
 	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
 	accept := base64.StdEncoding.EncodeToString(sum[:])
 	offered := strings.Contains(strings.ToLower(request.Header.Get("Sec-WebSocket-Extensions")), "permessage-deflate")
+	if request.URL.Path == "/ws/bad-101" {
+		// A 101 with the right accept but no Upgrade/Connection tokens; the
+		// client must reject it per RFC 6455 §4.1.
+		fmt.Fprintf(conn, "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+		return
+	}
 	var response strings.Builder
 	response.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
 		"Sec-WebSocket-Accept: ")

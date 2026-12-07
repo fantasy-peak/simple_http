@@ -10,7 +10,7 @@ package("corosio")
     set_license("BSL-1.0")
 
     add_urls("https://github.com/cppalliance/corosio.git")
-    add_versions("2026.12.03", "36db013a2fe426c4517c75347eb7e06637b1a6a8")
+    add_versions("2026.12.07", "2b7f17c3a68ecfd8cdc1a9e7a3edd5c349b8a083")
 
     add_deps("cmake", "capy")
 
@@ -42,6 +42,13 @@ package("corosio")
         io.replace("cmake/CorosioBuild.cmake",
             "get_target_property(_capy_imported boost_capy IMPORTED)",
             "get_target_property(_capy_imported Boost::capy IMPORTED)",
+            {plain = true})
+
+        -- capy moved read/write headers under boost/capy/io/ (2f44ad6,
+        -- 2026-12-06) but corosio's develop tip still includes the old path.
+        io.replace("src/corosio/src/tls/detail/engine_driver.hpp",
+            "#include <boost/capy/write.hpp>",
+            "#include <boost/capy/io/write.hpp>",
             {plain = true})
 
         local configs = {

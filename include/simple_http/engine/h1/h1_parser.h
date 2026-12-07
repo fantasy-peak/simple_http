@@ -56,7 +56,7 @@ inline bool locate_head_end(std::string_view bytes, std::size_t scan_from, HeadE
     const std::array<std::pair<std::string_view, HeadEnd>, 4> terminators{{
         {"\r\n\r\n", {std::string::npos, 4, true, false}},
         {"\r\n\n", {std::string::npos, 3, true, true}},
-        {"\n\r\n", {std::string::npos, 4, true, true}},
+        {"\n\r\n", {std::string::npos, 3, true, true}},
         {"\n\n", {std::string::npos, 2, false, true}},
     }};
     for (auto [pattern, candidate] : terminators) {

@@ -4,10 +4,13 @@
 // parser/encoder from proto/ws_frame.h; transport is type-erased so the same
 // class serves plaintext and TLS upgrades.
 
+#include <boost/capy/cond.hpp>
 #include <boost/capy/ex/async_mutex.hpp>
 #include <boost/capy/io/any_stream.hpp>
+#include <boost/corosio/timeout.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -15,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 #include "simple_http/config.h"
@@ -32,6 +36,7 @@ inline constexpr std::uint16_t internal_error = 1011;
 } // namespace ws_close
 
 inline constexpr std::size_t ws_read_buffer_size = 8192;
+inline constexpr std::size_t ws_default_max_message_bytes = 16 * 1024 * 1024;
 
 struct WsOptions {
     std::size_t max_message_bytes = 16 * 1024 * 1024;
@@ -43,6 +48,9 @@ struct WsOptions {
     WsDeflateConfig deflate{};
     // Compress outbound non-empty messages once deflate is negotiated.
     bool write_compression = true;
+    // Idle timeout for reads and writes after the upgrade; 0 disables. Servers
+    // inherit their connection limit so an idle socket cannot outlive it.
+    std::chrono::milliseconds idle_timeout{0};
 };
 
 struct WsMessage {
@@ -55,8 +63,12 @@ class WebSocket {
     // `stream` must outlive this object (any_stream is a non-owning wrapper).
     explicit WebSocket(capy::any_stream stream, WsOptions options = {}, std::string initial = {})
         : m_stream(std::move(stream)),
-          m_parser(options.max_message_bytes, options.expect_masked, options.deflate.enabled),
+          m_parser(options.max_message_bytes != 0 ? options.max_message_bytes : ws_default_max_message_bytes,
+                   options.expect_masked, options.deflate.enabled),
           m_options(std::move(options)) {
+        if (m_options.max_message_bytes == 0) {
+            m_options.max_message_bytes = ws_default_max_message_bytes;
+        }
         if (m_options.deflate.enabled) {
             m_deflater = std::make_unique<WsDeflater>(m_options.deflate.server_window_bits);
             m_inflater = std::make_unique<WsInflater>(m_options.deflate.client_window_bits);
@@ -90,6 +102,10 @@ class WebSocket {
             }
             WsFrame frame;
             const auto status = m_parser.next(frame);
+            if (status == WsFrameParser::Status::TooLarge) {
+                co_await fail(ws_close::message_too_big, make_error_code(std::errc::message_size));
+                continue;
+            }
             if (status == WsFrameParser::Status::Error) {
                 co_await fail(ws_close::protocol_error, make_error_code(std::errc::protocol_error));
                 continue;
@@ -117,7 +133,7 @@ class WebSocket {
                     }
                 }
                 std::array<char, ws_read_buffer_size> buffer{};
-                auto [ec, n] = co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+                auto [ec, n] = co_await read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
                 if (ec) {
                     co_return Result<std::optional<WsMessage>>{ec, std::nullopt};
                 }
@@ -282,6 +298,28 @@ class WebSocket {
     }
 
   private:
+    capy::task<std::tuple<Error, std::size_t>> read_some(capy::mutable_buffer buffer) {
+        if (m_options.idle_timeout.count() <= 0) {
+            co_return co_await m_stream.read_some(buffer);
+        }
+        auto [ec, n] = co_await corosio::timeout(m_stream.read_some(buffer), m_options.idle_timeout);
+        if (ec == capy::cond::timeout) {
+            co_return std::tuple<Error, std::size_t>{make_error_code(std::errc::timed_out), 0};
+        }
+        co_return std::tuple<Error, std::size_t>{ec, n};
+    }
+
+    capy::task<std::tuple<Error, std::size_t>> write_some(capy::const_buffer buffer) {
+        if (m_options.idle_timeout.count() <= 0) {
+            co_return co_await m_stream.write_some(buffer);
+        }
+        auto [ec, n] = co_await corosio::timeout(m_stream.write_some(buffer), m_options.idle_timeout);
+        if (ec == capy::cond::timeout) {
+            co_return std::tuple<Error, std::size_t>{make_error_code(std::errc::timed_out), 0};
+        }
+        co_return std::tuple<Error, std::size_t>{ec, n};
+    }
+
     static bool valid_utf8(std::string_view bytes) {
         Utf8Validator validator;
         return validator.feed(bytes) && validator.complete();
@@ -364,7 +402,7 @@ class WebSocket {
 
         std::string_view bytes{frame};
         while (!bytes.empty()) {
-            auto [ec, written] = co_await m_stream.write_some(capy::const_buffer(bytes.data(), bytes.size()));
+            auto [ec, written] = co_await write_some(capy::const_buffer(bytes.data(), bytes.size()));
             if (ec) {
                 co_return ec;
             }
@@ -407,8 +445,8 @@ class WebSocket {
         m_closed = true;
     }
 
-    // Sends Close but keeps reading until the peer's Close arrives, so the
-    // closing handshake completes (Autobahn's strict requirement).
+    // Sends Close and marks the connection closed, matching gorilla's Close:
+    // the underlying transport is not held open waiting for the peer's Close.
     capy::task<void> fail(std::uint16_t code, Error error) {
         if (!m_close_sent) {
             (void)co_await send_close(ws_close_payload(code));

@@ -52,6 +52,7 @@ const (
 	settingMaxConcurrentStreams  = 0x3
 	settingEnableConnectProtocol = 0x8
 	errorProtocol                = 0x1
+	errorFlowControl             = 0x3
 	errorEnhanceYourCalm         = 0x0b
 	errorCancel                  = 0x8
 )
@@ -1098,9 +1099,261 @@ func checkPaddingCredit(addr string) error {
 	}
 }
 
+// --- cross-target cases: run the same raw exchange against the C++ server and
+// the Go reference server and require identical outcomes. -------------------
+
+func crossHeaders(method, path, authority string, extra ...hpack.HeaderField) []byte {
+	fields := []hpack.HeaderField{
+		{Name: ":method", Value: method},
+		{Name: ":scheme", Value: "http"},
+		{Name: ":authority", Value: authority},
+		{Name: ":path", Value: path},
+	}
+	return encodeFields(append(fields, extra...))
+}
+
+func acknowledge(c *h2Conn, typ, flags byte, payload []byte) {
+	switch typ {
+	case frameSettings:
+		if flags&flagAck == 0 {
+			_ = c.writeFrame(frameSettings, flagAck, 0, nil)
+		}
+	case framePing:
+		c.ackPing(payload)
+	}
+}
+
+func expectStatusAndRST(c *h2Conn, stream uint32, status string, rstCode uint32) error {
+	var block []byte
+	sawStatus, sawRST := false, false
+	for !(sawStatus && sawRST) {
+		typ, flags, id, payload, err := c.readFrame()
+		if err != nil {
+			return err
+		}
+		acknowledge(c, typ, flags, payload)
+		switch typ {
+		case frameHeaders, frameContinuation:
+			if id != stream {
+				continue
+			}
+			block = append(block, payload...)
+			if flags&flagEndHeaders != 0 {
+				fields, err := decodeFields(block)
+				if err != nil {
+					return err
+				}
+				if statusOf(fields) == status {
+					sawStatus = true
+				}
+			}
+		case frameRSTStream:
+			if id == stream && len(payload) == 4 {
+				if code := binary.BigEndian.Uint32(payload); code != rstCode {
+					return fmt.Errorf("RST code 0x%x, want 0x%x", code, rstCode)
+				}
+				sawRST = true
+			}
+		case frameGoAway:
+			return fmt.Errorf("GOAWAY before the exchange completed")
+		}
+	}
+	return nil
+}
+
+func expectStatusNoProtocolRST(c *h2Conn, stream uint32, status string) error {
+	var block []byte
+	sawStatus := false
+	for !sawStatus {
+		typ, flags, id, payload, err := c.readFrame()
+		if err != nil {
+			return err
+		}
+		acknowledge(c, typ, flags, payload)
+		switch typ {
+		case frameHeaders, frameContinuation:
+			if id != stream {
+				continue
+			}
+			block = append(block, payload...)
+			if flags&flagEndHeaders != 0 {
+				fields, err := decodeFields(block)
+				if err != nil {
+					return err
+				}
+				if statusOf(fields) == status {
+					sawStatus = true
+				}
+			}
+		case frameRSTStream:
+			if id == stream && len(payload) == 4 && binary.BigEndian.Uint32(payload) == errorProtocol {
+				return fmt.Errorf("short body was reset at the stream level")
+			}
+		case frameGoAway:
+			return fmt.Errorf("GOAWAY before the response")
+		}
+	}
+	// No RST(PROTOCOL_ERROR) may follow the response.
+	_ = c.conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	for {
+		typ, flags, id, payload, err := c.readFrame()
+		if err != nil {
+			return nil // deadline reached
+		}
+		if typ == frameRSTStream && id == stream && len(payload) == 4 &&
+			binary.BigEndian.Uint32(payload) == errorProtocol {
+			return fmt.Errorf("short body was reset at the stream level")
+		}
+		acknowledge(c, typ, flags, payload)
+	}
+}
+
+func expectRST(c *h2Conn, stream uint32, code uint32) error {
+	for {
+		typ, flags, id, payload, err := c.readFrame()
+		if err != nil {
+			return err
+		}
+		acknowledge(c, typ, flags, payload)
+		if typ == frameRSTStream && id == stream && len(payload) == 4 {
+			if got := binary.BigEndian.Uint32(payload); got != code {
+				return fmt.Errorf("RST code 0x%x, want 0x%x", got, code)
+			}
+			return nil
+		}
+		if typ == frameGoAway {
+			return fmt.Errorf("GOAWAY instead of a stream error")
+		}
+	}
+}
+
+func expectGoAway(c *h2Conn, code uint32) error {
+	for {
+		typ, flags, _, payload, err := c.readFrame()
+		if err != nil {
+			return err
+		}
+		if typ == frameGoAway {
+			if len(payload) < 8 {
+				return fmt.Errorf("short GOAWAY")
+			}
+			if got := binary.BigEndian.Uint32(payload[4:8]); got != code {
+				return fmt.Errorf("GOAWAY code 0x%x, want 0x%x", got, code)
+			}
+			return nil
+		}
+		acknowledge(c, typ, flags, payload)
+	}
+}
+
+func checkCompleteResponseReset(addr string) error {
+	c, err := dial(addr, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.conn.Close()
+	// The handler answers without reading the declared body.
+	block := crossHeaders("POST", "/body/no-read", addr, hpack.HeaderField{Name: "content-length", Value: "10"})
+	if err := c.writeFrame(frameHeaders, flagEndHeaders, 1, block); err != nil {
+		return err
+	}
+	return expectStatusAndRST(c, 1, "200", 0)
+}
+
+func checkTrailersNotEnded(addr string) error {
+	c, err := dial(addr, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.conn.Close()
+	block := crossHeaders("POST", "/echo", addr, hpack.HeaderField{Name: "content-length", Value: "3"})
+	if err := c.writeFrame(frameHeaders, flagEndHeaders, 1, block); err != nil {
+		return err
+	}
+	if err := c.writeFrame(frameData, 0, 1, []byte("abc")); err != nil {
+		return err
+	}
+	trailers := encodeFields([]hpack.HeaderField{{Name: "x-check", Value: "yes"}})
+	if err := c.writeFrame(frameHeaders, flagEndHeaders, 1, trailers); err != nil {
+		return err
+	}
+	for {
+		typ, flags, id, payload, err := c.readFrame()
+		if err != nil {
+			return err
+		}
+		acknowledge(c, typ, flags, payload)
+		if typ == frameRSTStream && id == 1 && len(payload) == 4 {
+			if code := binary.BigEndian.Uint32(payload); code != errorProtocol {
+				return fmt.Errorf("RST code 0x%x, want 0x%x", code, errorProtocol)
+			}
+			return nil
+		}
+		if typ == frameGoAway {
+			return fmt.Errorf("GOAWAY instead of a stream error")
+		}
+	}
+}
+
+func checkWindowUpdateZeroIdle(addr string) error {
+	c, err := dial(addr, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.conn.Close()
+	if err := c.writeFrame(frameWindowUpdate, 0, 5, []byte{0, 0, 0, 0}); err != nil {
+		return err
+	}
+	// Go's frame parser treats increment 0 as a stream error even for an idle
+	// stream; align on that rather than the §5.1 connection error.
+	return expectRST(c, 5, errorProtocol)
+}
+
+func checkSettingsWindowOverflow(addr string) error {
+	c, err := dial(addr, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.conn.Close()
+	block := crossHeaders("POST", "/echo", addr, hpack.HeaderField{Name: "content-length", Value: "10"})
+	if err := c.writeFrame(frameHeaders, flagEndHeaders, 1, block); err != nil {
+		return err
+	}
+	increment := make([]byte, 4)
+	// Exactly fill the stream window to 2^31-1 so the following SETTINGS
+	// delta, not this WINDOW_UPDATE, is what overflows it.
+	binary.BigEndian.PutUint32(increment, 0x7fff0000)
+	if err := c.writeFrame(frameWindowUpdate, 0, 1, increment); err != nil {
+		return err
+	}
+	// SETTINGS_INITIAL_WINDOW_SIZE (0x04) = 65536: one above the initial window.
+	settings := []byte{0, 0x04, 0, 1, 0, 0}
+	if err := c.writeFrame(frameSettings, 0, 0, settings); err != nil {
+		return err
+	}
+	return expectGoAway(c, errorFlowControl)
+}
+
+func checkShortContentLength(addr string) error {
+	c, err := dial(addr, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.conn.Close()
+	block := crossHeaders("POST", "/body/no-read", addr, hpack.HeaderField{Name: "content-length", Value: "100"})
+	if err := c.writeFrame(frameHeaders, flagEndHeaders, 1, block); err != nil {
+		return err
+	}
+	if err := c.writeFrame(frameData, flagEndStream, 1, []byte("abc")); err != nil {
+		return err
+	}
+	return expectStatusNoProtocolRST(c, 1, "200")
+}
+
 func main() {
 	h2c := flag.String("h2c", "http://127.0.0.1:7821", "plaintext h2c base")
 	sniff := flag.String("sniff", "http://127.0.0.1:7820", "plaintext h1+h2c sniffing base for the upgrade check")
+	goBase := flag.String("go", "", "Go reference h2c base for cross-target cases")
 	flag.Parse()
 	addr := strings.TrimPrefix(strings.TrimPrefix(*h2c, "http://"), "https://")
 	sniffAddr := strings.TrimPrefix(strings.TrimPrefix(*sniff, "http://"), "https://")
@@ -1155,6 +1408,25 @@ func main() {
 	check("h2.content_length_excess", checkContentLengthExcess(addr))
 	check("h2.padding_credit", checkPaddingCredit(addr))
 	check("h2.upgrade", checkH2cUpgrade(sniffAddr))
+	if *goBase != "" {
+		goAddr := strings.TrimPrefix(strings.TrimPrefix(*goBase, "http://"), "https://")
+		both := func(name string, fn func(string) error) {
+			if err := fn(addr); err != nil {
+				check(name+" [cpp]", err)
+				return
+			}
+			if err := fn(goAddr); err != nil {
+				check(name+" [go]", err)
+				return
+			}
+			check(name, nil)
+		}
+		both("h2.complete_response_no_error", checkCompleteResponseReset)
+		both("h2.trailers_not_ended", checkTrailersNotEnded)
+		both("h2.wu_zero_idle", checkWindowUpdateZeroIdle)
+		both("h2.settings_window_overflow", checkSettingsWindowOverflow)
+		both("h2.short_content_length", checkShortContentLength)
+	}
 	if failed != 0 {
 		os.Exit(1)
 	}

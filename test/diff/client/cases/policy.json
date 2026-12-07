@@ -344,5 +344,66 @@
       "status": 200,
       "body_mode": "json"
     }
+  },
+  {
+    "id": "policy.redirect_cross_origin_custom_host",
+    "client": {
+      "version": "h1",
+      "max_redirects": 10
+    },
+    "request": {
+      "method": "GET",
+      "path": "/redirect-cross",
+      "headers": [
+        {
+          "name": "host",
+          "value": "custom.example"
+        }
+      ]
+    },
+    "expect": {
+      "status": 200,
+      "body_mode": "exact"
+    }
+  },
+  {
+    "id": "policy.cookie_manual_header",
+    "client": {
+      "version": "h1",
+      "cookie_jar": true
+    },
+    "request": {
+      "method": "GET",
+      "path": "/cookies",
+      "headers": [
+        {
+          "name": "cookie",
+          "value": "manual=1"
+        }
+      ]
+    },
+    "expect": {
+      "status": 200,
+      "body_mode": "exact"
+    }
+  },
+  {
+    "id": "policy.redirect_302_put",
+    "client": {
+      "version": "h1",
+      "max_redirects": 10
+    },
+    "request": {
+      "method": "PUT",
+      "path": "/redirect/302",
+      "body": {
+        "kind": "text",
+        "value": "payload"
+      }
+    },
+    "expect": {
+      "status": 200,
+      "body_mode": "exact"
+    }
   }
 ]

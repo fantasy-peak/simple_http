@@ -10,7 +10,7 @@ package("capy")
     set_license("BSL-1.0")
 
     add_urls("https://github.com/cppalliance/capy.git")
-    add_versions("2026.12.03", "0e78c3bc6a590f28cec977d17df4c3b9d98831f4")
+    add_versions("2026.12.07", "192aa40b362c6958061cf44e1761efdc9d9b52c8")
 
     add_deps("cmake")
 

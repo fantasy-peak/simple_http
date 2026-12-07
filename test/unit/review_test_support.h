@@ -23,7 +23,6 @@
 #include <vector>
 
 #include <boost/capy/buffers.hpp>
-#include <boost/capy/continuation.hpp>
 #include <boost/capy/ex/await_context.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/ex/this_coro.hpp>
@@ -68,6 +67,15 @@ class ScriptedStream {
     std::shared_ptr<std::size_t> read_after_out_bytes;
     // When non-null and false, writes park until it becomes true.
     std::shared_ptr<std::atomic<bool>> write_gate;
+    // When set, writes fail with connection_reset.
+    std::shared_ptr<std::atomic<bool>> write_fail;
+    // Bytes appended here are picked up by the next read, so a test can feed a
+    // second request after the session has taken ownership of the stream.
+    std::shared_ptr<std::string> feed = std::make_shared<std::string>();
+    // Models corosio's stream.cancel(): blocked reads/writes abort.
+    std::shared_ptr<std::atomic<bool>> cancel_requested = std::make_shared<std::atomic<bool>>(false);
+
+    void cancel() noexcept { cancel_requested->store(true); }
 
     struct ShutdownOp {
         bool await_ready() const noexcept { return true; }
@@ -104,7 +112,16 @@ class ScriptedStream {
 
     capy::task<std::tuple<std::error_code, std::size_t>> read_impl(std::vector<capy::mutable_buffer> bufs) {
         note_read();
+        if (in.empty() && feed && !feed->empty()) {
+            in.swap(*feed);
+        }
         for (;;) {
+            if (in.empty() && feed && !feed->empty()) {
+                in.swap(*feed);
+            }
+            if (cancel_requested->load()) {
+                co_return std::tuple<std::error_code, std::size_t>{make_error_code(std::errc::operation_canceled), 0};
+            }
             const bool hold = hold_reads && hold_reads->load() && in.empty();
             const bool gate = read_after_out_bytes && read_gate_after_bytes && *bytes_read >= *read_gate_after_bytes &&
                               out->size() < *read_after_out_bytes;
@@ -119,6 +136,9 @@ class ScriptedStream {
         // One executor turn per read: the old awaitable always posted, which is
         // what lets dispatch/writer coroutines interleave with a preloaded stream.
         co_await corosio::delay(std::chrono::milliseconds{1});
+        if (in.empty() && feed && !feed->empty()) {
+            in.swap(*feed);
+        }
         if (in.empty()) {
             if (eof_is_clean) {
                 co_return std::tuple<std::error_code, std::size_t>{std::error_code{}, 0};
@@ -142,7 +162,16 @@ class ScriptedStream {
 
     capy::task<std::tuple<std::error_code, std::size_t>> write_impl(std::vector<capy::const_buffer> bufs) {
         while (write_gate && !write_gate->load()) {
+            if (cancel_requested->load() || (co_await capy::this_coro::stop_token).stop_requested()) {
+                co_return std::tuple<std::error_code, std::size_t>{make_error_code(std::errc::operation_canceled), 0};
+            }
             co_await corosio::delay(std::chrono::milliseconds{1});
+        }
+        if (cancel_requested->load()) {
+            co_return std::tuple<std::error_code, std::size_t>{make_error_code(std::errc::operation_canceled), 0};
+        }
+        if (write_fail && write_fail->load()) {
+            co_return std::tuple<std::error_code, std::size_t>{make_error_code(std::errc::connection_reset), 0};
         }
         std::size_t total = 0;
         for (const auto buf : bufs) {

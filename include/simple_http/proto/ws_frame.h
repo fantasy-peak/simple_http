@@ -46,7 +46,6 @@ enum class WsOpcode : std::uint8_t {
 // The RFC 6455 handshake GUID appended to the client key before hashing.
 inline constexpr std::string_view ws_handshake_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-// Computes the Sec-WebSocket-Accept response value: base64(SHA1(key + GUID)).
 // Fills the 4-byte mask key a client must send (RFC 6455 §5.3). The key has to
 // come from a source of strong entropy: std::rand() is a predictable,
 // process-global sequence, and a predictable mask defeats its purpose against a
@@ -121,7 +120,8 @@ class WsFrameParser {
     enum class Status {
         Frame,    // a complete frame is available in `out`
         NeedMore, // not enough bytes buffered yet; feed more and retry
-        Error,    // protocol violation (e.g. reserved opcode, oversize)
+        TooLarge, // payload exceeds the configured message cap (close 1009)
+        Error,    // protocol violation (e.g. reserved opcode)
     };
 
     // Payload octets of the in-flight frame, as far as they have arrived.
@@ -130,8 +130,10 @@ class WsFrameParser {
         bool first = false; // true on the frame's first delivery
     };
 
-    // Payload size cap; frames larger than this are rejected. Sessions set it
-    // from H1Limits/H2Limits::ws_max_message_bytes through WsOptions.
+    // Payload size cap; frames larger than this are rejected as TooLarge.
+    // Sessions set it from H1Limits/H2Limits::ws_max_message_bytes through
+    // WsOptions; 0 means unlimited here (WebSocket turns 0 into the 16 MiB
+    // default).
     //
     // `expect_masked`: RFC 6455 §5.1 — every frame a *client* sends MUST be
     // masked; a server's frames NEVER are. This parser is used by both sides:
@@ -237,8 +239,8 @@ class WsFrameParser {
         // RFC 6455 §5.2: the minimal length encoding MUST be used.
         if ((len7 == 126 && payload_len < 126) || (len7 == 127 && payload_len <= 0xFFFF))
             return Status::Error;
-        if (payload_len > m_max_payload)
-            return Status::Error;
+        if (m_max_payload != 0 && payload_len > m_max_payload)
+            return Status::TooLarge;
 
         // RFC 6455 §5.1: every frame a client sends MUST be masked. The server
         // side only ever sees client-to-server frames, so there an unmasked one

@@ -484,6 +484,19 @@ func makeHandler(state *serverState, staticRoot string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/plain", func(w http.ResponseWriter, r *http.Request) { writeText(w, http.StatusOK, "hello") })
 	mux.HandleFunc("/echo", echoHandler)
+	mux.HandleFunc("/body/no-read", func(w http.ResponseWriter, r *http.Request) {
+		writeText(w, http.StatusOK, "ok")
+	})
+	mux.HandleFunc("/body/read-twice", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		var buf [1]byte
+		n, err := r.Body.Read(buf[:])
+		if n == 0 && err == io.EOF {
+			writeText(w, http.StatusOK, "eof")
+			return
+		}
+		writeText(w, http.StatusOK, "not-eof")
+	})
 	mux.HandleFunc("/multipart", multipartHandler)
 	mux.HandleFunc("/client-cert", func(w http.ResponseWriter, r *http.Request) {
 		cn := "none"

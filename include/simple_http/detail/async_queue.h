@@ -47,6 +47,10 @@ class ByteQueue {
         m_ready.set();
     }
 
+    // Drop buffered bytes without reporting them as consumed. Used when the
+    // stream is reset and their flow-control credit was already returned.
+    void clear() noexcept { m_items.clear(); }
+
     [[nodiscard]] bool has_space() const noexcept { return !m_closed && m_items.size() < m_capacity; }
 
     void set_on_consumed(std::function<void(std::size_t)> callback) { m_on_consumed = std::move(callback); }

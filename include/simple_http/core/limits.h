@@ -20,6 +20,15 @@ namespace simple_http {
 struct H1Limits {
     // Idle read timeout (Slowloris defense); <= 0 disables.
     std::chrono::milliseconds idle_timeout{120000};
+    // Absolute deadline for reading one request head (Go ReadHeaderTimeout).
+    // <= 0 disables; it caps a byte-per-minute drip that resets idle_timeout.
+    std::chrono::milliseconds read_header_timeout{10000};
+    // Absolute deadline for one request including its body (Go ReadTimeout).
+    // 0 disables; otherwise it also bounds an Expect:100-continue body read.
+    std::chrono::milliseconds read_timeout{30000};
+    // Per-write budget for the response (Go-style WriteByteTimeout). A client
+    // that stops reading cannot pin the connection forever; <= 0 disables.
+    std::chrono::milliseconds write_timeout{30000};
     std::size_t max_header_bytes = 64 * 1024;
     std::size_t max_body_bytes = 64 * 1024 * 1024;
     std::size_t drain_limit_bytes = 256 * 1024;
@@ -54,6 +63,8 @@ struct H2Limits {
     bool enable_connect_protocol = true;
     // Negotiate permessage-deflate on RFC 8441 WebSocket streams.
     bool ws_compression{false};
+    // Largest reassembled WebSocket message; 0 uses the 16 MiB default.
+    std::size_t ws_max_message_bytes = 16 * 1024 * 1024;
     // Rendered Alt-Svc value; see H1Limits::alt_svc.
     std::string alt_svc;
 

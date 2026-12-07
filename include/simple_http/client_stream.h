@@ -245,20 +245,25 @@ class ClientStream {
     // continues the body, any final response is stored for read_head() and
     // reported as expectation_failed.
     capy::task<Error> await_continue() {
-        auto [ec, head] = co_await read_one_head();
-        if (ec) {
-            co_return ec;
+        for (;;) {
+            auto [ec, head] = co_await read_one_head();
+            if (ec) {
+                co_return ec;
+            }
+            if (head.status == 100) {
+                m_continue_done = true;
+                co_return Error{};
+            }
+            if (head.status >= 200 || head.status == 101) {
+                m_continue_done = true;
+                m_request_finished = true;
+                if (auto head_ec = apply_head(head)) {
+                    co_return head_ec;
+                }
+                co_return make_client_error(ClientErrc::expectation_failed);
+            }
+            // Other 1xx (e.g. 103 Early Hints) are informational; keep reading.
         }
-        if (head.status == 100) {
-            m_continue_done = true;
-            co_return Error{};
-        }
-        m_continue_done = true;
-        m_request_finished = true;
-        if (auto head_ec = apply_head(head)) {
-            co_return head_ec;
-        }
-        co_return make_client_error(ClientErrc::expectation_failed);
     }
 
     capy::task<Error> read_head() {

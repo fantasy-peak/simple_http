@@ -146,6 +146,11 @@ struct H3Response {
 
 namespace detail {
 
+// RFC 9114 §4.2: response field names are tokens and MUST be lowercase.
+inline bool h3_valid_response_field_name(std::string_view name) {
+    return is_http_token(name) && name == ascii_lower_copy(name);
+}
+
 inline bool is_ip_literal(std::string_view host) {
     std::string text{host};
     in_addr v4{};
@@ -421,7 +426,8 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         m_decoded_field_bytes = 0;
         m_status_text.clear();
         m_header_tmp.clear();
-        if (h3() != nullptr && nghttp3_conn_get_frame_payload_left2(h3(), stream_id) > m_config.max_header_bytes) {
+        if (m_config.max_header_bytes != 0 && h3() != nullptr &&
+            nghttp3_conn_get_frame_payload_left2(h3(), stream_id) > m_config.max_header_bytes) {
             return false;
         }
         return true;
@@ -441,7 +447,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
             }
             return;
         }
-        if (!is_http_token(name)) {
+        if (!h3_valid_response_field_name(name)) {
             fail(make_error_code(std::errc::protocol_error));
             return;
         }
@@ -667,6 +673,9 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         constexpr std::size_t kOverhead = 32;
         const std::size_t cost = name.size() + value.size() + kOverhead;
         const std::size_t limit = m_config.max_header_bytes;
+        if (limit == 0) {
+            return true; // no extra limit, matching the h1 path
+        }
         if (m_decoded_field_bytes > limit || cost > limit - m_decoded_field_bytes) {
             fail(make_error_code(std::errc::message_size));
             return false;
@@ -690,7 +699,8 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
 
         nghttp3_settings settings;
         nghttp3_settings_default(&settings);
-        settings.max_field_section_size = m_config.max_header_bytes;
+        settings.max_field_section_size =
+            m_config.max_header_bytes != 0 ? m_config.max_header_bytes : std::numeric_limits<std::uint64_t>::max();
         settings.qpack_max_dtable_capacity = 4096;
         settings.qpack_blocked_streams = 16;
         settings.qpack_encoder_max_dtable_capacity = 0;

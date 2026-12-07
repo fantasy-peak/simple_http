@@ -6,6 +6,13 @@
 
 #include <boost/corosio/tcp_acceptor.hpp>
 
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -14,6 +21,8 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
+#include <vector>
 
 namespace http = simple_http;
 namespace corosio = boost::corosio;
@@ -381,6 +390,166 @@ http::capy::task<> fallback_requests(corosio::io_context &ioc, std::uint16_t por
 
 } // namespace
 
+// Raw blocking peer: every pair of requests is answered with two writes in one
+// poll turn, so both pooled connections complete in the same client batch.
+class PairPeer {
+  public:
+    PairPeer() {
+        listen_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        const int one = 1;
+        (void)::setsockopt(listen_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (::bind(listen_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || ::listen(listen_, 8) != 0) {
+            ::close(listen_);
+            listen_ = -1;
+            return;
+        }
+        socklen_t len = sizeof(addr);
+        (void)::getsockname(listen_, reinterpret_cast<sockaddr *>(&addr), &len);
+        port_ = ntohs(addr.sin_port);
+        thread_ = std::thread([this] { serve(); });
+    }
+
+    ~PairPeer() { stop(); }
+
+    void stop() {
+        running_.store(false);
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        if (listen_ >= 0) {
+            ::close(listen_);
+            listen_ = -1;
+        }
+    }
+
+    [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
+
+  private:
+    void serve() {
+        std::vector<int> fds;
+        std::vector<std::string> buffers;
+        int pending = -1;
+        constexpr std::string_view kResponse = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+        while (running_.load()) {
+            std::vector<pollfd> polled;
+            polled.push_back({listen_, POLLIN, 0});
+            for (const int fd : fds) {
+                polled.push_back({fd, POLLIN, 0});
+            }
+            const int rc = ::poll(polled.data(), polled.size(), 5);
+            if (rc < 0) {
+                continue;
+            }
+            if ((polled[0].revents & POLLIN) != 0) {
+                const int accepted = ::accept(listen_, nullptr, nullptr);
+                if (accepted >= 0) {
+                    (void)::fcntl(accepted, F_SETFL, O_NONBLOCK);
+                    fds.push_back(accepted);
+                    buffers.emplace_back();
+                }
+            }
+            for (std::size_t i = 0; i < fds.size(); ++i) {
+                if ((polled[i + 1].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+                    continue;
+                }
+                char chunk[4096];
+                const ssize_t n = ::recv(fds[i], chunk, sizeof(chunk), 0);
+                if (n <= 0) {
+                    if (pending == fds[i]) {
+                        pending = -1;
+                    }
+                    ::close(fds[i]);
+                    fds.erase(fds.begin() + static_cast<std::ptrdiff_t>(i));
+                    buffers.erase(buffers.begin() + static_cast<std::ptrdiff_t>(i));
+                    --i;
+                    continue;
+                }
+                buffers[i].append(chunk, static_cast<std::size_t>(n));
+                for (;;) {
+                    const std::size_t end = buffers[i].find("\r\n\r\n");
+                    if (end == std::string::npos) {
+                        break;
+                    }
+                    buffers[i].erase(0, end + 4);
+                    if (pending < 0) {
+                        pending = fds[i];
+                    } else {
+                        (void)::send(pending, kResponse.data(), kResponse.size(), MSG_NOSIGNAL);
+                        (void)::send(fds[i], kResponse.data(), kResponse.size(), MSG_NOSIGNAL);
+                        pending = -1;
+                    }
+                }
+            }
+        }
+        for (const int fd : fds) {
+            ::close(fd);
+        }
+    }
+
+    int listen_{-1};
+    std::uint16_t port_{0};
+    std::atomic<bool> running_{true};
+    std::thread thread_;
+};
+
+struct HandoffResult {
+    std::atomic<bool> failed{false};
+    std::atomic<int> finished{0};
+    std::atomic<int> round{0};
+};
+
+// Named coroutine: a capturing lambda coroutine would capture its temporary
+// closure, which dies before the frame runs.
+http::capy::task<> one_sync_request(std::shared_ptr<http::Client> client, std::string url,
+                                    std::shared_ptr<HandoffResult> result) {
+    auto [ec, response] = co_await client->get(std::move(url)).timeout(1000ms).send();
+    (void)response;
+    if (ec) {
+        std::fprintf(stderr, "H06 request failed round=%d: %s\n", result->round.load(), ec.message().c_str());
+        result->failed.store(true);
+    }
+    result->finished.fetch_add(1);
+    co_return;
+}
+
+// Four concurrent requests against max_connections_per_host=2: two run, two
+// wait. If both connections are released before a waiter resumes, an overwritten
+// handoff leaks a slot and the second wave can no longer pair at the barrier.
+http::capy::task<> run_handoff_rounds(corosio::io_context &ioc, std::string url,
+                                      std::shared_ptr<HandoffResult> result) {
+    http::ClientConfig config;
+    config.max_connections_per_host = 2;
+    // Shared: a request parked in acquire may outlive this coroutine's stack.
+    auto client = std::make_shared<http::Client>(ioc, config);
+    for (int round = 0; round < 50 && !result->failed.load(); ++round) {
+        result->round.store(round);
+        result->finished.store(0);
+        for (int i = 0; i < 4; ++i) {
+            http::capy::run_async(ioc.get_executor())(one_sync_request(client, url, result));
+        }
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while (result->finished.load() < 4 && std::chrono::steady_clock::now() < deadline) {
+            co_await corosio::delay(5ms);
+        }
+        if (result->finished.load() < 4) {
+            result->failed.store(true);
+            client->shutdown(); // wake requests parked in acquire
+            const auto drain = std::chrono::steady_clock::now() + 2s;
+            while (result->finished.load() < 4 && std::chrono::steady_clock::now() < drain) {
+                co_await corosio::delay(5ms);
+            }
+            break;
+        }
+    }
+    client->shutdown();
+    ioc.stop();
+    co_return;
+}
+
 int main() {
     // 1. Pool slot wake-up race: request A holds the only slot while B parks;
     //    the peer then closes the connection, so release() wakes B and erases
@@ -435,6 +604,17 @@ int main() {
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
         CHECK(ok);
         CHECK(elapsed < 1000ms);
+    }
+    // 9. Two connections released in the same turn must not overwrite a handoff.
+    {
+        PairPeer peer;
+        corosio::io_context ioc(1);
+        auto result = std::make_shared<HandoffResult>();
+        const std::string url = "http://127.0.0.1:" + std::to_string(peer.port()) + "/x";
+        http::capy::run_async(ioc.get_executor())(run_handoff_rounds(ioc, url, result));
+        http::capy::run_async(ioc.get_executor())(stop_after(ioc, 20s));
+        ioc.run();
+        CHECK(!result->failed.load());
     }
     plain_server.stop();
 

@@ -720,20 +720,23 @@ struct FailingPrefaceStream {
 
     struct ReadOp {
         std::shared_ptr<EscapeState> state;
-        capy::continuation cont{};
         bool await_ready() const noexcept { return false; }
         void await_suspend(std::coroutine_handle<> h, const capy::await_context *env) {
             if (env == nullptr) {
                 h.resume();
                 return;
             }
-            cont.h = h;
-            cont.owner = env->owner;
             state->read_parked = true;
             if (env->stop_token.stop_possible()) {
                 auto exec = env->executor;
-                auto c = cont;
-                state->cancel.emplace(env->stop_token, [exec, c]() mutable { exec.post(c); });
+                // coro_chain is move-only; keep it in a shared holder so the
+                // copyable stop callback can post it later.
+                auto chain = std::make_shared<std::optional<capy::coro_chain>>(env->park(h));
+                state->cancel.emplace(env->stop_token, [exec, chain]() mutable {
+                    if (chain->has_value()) {
+                        exec.post(std::move(**chain));
+                    }
+                });
             }
         }
         std::tuple<std::error_code, std::size_t> await_resume() {
@@ -743,17 +746,14 @@ struct FailingPrefaceStream {
         }
     };
     struct WriteOp {
-        capy::continuation cont{};
         bool await_ready() const noexcept { return false; }
         void await_suspend(std::coroutine_handle<> h, const capy::await_context *env) {
             if (env == nullptr) {
                 h.resume();
                 return;
             }
-            cont.h = h;
-            cont.owner = env->owner;
             // Fail only after the read loop has parked on read_some.
-            env->executor.post(cont);
+            env->executor.post(env->park(h));
         }
         std::tuple<std::error_code, std::size_t> await_resume() const {
             return {make_error_code(std::errc::broken_pipe), 0};
@@ -966,16 +966,13 @@ struct MemStream {
     struct ReadOp {
         MemStream *self;
         capy::mutable_buffer buf;
-        capy::continuation cont{};
         bool await_ready() const noexcept { return false; }
         void await_suspend(std::coroutine_handle<> h, const capy::await_context *env) {
             if (env == nullptr) {
                 h.resume();
                 return;
             }
-            cont.h = h;
-            cont.owner = env->owner;
-            env->executor.post(cont);
+            env->executor.post(env->park(h));
         }
         std::tuple<std::error_code, std::size_t> await_resume() {
             if (self->in.empty()) {
@@ -997,9 +994,7 @@ struct MemStream {
             return {std::error_code{}, buf.size()};
         }
     };
-    ReadOp read_some(capy::mutable_buffer b) {
-        return {this, b, {}};
-    }
+    ReadOp read_some(capy::mutable_buffer b) { return {this, b}; }
     WriteOp write_some(capy::const_buffer b) { return {this, b}; }
 };
 

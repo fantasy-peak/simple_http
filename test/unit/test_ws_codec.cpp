@@ -277,7 +277,7 @@ TEST_CASE("ws/parser: protocol violations are errors, not data", "[ws]") {
         header.append(buf, ws_encode_header(buf, WsOpcode::Binary, 1024));
         parser.append(header); // length only, no payload
         WsFrame out;
-        CHECK(parser.next(out) == WsFrameParser::Status::Error);
+        CHECK(parser.next(out) == WsFrameParser::Status::TooLarge);
     }
 }
 
