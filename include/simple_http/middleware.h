@@ -964,21 +964,5 @@ inline Middleware compress(CompressionConfig config = {}, std::function<bool(con
 
 // Guard for Router::ws: an explicit Origin allowlist; "*" allows every origin.
 // An absent Origin is allowed, matching gorilla's default for non-browser
-// clients. This is the guard the docs refer to as ws_origin.
-inline std::function<bool(const Request &)> ws_origin(std::vector<std::string> allowed) {
-    return [allowed = std::move(allowed)](const Request &req) {
-        const auto origin = req.header(field::origin);
-        if (!origin.has_value()) {
-            return true;
-        }
-        for (const auto &item : allowed) {
-            if (item == "*" || iequals_ci(item, *origin)) {
-                return true;
-            }
-        }
-        return false;
-    };
-}
-
 } // namespace middleware
 } // namespace simple_http

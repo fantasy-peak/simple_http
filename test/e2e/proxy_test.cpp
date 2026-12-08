@@ -92,12 +92,12 @@ int main() {
     http::ServerConfig front_cfg;
     front_cfg.listen = corosio::endpoint(corosio::ipv4_address::loopback(), 0);
     http::Server front{front_cfg};
-    const http::HttpProxyTarget target{.host = "backend.invalid", .rewrite_path = "/hello", .resolve = resolve};
-    const http::HttpProxyTarget dup_target{
+    const http::HttpReverseProxyTarget target{.host = "backend.invalid", .rewrite_path = "/hello", .resolve = resolve};
+    const http::HttpReverseProxyTarget dup_target{
         .host = "backend.invalid", .rewrite_path = "/dup-cookie", .resolve = resolve};
-    front.router().http_proxy("/up", target);
-    front.router().http_proxy("/dup", dup_target);
-    front.router().http_proxy_regex("/api/.*", target);
+    front.router().http_reverse_proxy("/up", target);
+    front.router().http_reverse_proxy("/dup", dup_target);
+    front.router().http_reverse_proxy_regex("/api/.*", target);
 
     const http::Middleware tag = [](http::Request &, http::Response &res, http::Next next) -> http::Task {
         res.header("x-group", "yes");
@@ -106,7 +106,7 @@ int main() {
     front.router().group("/api", {tag}, [](http::Router &router) {
         router.get("/ping", [](http::Request &, http::Response &res) -> http::Task { co_await res.send("pong"); });
     });
-    front.router().group("/v1", {tag}, [target](http::Router &router) { router.http_proxy("/up2", target); });
+    front.router().group("/v1", {tag}, [target](http::Router &router) { router.http_reverse_proxy("/up2", target); });
     front.state(std::make_shared<AppState>(AppState{"petshop"}));
     front.router().route(http::Method::Get, "/mw",
                          {[](http::Request &, http::Response &res, http::Next next) -> http::Task {

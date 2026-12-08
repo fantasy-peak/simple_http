@@ -65,6 +65,9 @@ token API。
 
 - 没有 `HttpClient` 类、`Client::async_*` 或 token API；客户端入口是
   `client.get(url).send()` / `client.post(...)` / `client.open_websocket(...)`。
+- 没有 `router.ws` / `Server::ws_route` / `WsHandler`；WebSocket 升级是普通
+  路由 + `WebSocketUpgrade`（`websocket_upgrade.h`），反代用
+  `make_websocket_reverse_proxy` helper。
 - `Response` **没有** `redirect()`；重定向写成
   `res.status(302).header("location", "/new")`。
 - `middleware::conditionals` **不是**中间件；条件请求由 handler 调用
@@ -98,10 +101,11 @@ include/
     body.h  request.h  response.h  websocket.h
     router.h  middleware.h  extract.h  validation.h
     client_errors.h  client_stream.h
+    websocket_upgrade.h  websocket_reverse_proxy.h  websocket_reverse_proxy_target.h
     session.h  csrf.h  jwt.h  jwks.h  jwks_fetch.h
     rate_limit.h  file_response.h  upload.h
     multipart.h  multipart_stream.h  params.h  json.h  error_body.h
-    openapi.h  openapi_doc.h  http_proxy.h  sse.h  sse_writer.h
+    openapi.h  openapi_doc.h  http_reverse_proxy.h  sse.h  sse_writer.h
     app_state.h  config.h
     client/                         multipart_stream（客户端流式上传）
     core/                           协议无关基础设施（limits/url_*/logging/压缩）
@@ -110,7 +114,8 @@ include/
     engine/h1/  engine/h2/  engine/h3/   解析器与协议引擎
     quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（宏门控）
 test/
-  unit/                             Catch2 单测（509 个 TEST_CASE）
+  support/ws_test_support.h         测试用 router.ws 兼容包装
+  unit/                             Catch2 单测（512 个 TEST_CASE）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/…）
   fixtures/conformance_server.cpp   外部合规/压力夹具
@@ -256,7 +261,6 @@ server.stop();
 
 ```cpp
 using Handler    = std::function<capy::task<void>(Request &, Response &)>;
-using WsHandler  = std::function<capy::task<void>(Request &, WebSocket &)>;
 using Next       = std::function<capy::task<void>()>;
 using Middleware = std::function<capy::task<void>(Request &, Response &, Next)>;
 
@@ -266,14 +270,16 @@ router.get("/x", [](Request &req, Response &res) -> capy::task<> {
 });
 router.use(middleware::access_log());
 router.route(Method::Post, "/items", {middleware::jwt(cfg)}, handler);
-router.ws("/chat", [](Request &, WebSocket &ws) -> capy::task<> { ... });
+router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
 ```
 
 - `route(method, pattern, handler[, doc])`、`route(method, pattern, {mw...}, handler)`、
-  `route({methods...}, pattern, handler)`；`route_regex(method, pattern, handler)`。
-- 其他路由入口：`ws` / `ws_regex` / `ws_proxy` / `ws_proxy_regex` /
-  `http_proxy` / `http_proxy_regex` / `static_files` / `fallback` / `host` /
-  `group` / `use`。
+  `route({methods...}, pattern, handler)`；
+  `route_regex(method|{methods...}, pattern, [{mw...},] handler)`。正则路由在
+  exact/template 之后、http_reverse_proxy 之前按注册顺序匹配；非法正则在注册期抛
+  `std::runtime_error`。
+- 其他路由入口：`route_regex` / `http_reverse_proxy` / `http_reverse_proxy_regex` /
+  `static_files` / `fallback` / `host` / `group` / `use`。
 - `use()` 按注册顺序嵌套；`Next` 调用剩余链。
 - `{name}` 匹配非空段，末尾 `{*rest}` 捕获剩余路径；GET 隐含 HEAD；
   方法不符返回 405 + `Allow`，`OPTIONS` 自动 204。
@@ -282,12 +288,16 @@ router.ws("/chat", [](Request &, WebSocket &ws) -> capy::task<> { ... });
   `strip_prefix`、`redirect_slashes`、`secure_headers`、`make_cors_middleware`
   （或 `server.cors(cfg)`）、`compress`、`decompress_request`、`rate_limit`、
   `session`、`csrf`、`jwt`、`require_scope`、`require_role`。
+- WS 升级是普通路由 + `WebSocketUpgrade`：h1 方法为 `Get`，h2 extended
+  CONNECT 为 `Connect`，两者都置 `req.is_websocket()`。路由应显式注册
+  `{Method::Get, Method::Connect}`；普通 GET 由 handler 自行回 426。
 - WS 升级和普通路由一样先运行 `use()` / group 中间件；中间件可以用普通
-  `Response` 短路拒绝（401/403/429），未短路才写 101/200。
+  `Response` 短路拒绝（401/403/429），未短路才写 101/200。需要区分升级请求时
+  用 `req.is_websocket()`（h1/h2 通用）。
 - 成功升级的 101 / h2 200 头由引擎生成；中间件在成功路径上设置的普通响应头
   不会合并进去（与 gorilla Upgrader 一致）。
-- WS Origin 校验：`router.ws(path, handler, middleware::ws_origin({...}))`；
-  本地 WS 升级默认执行 gorilla 同源校验（无 Origin 放行）。
+- Origin 校验用 `WebSocketUpgradeOptions::check_origin`（默认 gorilla 同源，
+  无 Origin 放行）；没有 `middleware::ws_origin`。
 - 条件响应：handler 调用 `maybe_not_modified(req, res, etag, last_modified)`
   并在返回 true 时跳过 body。
 
@@ -317,7 +327,7 @@ server.router().route(Method::Post, "/users/{id}",
 req.method(); method_token(); version(); target(); path(); query();
 req.header("host"); headers(); trailers(); cookie("sid"); peer();
 req.param("id"); params(); body(); context(); stop_token();
-req.cancel(); req.cancelled(); used_0rtt(); app_state<T>();
+req.cancel(); req.cancelled(); is_websocket(); used_0rtt(); app_state<T>();
 req.set_target(...); req.set_path(...); req.set_peer(...);
 ```
 
@@ -347,18 +357,28 @@ res.status(302).header("location", "/new");
 ### 4.5 WebSocket
 
 ```cpp
-server.router().ws("/chat", [](Request &, WebSocket &ws) -> capy::task<> {
-    for (;;) {
-        auto [ec, msg] = co_await ws.read();
-        if (ec || !msg) break;
-        if (co_await ws.write_text(msg->data)) break;
-    }
-});
+server.router().route({Method::Get, Method::Connect}, "/chat",
+    [](Request &req, Response &res) -> capy::task<> {
+        if (!req.is_websocket()) {
+            co_await res.status(426).header("upgrade", "websocket").send("expected websocket\n");
+            co_return;
+        }
+        auto [ec, ws] = co_await WebSocketUpgrade::accept(req, res);
+        if (ec) co_return;
+        for (;;) {
+            auto [read_ec, msg] = co_await ws->read();
+            if (read_ec || !msg) break;
+            if (co_await ws->write_text(msg->data)) break;
+        }
+    });
 ```
 
 - `read()` → `Result<std::optional<WsMessage>>`；自动重组分片、Ping→Pong、
   文本增量 UTF-8 校验、Close 处理。同一 `WebSocket` 上并发 `read()` 不受支持。
 - `write_text` / `write_binary` 按值收 payload；`close(code, reason)`。
+- `WebSocketUpgrade::prepare` 只校验不写 wire（key/version/Origin/`:protocol`）；
+  `PreparedUpgrade::accept` 写 101/200 返回 `WebSocket`，`accept_tunnel` 返回
+  字节透明的 `TunnelStream`。反代用 `make_websocket_reverse_proxy(target)`（返回普通 `Handler`）。
 - 服务端支持 h1 Upgrade 与 h2 extended CONNECT；h3 不支持。
 - permessage-deflate 由 `H1Limits::ws_compression` / `H2Limits::ws_compression`
   开启；客户端用 `open_websocket(url, WsOptions{.deflate.enabled = true})` 协商。
@@ -437,9 +457,11 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 - 上传：`upload.h` 的 `async_read_body_to_file`（同步文件 I/O）。
 - 静态文件：`router.static_files(prefix, root, max_bytes)`；支持
   `index.html` SPA 回退与 `.br` / `.gz` 预压缩兄弟文件。
-- 反代：`HttpProxyTarget`（HTTP）与 `WsProxyTarget`（WebSocket），带
-  `guard`、`rewrite_path`、`preserve_host`、`preserve_inbound_forwarding`、
-  `request_timeout`；响应为缓冲式（cap 64 MiB）。
+- 反代：HTTP 用 `make_http_reverse_proxy(HttpReverseProxyTarget{...})`（缓冲式，
+  响应 cap 64 MiB）；WebSocket 用
+  `make_websocket_reverse_proxy(WebSocketReverseProxyTarget{...})`，走字节透明
+  tunnel，带 `guard`、`rewrite_path`、`preserve_host`、
+  `preserve_inbound_forwarding`。
 - 会话/安全：`MemorySessionStore` + `middleware::session`；`middleware::csrf`；
   `jwt` / `jwks` / `jwks_fetch`（HS256/RS256/ES256，JWKS 可选）；
   `TokenBucket` / `RateLimiter` + `middleware::rate_limit`。
@@ -499,7 +521,8 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 - 压缩帧在解压前不做 UTF-8 增量校验；空消息不压缩。
 - 客户端帧必须 masked；服务端帧不 masked。mask key 来自 `RAND_bytes`。
 - 升级前运行 `use()` / group 中间件；中间件可用普通响应短路，未短路才切换协议。
-- 本地升级默认同源 Origin 校验；WS 反代使用 `WsProxyTarget::guard`。
+- 本地升级默认同源 Origin 校验（`WebSocketUpgradeOptions::check_origin`）；
+  WS 反代使用 `WebSocketReverseProxyTarget::guard`。
 
 ### 5.5 TLS / ALPN
 
@@ -608,7 +631,7 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（509 个 `TEST_CASE`，59,505 断言） |
+| `unit` | fast | Catch2 单测（512 个 `TEST_CASE`，59,507 断言） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |

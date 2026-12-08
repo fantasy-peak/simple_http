@@ -474,23 +474,16 @@ class Server {
         return *this;
     }
 
+    // Keeps `{Method::Get}` from binding to the scalar overload (and warning
+    // -Wbraced-scalar-init); mirrors Router::route.
+    template <typename Doc = openapi::NoDoc>
+    Server &route(std::initializer_list<Method> methods, std::string pattern, Handler handler, Doc doc = {}) {
+        m_router.route(methods, std::move(pattern), std::move(handler), std::move(doc));
+        return *this;
+    }
+
     Server &use(Middleware middleware) {
         m_router.use(std::move(middleware));
-        return *this;
-    }
-
-    Server &ws_route(std::string path, WsHandler handler) {
-        m_router.ws(std::move(path), std::move(handler));
-        return *this;
-    }
-
-    Server &ws_proxy(std::string path, WsProxyTarget target) {
-        m_router.ws_proxy(std::move(path), std::move(target));
-        return *this;
-    }
-
-    Server &ws_proxy_regex(std::string pattern, WsProxyTarget target) {
-        m_router.ws_proxy_regex(std::move(pattern), std::move(target));
         return *this;
     }
 
@@ -535,14 +528,14 @@ class Server {
         return *this;
     }
 
-    // Needs simple_http/http_proxy.h included for the runtime.
-    Server &http_proxy(std::string path, HttpProxyTarget target) {
-        m_router.http_proxy(std::move(path), std::move(target));
+    // Needs simple_http/http_reverse_proxy.h included for the runtime.
+    Server &http_reverse_proxy(std::string path, HttpReverseProxyTarget target) {
+        m_router.http_reverse_proxy(std::move(path), std::move(target));
         return *this;
     }
 
-    Server &http_proxy_regex(std::string pattern, HttpProxyTarget target) {
-        m_router.http_proxy_regex(std::move(pattern), std::move(target));
+    Server &http_reverse_proxy_regex(std::string pattern, HttpReverseProxyTarget target) {
+        m_router.http_reverse_proxy_regex(std::move(pattern), std::move(target));
         return *this;
     }
 

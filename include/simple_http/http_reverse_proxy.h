@@ -21,8 +21,8 @@
 
 namespace simple_http {
 
-inline constexpr std::size_t http_proxy_max_request_body = 64u * 1024 * 1024;
-inline constexpr std::size_t http_proxy_max_response_body = 64u * 1024 * 1024;
+inline constexpr std::size_t http_reverse_proxy_max_request_body = 64u * 1024 * 1024;
+inline constexpr std::size_t http_reverse_proxy_max_response_body = 64u * 1024 * 1024;
 
 namespace detail {
 
@@ -39,7 +39,7 @@ inline bool drops_by_token(std::string_view name, const std::vector<std::string>
     return std::find(tokens.begin(), tokens.end(), name) != tokens.end();
 }
 
-inline capy::task<void> run_http_proxy(Request &req, Response &res, const HttpProxyTarget &target) {
+inline capy::task<void> forward_http_request(Request &req, Response &res, const HttpReverseProxyTarget &target) {
     const auto fail = [&req, &res, &target](int code, Error ec, std::string_view text) -> capy::task<void> {
         if (res.started()) {
             co_return;
@@ -113,7 +113,7 @@ inline capy::task<void> run_http_proxy(Request &req, Response &res, const HttpPr
         target.hooks.rewrite(req, outbound);
     }
 
-    auto [body_ec, body] = co_await req.body().read_all(http_proxy_max_request_body);
+    auto [body_ec, body] = co_await req.body().read_all(http_reverse_proxy_max_request_body);
     if (body_ec) {
         const int code = body_ec == std::errc::message_size ? status::payload_too_large : status::bad_request;
         co_await fail(code, body_ec, reason_phrase(code));
@@ -127,7 +127,7 @@ inline capy::task<void> run_http_proxy(Request &req, Response &res, const HttpPr
     config.auto_decompress = false;
     config.cookies = false;
     config.max_redirects = 0;
-    config.max_body_bytes = http_proxy_max_response_body;
+    config.max_body_bytes = http_reverse_proxy_max_response_body;
     config.request_timeout = target.request_timeout;
 
     const std::uint16_t port = target.port == 0 ? (target.tls ? https_port : http_port) : target.port;
@@ -197,4 +197,13 @@ inline capy::task<void> run_http_proxy(Request &req, Response &res, const HttpPr
 }
 
 } // namespace detail
+
+// Handler factory for composing an HTTP reverse proxy with other routes, the
+// symmetric counterpart of make_websocket_reverse_proxy().
+inline Handler make_http_reverse_proxy(HttpReverseProxyTarget target) {
+    return [target = std::move(target)](Request &req, Response &res) -> capy::task<void> {
+        co_await detail::forward_http_request(req, res, target);
+    };
+}
+
 } // namespace simple_http

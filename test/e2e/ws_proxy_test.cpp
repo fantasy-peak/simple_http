@@ -7,6 +7,8 @@
 #include <string>
 #include <utility>
 
+#include "../support/ws_test_support.h"
+
 namespace http = simple_http;
 namespace corosio = boost::corosio;
 
@@ -180,7 +182,7 @@ http::capy::task<> run_client(corosio::io_context &ioc, std::uint16_t front, boo
 
 int main() {
     http::Server backend;
-    backend.router().ws("/echo", echo);
+    http::ws_test::ws(backend.router(), "/echo", echo);
     backend.router().get("/refuse", [](http::Request &, http::Response &res) -> http::Task {
         res.status(http::status::unauthorized).content_type("text/plain");
         co_await res.begin();
@@ -194,35 +196,46 @@ int main() {
 
     const std::uint16_t backend_port = backend.port();
     http::Server front;
-    const http::WsProxyTarget target{
+    const http::WebSocketReverseProxyTarget target{
         .host = "127.0.0.1",
         .port = backend_port,
         .rewrite_path = "/echo",
     };
-    front.router().ws_proxy("/echo", target);
-    front.router().group("/g", {}, [target](http::Router &router) { router.ws_proxy("/echo", target); });
-    front.router().ws_proxy_regex("/prec/.*", target);
-    front.router().ws_regex("/prec/.*", [](http::Request &, http::WebSocket &ws) -> http::Task {
+    front.router().route({http::Method::Get, http::Method::Connect}, "/echo",
+                         http::make_websocket_reverse_proxy(target));
+    front.router().group("/g", {}, [target](http::Router &router) {
+        router.route({http::Method::Get, http::Method::Connect}, "/echo", http::make_websocket_reverse_proxy(target));
+    });
+    // Exact routes win over regex; among regex routes registration order wins,
+    // so the proxy regex is registered before the local one.
+    front.router().route({http::Method::Get, http::Method::Connect}, "/prec/exact",
+                         http::ws_test::upgrade_handler([](http::Request &, http::WebSocket &ws) -> http::Task {
+                             auto [ec, message] = co_await ws.read();
+                             if (!ec && message.has_value()) {
+                                 (void)co_await ws.write_text("exact:" + message->data);
+                             }
+                         }));
+    front.router().route_regex({http::Method::Get, http::Method::Connect}, "/prec/.*",
+                               http::make_websocket_reverse_proxy(target));
+    front.router().route_regex({http::Method::Get, http::Method::Connect}, "/prec/.*",
+                               http::ws_test::upgrade_handler([](http::Request &, http::WebSocket &ws) -> http::Task {
+                                   auto [ec, message] = co_await ws.read();
+                                   if (!ec && message.has_value()) {
+                                       (void)co_await ws.write_text("regex:" + message->data);
+                                   }
+                               }));
+    http::ws_test::ws_regex(front.router(), "/local/.*", [](http::Request &, http::WebSocket &ws) -> http::Task {
         auto [ec, message] = co_await ws.read();
         if (!ec && message.has_value()) {
             (void)co_await ws.write_text("regex:" + message->data);
         }
     });
-    front.router().ws("/prec/exact", [](http::Request &, http::WebSocket &ws) -> http::Task {
-        auto [ec, message] = co_await ws.read();
-        if (!ec && message.has_value()) {
-            (void)co_await ws.write_text("exact:" + message->data);
-        }
-    });
-    front.router().ws_regex("/local/.*", [](http::Request &, http::WebSocket &ws) -> http::Task {
-        auto [ec, message] = co_await ws.read();
-        if (!ec && message.has_value()) {
-            (void)co_await ws.write_text("regex:" + message->data);
-        }
-    });
-    front.router().ws_proxy("/down", http::WsProxyTarget{.host = "127.0.0.1", .port = 1, .rewrite_path = "/echo"});
-    front.router().ws_proxy("/refuse",
-                            http::WsProxyTarget{.host = "127.0.0.1", .port = backend_port, .rewrite_path = "/refuse"});
+    front.router().route({http::Method::Get, http::Method::Connect}, "/down",
+                         http::make_websocket_reverse_proxy(http::WebSocketReverseProxyTarget{
+                             .host = "127.0.0.1", .port = 1, .rewrite_path = "/echo"}));
+    front.router().route({http::Method::Get, http::Method::Connect}, "/refuse",
+                         http::make_websocket_reverse_proxy(http::WebSocketReverseProxyTarget{
+                             .host = "127.0.0.1", .port = backend_port, .rewrite_path = "/refuse"}));
     if (auto ec = front.start()) {
         std::fprintf(stderr, "front start: %s\n", ec.message().c_str());
         backend.stop();

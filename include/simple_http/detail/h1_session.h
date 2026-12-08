@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <limits>
@@ -28,12 +29,12 @@
 #include "simple_http/core/types.h"
 #include "simple_http/core/version.h"
 #include "simple_http/detail/h2_session.h"
-#include "simple_http/detail/ws_tunnel.h"
 #include "simple_http/engine/h1/h1_parser.h"
 #include "simple_http/request.h"
 #include "simple_http/response.h"
 #include "simple_http/router.h"
 #include "simple_http/websocket.h"
+#include "simple_http/websocket_upgrade.h"
 #include <boost/capy/cond.hpp>
 #include <boost/capy/io/any_stream.hpp>
 #include <boost/capy/io/write.hpp>
@@ -264,6 +265,8 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
     [[nodiscard]] bool head_request() const noexcept override { return m_head_request; }
     [[nodiscard]] bool keep_alive() const noexcept override { return m_keep_alive; }
     void close_after() noexcept override { m_keep_alive = false; }
+    void set_upgrade_capability(UpgradeCapability *capability) noexcept { m_upgrade = capability; }
+    [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_upgrade; }
 
   private:
     static bool valid_header_name(std::string_view name) {
@@ -360,6 +363,7 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
     std::stop_token m_cancelled;
     std::string m_alt_svc;
     std::chrono::milliseconds m_write_timeout;
+    UpgradeCapability *m_upgrade = nullptr;
     bool m_bodyless = false;
     bool m_chunked = false;
 };
@@ -721,6 +725,8 @@ inline bool is_h2c_upgrade(const ParsedHead &head) {
     return connection_upgrade && connection_settings && upgrade_h2c;
 }
 
+// Candidate upgrade only: key/version are validated by WebSocketUpgrade, so a
+// route can answer a malformed handshake itself.
 inline bool is_websocket_upgrade(const ParsedHead &head) {
     if (head.method != Method::Get) {
         return false;
@@ -733,7 +739,7 @@ inline bool is_websocket_upgrade(const ParsedHead &head) {
     head.headers.for_each("upgrade", [&websocket](std::string_view value) {
         websocket = websocket || iequals_ci(trim_ows(value), "websocket");
     });
-    return connection_upgrade && websocket && head.headers.contains("sec-websocket-key");
+    return connection_upgrade && websocket;
 }
 
 template <ByteStream Stream> capy::task<Error> write_all_raw(Stream &stream, std::string_view bytes) {
@@ -875,6 +881,183 @@ template <ByteStream Stream> struct H1CancelState {
     bool active = true;
 };
 
+// Byte stream over the upgraded h1 connection, replaying bytes the head reader
+// already consumed before the handler subscribed.
+template <ByteStream Stream> class H1TunnelStream final : public TunnelStream {
+  public:
+    H1TunnelStream(Stream &stream, std::string pending, std::chrono::milliseconds idle)
+        : m_stream(stream), m_pending(std::move(pending)), m_idle(idle) {}
+
+    capy::task<capy::results<std::size_t>> read_some(capy::mutable_buffer buffer) override {
+        if (!m_pending.empty()) {
+            const std::size_t n = std::min(buffer.size(), m_pending.size());
+            std::memcpy(buffer.data(), m_pending.data(), n);
+            m_pending.erase(0, n);
+            co_return capy::results<std::size_t>{Error{}, n};
+        }
+        if (m_idle.count() <= 0) {
+            auto [ec, n] = co_await m_stream.read_some(buffer);
+            co_return capy::results<std::size_t>{ec, n};
+        }
+        auto [ec, n] = co_await corosio::timeout(m_stream.read_some(buffer), m_idle);
+        co_return capy::results<std::size_t>{ec == capy::cond::timeout ? make_error_code(std::errc::timed_out) : ec, n};
+    }
+
+    capy::task<capy::results<std::size_t>> write_some(capy::const_buffer buffer) override {
+        if (m_idle.count() <= 0) {
+            auto [ec, n] = co_await m_stream.write_some(buffer);
+            co_return capy::results<std::size_t>{ec, n};
+        }
+        auto [ec, n] = co_await corosio::timeout(m_stream.write_some(buffer), m_idle);
+        co_return capy::results<std::size_t>{ec == capy::cond::timeout ? make_error_code(std::errc::timed_out) : ec, n};
+    }
+
+  private:
+    Stream &m_stream;
+    std::string m_pending;
+    std::chrono::milliseconds m_idle;
+};
+
+template <ByteStream Stream> class H1PreparedUpgrade final : public PreparedUpgrade {
+  public:
+    H1PreparedUpgrade(Stream &stream, std::string &input, Response &response, WsOptions options, std::string accept_key,
+                      std::string protocol, std::string extensions)
+        : m_stream(stream), m_input(input), m_response(response), m_options(std::move(options)),
+          m_accept_key(std::move(accept_key)), m_protocol(std::move(protocol)), m_extensions(std::move(extensions)) {}
+
+    capy::task<Result<std::unique_ptr<WebSocket>>> accept() override {
+        if (m_done) {
+            co_return Result<std::unique_ptr<WebSocket>>{make_error_code(WebSocketErrc::already_started), nullptr};
+        }
+        m_done = true;
+        m_response.status(status::switching_protocols);
+        m_response.mark_upgraded();
+        const std::string head = response_head(nullptr);
+        if (auto ec = co_await detail::write_all_raw(m_stream, head)) {
+            co_return Result<std::unique_ptr<WebSocket>>{ec, nullptr};
+        }
+        co_return Result<std::unique_ptr<WebSocket>>{
+            Error{},
+            std::make_unique<WebSocket>(capy::any_stream(&m_stream), std::move(m_options), std::move(m_input))};
+    }
+
+    capy::task<Result<std::unique_ptr<TunnelStream>>> accept_tunnel(Headers response_headers,
+                                                                    TunnelOptions options) override {
+        if (m_done) {
+            co_return Result<std::unique_ptr<TunnelStream>>{make_error_code(WebSocketErrc::already_started), nullptr};
+        }
+        m_done = true;
+        m_response.status(status::switching_protocols);
+        m_response.mark_upgraded();
+        const std::string head = response_head(&response_headers);
+        if (auto ec = co_await detail::write_all_raw(m_stream, head)) {
+            co_return Result<std::unique_ptr<TunnelStream>>{ec, nullptr};
+        }
+        co_return Result<std::unique_ptr<TunnelStream>>{
+            Error{}, std::make_unique<H1TunnelStream<Stream>>(m_stream, std::move(m_input), options.idle_timeout)};
+    }
+
+  private:
+    std::string response_head(const Headers *extra) const {
+        std::string head;
+        head.reserve(240);
+        head += "HTTP/1.1 101 Switching Protocols\r\n";
+        head += "upgrade: websocket\r\n";
+        head += "connection: Upgrade\r\n";
+        head += "sec-websocket-accept: ";
+        head += m_accept_key;
+        head += "\r\n";
+        if (extra == nullptr) {
+            if (!m_protocol.empty()) {
+                head += "sec-websocket-protocol: ";
+                head += m_protocol;
+                head += "\r\n";
+            }
+            if (!m_extensions.empty()) {
+                head += "sec-websocket-extensions: ";
+                head += m_extensions;
+                head += "\r\n";
+            }
+        } else {
+            for (const auto &[name, value] : extra->fields()) {
+                if (!::simple_http::detail::websocket_tunnel_header_allowed(name, value)) {
+                    continue;
+                }
+                head += name;
+                head += ": ";
+                head += value;
+                head += "\r\n";
+            }
+        }
+        head += "\r\n";
+        return head;
+    }
+
+    Stream &m_stream;
+    std::string &m_input;
+    Response &m_response;
+    WsOptions m_options;
+    std::string m_accept_key;
+    std::string m_protocol;
+    std::string m_extensions;
+    bool m_done = false;
+};
+
+template <ByteStream Stream> class H1UpgradeCapability final : public UpgradeCapability {
+  public:
+    H1UpgradeCapability(Stream &stream, std::string &input, const H1Limits &limits) noexcept
+        : m_stream(stream), m_input(input), m_limits(limits) {}
+
+    capy::task<Result<std::unique_ptr<PreparedUpgrade>>> prepare(const Request &req, Response &res,
+                                                                 const WebSocketUpgradeOptions &options) override {
+        if (!req.is_websocket() || req.method() != Method::Get || req.version() != Version::Http11) {
+            co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::not_websocket), nullptr};
+        }
+        const auto key = req.header("sec-websocket-key");
+        if (!key.has_value() || key->size() != 24) {
+            co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::missing_key), nullptr};
+        }
+        const auto version = req.header("sec-websocket-version");
+        if (!version.has_value() || trim_ows(*version) != "13") {
+            co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::unsupported_version),
+                                                               nullptr};
+        }
+        if (options.check_origin && !options.check_origin(req)) {
+            co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::origin_denied), nullptr};
+        }
+
+        WsDeflateConfig deflate;
+        if (const auto negotiated = ::simple_http::detail::ws_negotiate_deflate(
+                req, options.compression.value_or(m_limits.ws_compression))) {
+            deflate = *negotiated;
+        }
+
+        std::string protocol;
+        if (options.select_protocol) {
+            const auto offered = ::simple_http::detail::ws_offered_protocols(req);
+            protocol = options.select_protocol(req, offered);
+            if (!::simple_http::detail::ws_protocol_offered(offered, protocol) || !is_http_token(protocol)) {
+                protocol.clear();
+            }
+        }
+
+        WsOptions ws_options;
+        ws_options.max_message_bytes = m_limits.ws_max_message_bytes;
+        ws_options.idle_timeout = m_limits.idle_timeout;
+        ws_options.deflate = deflate;
+
+        co_return Result<std::unique_ptr<PreparedUpgrade>>{
+            Error{}, std::make_unique<H1PreparedUpgrade<Stream>>(m_stream, m_input, res, std::move(ws_options),
+                                                                 ws_accept_key(*key), std::move(protocol),
+                                                                 ws_deflate_response_value(deflate))};
+    }
+
+  private:
+    Stream &m_stream;
+    std::string &m_input;
+    const H1Limits &m_limits;
+};
+
 template <ByteStream Stream>
 capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::string peer, std::string initial = {},
                          bool secure = false, std::optional<H2cUpgradeConfig> h2c = std::nullopt,
@@ -961,165 +1144,6 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             co_return;
         }
 
-        if (no_request_body && detail::is_websocket_upgrade(head)) {
-            const std::size_t query = head.target.find('?');
-            const std::string_view path = std::string_view{head.target}.substr(0, query);
-            const auto early_plan = router.ws_upgrade_plan(path);
-            if (early_plan.kind != WsUpgradeKind::None) {
-                const auto key = head.headers.get("sec-websocket-key");
-                const auto ws_version = head.headers.get("sec-websocket-version");
-                if (!key.has_value() || key->size() != 24 || !ws_version.has_value() || trim_ows(*ws_version) != "13") {
-                    co_await detail::send_plain(stream, status::bad_request, "bad websocket upgrade\n");
-                    break;
-                }
-                // Copy before headers are moved; the view would dangle.
-                const std::string ws_key{*key};
-
-                Body ws_body(Body::Reader{});
-                Request ws_request(method, std::move(head.method_token), version, std::move(head.target),
-                                   std::move(head.headers), std::move(ws_body), peer, keep_alive, secure, context,
-                                   router.state_ptr());
-                auto ws_cancel_state = std::make_shared<H1CancelState<Stream>>();
-                ws_cancel_state->stream = &stream;
-                ws_request.set_cancel_handler([ws_cancel_state] {
-                    if (!ws_cancel_state->active) {
-                        return;
-                    }
-                    if constexpr (requires { ws_cancel_state->stream->cancel(); }) {
-                        ws_cancel_state->stream->cancel();
-                    }
-                });
-
-                H1Sink<Stream> upgrade_sink(stream, version, false, keep_alive, {}, ws_request.stop_token(),
-                                            limits.alt_svc, limits.write_timeout);
-                Response upgrade_response(upgrade_sink, false);
-                const auto reject = [&](int code, std::string_view text) -> capy::task<void> {
-                    upgrade_response.status(code).content_type("text/plain; charset=utf-8");
-                    co_await upgrade_response.send(std::string(text));
-                };
-
-                bool switched = false;
-                const auto terminal = [&](const WsUpgradePlan &plan) -> capy::task<bool> {
-                    if (plan.kind == WsUpgradeKind::Local) {
-                        if (!router.ws_allowed(ws_request)) {
-                            co_await reject(status::forbidden, "forbidden\n");
-                            co_return false;
-                        }
-                        WsDeflateConfig deflate;
-                        if (limits.ws_compression) {
-                            if (const auto offered = ws_request.header("sec-websocket-extensions")) {
-                                if (auto parsed = ws_parse_deflate_offer(*offered)) {
-                                    deflate = *parsed;
-                                }
-                            }
-                        }
-
-                        std::string handshake;
-                        handshake.reserve(240);
-                        handshake += "HTTP/1.1 101 Switching Protocols\r\n";
-                        handshake += "upgrade: websocket\r\n";
-                        handshake += "connection: Upgrade\r\n";
-                        handshake += "sec-websocket-accept: ";
-                        handshake += ws_accept_key(ws_key);
-                        handshake += "\r\n";
-                        if (deflate.enabled) {
-                            handshake += "sec-websocket-extensions: ";
-                            handshake += ws_deflate_response_value(deflate);
-                            handshake += "\r\n";
-                        }
-                        handshake += "\r\n";
-                        upgrade_response.status(status::switching_protocols);
-                        upgrade_response.mark_upgraded();
-                        switched = true;
-                        if (auto ec = co_await detail::write_all_raw(stream, handshake)) {
-                            co_return true;
-                        }
-
-                        WsOptions ws_options;
-                        ws_options.max_message_bytes = limits.ws_max_message_bytes;
-                        ws_options.idle_timeout = limits.idle_timeout;
-                        ws_options.deflate = deflate;
-                        WebSocket ws(capy::any_stream(&stream), std::move(ws_options), std::move(input));
-                        bool ws_threw = false;
-                        try {
-                            co_await router.dispatch_ws(ws_request, ws);
-                        } catch (...) {
-                            ws_threw = true;
-                        }
-                        if (ws_threw) {
-                            (void)co_await ws.close(ws_close::internal_error);
-                        } else if (ws.is_open()) {
-                            (void)co_await ws.close(ws_close::normal);
-                        }
-                        co_return true;
-                    }
-
-                    if (plan.kind != WsUpgradeKind::Proxy || !plan.proxy.has_value()) {
-                        co_return false;
-                    }
-                    if (plan.proxy->guard && !plan.proxy->guard(ws_request)) {
-                        co_await reject(status::forbidden, "forbidden\n");
-                        co_return false;
-                    }
-                    if (!router.ws_proxy_ready() || context == nullptr) {
-                        co_await reject(status::bad_gateway, "bad gateway\n");
-                        co_return false;
-                    }
-                    auto tunnel = co_await ::simple_http::detail::open_ws_tunnel(*context, ws_request, *plan.proxy);
-                    if (tunnel.ec) {
-                        SIMPLE_HTTP_ERROR_LOG("ws proxy {} -> {}:{} failed: {}", ws_request.path(), plan.proxy->host,
-                                              plan.proxy->port, tunnel.ec.message());
-                        const bool bad_request = tunnel.ec == std::errc::invalid_argument;
-                        co_await reject(bad_request ? status::bad_request : status::bad_gateway,
-                                        bad_request ? "bad request\n" : "bad gateway\n");
-                        co_return false;
-                    }
-                    if (tunnel.status != status::switching_protocols) {
-                        if (tunnel.status >= 100 && tunnel.status <= 599) {
-                            upgrade_response.status(tunnel.status);
-                        }
-                        upgrade_response.mark_upgraded();
-                        switched = true;
-                        if (auto ec = co_await detail::write_all_raw(stream, tunnel.head); ec) {
-                            co_return true;
-                        }
-                        if (!tunnel.body.empty()) {
-                            (void)co_await detail::write_all_raw(stream, tunnel.body);
-                        }
-                        co_return true;
-                    }
-                    upgrade_response.status(status::ok);
-                    upgrade_response.mark_upgraded();
-                    switched = true;
-                    if (auto ec = co_await detail::write_all_raw(stream, tunnel.head); ec) {
-                        co_return true;
-                    }
-                    co_await ::simple_http::detail::run_ws_tunnel(stream, *tunnel.backend, std::move(input),
-                                                                  std::move(tunnel.initial), plan.proxy->idle_timeout);
-                    co_return true;
-                };
-
-                bool handled = false;
-                bool threw = false;
-                try {
-                    handled = co_await router.run_ws_upgrade(ws_request, upgrade_response, terminal);
-                } catch (...) {
-                    threw = true;
-                }
-                if (threw && !switched && !upgrade_response.started()) {
-                    co_await reject(status::internal_server_error, "internal server error\n");
-                }
-                ws_cancel_state->active = false;
-                if (handled) {
-                    break;
-                }
-                if (upgrade_response.started() && upgrade_response.finished() && upgrade_sink.keep_alive()) {
-                    continue;
-                }
-                break;
-            }
-        }
-
         // 100-continue is sent when the handler first reads the body, so a
         // rejection can be answered without inviting the upload.
         bool expect_continue = false;
@@ -1137,8 +1161,10 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         auto cancel_state = std::make_shared<H1CancelState<Stream>>();
         cancel_state->stream = &stream;
         Body body([&pump]() -> capy::task<Result<ReadResult>> { co_return co_await pump.read(); }, std::move(trailers));
+        const bool websocket_candidate = no_request_body && detail::is_websocket_upgrade(head);
         Request request(method, std::move(head.method_token), version, std::move(head.target), std::move(head.headers),
                         std::move(body), peer, keep_alive, secure, context, router.state_ptr());
+        request.set_websocket(websocket_candidate);
         pump.set_cancelled(request.stop_token());
         // h1 has one operation in flight at a time, so cancelling the transport
         // aborts a parked body read or response write. The stop token is what
@@ -1161,6 +1187,8 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                 return pump.body_allows_keep_alive(limit);
             },
             request.stop_token(), limits.alt_svc, limits.write_timeout);
+        H1UpgradeCapability<Stream> upgrade_capability(stream, input, limits);
+        sink.set_upgrade_capability(&upgrade_capability);
         Response response(sink, head_request);
         if (expect_continue) {
             pump.set_continue_handler([&stream, &response]() -> capy::task<Error> {
@@ -1183,6 +1211,9 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         // The token is signalled synchronously even when the transport action
         // is still queued on this executor.
         cancel_state->active = false;
+        if (response.upgraded()) {
+            break;
+        }
         if (request.cancelled()) {
             break;
         }

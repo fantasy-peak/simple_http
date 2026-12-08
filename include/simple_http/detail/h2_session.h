@@ -31,7 +31,6 @@
 #include "simple_http/core/types.h"
 #include "simple_http/core/version.h"
 #include "simple_http/detail/async_queue.h"
-#include "simple_http/detail/ws_tunnel.h"
 #include "simple_http/engine/h2/h2_frame.h"
 #include "simple_http/engine/h2/hpack_decode.h"
 #include "simple_http/engine/h2/hpack_encoder.h"
@@ -39,6 +38,7 @@
 #include "simple_http/response.h"
 #include "simple_http/router.h"
 #include "simple_http/websocket.h"
+#include "simple_http/websocket_upgrade.h"
 #include <boost/capy/cond.hpp>
 #include <boost/capy/error.hpp>
 #include <boost/capy/ex/async_event.hpp>
@@ -280,6 +280,18 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             offset += chunk;
         }
         co_return Error{};
+    }
+
+    // Ends an upgraded stream gracefully unless it was reset or already ended.
+    capy::task<Error> finish_ws_stream(std::uint32_t id) {
+        if (m_closing) {
+            co_return Error{};
+        }
+        const auto it = m_streams.find(id);
+        if (it == m_streams.end() || it->second->reset || it->second->local_end) {
+            co_return Error{};
+        }
+        co_return co_await send_response_data(id, {}, true);
     }
 
     // A trailing HEADERS section terminates the response (RFC 9113 §8.1): the
@@ -1495,10 +1507,13 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         Request request(stream->method, stream->method_token, Version::Http2, stream->target,
                         std::move(stream->headers), std::move(body), m_peer, true, m_secure, &m_context,
                         m_router.state_ptr());
+        request.set_websocket(stream->websocket);
         const auto self = this->shared_from_this();
         request.set_cancel_handler([self, id = stream->id] { self->cancel_stream(id); });
         H2Sink<Stream> sink(this->shared_from_this(), stream, stream->head_request, request.stop_token(),
                             m_limits.alt_svc);
+        H2UpgradeCapability upgrade_capability(*this, stream, m_limits);
+        sink.set_upgrade_capability(&upgrade_capability);
         Response response(sink, stream->head_request);
 
         bool threw = false;
@@ -1622,6 +1637,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             co_return capy::results<std::size_t>{Error{}, total};
         }
 
+        capy::task<Error> finish() { co_return co_await m_connection.finish_ws_stream(m_id); }
+
       private:
         H2Connection &m_connection;
         std::uint32_t m_id;
@@ -1629,130 +1646,97 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         std::string m_pending;
     };
 
-    // Extended-CONNECT WebSocket dispatch: 200 plus a tunnel when a ws route
-    // exists, otherwise the router's normal 404/403 response. With an unknown
-    // :protocol the stream was not marked websocket and takes the regular HTTP
-    // path (which is how a non-websocket protocol falls through to routing).
-    capy::task<void> dispatch_ws_stream(std::shared_ptr<H2Stream> stream) {
-        auto queue = stream->body;
-        Body body([queue]() -> capy::task<Result<ReadResult>> { co_return co_await queue->pop(); }, stream->trailers);
-        Request request(stream->method, stream->method_token, Version::Http2, stream->target,
-                        std::move(stream->headers), std::move(body), m_peer, true, m_secure, &m_context,
-                        m_router.state_ptr());
-        const auto self = this->shared_from_this();
-        request.set_cancel_handler([self, id = stream->id] { self->cancel_stream(id); });
+    // Owns the WsH2Stream so an accepted WebSocket outlives the PreparedUpgrade.
+    class SharedWsH2Stream {
+      public:
+        explicit SharedWsH2Stream(std::shared_ptr<WsH2Stream> stream) noexcept : m_stream(std::move(stream)) {}
 
-        H2Sink<Stream> upgrade_sink(self, stream, false, request.stop_token(), m_limits.alt_svc);
-        Response upgrade_response(upgrade_sink, false);
-        const auto reject = [&](int code, std::string_view text) -> capy::task<void> {
-            upgrade_response.status(code).content_type("text/plain; charset=utf-8");
-            co_await upgrade_response.send(std::string(text));
-        };
+        template <class Buffers> capy::task<capy::results<std::size_t>> read_some(Buffers buffers) {
+            co_return co_await m_stream->read_some(buffers);
+        }
+        template <class Buffers> capy::task<capy::results<std::size_t>> write_some(Buffers buffers) {
+            co_return co_await m_stream->write_some(buffers);
+        }
 
-        bool switched = false;
-        const auto terminal = [&](const WsUpgradePlan &plan) -> capy::task<bool> {
-            if (plan.kind == WsUpgradeKind::Local) {
-                if (!m_router.ws_allowed(request)) {
-                    co_await reject(status::forbidden, "forbidden\n");
-                    co_return false;
-                }
-                WsDeflateConfig deflate;
-                if (m_limits.ws_compression) {
-                    if (const auto offered = request.header("sec-websocket-extensions")) {
-                        if (auto parsed = ws_parse_deflate_offer(*offered)) {
-                            deflate = *parsed;
-                        }
-                    }
-                }
+      private:
+        std::shared_ptr<WsH2Stream> m_stream;
+    };
 
-                std::string block;
-                block.reserve(128);
-                h2::hpack_append_status(block, status::ok);
-                h2::hpack_append_literal(block, "date", http_date_now());
-                h2::hpack_append_literal(block, "server", server_product);
-                if (!m_limits.alt_svc.empty()) {
-                    h2::hpack_append_literal(block, "alt-svc", m_limits.alt_svc);
-                }
-                if (deflate.enabled) {
-                    h2::hpack_append_literal(block, "sec-websocket-extensions", ws_deflate_response_value(deflate));
-                }
-                upgrade_response.status(status::ok);
-                upgrade_response.mark_upgraded();
-                switched = true;
-                if (const auto ec = co_await send_response_head(stream->id, std::move(block), false)) {
-                    co_return true;
-                }
+    class H2TunnelStream final : public TunnelStream {
+      public:
+        H2TunnelStream(std::shared_ptr<WsH2Stream> stream, std::chrono::milliseconds idle)
+            : m_stream(std::move(stream)), m_idle(idle) {}
 
-                WsH2Stream ws_stream(*this, stream->id, queue);
-                WsOptions ws_options;
-                ws_options.max_message_bytes = m_limits.ws_max_message_bytes;
-                ws_options.idle_timeout = m_limits.idle_timeout;
-                ws_options.deflate = deflate;
-                WebSocket ws(capy::any_stream(&ws_stream), std::move(ws_options));
-                bool threw = false;
-                try {
-                    co_await m_router.dispatch_ws(request, ws);
-                } catch (...) {
-                    threw = true;
-                }
-                if (threw) {
-                    (void)co_await ws.close(ws_close::internal_error);
-                } else if (ws.is_open()) {
-                    (void)co_await ws.close(ws_close::normal);
-                }
-                if (request.cancelled() && !stream->reset) {
-                    cancel_stream(stream->id);
-                }
-                if (!stream->reset && !stream->local_end && !m_closing) {
-                    (void)co_await send_response_data(stream->id, {}, true);
-                }
-                co_return true;
+        capy::task<capy::results<std::size_t>> read_some(capy::mutable_buffer buffer) override {
+            if (m_idle.count() <= 0) {
+                co_return co_await m_stream->read_some(buffer);
             }
+            auto [ec, n] = co_await corosio::timeout(m_stream->read_some(buffer), m_idle);
+            co_return capy::results<std::size_t>{ec == capy::cond::timeout ? make_error_code(std::errc::timed_out) : ec,
+                                                 n};
+        }
+        capy::task<capy::results<std::size_t>> write_some(capy::const_buffer buffer) override {
+            if (m_idle.count() <= 0) {
+                co_return co_await m_stream->write_some(buffer);
+            }
+            auto [ec, n] = co_await corosio::timeout(m_stream->write_some(buffer), m_idle);
+            co_return capy::results<std::size_t>{ec == capy::cond::timeout ? make_error_code(std::errc::timed_out) : ec,
+                                                 n};
+        }
+        capy::task<Error> finish() override { co_return co_await m_stream->finish(); }
 
-            if (plan.kind != WsUpgradeKind::Proxy || !plan.proxy.has_value()) {
-                co_return false;
-            }
-            if (plan.proxy->guard && !plan.proxy->guard(request)) {
-                co_await reject(status::forbidden, "forbidden\n");
-                co_return false;
-            }
-            if (!m_router.ws_proxy_ready()) {
-                co_await reject(status::bad_gateway, "bad gateway\n");
-                co_return false;
-            }
-            auto tunnel = co_await ::simple_http::detail::open_ws_tunnel(m_context, request, *plan.proxy);
-            if (tunnel.ec) {
-                SIMPLE_HTTP_ERROR_LOG("ws proxy {} -> {}:{} failed: {}", request.path(), plan.proxy->host,
-                                      plan.proxy->port, tunnel.ec.message());
-                const bool bad_request = tunnel.ec == std::errc::invalid_argument;
-                co_await reject(bad_request ? status::bad_request : status::bad_gateway,
-                                bad_request ? "bad request\n" : "bad gateway\n");
-                co_return false;
-            }
-            if (tunnel.status != status::switching_protocols) {
-                if (tunnel.status >= 100 && tunnel.status <= 599) {
-                    upgrade_response.status(tunnel.status);
-                }
-                upgrade_response.mark_upgraded();
-                std::string block;
-                h2::hpack_append_status(block, tunnel.status);
-                for (const auto &[name, value] : tunnel.headers) {
-                    if (is_hop_by_hop_field(name) || contains_ctl(name) || contains_ctl(value)) {
-                        continue;
-                    }
-                    if (iequals_ci(name, "content-length") || iequals_ci(name, "transfer-encoding")) {
-                        continue;
-                    }
-                    h2::hpack_append_literal(block, name, value);
-                }
-                switched = true;
-                if (co_await send_response_head(stream->id, std::move(block), false) != Error{}) {
-                    co_return true;
-                }
-                (void)co_await send_response_data(stream->id, tunnel.body, true);
-                co_return true;
-            }
+      private:
+        std::shared_ptr<WsH2Stream> m_stream;
+        std::chrono::milliseconds m_idle;
+    };
 
+    class H2PreparedUpgrade final : public PreparedUpgrade {
+      public:
+        H2PreparedUpgrade(H2Connection &connection, std::uint32_t id, std::shared_ptr<ByteQueue> queue,
+                          Response &response, const H2Limits &limits, std::string protocol, WsDeflateConfig deflate)
+            : m_connection(connection), m_id(id), m_queue(std::move(queue)), m_response(response), m_limits(limits),
+              m_protocol(std::move(protocol)), m_deflate(deflate) {}
+
+        capy::task<Result<std::unique_ptr<WebSocket>>> accept() override {
+            if (m_done) {
+                co_return Result<std::unique_ptr<WebSocket>>{make_error_code(WebSocketErrc::already_started), nullptr};
+            }
+            m_done = true;
+            m_response.status(status::ok);
+            m_response.mark_upgraded();
+            if (const auto ec = co_await m_connection.send_response_head(m_id, status_block(nullptr), false)) {
+                co_return Result<std::unique_ptr<WebSocket>>{ec, nullptr};
+            }
+            auto stream = std::make_shared<WsH2Stream>(m_connection, m_id, m_queue);
+            WsOptions options;
+            options.max_message_bytes = m_limits.ws_max_message_bytes;
+            options.idle_timeout = m_limits.idle_timeout;
+            options.deflate = m_deflate;
+            co_return Result<std::unique_ptr<WebSocket>>{
+                Error{},
+                std::make_unique<WebSocket>(capy::any_stream(SharedWsH2Stream{std::move(stream)}), std::move(options))};
+        }
+
+        capy::task<Result<std::unique_ptr<TunnelStream>>> accept_tunnel(Headers response_headers,
+                                                                        TunnelOptions options) override {
+            if (m_done) {
+                co_return Result<std::unique_ptr<TunnelStream>>{make_error_code(WebSocketErrc::already_started),
+                                                                nullptr};
+            }
+            m_done = true;
+            m_response.status(status::ok);
+            m_response.mark_upgraded();
+            if (const auto ec =
+                    co_await m_connection.send_response_head(m_id, status_block(&response_headers), false)) {
+                co_return Result<std::unique_ptr<TunnelStream>>{ec, nullptr};
+            }
+            co_return Result<std::unique_ptr<TunnelStream>>{
+                Error{}, std::make_unique<H2TunnelStream>(std::make_shared<WsH2Stream>(m_connection, m_id, m_queue),
+                                                          options.idle_timeout)};
+        }
+
+      private:
+        std::string status_block(const Headers *extra) const {
             std::string block;
             block.reserve(128);
             h2::hpack_append_status(block, status::ok);
@@ -1761,45 +1745,78 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             if (!m_limits.alt_svc.empty()) {
                 h2::hpack_append_literal(block, "alt-svc", m_limits.alt_svc);
             }
-            if (const auto protocol = tunnel.headers.get("sec-websocket-protocol"); protocol.has_value()) {
-                h2::hpack_append_literal(block, "sec-websocket-protocol", *protocol);
+            if (extra == nullptr) {
+                if (!m_protocol.empty()) {
+                    h2::hpack_append_literal(block, "sec-websocket-protocol", m_protocol);
+                }
+                if (const auto extensions = ws_deflate_response_value(m_deflate); !extensions.empty()) {
+                    h2::hpack_append_literal(block, "sec-websocket-extensions", extensions);
+                }
+            } else {
+                for (const auto &[name, value] : extra->fields()) {
+                    if (!::simple_http::detail::websocket_tunnel_header_allowed(name, value)) {
+                        continue;
+                    }
+                    h2::hpack_append_literal(block, name, value);
+                }
             }
-            if (const auto extensions = tunnel.headers.get("sec-websocket-extensions"); extensions.has_value()) {
-                h2::hpack_append_literal(block, "sec-websocket-extensions", *extensions);
+            return block;
+        }
+
+        H2Connection &m_connection;
+        std::uint32_t m_id;
+        std::shared_ptr<ByteQueue> m_queue;
+        Response &m_response;
+        const H2Limits &m_limits;
+        std::string m_protocol;
+        WsDeflateConfig m_deflate;
+        bool m_done = false;
+    };
+
+    class H2UpgradeCapability final : public UpgradeCapability {
+      public:
+        H2UpgradeCapability(H2Connection &connection, std::shared_ptr<H2Stream> stream, const H2Limits &limits) noexcept
+            : m_connection(connection), m_stream(std::move(stream)), m_limits(limits) {}
+
+        capy::task<Result<std::unique_ptr<PreparedUpgrade>>> prepare(const Request &req, Response &res,
+                                                                     const WebSocketUpgradeOptions &options) override {
+            if (!req.is_websocket() || req.method() != Method::Connect) {
+                co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::not_websocket),
+                                                                   nullptr};
             }
-            upgrade_response.status(status::ok);
-            upgrade_response.mark_upgraded();
-            switched = true;
-            if (co_await send_response_head(stream->id, std::move(block), false) != Error{}) {
-                co_return true;
+            if (options.check_origin && !options.check_origin(req)) {
+                co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::origin_denied),
+                                                                   nullptr};
             }
 
-            WsH2Stream ws_stream(*this, stream->id, queue);
-            co_await ::simple_http::detail::run_ws_tunnel(ws_stream, *tunnel.backend, {}, std::move(tunnel.initial),
-                                                          plan.proxy->idle_timeout);
-            if (!stream->reset && !stream->local_end && !m_closing) {
-                (void)co_await send_response_data(stream->id, {}, true);
+            WsDeflateConfig deflate;
+            if (const auto negotiated = ::simple_http::detail::ws_negotiate_deflate(
+                    req, options.compression.value_or(m_limits.ws_compression))) {
+                deflate = *negotiated;
             }
-            co_return true;
-        };
 
-        bool threw = false;
-        try {
-            (void)co_await m_router.run_ws_upgrade(request, upgrade_response, terminal);
-        } catch (...) {
-            threw = true;
+            std::string protocol;
+            if (options.select_protocol) {
+                const auto offered = ::simple_http::detail::ws_offered_protocols(req);
+                protocol = options.select_protocol(req, offered);
+                if (!::simple_http::detail::ws_protocol_offered(offered, protocol) || !is_http_token(protocol)) {
+                    protocol.clear();
+                }
+            }
+
+            co_return Result<std::unique_ptr<PreparedUpgrade>>{
+                Error{}, std::make_unique<H2PreparedUpgrade>(m_connection, m_stream->id, m_stream->body, res, m_limits,
+                                                             std::move(protocol), deflate)};
         }
-        if (threw && !switched && !upgrade_response.started()) {
-            co_await reject(status::internal_server_error, "internal server error\n");
-        }
-    }
+
+      private:
+        H2Connection<Stream> &m_connection;
+        std::shared_ptr<H2Stream> m_stream;
+        const H2Limits &m_limits;
+    };
 
     static capy::task<void> run_stream(std::shared_ptr<H2Connection> self, std::shared_ptr<H2Stream> stream) {
-        if (stream->websocket) {
-            co_await self->dispatch_ws_stream(stream);
-        } else {
-            co_await self->dispatch_stream(stream);
-        }
+        co_await self->dispatch_stream(stream);
         co_await self->finish_stream(stream);
     }
 
@@ -2085,6 +2102,8 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
     [[nodiscard]] bool head_request() const noexcept override { return m_head_request; }
     [[nodiscard]] bool keep_alive() const noexcept override { return !m_connection->closing(); }
     void close_after() noexcept override {}
+    void set_upgrade_capability(UpgradeCapability *capability) noexcept { m_upgrade = capability; }
+    [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_upgrade; }
 
     capy::task<Error> reset(std::uint32_t code) { return m_connection->reset_stream(m_stream->id, code); }
 
@@ -2094,6 +2113,7 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
     bool m_head_request;
     std::stop_token m_cancelled;
     std::string m_alt_svc;
+    UpgradeCapability *m_upgrade = nullptr;
     bool m_finished = false;
 };
 

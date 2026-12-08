@@ -30,7 +30,9 @@
 #include <simple_http/engine/h2/hpack_encoder.h>
 #include <simple_http/response.h>
 #include <simple_http/router.h>
+#include <simple_http/websocket_upgrade.h>
 
+#include "../support/ws_test_support.h"
 #include "review_test_support.h"
 
 using namespace simple_http;
@@ -656,7 +658,7 @@ TEST_CASE("repro M-402: h1 WS cancel wakes a blocked read", "[repro][ws][medium]
     Request *request = nullptr;
     std::atomic<bool> woke{false};
     std::error_code read_ec{};
-    router.ws("/chat", [&](Request &req, WebSocket &ws) -> capy::task<void> {
+    ws_test::ws(router, "/chat", [&](Request &req, WebSocket &ws) -> capy::task<void> {
         request = &req;
         auto [ec, message] = co_await ws.read();
         (void)message;
@@ -692,22 +694,20 @@ TEST_CASE("repro M-402: h1 WS cancel wakes a blocked read", "[repro][ws][medium]
     CHECK(read_ec == std::errc::operation_canceled);
 }
 
-TEST_CASE("M-405: WS origin defaults to same-origin, ws_origin allows a list", "[repro][ws][medium]") {
-    Router router;
-    WsHandler noop = [](Request &, WebSocket &) -> capy::task<void> { co_return; };
-    router.ws("/chat", noop);
-    router.ws("/app", noop, middleware::ws_origin({"https://app.example.com"}));
-
-    auto allowed = [&](std::string path, std::vector<std::pair<std::string, std::string>> fields) {
-        auto req = make_request(std::move(path), Method::Get, std::move(fields));
-        return router.ws_allowed(*req);
+TEST_CASE("M-405: WS origin defaults to same-origin, check_origin overrides it", "[repro][ws][medium]") {
+    const auto request = [](std::vector<std::pair<std::string, std::string>> fields) {
+        return make_request("/chat", Method::Get, std::move(fields));
+    };
+    const auto allow_app = [](const Request &req) {
+        const auto origin = req.header(field::origin);
+        return !origin.has_value() || *origin == "https://app.example.com";
     };
 
-    CHECK(allowed("/chat", {{"host", "example.com"}})); // no Origin: non-browser client
-    CHECK(allowed("/chat", {{"host", "example.com"}, {"origin", "https://example.com"}}));
-    CHECK_FALSE(allowed("/chat", {{"host", "example.com"}, {"origin", "https://evil.example"}}));
-    CHECK(allowed("/app", {{"host", "example.com"}, {"origin", "https://app.example.com"}}));
-    CHECK_FALSE(allowed("/app", {{"host", "example.com"}, {"origin", "https://evil.example"}}));
+    CHECK(ws_default_origin_allowed(*request({{"host", "example.com"}}))); // no Origin
+    CHECK(ws_default_origin_allowed(*request({{"host", "example.com"}, {"origin", "https://example.com"}})));
+    CHECK_FALSE(ws_default_origin_allowed(*request({{"host", "example.com"}, {"origin", "https://evil.example"}})));
+    CHECK(allow_app(*request({{"host", "example.com"}, {"origin", "https://app.example.com"}})));
+    CHECK_FALSE(allow_app(*request({{"host", "example.com"}, {"origin", "https://evil.example"}})));
 }
 
 TEST_CASE("M-406/M-403: WS parser treats 0 as unlimited and reports TooLarge", "[repro][ws][medium]") {

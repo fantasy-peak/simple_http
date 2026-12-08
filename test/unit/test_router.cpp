@@ -19,7 +19,7 @@
 #include <simple_http/core/http_field.h>
 #include <simple_http/core/http_status.h>
 #include <simple_http/core/types.h>
-#include <simple_http/http_proxy.h>
+#include <simple_http/http_reverse_proxy.h>
 #include <simple_http/request.h>
 #include <simple_http/response.h>
 #include <simple_http/router.h>
@@ -144,14 +144,29 @@ TEST_CASE("router: exact, regex and fallback matching", "[router]") {
 }
 
 TEST_CASE("router: a regex is registered exactly as the caller wrote it", "[router][regex]") {
-    // Pattern safety is the caller's responsibility: registration does not
-    // second-guess the expression.
+    // Pattern semantics are the caller's responsibility; registration only
+    // validates that the expression compiles.
     Router router;
     router.route_regex(Method::Get, R"(^/(?:foo|bar)+$)", body_handler("alternation"));
     router.route_regex(Method::Get, R"(^/(?:[a-z0-9-]+/)*$)", body_handler("segments"));
 
     CHECK(dispatch(router, "/foobar")->last_body == "alternation");
     CHECK(dispatch(router, "/a-b/c-d/")->last_body == "segments");
+}
+
+TEST_CASE("router: route_regex takes a method set and middleware", "[router][regex]") {
+    Router router;
+    std::size_t runs = 0;
+    Middleware mw = [&runs](Request &, Response &, Next next) -> Task {
+        ++runs;
+        co_await next();
+    };
+    router.route_regex({Method::Get, Method::Connect}, "/r/.*", {mw}, body_handler("regex"));
+
+    CHECK(dispatch(router, "/r/x", Method::Get)->last_body == "regex");
+    CHECK(dispatch(router, "/r/x", Method::Connect)->last_body == "regex");
+    CHECK(dispatch(router, "/r/x", Method::Post)->last_status == status::method_not_allowed);
+    CHECK(runs == 2);
 }
 
 TEST_CASE("router: a literal dead end falls back to a template sibling", "[router]") {
@@ -498,13 +513,13 @@ TEST_CASE("router: a proxy route in a group keeps the prefix and group middlewar
         ++middleware_runs;
         co_await next();
     };
-    HttpProxyTarget target;
+    HttpReverseProxyTarget target;
     target.host = "127.0.0.1";
     target.port = 9;
 
     router.group("/api", {mw}, [&](Router &api) {
-        api.http_proxy("/users", target);
-        api.http_proxy_regex(R"(/items/(\w+))", target);
+        api.http_reverse_proxy("/users", target);
+        api.http_reverse_proxy_regex(R"(/items/(\w+))", target);
     });
     CHECK(middleware_runs == 0); // registration captured the chain, did not run it
 
@@ -519,31 +534,24 @@ TEST_CASE("router: a proxy route in a group keeps the prefix and group middlewar
     CHECK(middleware_runs == 2);
 }
 
-TEST_CASE("router: ws_proxy scopes its path, and inherits group middleware", "[router]") {
-    {
-        Router router;
-        router.group("/api", {}, [&](Router &api) { api.ws_proxy("/ws", WsProxyTarget{}); });
-        CHECK(router.ws_upgrade_plan("/api/ws").kind == WsUpgradeKind::Proxy);
-        CHECK(router.ws_upgrade_plan("/ws").kind == WsUpgradeKind::None);
-    }
-    {
-        Router router;
-        Middleware mw = [](Request &, Response &, Next next) -> Task { co_await next(); };
-        router.group("/api", {mw}, [&](Router &api) { api.ws_proxy("/ws", WsProxyTarget{}); });
-        const auto plan = router.ws_upgrade_plan("/api/ws");
-        CHECK(plan.kind == WsUpgradeKind::Proxy);
-        CHECK(plan.middleware.size() == 1);
-        CHECK(router.ws_upgrade_plan("/ws").kind == WsUpgradeKind::None);
-    }
+TEST_CASE("router: a websocket route is an ordinary two-method route", "[router]") {
+    Router router;
+    router.route({Method::Get, Method::Connect}, "/ws", [](Request &, Response &res) -> Task {
+        res.status(status::ok);
+        co_await res.send("ws");
+    });
+    CHECK(dispatch(router, "/ws")->last_status == status::ok);
+    CHECK(dispatch(router, "/ws", Method::Connect)->last_status == status::ok);
+    CHECK(dispatch(router, "/ws", Method::Post)->last_status == status::method_not_allowed);
 }
 
 TEST_CASE("router: reverse-proxy routes take effect only after the local stages", "[router]") {
     Router router;
-    HttpProxyTarget target;
+    HttpReverseProxyTarget target;
     target.host = "127.0.0.1";
     target.port = 9;
-    router.http_proxy("/p", target);
-    router.http_proxy_regex(R"(/api/(\w+)/(\d+))", target);
+    router.http_reverse_proxy("/p", target);
+    router.http_reverse_proxy_regex(R"(/api/(\w+)/(\d+))", target);
 
     // Proxy-only paths reach the runner (500: no server context in this test).
     CHECK(dispatch(router, "/p")->last_status == status::internal_server_error);
@@ -554,43 +562,11 @@ TEST_CASE("router: reverse-proxy routes take effect only after the local stages"
 
     // A local exact route wins over the same-path proxy.
     Router both;
-    both.http_proxy("/p", target);
+    both.http_reverse_proxy("/p", target);
     both.route(Method::Get, "/p", body_handler("local"));
     auto writer = dispatch(both, "/p");
     CHECK(writer->last_status == status::ok);
     CHECK(writer->last_body == "local");
-}
-
-TEST_CASE("router: websocket proxy routes and their rewrite", "[router]") {
-    Router router;
-    WsProxyTarget exact;
-    exact.host = "127.0.0.1";
-    exact.port = 7788;
-    exact.rewrite_path = "/chat";
-    exact.resolve = [](std::string, std::uint16_t) -> capy::task<capy::results<std::vector<corosio::endpoint>>> {
-        co_return capy::results<std::vector<corosio::endpoint>>{Error{}, {}};
-    };
-    router.ws_proxy("/wsproxy", exact);
-
-    WsProxyTarget templated;
-    templated.host = "127.0.0.1";
-    templated.port = 7789;
-    templated.rewrite_path = "/$1";
-    router.ws_proxy_regex(R"(/proxy/(.*))", templated);
-
-    auto plan = router.ws_upgrade_plan("/wsproxy");
-    REQUIRE(plan.kind == WsUpgradeKind::Proxy);
-    REQUIRE(plan.proxy.has_value());
-    CHECK(plan.proxy->port == 7788);
-    CHECK(plan.proxy->rewrite_path == "/chat");
-    CHECK(static_cast<bool>(plan.proxy->resolve)); // route lookup keeps the DNS hook
-
-    auto other = router.ws_upgrade_plan("/proxy/chat");
-    REQUIRE(other.kind == WsUpgradeKind::Proxy);
-    REQUIRE(other.proxy.has_value());
-    CHECK(other.proxy->port == 7789);
-    CHECK(other.proxy->rewrite_path == "/chat");
-    CHECK(router.ws_upgrade_plan("/nope").kind == WsUpgradeKind::None);
 }
 
 TEST_CASE("router: a registered handler is found by path, first registration wins", "[router]") {
@@ -599,14 +575,6 @@ TEST_CASE("router: a registered handler is found by path, first registration win
     router.route(Method::Get, "/dup", body_handler("second"));
 
     CHECK(dispatch(router, "/dup")->last_body == "first");
-}
-
-TEST_CASE("router: the websocket handler lookup", "[router]") {
-    Router router;
-    router.ws("/chat", [](Request &, WebSocket &) -> Task { co_return; });
-
-    CHECK(router.ws_matches("/chat"));
-    CHECK_FALSE(router.ws_matches("/other"));
 }
 
 TEST_CASE("router: the static stage sits between the routes and the fallback", "[router][static]") {

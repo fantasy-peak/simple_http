@@ -366,25 +366,26 @@ TEST_CASE("router: a host sub-router runs its own middleware", "[review][router]
 }
 
 TEST_CASE("router: ws routes keep a group prefix and inherit group middleware", "[review][router][ws]") {
-    {
-        Router router;
-        router.group("/api", {}, [&](Router &api) {
-            api.ws("/chat", [](Request &, WebSocket &) -> capy::task<void> { co_return; });
+    Router router;
+    std::size_t middleware_runs = 0;
+    bool handler_ran = false;
+    Middleware middleware = [&](Request &, Response &, Next next) -> capy::task<void> {
+        ++middleware_runs;
+        co_await next();
+    };
+    router.group("/api", {middleware}, [&](Router &api) {
+        api.route({Method::Get, Method::Connect}, "/chat", [&](Request &, Response &res) -> capy::task<void> {
+            handler_ran = true;
+            res.status(status::ok);
+            co_await res.send("ws");
         });
-        CHECK(router.ws_upgrade_plan("/chat").kind == WsUpgradeKind::None);
-        CHECK(router.ws_upgrade_plan("/api/chat").kind == WsUpgradeKind::Local);
-    }
-    {
-        Router router;
-        Middleware middleware = [](Request &, Response &, Next next) -> capy::task<void> { co_await next(); };
-        router.group("/api", {middleware}, [&](Router &api) {
-            api.ws("/chat", [](Request &, WebSocket &) -> capy::task<void> { co_return; });
-        });
-        const auto plan = router.ws_upgrade_plan("/api/chat");
-        CHECK(plan.kind == WsUpgradeKind::Local);
-        CHECK(plan.middleware.size() == 1);
-        CHECK(router.ws_upgrade_plan("/chat").kind == WsUpgradeKind::None);
-    }
+    });
+
+    CHECK(dispatch(router, make_request("/api/chat", Method::Get))->body == "ws");
+    CHECK(handler_ran);
+    CHECK(middleware_runs == 1);
+    CHECK(dispatch(router, make_request("/chat", Method::Get))->status == status::not_found);
+    CHECK(middleware_runs == 1);
 }
 
 TEST_CASE("router: a static symlink cannot escape into a prefix-sharing sibling", "[review][router][static]") {
@@ -517,12 +518,14 @@ TEST_CASE("router: a failed template match leaves no route parameters", "[review
     CHECK(leaked.empty());
 }
 
-TEST_CASE("router: an invalid regex pattern does not throw at registration", "[review][router]") {
+TEST_CASE("router: an invalid regex pattern throws at registration", "[review][router]") {
     Router router;
-    CHECK_NOTHROW(router.route_regex(Method::Get, "/(a+", [](Request &, Response &res) -> capy::task<void> {
-        res.status(200);
-        co_await res.send("ok");
-    }));
+    CHECK_THROWS_AS(router.route_regex(Method::Get, "/(a+",
+                                       [](Request &, Response &res) -> capy::task<void> {
+                                           res.status(200);
+                                           co_await res.send("ok");
+                                       }),
+                    std::runtime_error);
 }
 
 TEST_CASE("multipart: a boundary that cannot be serialized is refused", "[review][multipart]") {

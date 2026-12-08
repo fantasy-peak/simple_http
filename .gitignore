@@ -11,3 +11,12 @@ __pycache__/
 .vscode/*
 !.vscode/c_cpp_properties.json
 test/rust
+
+# Review/audit/handoff working documents are local-only; never commit them.
+REVIEW_FINDINGS.md
+WS_UPGRADE_REDESIGN.md
+review_*.md
+HANDOFF.md
+
+# 0rtt differential build artifacts.
+test/diff/0rtt/.work/

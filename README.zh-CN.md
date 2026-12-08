@@ -148,15 +148,26 @@ int main() {
 ### WebSocket
 
 ```cpp
-server.router().ws("/chat", [](simple_http::Request &, simple_http::WebSocket &ws)
-                                 -> simple_http::Task {
-    for (;;) {
-        auto [ec, message] = co_await ws.read();
-        if (ec || !message) break;
-        if (co_await ws.write_text(message->data)) break;
-    }
-});
+server.router().route({simple_http::Method::Get, simple_http::Method::Connect}, "/chat",
+    [](simple_http::Request &req, simple_http::Response &res) -> simple_http::Task {
+        if (!req.is_websocket()) {
+            co_await res.status(426).header("upgrade", "websocket").send("expected websocket\n");
+            co_return;
+        }
+        auto [ec, ws] = co_await simple_http::WebSocketUpgrade::accept(req, res);
+        if (ec) co_return;
+        for (;;) {
+            auto [read_ec, message] = co_await ws->read();
+            if (read_ec || !message) break;
+            if (co_await ws->write_text(message->data)) break;
+        }
+    });
 ```
+
+升级是 `Response` 的能力，不是路由类型：h1 升级的 method 是 `Get`，h2 RFC 8441
+extended CONNECT 是 `Connect`，两者都置 `is_websocket()`。
+`WebSocketUpgrade::prepare` 只校验、不写 wire；`PreparedUpgrade::accept_tunnel`
+返回字节透明的 `TunnelStream` 供反代使用。`make_websocket_reverse_proxy(target)` 是普通 `Handler`。
 
 客户端：
 
@@ -171,10 +182,9 @@ permessage-deflate：客户端用 `WsOptions{.deflate.enabled = true}` 协商；
 服务端用 `H1Limits::ws_compression` / `H2Limits::ws_compression` 开启。
 
 本地 WS 升级默认校验 `Origin` 与 `Host` 同源（gorilla 语义：缺少 `Origin`
-放行）。可用 `router.ws(path, handler, middleware::ws_origin({...}))` 覆盖；
-WebSocket 反向代理用 `Router::ws_proxy`。和 Go 的普通 HTTP handler 一样，
-升级前会先运行 `use()` / group 中间件；中间件可以用普通响应短路拒绝，
-未短路才写 101/200。
+放行）。用 `WebSocketUpgradeOptions::check_origin` 覆盖；WebSocket 反向代理用
+`make_websocket_reverse_proxy(target)`。和 Go 的普通 HTTP handler 一样，升级前会先运行 `use()` /
+group 中间件；中间件可以用普通响应短路拒绝，未短路才写 101/200。
 
 ### 路由与中间件
 
@@ -182,7 +192,6 @@ WebSocket 反向代理用 `Router::ws_proxy`。和 Go 的普通 HTTP handler 一
 
 ```cpp
 using Handler    = std::function<capy::task<void>(Request &, Response &)>;
-using WsHandler  = std::function<capy::task<void>(Request &, WebSocket &)>;
 using Next       = std::function<capy::task<void>()>;
 using Middleware = std::function<capy::task<void>(Request &, Response &, Next)>;
 
@@ -357,7 +366,7 @@ target_link_libraries(app PRIVATE simple_http::simple_http)
 唯一入口是 `test/run.sh`：
 
 ```sh
-test/run.sh fast        # Catch2 单测（509 个用例，59,505 条断言）
+test/run.sh fast        # Catch2 单测（509 个用例，59,509 条断言）
 test/run.sh standard    # unit + 端到端 + OpenAPI
 test/run.sh full        # + 差分、0-RTT、合规、压力
 test/run.sh list
@@ -367,7 +376,7 @@ test/run.sh unit '[h2]'
 
 | 套件 | 内容 |
 |---|---|
-| `unit` | Catch2 纯逻辑测试（509 个用例，59,505 条断言） |
+| `unit` | Catch2 纯逻辑测试（509 个用例，59,509 条断言） |
 | `e2e` | HTTP/1、h2、WebSocket、TLS、client、h3、proxy、static、helpers |
 | `openapi` | OAS 3.1 文档/路由契约与 Swagger UI |
 | `client-diff` / `server-diff` | 与 Go `net/http` 及 Go 参考服务端的差分 |

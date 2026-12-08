@@ -3,6 +3,7 @@
 // Coroutine-native router: exact paths first, then `{name}` / `{*rest}`
 // templates. Handlers and middleware are coroutines.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -16,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <regex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -39,22 +41,20 @@
 #include "simple_http/openapi_doc.h"
 #include "simple_http/request.h"
 #include "simple_http/response.h"
-#include "simple_http/websocket.h"
 
 namespace simple_http {
 
 using Handler = std::function<capy::task<void>(Request &, Response &)>;
-using WsHandler = std::function<capy::task<void>(Request &, WebSocket &)>;
 using Next = std::function<capy::task<void>()>;
 using Middleware = std::function<capy::task<void>(Request &, Response &, Next)>;
 
-struct HttpProxyHooks {
+struct HttpReverseProxyHooks {
     std::function<void(const Request &, Request &)> rewrite;
     std::function<std::error_code(int &, Headers &, const Request &)> modify_response;
     std::function<capy::task<void>(Response &, const Request &, std::error_code)> error_handler;
 };
 
-struct HttpProxyTarget {
+struct HttpReverseProxyTarget {
     std::string host;
     std::uint16_t port{0};
     std::string rewrite_path;
@@ -69,69 +69,13 @@ struct HttpProxyTarget {
     // one an unresponsive backend parks the inbound request forever and the
     // failure surfaces as whatever an outer proxy decides, not as a logged 502.
     std::chrono::milliseconds request_timeout{0};
-    HttpProxyHooks hooks;
-};
-
-// WebSocket reverse-proxy route. Both legs are spliced at the byte level by
-// detail/ws_tunnel.h, which forwards the upgrade handshake and relays the
-// backend's 101 (or its refusal) verbatim. The fields below select the backend.
-struct WsProxyTarget {
-    std::string host;
-    std::uint16_t port{0};
-    std::string rewrite_path;
-    bool tls{false};
-    bool preserve_host{true};
-    std::string host_header;
-    bool preserve_inbound_forwarding{false};
-    bool verify_peer{true};
-    std::string ca_file;
-    Headers headers;
-    // Runs before the tunnel is opened; false answers 403. Global `use()`
-    // middleware does not run for upgrades, so this is the auth hook.
-    std::function<bool(const Request &)> guard;
-    ResolveFn resolve;
-    // Per-request upstream request-target (path + query). Empty rewrite_path
-    // means "use the frontend path as-is"; this hook is for a regex proxy that
-    // must strip a prefix, which a fixed rewrite_path cannot express.
-    std::function<std::string(const Request &)> rewrite_target;
-    std::chrono::milliseconds connect_timeout{10000};
-    // Per-message read budget on both tunnel legs (<= 0 disables it).
-    std::chrono::milliseconds idle_timeout{120000};
-};
-
-enum class WsUpgradeKind { None, Local, Proxy };
-
-struct WsUpgradePlan {
-    WsUpgradeKind kind = WsUpgradeKind::None;
-    std::optional<WsProxyTarget> proxy;
-    // Route/group middleware; global use() runs before this chain.
-    std::vector<Middleware> middleware;
+    HttpReverseProxyHooks hooks;
 };
 
 namespace detail {
-// Defined in http_proxy.h (pulls in the client stack).
-capy::task<void> run_http_proxy(Request &, Response &, const HttpProxyTarget &);
+// Defined in http_reverse_proxy.h (pulls in the client stack).
+capy::task<void> forward_http_request(Request &, Response &, const HttpReverseProxyTarget &);
 } // namespace detail
-
-// gorilla's default CheckOrigin: an absent Origin is allowed (non-browser
-// client); otherwise the Origin's host[:port] must equal the request's Host.
-inline bool ws_default_origin_allowed(const Request &req) {
-    const auto origin = req.header(field::origin);
-    if (!origin.has_value()) {
-        return true;
-    }
-    const std::size_t scheme = origin->find("://");
-    if (scheme == std::string_view::npos) {
-        return false;
-    }
-    std::string_view host = *origin;
-    host.remove_prefix(scheme + 3);
-    if (const std::size_t slash = host.find('/'); slash != std::string_view::npos) {
-        host = host.substr(0, slash);
-    }
-    const auto request_host = req.header(field::host);
-    return request_host.has_value() && iequals_ci(host, *request_host);
-}
 
 class Router {
   public:
@@ -241,39 +185,71 @@ class Router {
     }
 
     // A regular-expression path stage, evaluated after exact/template matching
-    // and before static files. std::regex_match, so the expression must describe
-    // the whole path ("/api/.*").
+    // and before the HTTP proxy/static stages. std::regex_match, so the
+    // expression must describe the whole path ("/api/.*"). An invalid pattern
+    // throws std::runtime_error at registration so a bad route fails at startup
+    // instead of silently disappearing.
     Router &route_regex(Method method, std::string pattern, Handler handler) {
-        auto [full, middleware] = scoped(std::move(pattern));
+        return route_regex(std::vector<Method>{method}, std::move(pattern), {}, std::move(handler));
+    }
+
+    Router &route_regex(Method method, std::string pattern, std::vector<Middleware> middleware, Handler handler) {
+        return route_regex(std::vector<Method>{method}, std::move(pattern), std::move(middleware), std::move(handler));
+    }
+
+    // Braced method lists need an initializer_list candidate, or a single-element
+    // list would instead initialise the scalar Method overload (see route()).
+    Router &route_regex(std::initializer_list<Method> methods, std::string pattern, Handler handler) {
+        return route_regex(std::vector<Method>(methods), std::move(pattern), {}, std::move(handler));
+    }
+
+    Router &route_regex(std::initializer_list<Method> methods, std::string pattern, std::vector<Middleware> middleware,
+                        Handler handler) {
+        return route_regex(std::vector<Method>(methods), std::move(pattern), std::move(middleware), std::move(handler));
+    }
+
+    Router &route_regex(const std::vector<Method> &methods, std::string pattern, Handler handler) {
+        return route_regex(methods, std::move(pattern), {}, std::move(handler));
+    }
+
+    Router &route_regex(const std::vector<Method> &methods, std::string pattern, std::vector<Middleware> middleware,
+                        Handler handler) {
+        auto [full, inherited] = scoped(std::move(pattern));
+        inherited.insert(inherited.end(), std::make_move_iterator(middleware.begin()),
+                         std::make_move_iterator(middleware.end()));
+
+        RegexRoute route;
+        route.methods.assign(methods.begin(), methods.end());
+        route.pattern = full;
         try {
-            RegexRoute route;
-            route.method = method;
-            route.pattern = std::move(full);
-            route.regex = std::regex(route.pattern);
-            route.handler = std::move(handler);
-            route.middleware = std::move(middleware);
-            m_regex.push_back(std::move(route));
-        } catch (const std::regex_error &) {
-            SIMPLE_HTTP_ERROR_LOG("invalid route regex [{}]", full);
+            route.regex = std::regex(full);
+        } catch (const std::regex_error &error) {
+            throw std::runtime_error("simple_http: invalid route regex [" + full + "]: " + error.what());
         }
+        route.handler = std::move(handler);
+        route.middleware = std::move(inherited);
+        m_regex.push_back(std::move(route));
         return *this;
     }
 
-    // Proxy stage: exact first, then regex, after local routes and before static.
-    Router &http_proxy(std::string path, HttpProxyTarget target) {
-        m_proxy_runner = &detail::run_http_proxy;
+    // Reverse-proxy stage: exact first, then regex, after local routes and
+    // before static.
+    Router &http_reverse_proxy(std::string path, HttpReverseProxyTarget target) {
+        m_http_reverse_proxy_runner = &detail::forward_http_request;
         auto [full, middleware] = scoped(std::move(path));
-        m_proxy_exact.emplace(std::move(full), HttpProxyRoute{std::move(target), std::move(middleware)});
+        m_http_reverse_proxy_exact.emplace(std::move(full),
+                                           HttpReverseProxyRoute{std::move(target), std::move(middleware)});
         return *this;
     }
 
-    Router &http_proxy_regex(std::string pattern, HttpProxyTarget target) {
-        m_proxy_runner = &detail::run_http_proxy;
+    Router &http_reverse_proxy_regex(std::string pattern, HttpReverseProxyTarget target) {
+        m_http_reverse_proxy_runner = &detail::forward_http_request;
         auto [full, middleware] = scoped(std::move(pattern));
         try {
-            m_proxy_regex.emplace_back(std::regex(full), HttpProxyRoute{std::move(target), std::move(middleware)});
+            m_http_reverse_proxy_regex.emplace_back(std::regex(full),
+                                                    HttpReverseProxyRoute{std::move(target), std::move(middleware)});
         } catch (const std::regex_error &) {
-            SIMPLE_HTTP_ERROR_LOG("invalid proxy regex [{}]", full);
+            SIMPLE_HTTP_ERROR_LOG("invalid reverse-proxy regex [{}]", full);
         }
         return *this;
     }
@@ -327,161 +303,6 @@ class Router {
         m_hosts.push_back(HostRoute{std::move(pattern), std::move(sub)});
     }
 
-    Router &ws(std::string pattern, WsHandler handler) { return ws(std::move(pattern), std::move(handler), {}); }
-
-    // Group middleware runs before the handshake; `guard` gates the upgrade.
-    Router &ws(std::string pattern, WsHandler handler, std::function<bool(const Request &)> guard) {
-        auto [full, middleware] = scoped(std::move(pattern));
-        WsRoute route;
-        route.handler = std::move(handler);
-        route.guard = std::move(guard);
-        route.middleware = std::move(middleware);
-        split_pattern(std::move(full), route);
-        (route.templated ? m_ws_templated : m_ws_exact).push_back(std::move(route));
-        return *this;
-    }
-
-    // Local ws route with a regular-expression path. It is looked up after the
-    // ws proxy stage, matching the Asio tree's local exact -> proxy -> regex
-    // order.
-    Router &ws_regex(std::string pattern, WsHandler handler, std::function<bool(const Request &)> guard = {}) {
-        auto [full, middleware] = scoped(std::move(pattern));
-        try {
-            WsRegexRoute route;
-            route.pattern = std::move(full);
-            route.regex = std::regex(route.pattern);
-            route.handler = std::move(handler);
-            route.guard = std::move(guard);
-            route.middleware = std::move(middleware);
-            m_ws_regex.push_back(std::move(route));
-        } catch (const std::regex_error &) {
-            SIMPLE_HTTP_ERROR_LOG("invalid ws regex [{}]", full);
-        }
-        return *this;
-    }
-
-    // Byte-transparent WebSocket reverse proxy; group prefix/middleware apply.
-    Router &ws_proxy(std::string path, WsProxyTarget target) {
-        m_ws_proxy_registered = true;
-        auto [full, middleware] = scoped(std::move(path));
-        m_ws_proxy_exact.emplace(std::move(full), WsProxyRoute{std::move(target), std::move(middleware)});
-        return *this;
-    }
-
-    Router &ws_proxy_regex(std::string pattern, WsProxyTarget target) {
-        m_ws_proxy_registered = true;
-        auto [full, middleware] = scoped(std::move(pattern));
-        try {
-            m_ws_proxy_regex.emplace_back(std::regex(full), WsProxyRoute{std::move(target), std::move(middleware)});
-        } catch (const std::regex_error &) {
-            SIMPLE_HTTP_ERROR_LOG("invalid ws proxy regex [{}]", full);
-        }
-        return *this;
-    }
-
-    // Nginx order: local ws exact -> ws proxy (exact, then regex) -> local ws
-    // template/regex. Sessions call this once per upgrade.
-    [[nodiscard]] WsUpgradePlan ws_upgrade_plan(std::string_view path) const { return ws_upgrade_plan(path, nullptr); }
-
-    // Also fills `params` for middleware and the handler.
-    [[nodiscard]] WsUpgradePlan ws_upgrade_plan(std::string_view path,
-                                                std::vector<std::pair<std::string, std::string>> *params) const {
-        WsUpgradePlan plan;
-        std::vector<std::string> parts;
-        split(path, parts);
-        if (params != nullptr) {
-            params->clear();
-        }
-        for (const auto &route : m_ws_exact) {
-            if (route.segments == parts) {
-                plan.kind = WsUpgradeKind::Local;
-                plan.middleware = route.middleware;
-                return plan;
-            }
-        }
-        if (auto proxy = find_ws_proxy(path)) {
-            plan.kind = WsUpgradeKind::Proxy;
-            plan.proxy = std::move(proxy->target);
-            plan.middleware = std::move(proxy->middleware);
-            return plan;
-        }
-        std::vector<std::pair<std::string, std::string>> local_params;
-        auto &matched = params != nullptr ? *params : local_params;
-        for (const auto &route : m_ws_templated) {
-            if (match_route(route, parts, matched)) {
-                plan.kind = WsUpgradeKind::Local;
-                plan.middleware = route.middleware;
-                return plan;
-            }
-        }
-        for (const auto &route : m_ws_regex) {
-            if (std::regex_match(path.begin(), path.end(), route.regex)) {
-                plan.kind = WsUpgradeKind::Local;
-                plan.middleware = route.middleware;
-                return plan;
-            }
-        }
-        if (params != nullptr) {
-            params->clear();
-        }
-        return plan;
-    }
-
-    [[nodiscard]] bool ws_proxy_ready() const noexcept { return m_ws_proxy_registered; }
-
-    // Whether the WebSocket route matching `req.path()` accepts this upgrade.
-    [[nodiscard]] bool ws_allowed(Request &req) const {
-        req.clear_params();
-        if (const WsRoute *route = find_ws(req.path(), req.params_mutable())) {
-            return route->guard ? route->guard(req) : ws_default_origin_allowed(req);
-        }
-        if (const WsRegexRoute *route = find_ws_regex(req.path())) {
-            return route->guard ? route->guard(req) : ws_default_origin_allowed(req);
-        }
-        return true;
-    }
-
-    // Run global/route middleware before the handshake; middleware may reply.
-    using WsUpgradeTerminal = std::function<capy::task<bool>(const WsUpgradePlan &)>;
-
-    capy::task<bool> run_ws_upgrade(Request &req, Response &res, WsUpgradeTerminal terminal) {
-        bool handled = false;
-        bool routed = false;
-        bool terminal_ran = false;
-        std::optional<WsUpgradePlan> plan;
-
-        Next final = [&]() -> capy::task<void> {
-            if (res.started() || terminal_ran || !plan.has_value()) {
-                co_return;
-            }
-            terminal_ran = true;
-            handled = co_await terminal(*plan);
-        };
-
-        Next route_stage = [&]() -> capy::task<void> {
-            if (res.started() || routed) {
-                co_return;
-            }
-            routed = true;
-            req.clear_params();
-            plan.emplace(ws_upgrade_plan(req.path(), &req.params_mutable()));
-            if (plan->kind == WsUpgradeKind::None) {
-                res.status(status::not_found).content_type("text/plain; charset=utf-8");
-                co_await res.send("not found\n");
-                co_return;
-            }
-            co_await run_ws_middleware(plan->middleware, 0, req, res, final);
-        };
-
-        co_await run_ws_middleware(m_middleware, 0, req, res, route_stage);
-        if (!handled && !res.started()) {
-            res.clear_bad_status();
-            res.status(status::internal_server_error).content_type("text/plain; charset=utf-8");
-            co_await res.send("websocket upgrade not handled\n");
-        }
-        co_return handled;
-    }
-
     void use(Middleware mw) { m_middleware.push_back(std::move(mw)); }
 
     // Serves files under `root` at URL paths under `prefix`. Lookup happens
@@ -494,25 +315,6 @@ class Router {
         }
         m_static = StaticMount{std::move(*key), std::move(root), max_bytes};
         return *this;
-    }
-
-    [[nodiscard]] bool ws_matches(std::string_view path) const {
-        return ws_upgrade_plan(path).kind != WsUpgradeKind::None;
-    }
-
-    capy::task<void> dispatch_ws(Request &req, WebSocket &ws) {
-        req.clear_params();
-        if (const WsRoute *route = find_ws(req.path(), req.params_mutable())) {
-            if (route->handler) {
-                co_await route->handler(req, ws);
-            }
-            co_return;
-        }
-        if (const WsRegexRoute *route = find_ws_regex(req.path())) {
-            if (route->handler) {
-                co_await route->handler(req, ws);
-            }
-        }
     }
 
     // Middleware runs before route selection so path rewrites (clean_path,
@@ -548,27 +350,8 @@ class Router {
         std::vector<Middleware> middleware;
     };
 
-    struct WsRoute : Pattern {
-        WsHandler handler;
-        std::function<bool(const Request &)> guard;
-        std::vector<Middleware> middleware;
-    };
-
-    struct WsRegexRoute {
-        std::string pattern;
-        std::regex regex;
-        WsHandler handler;
-        std::function<bool(const Request &)> guard;
-        std::vector<Middleware> middleware;
-    };
-
-    struct WsProxyRoute {
-        WsProxyTarget target;
-        std::vector<Middleware> middleware;
-    };
-
     struct RegexRoute {
-        Method method = Method::Unknown;
+        std::vector<Method> methods;
         std::string pattern;
         std::regex regex;
         Handler handler;
@@ -653,6 +436,11 @@ class Router {
         return route == request || (request == Method::Head && route == Method::Get);
     }
 
+    static bool methods_match(const std::vector<Method> &methods, Method request) {
+        return std::any_of(methods.begin(), methods.end(),
+                           [request](Method route) { return method_matches(route, request); });
+    }
+
     const Route *find_route(std::string_view path, Method method,
                             std::vector<std::pair<std::string, std::string>> &params) const {
         std::vector<std::string> parts;
@@ -734,7 +522,7 @@ class Router {
             }
         }
         for (const auto &route : m_regex) {
-            if (method_matches(route.method, method) && std::regex_match(path.begin(), path.end(), route.regex)) {
+            if (methods_match(route.methods, method) && std::regex_match(path.begin(), path.end(), route.regex)) {
                 return true;
             }
         }
@@ -788,7 +576,9 @@ class Router {
         }
         for (const auto &route : m_regex) {
             if (std::regex_match(path.begin(), path.end(), route.regex)) {
-                add_method(route.method);
+                for (const Method method : route.methods) {
+                    add_method(method);
+                }
             }
         }
 
@@ -868,7 +658,7 @@ class Router {
         // regex/static/fallback handlers must not see them.
         req.clear_params();
         for (const auto &regex_route : m_regex) {
-            if (method_matches(regex_route.method, req.method()) &&
+            if (methods_match(regex_route.methods, req.method()) &&
                 std::regex_match(req.path().begin(), req.path().end(), regex_route.regex)) {
                 if (regex_route.handler) {
                     co_await run_route_chain(regex_route.middleware, 0, req, res, regex_route.handler);
@@ -876,9 +666,9 @@ class Router {
                 co_return;
             }
         }
-        if (const HttpProxyRoute *proxy = find_http_proxy(req.path()); proxy != nullptr) {
-            if (m_proxy_runner != nullptr) {
-                const auto runner = m_proxy_runner;
+        if (const HttpReverseProxyRoute *proxy = find_http_reverse_proxy(req.path()); proxy != nullptr) {
+            if (m_http_reverse_proxy_runner != nullptr) {
+                const auto runner = m_http_reverse_proxy_runner;
                 Handler handler = [runner, proxy](Request &request, Response &response) -> capy::task<void> {
                     co_await runner(request, response, proxy->target);
                 };
@@ -1159,18 +949,6 @@ class Router {
         co_await middleware[index](req, res, std::move(next));
     }
 
-    static capy::task<void> run_ws_middleware(const std::vector<Middleware> &middleware, std::size_t index,
-                                              Request &req, Response &res, Next terminal) {
-        if (index >= middleware.size()) {
-            co_await terminal();
-            co_return;
-        }
-        Next next = [&middleware, index, &req, &res, terminal]() -> capy::task<void> {
-            co_await run_ws_middleware(middleware, index + 1, req, res, terminal);
-        };
-        co_await middleware[index](req, res, std::move(next));
-    }
-
     capy::task<void> run_chain(std::size_t index, Request &req, Response &res) {
         if (index >= m_middleware.size()) {
             co_await dispatch_route(req, res);
@@ -1180,80 +958,6 @@ class Router {
         co_await m_middleware[index](req, res, std::move(next));
     }
 
-    const WsRoute *find_ws(std::string_view path, std::vector<std::pair<std::string, std::string>> &params) const {
-        std::vector<std::string> parts;
-        split(path, parts);
-        for (const auto &route : m_ws_exact) {
-            if (route.segments == parts) {
-                return &route;
-            }
-        }
-        for (const auto &route : m_ws_templated) {
-            if (match_route(route, parts, params)) {
-                return &route;
-            }
-        }
-        return nullptr;
-    }
-
-    const WsRegexRoute *find_ws_regex(std::string_view path) const {
-        for (const auto &route : m_ws_regex) {
-            if (std::regex_match(path.begin(), path.end(), route.regex)) {
-                return &route;
-            }
-        }
-        return nullptr;
-    }
-
-    // $0 = whole match, $1..$9 = capture groups, $$ = a literal '$'.
-    static std::string expand_rewrite(const std::string &tmpl, const std::smatch &match) {
-        std::string out;
-        out.reserve(tmpl.size());
-        for (std::size_t i = 0; i < tmpl.size(); ++i) {
-            if (tmpl[i] != '$') {
-                out.push_back(tmpl[i]);
-                continue;
-            }
-            if (i + 1 >= tmpl.size()) {
-                out.push_back('$');
-                break;
-            }
-            const char c = tmpl[i + 1];
-            if (c == '$') {
-                out.push_back('$');
-                ++i;
-            } else if (c >= '0' && c <= '9') {
-                const std::size_t idx = static_cast<std::size_t>(c - '0');
-                if (idx < match.size() && match[idx].matched) {
-                    out.append(match[idx].str());
-                }
-                ++i;
-            } else {
-                out.push_back('$');
-            }
-        }
-        return out;
-    }
-
-    std::optional<WsProxyRoute> find_ws_proxy(std::string_view path) const {
-        if (const auto it = m_ws_proxy_exact.find(std::string{path}); it != m_ws_proxy_exact.end()) {
-            return it->second;
-        }
-        const std::string subject{path};
-        for (const auto &[regex, route] : m_ws_proxy_regex) {
-            std::smatch match;
-            if (!std::regex_match(subject, match, regex)) {
-                continue;
-            }
-            WsProxyRoute out = route;
-            if (!out.target.rewrite_path.empty()) {
-                out.target.rewrite_path = expand_rewrite(route.target.rewrite_path, match);
-            }
-            return out;
-        }
-        return std::nullopt;
-    }
-
     struct StaticMount {
         std::string prefix;
         std::filesystem::path root;
@@ -1261,20 +965,21 @@ class Router {
     };
 
     std::optional<StaticMount> m_static;
-    using HttpProxyRunner = capy::task<void> (*)(Request &, Response &, const HttpProxyTarget &);
-    struct HttpProxyRoute {
-        HttpProxyTarget target;
+    using HttpReverseProxyRunner = capy::task<void> (*)(Request &, Response &, const HttpReverseProxyTarget &);
+    struct HttpReverseProxyRoute {
+        HttpReverseProxyTarget target;
         std::vector<Middleware> middleware;
     };
-    std::unordered_map<std::string, HttpProxyRoute> m_proxy_exact;
-    std::vector<std::pair<std::regex, HttpProxyRoute>> m_proxy_regex;
-    HttpProxyRunner m_proxy_runner{nullptr};
+    std::unordered_map<std::string, HttpReverseProxyRoute> m_http_reverse_proxy_exact;
+    std::vector<std::pair<std::regex, HttpReverseProxyRoute>> m_http_reverse_proxy_regex;
+    HttpReverseProxyRunner m_http_reverse_proxy_runner{nullptr};
 
-    const HttpProxyRoute *find_http_proxy(std::string_view path) const {
-        if (const auto it = m_proxy_exact.find(std::string{path}); it != m_proxy_exact.end()) {
+    const HttpReverseProxyRoute *find_http_reverse_proxy(std::string_view path) const {
+        if (const auto it = m_http_reverse_proxy_exact.find(std::string{path});
+            it != m_http_reverse_proxy_exact.end()) {
             return &it->second;
         }
-        for (const auto &[regex, route] : m_proxy_regex) {
+        for (const auto &[regex, route] : m_http_reverse_proxy_regex) {
             if (std::regex_match(path.begin(), path.end(), regex)) {
                 return &route;
             }
@@ -1285,12 +990,6 @@ class Router {
     std::vector<Route> m_exact;
     std::vector<Route> m_templated;
     std::vector<RegexRoute> m_regex;
-    std::vector<WsRoute> m_ws_exact;
-    std::vector<WsRoute> m_ws_templated;
-    std::vector<WsRegexRoute> m_ws_regex;
-    std::unordered_map<std::string, WsProxyRoute> m_ws_proxy_exact;
-    std::vector<std::pair<std::regex, WsProxyRoute>> m_ws_proxy_regex;
-    bool m_ws_proxy_registered{false};
     std::vector<HostRoute> m_hosts;
     std::vector<Middleware> m_middleware;
     std::vector<Scope> m_scopes;

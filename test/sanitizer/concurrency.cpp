@@ -20,6 +20,8 @@
 #include <simple_http/rate_limit.h>
 #include <simple_http/server.h>
 
+#include "../support/ws_test_support.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -212,7 +214,7 @@ int main(int argc, char **argv) {
         (void)co_await res.write("cross ");
         (void)co_await res.finish("done\n");
     });
-    server.router().ws("/ws", [](http::Request &, http::WebSocket &ws) -> capy::task<> {
+    http::ws_test::ws(server.router(), "/ws", [](http::Request &, http::WebSocket &ws) -> capy::task<> {
         for (;;) {
             auto [ec, message] = co_await ws.read();
             if (ec || !message) {

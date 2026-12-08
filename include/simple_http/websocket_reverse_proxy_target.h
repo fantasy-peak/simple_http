@@ -1,0 +1,38 @@
+#pragma once
+
+// Backend selector for the byte-transparent WebSocket reverse proxy.
+
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <string>
+
+#include "simple_http/core/resolve.h"
+#include "simple_http/proto/headers.h"
+#include "simple_http/request.h"
+
+namespace simple_http {
+
+struct WebSocketReverseProxyTarget {
+    std::string host;
+    std::uint16_t port{0};
+    std::string rewrite_path;
+    bool tls{false};
+    bool preserve_host{true};
+    std::string host_header;
+    bool preserve_inbound_forwarding{false};
+    bool verify_peer{true};
+    std::string ca_file;
+    Headers headers;
+    // Runs before the tunnel is opened; false answers 403.
+    std::function<bool(const Request &)> guard;
+    ResolveFn resolve;
+    // Per-request upstream request-target (path + query). Empty rewrite_path
+    // means "use the frontend path as-is".
+    std::function<std::string(const Request &)> rewrite_target;
+    std::chrono::milliseconds connect_timeout{10000};
+    // Per-message read budget on both tunnel legs (<= 0 disables it).
+    std::chrono::milliseconds idle_timeout{120000};
+};
+
+} // namespace simple_http

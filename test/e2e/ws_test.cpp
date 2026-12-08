@@ -2,6 +2,8 @@
 
 #include <simple_http.h>
 
+#include "../support/ws_test_support.h"
+
 #include <boost/capy/io/write.hpp>
 
 #include <algorithm>
@@ -155,7 +157,7 @@ int main() {
     http::ServerConfig config;
     config.limits.idle_timeout = std::chrono::milliseconds{300};
     http::Server server{config};
-    server.router().ws("/echo", [](http::Request &, http::WebSocket &ws) -> http::Task {
+    http::ws_test::ws(server.router(), "/echo", [](http::Request &, http::WebSocket &ws) -> http::Task {
         for (;;) {
             auto [ec, message] = co_await ws.read();
             if (ec || !message.has_value()) {

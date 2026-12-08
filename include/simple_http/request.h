@@ -117,6 +117,11 @@ class Request {
     [[nodiscard]] bool used_0rtt() const noexcept { return m_used_0rtt; }
     void set_used_0rtt(bool value) noexcept { m_used_0rtt = value; }
 
+    // Set by the session before middleware runs for a WebSocket upgrade
+    // (h1 Upgrade or h2 RFC 8441 extended CONNECT).
+    [[nodiscard]] bool is_websocket() const noexcept { return m_websocket; }
+    void set_websocket(bool value) noexcept { m_websocket = value; }
+
     // Request-scoped cancellation, built on std::stop_source (the same model
     // capy uses for per-operation cancellation). `cancel()` is idempotent and
     // may be called from any thread. The session installs a transport action
@@ -247,6 +252,7 @@ class Request {
     corosio::io_context *m_context = nullptr;
     const AppStateRegistry *m_app_state = nullptr;
     bool m_used_0rtt = false;
+    bool m_websocket = false;
     std::vector<std::pair<std::string, std::string>> m_params;
     std::unordered_map<std::type_index, std::shared_ptr<void>> m_state;
     std::shared_ptr<CancelState> m_cancel{std::make_shared<CancelState>()};

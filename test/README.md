@@ -17,7 +17,7 @@ test/run.sh unit '[h2]'            # Catch2 过滤参数跟在套件名后
 
 | 目录 | 职责 |
 |---|---|
-| `unit/` | Catch2 纯逻辑测试（509 个用例，59,505 条断言） |
+| `unit/` | Catch2 纯逻辑测试（512 个用例，59,507 条断言） |
 | `e2e/` | 运行级端到端测试（h1/h2/ws/tls/client/h3/…） |
 | `fixtures/conformance_server.cpp` | 压力/合规脚本专用的极简 server |
 | `external/conformance/` | h2spec / h1spec / Autobahn / h3spec |

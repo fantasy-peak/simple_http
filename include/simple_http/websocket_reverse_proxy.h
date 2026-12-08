@@ -1,0 +1,100 @@
+#pragma once
+
+// Byte-transparent WebSocket reverse proxy as a normal Handler: prepare the
+// frontend, dial and handshake the backend, then either relay its refusal as an
+// ordinary HTTP response or splice both byte streams.
+
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+
+#include "simple_http/core/http_status.h"
+#include "simple_http/core/logging.h"
+#include "simple_http/detail/websocket_tunnel.h"
+#include "simple_http/router.h"
+#include "simple_http/websocket_reverse_proxy_target.h"
+#include "simple_http/websocket_upgrade.h"
+
+namespace simple_http {
+
+namespace detail {
+
+inline capy::task<void> websocket_reverse_proxy_error(Response &res, int code, std::string_view text) {
+    if (res.started()) {
+        co_return;
+    }
+    res.status(code).content_type("text/plain; charset=utf-8");
+    co_await res.send(std::string(text));
+}
+
+} // namespace detail
+
+inline Handler make_websocket_reverse_proxy(WebSocketReverseProxyTarget target) {
+    return [target = std::move(target)](Request &req, Response &res) -> capy::task<void> {
+        WebSocketUpgradeOptions options;
+        options.compression = false; // the tunnel relays frames verbatim
+        if (target.guard) {
+            options.check_origin = target.guard;
+        }
+
+        auto [upgrade_ec, prepared] = co_await WebSocketUpgrade::prepare(req, res, options);
+        if (upgrade_ec) {
+            if (upgrade_ec == WebSocketErrc::already_started) {
+                co_return;
+            }
+            int code = status::bad_request;
+            if (upgrade_ec == WebSocketErrc::not_websocket) {
+                code = status::upgrade_required;
+                res.header("upgrade", "websocket");
+            } else if (upgrade_ec == WebSocketErrc::origin_denied) {
+                code = status::forbidden;
+            } else if (upgrade_ec == WebSocketErrc::unsupported) {
+                code = status::not_implemented;
+            }
+            co_await detail::websocket_reverse_proxy_error(res, code, reason_phrase(code));
+            co_return;
+        }
+        if (req.context() == nullptr) {
+            co_await detail::websocket_reverse_proxy_error(res, status::internal_server_error,
+                                                           "proxy requires a server context\n");
+            co_return;
+        }
+
+        auto tunnel = co_await detail::open_websocket_tunnel(*req.context(), req, target);
+        if (tunnel.ec) {
+            SIMPLE_HTTP_ERROR_LOG("websocket reverse proxy {} -> {}:{} failed: {}", req.path(), target.host,
+                                  target.port, tunnel.ec.message());
+            const bool bad_request = tunnel.ec == std::errc::invalid_argument;
+            co_await detail::websocket_reverse_proxy_error(res, bad_request ? status::bad_request : status::bad_gateway,
+                                                           bad_request ? "bad request\n" : "bad gateway\n");
+            co_return;
+        }
+
+        // The backend refused the upgrade: answer with its status and body
+        // before any protocol switch.
+        if (tunnel.status != status::switching_protocols) {
+            const int code = tunnel.status >= 200 && tunnel.status <= 599 ? tunnel.status : status::bad_gateway;
+            res.status(code);
+            for (const auto &[name, value] : tunnel.headers.fields()) {
+                if (detail::websocket_tunnel_header_allowed(name, value)) {
+                    res.header(name, value);
+                }
+            }
+            co_await res.send(std::move(tunnel.body));
+            co_return;
+        }
+
+        TunnelOptions tunnel_options;
+        tunnel_options.idle_timeout = target.idle_timeout;
+        auto [accept_ec, front] = co_await prepared->accept_tunnel(tunnel.headers, tunnel_options);
+        if (accept_ec) {
+            co_return;
+        }
+        co_await detail::splice_websocket_tunnel(*front, *tunnel.backend, {}, std::move(tunnel.initial),
+                                                 target.idle_timeout);
+        (void)co_await front->finish();
+    };
+}
+
+} // namespace simple_http

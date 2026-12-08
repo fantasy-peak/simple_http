@@ -16,6 +16,8 @@
 
 #include <glaze/glaze.hpp>
 
+#include "../../../support/ws_test_support.h"
+
 #include <charconv>
 #include <csignal>
 #include <cstdint>
@@ -514,9 +516,11 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
         res.status(http::status::found).content_type("text/plain").header("location", "/login");
         co_await res.send("");
     });
-    router.http_proxy("/proxy", http::HttpProxyTarget{.host = "127.0.0.1", .port = 7820, .rewrite_path = "/backend"});
-    router.http_proxy("/proxy-redirect",
-                      http::HttpProxyTarget{.host = "127.0.0.1", .port = 7820, .rewrite_path = "/backend-redirect"});
+    router.http_reverse_proxy(
+        "/proxy", http::HttpReverseProxyTarget{.host = "127.0.0.1", .port = 7820, .rewrite_path = "/backend"});
+    router.http_reverse_proxy(
+        "/proxy-redirect",
+        http::HttpReverseProxyTarget{.host = "127.0.0.1", .port = 7820, .rewrite_path = "/backend-redirect"});
 
     router.post("/decode", decode_handler);
 
@@ -654,8 +658,8 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
     });
 
     // WebSocket.
-    router.ws(
-        "/ws/guarded",
+    http::ws_test::ws(
+        router, "/ws/guarded",
         [](http::Request &, http::WebSocket &ws) -> http::Task {
             for (;;) {
                 auto [ec, message] = co_await ws.read();
@@ -686,7 +690,7 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
             }
         }
     };
-    router.ws("/ws/echo", ws_echo);
+    http::ws_test::ws(router, "/ws/echo", ws_echo);
     // Auth runs before the upgrade, like Go HTTP middleware.
     router.group("/ws", {[](http::Request &req, http::Response &res, http::Next next) -> http::Task {
                      const auto auth = req.header("authorization");
@@ -697,7 +701,7 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
                      }
                      co_await next();
                  }},
-                 [ws_echo](http::Router &group) { group.ws("/middleware-guarded", ws_echo); });
+                 [ws_echo](http::Router &group) { http::ws_test::ws(group, "/middleware-guarded", ws_echo); });
 
     (void)tls_cert;
     (void)tls_key;

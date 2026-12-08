@@ -2,8 +2,8 @@
 
 // WebSocket reverse proxy, byte level -- the same shape as Go's
 // net/http/httputil.ReverseProxy: forward the Upgrade request to the backend,
-// relay a refusal verbatim, and after a 101 splice the two byte streams without
-// decoding a single frame.
+// relay its refusal as an ordinary HTTP response, and after a 101 splice the two
+// byte streams without decoding a single frame.
 //
 // The message-level relay this replaces re-parsed every frame, imposed a message
 // size cap and re-negotiated extensions/compression on both legs. A transparent
@@ -13,10 +13,10 @@
 // response (401/403/302) to the browser.
 //
 // Frontends:
-//   * HTTP/1.1 Upgrade -- h1_session writes the backend's 101 head verbatim and
-//     then splices the raw connection.
-//   * HTTP/2 RFC 8441 extended CONNECT -- h2_session answers 200 (the CONNECT
-//     equivalent of 101) and splices the DATA-frame stream.
+//   * HTTP/1.1 Upgrade -- the upgrade capability writes the 101 and then
+//     splices the raw connection.
+//   * HTTP/2 RFC 8441 extended CONNECT -- the capability answers 200 (the
+//     CONNECT equivalent of 101) and splices the DATA-frame stream.
 // Both use the same upstream handshake here; only the frontend framing differs.
 
 #include <algorithm>
@@ -52,18 +52,18 @@
 #include "simple_http/engine/h1/h1_parser.h"
 #include "simple_http/proto/headers.h"
 #include "simple_http/proto/ws_frame.h"
-#include "simple_http/router.h"
+#include "simple_http/websocket_reverse_proxy_target.h"
 
 namespace simple_http::detail {
 
-inline constexpr std::size_t kMaxWsProxyHeaderBytes = 64 * 1024;
-inline constexpr std::size_t kMaxWsProxyRefusalBody = 4 * 1024 * 1024;
+inline constexpr std::size_t kMaxWebSocketTunnelHeaderBytes = 64 * 1024;
+inline constexpr std::size_t kMaxWebSocketTunnelRefusalBody = 4 * 1024 * 1024;
 
-inline std::uint16_t ws_tunnel_port(const WsProxyTarget &target) noexcept {
+inline std::uint16_t websocket_tunnel_port(const WebSocketReverseProxyTarget &target) noexcept {
     return target.port != 0 ? target.port : (target.tls ? https_port : http_port);
 }
 
-inline std::string ws_tunnel_authority(const WsProxyTarget &target) {
+inline std::string websocket_tunnel_authority(const WebSocketReverseProxyTarget &target) {
     std::string out;
     if (target.host.find(':') != std::string::npos) {
         out.push_back('[');
@@ -73,12 +73,12 @@ inline std::string ws_tunnel_authority(const WsProxyTarget &target) {
         out.append(target.host);
     }
     out.push_back(':');
-    out.append(std::to_string(ws_tunnel_port(target)));
+    out.append(std::to_string(websocket_tunnel_port(target)));
     return out;
 }
 
 // Synthesized for the extended-CONNECT leg, which carries no key of its own.
-inline std::string ws_tunnel_client_key() {
+inline std::string websocket_tunnel_client_key() {
     std::array<unsigned char, 16> nonce{};
     if (RAND_bytes(nonce.data(), static_cast<int>(nonce.size())) != 1) {
         return {};
@@ -86,7 +86,8 @@ inline std::string ws_tunnel_client_key() {
     return base64_encode(std::string_view{reinterpret_cast<const char *>(nonce.data()), nonce.size()});
 }
 
-inline std::optional<std::string> ws_tunnel_request_target(const Request &req, const WsProxyTarget &target) {
+inline std::optional<std::string> websocket_tunnel_request_target(const Request &req,
+                                                                  const WebSocketReverseProxyTarget &target) {
     std::string out = target.rewrite_target
                           ? target.rewrite_target(req)
                           : (target.rewrite_path.empty() ? std::string(req.path()) : target.rewrite_path);
@@ -108,8 +109,8 @@ inline std::optional<std::string> ws_tunnel_request_target(const Request &req, c
 // are dropped, Host follows the route, and X-Forwarded-* are authored here.
 // Sec-WebSocket-Protocol / -Extensions and the client's other fields pass
 // through untouched, so extension negotiation stays end to end.
-inline std::string build_ws_tunnel_head(const Request &req, const WsProxyTarget &target,
-                                        std::string_view request_target, std::string_view key) {
+inline std::string build_websocket_tunnel_head(const Request &req, const WebSocketReverseProxyTarget &target,
+                                               std::string_view request_target, std::string_view key) {
     const auto &in = req.headers();
     const auto inbound_host = req.header("host");
     const auto tokens = connection_tokens(in);
@@ -119,7 +120,7 @@ inline std::string build_ws_tunnel_head(const Request &req, const WsProxyTarget 
         host.assign(*inbound_host);
     }
     if (host.empty() || contains_ctl(host)) {
-        host = ws_tunnel_authority(target);
+        host = websocket_tunnel_authority(target);
     }
 
     std::string out;
@@ -129,7 +130,7 @@ inline std::string build_ws_tunnel_head(const Request &req, const WsProxyTarget 
     out.append(" HTTP/1.1\r\nhost: ");
     out.append(host);
     out.append("\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: ");
-    out.append(key.empty() ? ws_tunnel_client_key() : std::string{key});
+    out.append(key.empty() ? websocket_tunnel_client_key() : std::string{key});
     out.append("\r\n");
 
     if (const auto version = in.get("sec-websocket-version"); version.has_value() && !contains_ctl(*version)) {
@@ -223,7 +224,7 @@ capy::task<capy::results<std::size_t>> tunnel_read_some(Stream &stream, char *da
 }
 
 // One upstream leg: connected stream, or the backend's refusal to relay.
-struct WsTunnel {
+struct WebSocketTunnel {
     Error ec;
     std::unique_ptr<capy::any_stream> backend;
     int status{0};
@@ -256,11 +257,11 @@ inline std::string build_ws_refusal_head(int status, const Headers &headers, std
     return out;
 }
 
-inline capy::task<WsTunnel> open_ws_tunnel(corosio::io_context &context, const Request &req,
-                                           const WsProxyTarget &target) {
-    WsTunnel out;
+inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &context, const Request &req,
+                                                         const WebSocketReverseProxyTarget &target) {
+    WebSocketTunnel out;
 
-    auto request_target = ws_tunnel_request_target(req, target);
+    auto request_target = websocket_tunnel_request_target(req, target);
     if (!request_target.has_value()) {
         out.ec = make_error_code(std::errc::invalid_argument);
         co_return out;
@@ -271,7 +272,7 @@ inline capy::task<WsTunnel> open_ws_tunnel(corosio::io_context &context, const R
     }
 
     auto [resolve_ec, endpoints] =
-        co_await resolve_endpoints(context, target.resolve, target.host, ws_tunnel_port(target));
+        co_await resolve_endpoints(context, target.resolve, target.host, websocket_tunnel_port(target));
     if (resolve_ec) {
         out.ec = resolve_ec;
         co_return out;
@@ -324,7 +325,7 @@ inline capy::task<WsTunnel> open_ws_tunnel(corosio::io_context &context, const R
         backend = std::make_unique<capy::any_stream>(std::move(socket));
     }
 
-    const std::string head = build_ws_tunnel_head(req, target, *request_target, key);
+    const std::string head = build_websocket_tunnel_head(req, target, *request_target, key);
     if (auto ec = co_await tunnel_write_all(*backend, head); ec) {
         out.ec = ec;
         co_return out;
@@ -341,7 +342,7 @@ inline capy::task<WsTunnel> open_ws_tunnel(corosio::io_context &context, const R
             out.ec = make_error_code(std::errc::protocol_error);
             co_return out;
         }
-        if (parser.buffered() > kMaxWsProxyHeaderBytes) {
+        if (parser.buffered() > kMaxWebSocketTunnelHeaderBytes) {
             out.ec = make_error_code(std::errc::message_size);
             co_return out;
         }
@@ -371,8 +372,8 @@ inline capy::task<WsTunnel> open_ws_tunnel(corosio::io_context &context, const R
     // or read a close-delimited body to EOF.
     out.body = std::move(after);
     if (const auto te = out.headers.get("transfer-encoding"); te.has_value() && value_has_token(*te, "chunked")) {
-        auto [body_ec, body] =
-            co_await read_body(*backend, std::move(out.body), 0, true, kMaxWsProxyRefusalBody, target.connect_timeout);
+        auto [body_ec, body] = co_await read_body(*backend, std::move(out.body), 0, true,
+                                                  kMaxWebSocketTunnelRefusalBody, target.connect_timeout);
         if (body_ec) {
             out.ec = body_ec;
             co_return out;
@@ -383,7 +384,7 @@ inline capy::task<WsTunnel> open_ws_tunnel(corosio::io_context &context, const R
     }
     if (!out.headers.contains("content-length")) {
         for (;;) {
-            if (out.body.size() >= kMaxWsProxyRefusalBody) {
+            if (out.body.size() >= kMaxWebSocketTunnelRefusalBody) {
                 break;
             }
             std::array<char, 4096> buffer{};
@@ -392,7 +393,7 @@ inline capy::task<WsTunnel> open_ws_tunnel(corosio::io_context &context, const R
             if (read_ec || n == 0) {
                 break;
             }
-            const std::size_t room = kMaxWsProxyRefusalBody - out.body.size();
+            const std::size_t room = kMaxWebSocketTunnelRefusalBody - out.body.size();
             out.body.append(buffer.data(), std::min(n, room));
         }
         out.head = build_ws_refusal_head(out.status, out.headers, out.body.size());
@@ -406,8 +407,8 @@ inline capy::task<WsTunnel> open_ws_tunnel(corosio::io_context &context, const R
                 break;
             }
             want = want * 10 + static_cast<std::size_t>(c - '0');
-            if (want > kMaxWsProxyRefusalBody) {
-                want = kMaxWsProxyRefusalBody;
+            if (want > kMaxWebSocketTunnelRefusalBody) {
+                want = kMaxWebSocketTunnelRefusalBody;
                 break;
             }
         }
@@ -428,8 +429,8 @@ inline capy::task<WsTunnel> open_ws_tunnel(corosio::io_context &context, const R
 // semantics: the first finished copy tears the tunnel down). Errors and EOF are
 // deliberately reported as success so the sibling is cancelled either way.
 template <ByteStream Frontend, ByteStream Backend>
-capy::task<void> run_ws_tunnel(Frontend &frontend, Backend &backend, std::string to_backend, std::string to_frontend,
-                               std::chrono::milliseconds idle) {
+capy::task<void> splice_websocket_tunnel(Frontend &frontend, Backend &backend, std::string to_backend,
+                                         std::string to_frontend, std::chrono::milliseconds idle) {
     auto up = [&]() -> capy::task<capy::results<>> {
         if (!to_backend.empty()) {
             if (auto ec = co_await tunnel_write_all(backend, to_backend); ec) {

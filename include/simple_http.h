@@ -11,7 +11,7 @@
 #include "simple_http/error_body.h"
 #include "simple_http/extract.h"
 #include "simple_http/file_response.h"
-#include "simple_http/http_proxy.h"
+#include "simple_http/http_reverse_proxy.h"
 #include "simple_http/json.h"
 #include "simple_http/jwks.h"
 #include "simple_http/jwks_fetch.h"
@@ -31,5 +31,7 @@
 #include "simple_http/upload.h"
 #include "simple_http/validation.h"
 #include "simple_http/websocket.h"
+#include "simple_http/websocket_reverse_proxy.h"
+#include "simple_http/websocket_upgrade.h"
 
 #include "simple_http/quic/udp.h"

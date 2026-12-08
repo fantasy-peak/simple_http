@@ -3,6 +3,8 @@
 
 #include <simple_http.h>
 
+#include "../support/ws_test_support.h"
+
 #include <charconv>
 #include <csignal>
 #include <cstddef>
@@ -62,7 +64,7 @@ void register_routes(http::Router &router) {
         });
     }
 
-    router.ws("/echo", [](http::Request &, http::WebSocket &ws) -> http::Task {
+    http::ws_test::ws(router, "/echo", [](http::Request &, http::WebSocket &ws) -> http::Task {
         for (;;) {
             auto [ec, message] = co_await ws.read();
             if (ec || !message.has_value()) {
@@ -75,7 +77,7 @@ void register_routes(http::Router &router) {
             }
         }
     });
-    router.ws("/echo1k", [](http::Request &, http::WebSocket &ws) -> http::Task {
+    http::ws_test::ws(router, "/echo1k", [](http::Request &, http::WebSocket &ws) -> http::Task {
         const std::string reply(1024, 'a');
         for (;;) {
             auto [ec, message] = co_await ws.read();

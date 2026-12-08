@@ -17,10 +17,11 @@
 
 #include <simple_http/config.h>
 #include <simple_http/core/http_status.h>
-#include <simple_http/http_proxy.h>
+#include <simple_http/http_reverse_proxy.h>
 #include <simple_http/request.h>
 #include <simple_http/response.h>
 #include <simple_http/router.h>
+#include <simple_http/websocket_reverse_proxy.h>
 
 using namespace simple_http;
 
@@ -89,11 +90,11 @@ Handler local_handler(std::string body) {
 
 TEST_CASE("proxy: exact and regex routes are selected after the local stages", "[proxy]") {
     Router router;
-    HttpProxyTarget target;
+    HttpReverseProxyTarget target;
     target.host = "127.0.0.1";
     target.port = 9;
-    router.http_proxy("/p", target);
-    router.http_proxy_regex(R"(/api/(\w+)/(\d+))", target);
+    router.http_reverse_proxy("/p", target);
+    router.http_reverse_proxy_regex(R"(/api/(\w+)/(\d+))", target);
 
     // Proxy-only paths reach the runner (500: the unit request has no server
     // context, so the runner fails closed before dialing).
@@ -105,7 +106,7 @@ TEST_CASE("proxy: exact and regex routes are selected after the local stages", "
 
     // Nginx-style precedence: a local exact route wins over the same-path proxy.
     Router both;
-    both.http_proxy("/p", target);
+    both.http_reverse_proxy("/p", target);
     both.route(Method::Get, "/p", local_handler("local"));
     auto writer = dispatch(both, "/p");
     CHECK(writer->last_status == status::ok);
@@ -119,13 +120,13 @@ TEST_CASE("proxy: a group keeps its prefix and middleware on proxy routes", "[pr
         ++middleware_runs;
         co_await next();
     };
-    HttpProxyTarget target;
+    HttpReverseProxyTarget target;
     target.host = "127.0.0.1";
     target.port = 9;
 
     router.group("/api", {mw}, [&](Router &api) {
-        api.http_proxy("/users", target);
-        api.http_proxy_regex(R"(/items/(\w+))", target);
+        api.http_reverse_proxy("/users", target);
+        api.http_reverse_proxy_regex(R"(/items/(\w+))", target);
     });
     CHECK(middleware_runs == 0); // registration captured the chain, did not run it
 
@@ -141,45 +142,20 @@ TEST_CASE("proxy: a group keeps its prefix and middleware on proxy routes", "[pr
     CHECK(middleware_runs == 2);
 }
 
-TEST_CASE("proxy: websocket exact and regex routes and their rewrite", "[proxy][ws]") {
+TEST_CASE("proxy: the WebSocket reverse proxy is a normal route, scoped by its group", "[proxy][ws]") {
     Router router;
-    WsProxyTarget exact;
-    exact.host = "127.0.0.1";
-    exact.port = 7788;
-    exact.rewrite_path = "/chat";
-    exact.resolve = [](std::string, std::uint16_t) -> capy::task<capy::results<std::vector<corosio::endpoint>>> {
-        co_return capy::results<std::vector<corosio::endpoint>>{Error{}, {}};
+    std::size_t middleware_runs = 0;
+    Middleware mw = [&](Request &, Response &, Next next) -> Task {
+        ++middleware_runs;
+        co_await next();
     };
-    router.ws_proxy("/wsproxy", exact);
+    router.group("/api", {mw}, [&](Router &api) {
+        api.route({Method::Get, Method::Connect}, "/ws", make_websocket_reverse_proxy(WebSocketReverseProxyTarget{}));
+    });
 
-    WsProxyTarget templated;
-    templated.host = "127.0.0.1";
-    templated.port = 7789;
-    templated.rewrite_path = "/$1";
-    router.ws_proxy_regex(R"(/proxy/(.*))", templated);
-
-    auto plan = router.ws_upgrade_plan("/wsproxy");
-    REQUIRE(plan.kind == WsUpgradeKind::Proxy);
-    REQUIRE(plan.proxy.has_value());
-    CHECK(plan.proxy->port == 7788);
-    CHECK(plan.proxy->rewrite_path == "/chat");
-    CHECK(static_cast<bool>(plan.proxy->resolve)); // route lookup keeps the DNS hook
-
-    auto other = router.ws_upgrade_plan("/proxy/chat");
-    REQUIRE(other.kind == WsUpgradeKind::Proxy);
-    REQUIRE(other.proxy.has_value());
-    CHECK(other.proxy->port == 7789);
-    CHECK(other.proxy->rewrite_path == "/chat");
-    CHECK(router.ws_upgrade_plan("/nope").kind == WsUpgradeKind::None);
-}
-
-TEST_CASE("proxy: a ws_proxy inside a group inherits the group middleware", "[proxy][ws][security]") {
-    Router router;
-    Middleware mw = [](Request &, Response &, Next next) -> Task { co_await next(); };
-    router.group("/api", {mw}, [&](Router &api) { api.ws_proxy("/ws", WsProxyTarget{}); });
-
-    const auto plan = router.ws_upgrade_plan("/api/ws");
-    CHECK(plan.kind == WsUpgradeKind::Proxy);
-    CHECK(plan.middleware.size() == 1);
-    CHECK(router.ws_upgrade_plan("/ws").kind == WsUpgradeKind::None);
+    // The mock sink has no upgrade capability, so the handler answers 501.
+    CHECK(dispatch(router, "/api/ws")->last_status == status::not_implemented);
+    CHECK(middleware_runs == 1);
+    CHECK(dispatch(router, "/ws")->last_status == status::not_found);
+    CHECK(middleware_runs == 1);
 }

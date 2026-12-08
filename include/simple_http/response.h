@@ -15,6 +15,8 @@
 
 namespace simple_http {
 
+class UpgradeCapability;
+
 // `content_length` is set for fixed-length responses. When it is empty and
 // `bodyless` is false, the sink chooses its streaming framing.
 class ResponseSink {
@@ -79,6 +81,9 @@ class ResponseSink {
     [[nodiscard]] virtual bool head_request() const noexcept = 0;
     [[nodiscard]] virtual bool keep_alive() const noexcept = 0;
     virtual void close_after() noexcept = 0;
+
+    // Non-null when this protocol can switch to a WebSocket or raw tunnel.
+    [[nodiscard]] virtual UpgradeCapability *upgrade_capability() noexcept { return nullptr; }
 };
 
 class Response {
@@ -126,12 +131,14 @@ class Response {
     [[nodiscard]] int status_code() const noexcept { return m_status; }
     [[nodiscard]] bool started() const noexcept { return m_started; }
     [[nodiscard]] bool finished() const noexcept { return m_finished; }
+    [[nodiscard]] bool upgraded() const noexcept { return m_upgraded; }
     [[nodiscard]] const Headers &headers() const noexcept { return m_headers; }
 
     // Protocol switched; later HTTP writes are rejected.
     void mark_upgraded() noexcept {
         m_started = true;
         m_finished = true;
+        m_upgraded = true;
     }
 
     // The sink all writes go through. A middleware may temporarily install a
@@ -218,6 +225,7 @@ class Response {
     Headers m_trailers;
     bool m_started = false;
     bool m_finished = false;
+    bool m_upgraded = false;
     bool m_bad_status = false;
 };
 

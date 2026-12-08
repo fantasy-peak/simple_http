@@ -142,6 +142,7 @@ class CompressingSink final : public ResponseSink {
     [[nodiscard]] bool head_request() const noexcept override { return m_inner.head_request(); }
     [[nodiscard]] bool keep_alive() const noexcept override { return m_inner.keep_alive(); }
     void close_after() noexcept override { m_inner.close_after(); }
+    [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_inner.upgrade_capability(); }
 
   private:
     enum class Mode { Passthrough, Buffering, Compressing };

@@ -2,6 +2,8 @@
 
 #include <simple_http.h>
 
+#include "../support/ws_test_support.h"
+
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -63,7 +65,7 @@ http::Task echo(http::Request &, http::WebSocket &ws) {
 
 int main() {
     http::Server server;
-    server.router().ws("/echo", echo);
+    http::ws_test::ws(server.router(), "/echo", echo);
     if (auto ec = server.start()) {
         std::fprintf(stderr, "server: %s\n", ec.message().c_str());
         return 1;
@@ -86,7 +88,7 @@ int main() {
         .private_key_file = "test/tls_certificates/server_key.pem",
     };
     http::Server tls_server(std::move(tls_config));
-    tls_server.router().ws("/echo", echo);
+    http::ws_test::ws(tls_server.router(), "/echo", echo);
     if (auto ec = tls_server.start()) {
         std::fprintf(stderr, "tls server: %s\n", ec.message().c_str());
         return 1;

@@ -151,15 +151,28 @@ the context is still running to close pooled connections.
 ### WebSocket
 
 ```cpp
-server.router().ws("/chat", [](simple_http::Request &, simple_http::WebSocket &ws)
-                                 -> simple_http::Task {
-    for (;;) {
-        auto [ec, message] = co_await ws.read();
-        if (ec || !message) break;
-        if (co_await ws.write_text(message->data)) break;
-    }
-});
+server.router().route({simple_http::Method::Get, simple_http::Method::Connect}, "/chat",
+    [](simple_http::Request &req, simple_http::Response &res) -> simple_http::Task {
+        if (!req.is_websocket()) {
+            co_await res.status(426).header("upgrade", "websocket").send("expected websocket\n");
+            co_return;
+        }
+        auto [ec, ws] = co_await simple_http::WebSocketUpgrade::accept(req, res);
+        if (ec) co_return;
+        for (;;) {
+            auto [read_ec, message] = co_await ws->read();
+            if (read_ec || !message) break;
+            if (co_await ws->write_text(message->data)) break;
+        }
+    });
 ```
+
+Upgrade is a `Response` capability, not a route type: an h1 upgrade has method
+`Get`, an h2 RFC 8441 extended CONNECT has method `Connect`, and both set
+`is_websocket()`. `WebSocketUpgrade::prepare` validates without writing the
+wire; `PreparedUpgrade::accept_tunnel` returns a byte-transparent
+`TunnelStream` for reverse proxies. `make_websocket_reverse_proxy(target)` is an ordinary
+`Handler`.
 
 Client side:
 
@@ -175,11 +188,11 @@ permessage-deflate is negotiated with
 `H1Limits::ws_compression` / `H2Limits::ws_compression` on the server.
 
 Local upgrades validate `Origin` against `Host` by default (gorilla semantics:
-a missing `Origin` is allowed). Override with
-`router.ws(path, handler, middleware::ws_origin({...}))`, or use
-`Router::ws_proxy` for a reverse-proxied WebSocket. Like a normal Go HTTP
-handler, the upgrade runs the global and group middleware chain first; a
-middleware can reject with a plain response before the 101/200.
+a missing `Origin` is allowed). Override `check_origin` in
+`WebSocketUpgradeOptions`; use `make_websocket_reverse_proxy(target)` for a reverse-proxied
+WebSocket. Like a normal Go HTTP handler, the upgrade runs the global and group
+middleware chain first; a middleware can reject with a plain response before
+the 101/200.
 
 ### Routing and middleware
 
@@ -187,7 +200,6 @@ The snippets below assume `using namespace simple_http;`.
 
 ```cpp
 using Handler    = std::function<capy::task<void>(Request &, Response &)>;
-using WsHandler  = std::function<capy::task<void>(Request &, WebSocket &)>;
 using Next       = std::function<capy::task<void>()>;
 using Middleware = std::function<capy::task<void>(Request &, Response &, Next)>;
 
@@ -365,7 +377,7 @@ target_link_libraries(app PRIVATE simple_http::simple_http)
 `test/run.sh` is the only entry point:
 
 ```sh
-test/run.sh fast        # Catch2 unit suite (509 cases, 59,505 assertions)
+test/run.sh fast        # Catch2 unit suite (509 cases, 59,509 assertions)
 test/run.sh standard    # unit + end-to-end + OpenAPI
 test/run.sh full        # + differential, 0-RTT, conformance, stress
 test/run.sh list
@@ -375,7 +387,7 @@ test/run.sh unit '[h2]'
 
 | Suite | Covers |
 |---|---|
-| `unit` | Catch2 logic suite (509 cases, 59,505 assertions) |
+| `unit` | Catch2 logic suite (509 cases, 59,509 assertions) |
 | `e2e` | HTTP/1, h2, WebSocket, TLS, client, h3, proxy, static, helpers |
 | `openapi` | OAS 3.1 document/route contract and Swagger UI |
 | `client-diff` / `server-diff` | Differential tests against Go `net/http` and a Go reference server |

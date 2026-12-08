@@ -16,7 +16,9 @@
 #include <simple_http/detail/h1_session.h>
 #include <simple_http/detail/h2_session.h>
 #include <simple_http/engine/h2/hpack_decode.h>
+#include <simple_http/websocket_reverse_proxy.h>
 
+#include "../support/ws_test_support.h"
 #include "review_test_support.h"
 
 using namespace simple_http;
@@ -120,11 +122,13 @@ TEST_CASE("ws: h1 global middleware rejects before the 101", "[ws][middleware][h
     stream.in = ws_request("/chat", /*close=*/true);
 
     Router router;
-    router.use([](Request &, Response &res, Next) -> capy::task<void> {
+    bool saw_ws = false;
+    router.use([&](Request &req, Response &res, Next) -> capy::task<void> {
+        saw_ws = req.is_websocket();
         res.status(status::unauthorized).content_type("text/plain; charset=utf-8");
         co_await res.send("no\n");
     });
-    router.ws("/chat", [](Request &, WebSocket &) -> capy::task<void> { co_return; });
+    ws_test::ws(router, "/chat", [](Request &, WebSocket &) -> capy::task<void> { co_return; });
 
     H1Limits limits;
     limits.idle_timeout = std::chrono::milliseconds{0};
@@ -137,6 +141,7 @@ TEST_CASE("ws: h1 global middleware rejects before the 101", "[ws][middleware][h
     auto session = [&]() -> capy::task<> { co_await h1::session(std::move(stream), router, limits, "peer"); };
 
     REQUIRE(run_session(context, session));
+    CHECK(saw_ws);
     CHECK(out->find("HTTP/1.1 401") != std::string::npos);
     CHECK(out->find("101 Switching Protocols") == std::string::npos);
 }
@@ -147,8 +152,10 @@ TEST_CASE("ws: h1 global and group middleware run before the handler", "[ws][mid
 
     Router router;
     std::vector<int> order;
+    bool saw_ws = false;
     router.use([&](Request &req, Response &, Next next) -> capy::task<void> {
         order.push_back(1);
+        saw_ws = req.is_websocket();
         req.set_state(std::make_shared<int>(1));
         co_await next();
     });
@@ -161,10 +168,12 @@ TEST_CASE("ws: h1 global and group middleware run before the handler", "[ws][mid
         co_await next();
     };
     int handler_value = 0;
+    Method handler_method = Method::Unknown;
     router.group("/api", {group_middleware}, [&](Router &api) {
-        api.ws("/chat", [&](Request &req, WebSocket &ws) -> capy::task<void> {
+        ws_test::ws(api, "/chat", [&](Request &req, WebSocket &ws) -> capy::task<void> {
             const auto value = req.get_state<int>();
             handler_value = value ? *value : 0;
+            handler_method = req.method();
             co_await ws.close(ws_close::normal);
         });
     });
@@ -180,21 +189,29 @@ TEST_CASE("ws: h1 global and group middleware run before the handler", "[ws][mid
     auto session = [&]() -> capy::task<> { co_await h1::session(std::move(stream), router, limits, "peer"); };
 
     REQUIRE(run_session(context, session));
+    CHECK(saw_ws);
     CHECK(order == std::vector<int>{1, 2});
     CHECK(handler_value == 2);
+    CHECK(handler_method == Method::Get);
     CHECK(out->find("101 Switching Protocols") != std::string::npos);
 }
 
-TEST_CASE("ws: h1 ws_proxy group middleware rejects before dialing the backend", "[ws][middleware][h1][proxy]") {
+TEST_CASE("ws: h1 WebSocket reverse proxy group middleware rejects before dialing the backend",
+          "[ws][middleware][h1][proxy]") {
     ScriptedStream stream;
     stream.in = ws_request("/api/proxy", /*close=*/true);
 
     Router router;
-    router.group("/api", {[](Request &, Response &res, Next) -> capy::task<void> {
+    bool saw_ws = false;
+    router.group("/api", {[&](Request &req, Response &res, Next) -> capy::task<void> {
+                     saw_ws = req.is_websocket();
                      res.status(status::unauthorized).content_type("text/plain; charset=utf-8");
                      co_await res.send("no\n");
                  }},
-                 [](Router &api) { api.ws_proxy("/proxy", WsProxyTarget{}); });
+                 [](Router &api) {
+                     api.route({Method::Get, Method::Connect}, "/proxy",
+                               make_websocket_reverse_proxy(WebSocketReverseProxyTarget{}));
+                 });
 
     H1Limits limits;
     limits.idle_timeout = std::chrono::milliseconds{0};
@@ -207,6 +224,7 @@ TEST_CASE("ws: h1 ws_proxy group middleware rejects before dialing the backend",
     auto session = [&]() -> capy::task<> { co_await h1::session(std::move(stream), router, limits, "peer"); };
 
     REQUIRE(run_session(context, session));
+    CHECK(saw_ws);
     CHECK(out->find("HTTP/1.1 401") != std::string::npos);
     CHECK(out->find("502") == std::string::npos);
 }
@@ -221,11 +239,13 @@ TEST_CASE("ws: h2 extended CONNECT runs global middleware", "[ws][middleware][h2
     stream.in = std::move(input);
 
     Router router;
-    router.use([](Request &, Response &res, Next) -> capy::task<void> {
+    bool saw_ws = false;
+    router.use([&](Request &req, Response &res, Next) -> capy::task<void> {
+        saw_ws = req.is_websocket();
         res.status(status::unauthorized).content_type("text/plain; charset=utf-8");
         co_await res.send("no\n");
     });
-    router.ws("/chat", [](Request &, WebSocket &) -> capy::task<void> { co_return; });
+    ws_test::ws(router, "/chat", [](Request &, WebSocket &) -> capy::task<void> { co_return; });
 
     H2Limits limits;
     limits.idle_timeout = std::chrono::milliseconds{0};
@@ -236,6 +256,147 @@ TEST_CASE("ws: h2 extended CONNECT runs global middleware", "[ws][middleware][h2
     auto session = [&]() -> capy::task<> { co_await h2::session(std::move(stream), router, limits, "peer", context); };
 
     REQUIRE(run_session(context, session));
+    CHECK(saw_ws);
     CHECK(h2_has_status(*out, "401"));
     CHECK_FALSE(h2_has_status(*out, "200"));
+}
+
+TEST_CASE("ws: h2 extended CONNECT upgrades with the real CONNECT method", "[ws][upgrade][h2]") {
+    ScriptedStream stream;
+    std::string input = std::string(h2::kH2ClientPreface);
+    input += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+    input += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Headers),
+                      static_cast<std::uint8_t>(h2::H2_FLAG_END_STREAM | h2::H2_FLAG_END_HEADERS), 1,
+                      h2_extended_connect_block());
+    stream.in = std::move(input);
+
+    Router router;
+    bool saw_ws = false;
+    Method seen = Method::Unknown;
+    ws_test::ws(router, "/chat", [&](Request &req, WebSocket &) -> capy::task<void> {
+        saw_ws = req.is_websocket();
+        seen = req.method();
+        co_return;
+    });
+
+    H2Limits limits;
+    limits.idle_timeout = std::chrono::milliseconds{0};
+    limits.write_timeout = std::chrono::milliseconds{1000};
+
+    corosio::io_context context{1};
+    const auto out = stream.out;
+    auto session = [&]() -> capy::task<> { co_await h2::session(std::move(stream), router, limits, "peer", context); };
+
+    REQUIRE(run_session(context, session));
+    CHECK(saw_ws);
+    CHECK(seen == Method::Connect);
+    CHECK(h2_has_status(*out, "200"));
+}
+
+TEST_CASE("ws: a plain GET misses the upgrade and gets 426", "[ws][upgrade][h1]") {
+    ScriptedStream stream;
+    stream.in = "GET /chat HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
+
+    Router router;
+    ws_test::ws(router, "/chat", [](Request &, WebSocket &) -> capy::task<void> { co_return; });
+
+    H1Limits limits;
+    limits.idle_timeout = std::chrono::milliseconds{0};
+    limits.read_header_timeout = std::chrono::milliseconds{1000};
+    limits.read_timeout = std::chrono::milliseconds{0};
+    limits.write_timeout = std::chrono::milliseconds{1000};
+
+    corosio::io_context context{1};
+    const auto out = stream.out;
+    auto session = [&]() -> capy::task<> { co_await h1::session(std::move(stream), router, limits, "peer"); };
+
+    REQUIRE(run_session(context, session));
+    CHECK(out->find("HTTP/1.1 426") != std::string::npos);
+    CHECK(out->find("101 Switching Protocols") == std::string::npos);
+}
+
+TEST_CASE("ws: a malformed key is rejected by the upgrade API", "[ws][upgrade][h1]") {
+    ScriptedStream stream;
+    stream.in = "GET /chat HTTP/1.1\r\nHost: test\r\nConnection: Upgrade, close\r\nUpgrade: websocket\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n";
+
+    Router router;
+    ws_test::ws(router, "/chat", [](Request &, WebSocket &) -> capy::task<void> { co_return; });
+
+    H1Limits limits;
+    limits.idle_timeout = std::chrono::milliseconds{0};
+    limits.read_header_timeout = std::chrono::milliseconds{1000};
+    limits.read_timeout = std::chrono::milliseconds{0};
+    limits.write_timeout = std::chrono::milliseconds{1000};
+
+    corosio::io_context context{1};
+    const auto out = stream.out;
+    auto session = [&]() -> capy::task<> { co_await h1::session(std::move(stream), router, limits, "peer"); };
+
+    REQUIRE(run_session(context, session));
+    CHECK(out->find("HTTP/1.1 400") != std::string::npos);
+    CHECK(out->find("101 Switching Protocols") == std::string::npos);
+}
+
+TEST_CASE("ws: select_protocol negotiates one offered subprotocol", "[ws][upgrade][h1]") {
+    ScriptedStream stream;
+    stream.in = "GET /chat HTTP/1.1\r\nHost: test\r\nConnection: Upgrade, close\r\nUpgrade: websocket\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                "Sec-WebSocket-Protocol: chat, superchat\r\n\r\n";
+
+    Router router;
+    router.route({Method::Get, Method::Connect}, "/chat", [](Request &req, Response &res) -> capy::task<void> {
+        WebSocketUpgradeOptions options;
+        options.select_protocol = [](const Request &, std::span<const std::string> offered) {
+            for (const auto &item : offered) {
+                if (item == "superchat") {
+                    return item;
+                }
+            }
+            return std::string{};
+        };
+        auto [ec, ws] = co_await WebSocketUpgrade::accept(req, res, options);
+        if (ec) {
+            co_return;
+        }
+        (void)co_await ws->close(ws_close::normal);
+    });
+
+    H1Limits limits;
+    limits.idle_timeout = std::chrono::milliseconds{0};
+    limits.read_header_timeout = std::chrono::milliseconds{1000};
+    limits.read_timeout = std::chrono::milliseconds{0};
+    limits.write_timeout = std::chrono::milliseconds{1000};
+
+    corosio::io_context context{1};
+    const auto out = stream.out;
+    auto session = [&]() -> capy::task<> { co_await h1::session(std::move(stream), router, limits, "peer"); };
+
+    REQUIRE(run_session(context, session));
+    CHECK(out->find("101 Switching Protocols") != std::string::npos);
+    CHECK(out->find("sec-websocket-protocol: superchat") != std::string::npos);
+}
+
+TEST_CASE("ws: the default Origin check denies a cross-origin upgrade", "[ws][upgrade][h1][security]") {
+    ScriptedStream stream;
+    stream.in = "GET /chat HTTP/1.1\r\nHost: test\r\nConnection: Upgrade, close\r\nUpgrade: websocket\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                "Origin: https://evil.example\r\n\r\n";
+
+    Router router;
+    ws_test::ws(router, "/chat", [](Request &, WebSocket &) -> capy::task<void> { co_return; });
+
+    H1Limits limits;
+    limits.idle_timeout = std::chrono::milliseconds{0};
+    limits.read_header_timeout = std::chrono::milliseconds{1000};
+    limits.read_timeout = std::chrono::milliseconds{0};
+    limits.write_timeout = std::chrono::milliseconds{1000};
+
+    corosio::io_context context{1};
+    const auto out = stream.out;
+    auto session = [&]() -> capy::task<> { co_await h1::session(std::move(stream), router, limits, "peer"); };
+
+    REQUIRE(run_session(context, session));
+    CHECK(out->find("HTTP/1.1 403") != std::string::npos);
+    CHECK(out->find("101 Switching Protocols") == std::string::npos);
 }

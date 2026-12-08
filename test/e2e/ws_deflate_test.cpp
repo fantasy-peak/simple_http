@@ -2,6 +2,8 @@
 
 #include <simple_http.h>
 
+#include "../support/ws_test_support.h"
+
 #include <array>
 #include <cstdio>
 #include <optional>
@@ -371,7 +373,7 @@ void test_server_e2e() {
     config.limits.ws_compression = true;
 
     http::Server server(config);
-    server.router().ws("/echo", echo_handler);
+    http::ws_test::ws(server.router(), "/echo", echo_handler);
     if (auto ec = server.start()) {
         std::fprintf(stderr, "server start failed: %s\n", ec.message().c_str());
         ++g_failures;
