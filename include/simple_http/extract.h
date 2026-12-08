@@ -55,7 +55,7 @@ namespace simple_http {
 // populate the JsonError body, and `details` is an optional JSON fragment (the
 // validation extractor puts the field-error array there). status == 0 is the
 // internal "success" marker used between extraction steps.
-struct HttpError {
+struct ExtractError {
     int status{status::bad_request};
     std::string code;
     std::string message;
@@ -63,8 +63,8 @@ struct HttpError {
 };
 
 namespace detail {
-inline HttpError extract_ok() {
-    return HttpError{0, {}, {}, {}};
+inline ExtractError extract_ok() {
+    return ExtractError{0, {}, {}, {}};
 }
 } // namespace detail
 
@@ -74,8 +74,8 @@ inline int body_error_status(const Error &ec) {
     return ec == std::errc::message_size ? status::payload_too_large : status::bad_request;
 }
 
-// Renders an HttpError as the standard JSON error body.
-inline capy::task<Error> render_http_error(Response &res, const HttpError &error) {
+// Renders an ExtractError as the standard JSON error body.
+inline capy::task<Error> render_http_error(Response &res, const ExtractError &error) {
     JsonError body{.code = error.code.empty() ? std::string{"error"} : error.code,
                    .message = error.message.empty() ? std::string{"request failed"} : error.message};
     if (!error.details.empty()) {
@@ -138,7 +138,7 @@ template <typename E> struct Extractor {
 
 // The result of one extractor step. status == 0 means success.
 template <typename T> struct ExtractionResult {
-    HttpError error;
+    ExtractError error;
     T value;
 
     [[nodiscard]] bool ok() const noexcept { return error.status == 0; }
@@ -157,7 +157,7 @@ template <typename T> struct Extractor<Path<T>> {
         auto value = path_params<T>(req);
         if (!value) {
             co_return ExtractionResult<T>{
-                HttpError{status::bad_request, "invalid_path", "invalid or missing path parameters", {}}, T{}};
+                ExtractError{status::bad_request, "invalid_path", "invalid or missing path parameters", {}}, T{}};
         }
         co_return ExtractionResult<T>{detail::extract_ok(), std::move(*value)};
     }
@@ -170,7 +170,7 @@ template <typename T> struct Extractor<Query<T>> {
         auto value = query_params<T>(req);
         if (!value) {
             co_return ExtractionResult<T>{
-                HttpError{status::bad_request, "invalid_query", "invalid or missing query parameters", {}}, T{}};
+                ExtractError{status::bad_request, "invalid_query", "invalid or missing query parameters", {}}, T{}};
         }
         co_return ExtractionResult<T>{detail::extract_ok(), std::move(*value)};
     }
@@ -183,13 +183,13 @@ template <typename T> struct Extractor<Json<T>> {
         auto [ec, raw] = co_await req.body().read_all();
         if (ec) {
             co_return ExtractionResult<T>{
-                HttpError{body_error_status(ec), "invalid_json", "malformed JSON request body", ec.message()}, T{}};
+                ExtractError{body_error_status(ec), "invalid_json", "malformed JSON request body", ec.message()}, T{}};
         }
         auto value = glz::read_json<T>(raw);
         if (!value) {
             const Error parse_error = make_error_code(std::errc::invalid_argument);
             co_return ExtractionResult<T>{
-                HttpError{status::bad_request, "invalid_json", "malformed JSON request body", parse_error.message()},
+                ExtractError{status::bad_request, "invalid_json", "malformed JSON request body", parse_error.message()},
                 T{}};
         }
         co_return ExtractionResult<T>{detail::extract_ok(), std::move(*value)};
@@ -203,13 +203,13 @@ template <typename T> struct Extractor<Form<T>> {
         auto [ec, raw] = co_await req.body().read_all();
         if (ec) {
             co_return ExtractionResult<T>{
-                HttpError{body_error_status(ec), "invalid_form", "malformed URL-encoded request body", ec.message()},
+                ExtractError{body_error_status(ec), "invalid_form", "malformed URL-encoded request body", ec.message()},
                 T{}};
         }
         auto value = form_params<T>(raw);
         if (!value) {
             co_return ExtractionResult<T>{
-                HttpError{status::bad_request, "invalid_form", "invalid form field types", {}}, T{}};
+                ExtractError{status::bad_request, "invalid_form", "invalid form field types", {}}, T{}};
         }
         co_return ExtractionResult<T>{detail::extract_ok(), std::move(*value)};
     }
@@ -222,10 +222,10 @@ template <typename T> struct Extractor<State<T>> {
     static capy::task<ExtractionResult<value_type>> run(Request &req) {
         auto state = req.get_state<T>();
         if (!state) {
-            co_return ExtractionResult<value_type>{HttpError{status::internal_server_error,
-                                                             "state_missing",
-                                                             "application state is not configured for this route",
-                                                             {}},
+            co_return ExtractionResult<value_type>{ExtractError{status::internal_server_error,
+                                                                "state_missing",
+                                                                "application state is not configured for this route",
+                                                                {}},
                                                    nullptr};
         }
         co_return ExtractionResult<value_type>{detail::extract_ok(), std::move(state)};
@@ -262,14 +262,14 @@ template <typename T, FixedString Name> struct Extractor<Header<T, Name>> {
     static capy::task<ExtractionResult<T>> run(Request &req) {
         const auto value = req.header(Name.view());
         if (!value) {
-            co_return ExtractionResult<T>{
-                HttpError{status::bad_request, "missing_header", "missing required header", std::string{Name.view()}},
-                T{}};
+            co_return ExtractionResult<T>{ExtractError{status::bad_request, "missing_header", "missing required header",
+                                                       std::string{Name.view()}},
+                                          T{}};
         }
         auto parsed = detail::parse_scalar<T>(*value);
         if (!parsed) {
             co_return ExtractionResult<T>{
-                HttpError{status::bad_request, "invalid_header", "invalid header value", std::string{Name.view()}},
+                ExtractError{status::bad_request, "invalid_header", "invalid header value", std::string{Name.view()}},
                 T{}};
         }
         co_return ExtractionResult<T>{detail::extract_ok(), std::move(*parsed)};
@@ -282,14 +282,14 @@ template <typename T, FixedString Name> struct Extractor<Cookie<T, Name>> {
     static capy::task<ExtractionResult<T>> run(Request &req) {
         const auto value = req.cookie(Name.view());
         if (!value) {
-            co_return ExtractionResult<T>{
-                HttpError{status::bad_request, "missing_cookie", "missing required cookie", std::string{Name.view()}},
-                T{}};
+            co_return ExtractionResult<T>{ExtractError{status::bad_request, "missing_cookie", "missing required cookie",
+                                                       std::string{Name.view()}},
+                                          T{}};
         }
         auto parsed = detail::parse_scalar<T>(*value);
         if (!parsed) {
             co_return ExtractionResult<T>{
-                HttpError{status::bad_request, "invalid_cookie", "invalid cookie value", std::string{Name.view()}},
+                ExtractError{status::bad_request, "invalid_cookie", "invalid cookie value", std::string{Name.view()}},
                 T{}};
         }
         co_return ExtractionResult<T>{detail::extract_ok(), std::move(*parsed)};
@@ -306,9 +306,9 @@ template <typename E> struct Extractor<Valid<E>> {
         }
         auto valid = Validator<value_type>::validate(result.value);
         if (!valid) {
-            co_return ExtractionResult<value_type>{HttpError{status::unprocessable_content, "validation_failed",
-                                                             "request validation failed",
-                                                             field_errors_json(valid.error())},
+            co_return ExtractionResult<value_type>{ExtractError{status::unprocessable_content, "validation_failed",
+                                                                "request validation failed",
+                                                                field_errors_json(valid.error())},
                                                    value_type{}};
         }
         co_return ExtractionResult<value_type>{detail::extract_ok(), std::move(result.value)};
@@ -344,7 +344,7 @@ struct is_extract_handler<
 
 // Runs the extractors in order, stopping at the first failure.
 template <std::size_t I, typename Tuple, typename... Es>
-capy::task<std::optional<HttpError>> run_extractors(Tuple &values, Request &req) {
+capy::task<std::optional<ExtractError>> run_extractors(Tuple &values, Request &req) {
     if constexpr (I == sizeof...(Es)) {
         co_return std::nullopt;
     } else {

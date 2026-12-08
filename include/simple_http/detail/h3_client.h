@@ -120,7 +120,7 @@ class SessionCache {
 struct H3ClientConfig {
     bool verify_peer{true};
     std::string ca_file;
-    std::string cert_chain_file;
+    std::string certificate_chain_file;
     std::string private_key_file;
     std::size_t max_header_bytes{64 * 1024};
     std::size_t max_body_bytes{64 * 1024 * 1024}; // 0 = unlimited
@@ -881,8 +881,8 @@ inline SSL_CTX *make_client_ssl_ctx(const H3ClientConfig &config) {
         SSL_CTX_free(ctx);
         return nullptr;
     }
-    if (!config.cert_chain_file.empty() &&
-        SSL_CTX_use_certificate_chain_file(ctx, config.cert_chain_file.c_str()) != 1) {
+    if (!config.certificate_chain_file.empty() &&
+        SSL_CTX_use_certificate_chain_file(ctx, config.certificate_chain_file.c_str()) != 1) {
         SSL_CTX_free(ctx);
         return nullptr;
     }

@@ -285,7 +285,7 @@ router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
   方法不符返回 405 + `Allow`，`OPTIONS` 自动 204。
 - 内置中间件（`simple_http::middleware`）：`access_log`、`request_id`、
   `recovery`、`timeout`、`basic_auth`、`real_ip`、`clean_path`、
-  `strip_prefix`、`redirect_slashes`、`secure_headers`、`make_cors_middleware`
+  `strip_prefix`、`redirect_slashes`、`secure_headers`、`cors`
   （或 `server.cors(cfg)`）、`compress`、`decompress_request`、`rate_limit`、
   `session`、`csrf`、`jwt`、`require_scope`、`require_role`。
 - WS 升级是普通路由 + `WebSocketUpgrade`：h1 方法为 `Get`，h2 extended
@@ -405,7 +405,7 @@ auto [sse_ec, sse] = co_await client.open_sse(url);
 auto [st_ec, stream] = co_await client.open_stream(url, StreamOptions{});
 ```
 
-- `ClientConfig`：`verify_peer`、`ca_file`、`cert_chain_file`、
+- `ClientConfig`：`verify_peer`、`ca_file`、`certificate_chain_file`、
   `private_key_file`、`max_redirects`、`http2`、`default_version`、
   `auto_decompress`、`accept_encodings`、`cookies`、`retry_statuses`、
   `max_retries`、`retry_non_idempotent`、`retry_initial_backoff`、

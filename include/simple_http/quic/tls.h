@@ -35,7 +35,7 @@ inline constexpr std::string_view kHttp3Alpn = "h3";
 inline constexpr std::array<unsigned char, 3> kHttp3AlpnWire{0x02, 'h', '3'};
 
 struct QuicTlsConfig {
-    std::string cert_chain_file;
+    std::string certificate_chain_file;
     std::string private_key_file;
     bool mutual{false};
     std::optional<std::string> ca_file;
@@ -86,8 +86,8 @@ class QuicTlsContext {
     }
 
     void configure(const QuicTlsConfig &cfg) {
-        if (!is_regular_file(cfg.cert_chain_file)) {
-            throw std::runtime_error("QUIC TLS certificate not found: " + cfg.cert_chain_file);
+        if (!is_regular_file(cfg.certificate_chain_file)) {
+            throw std::runtime_error("QUIC TLS certificate not found: " + cfg.certificate_chain_file);
         }
         if (!is_regular_file(cfg.private_key_file)) {
             throw std::runtime_error("QUIC TLS private key not found: " + cfg.private_key_file);
@@ -107,7 +107,7 @@ class QuicTlsContext {
             }
         }
 
-        require(SSL_CTX_use_certificate_chain_file(m_ctx.get(), cfg.cert_chain_file.c_str()) == 1,
+        require(SSL_CTX_use_certificate_chain_file(m_ctx.get(), cfg.certificate_chain_file.c_str()) == 1,
                 "QUIC use_certificate_chain_file failed");
         require(SSL_CTX_use_PrivateKey_file(m_ctx.get(), cfg.private_key_file.c_str(), SSL_FILETYPE_PEM) == 1,
                 "QUIC use_private_key_file failed");

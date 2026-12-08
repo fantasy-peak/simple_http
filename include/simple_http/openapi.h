@@ -246,14 +246,14 @@ template <typename T> std::string schema_json() {
 // JSON but violates the declared required fields — and a message the handler
 // can put in its error body. The response shape (which JSON / which headers)
 // stays the handler's call.
-struct BodyError {
+struct BodyReadError {
     int status{simple_http::status::bad_request};
     std::string message;
 };
 
 // Reads and validates the body against the declared Req type. Returns nullopt
 // and fills `err` on failure; the handler chooses the error response shape.
-template <typename TReq> capy::task<std::optional<TReq>> async_read_body(Request &req, BodyError &err) {
+template <typename TReq> capy::task<std::optional<TReq>> async_read_body(Request &req, BodyReadError &err) {
     auto [ec, raw] = co_await req.body().read_all();
     if (ec) {
         err = {ec == std::errc::message_size ? 413 : 400, "request body unreadable"};

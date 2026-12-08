@@ -133,7 +133,7 @@ int main() {
     dual_cfg.h2c = true;
     dual_cfg.quic.enable = true;
     dual_cfg.quic.port = 7792;
-    dual_cfg.quic.tls.cert_chain_file = "./test/tls_certificates/server_cert.pem";
+    dual_cfg.quic.tls.certificate_chain_file = "./test/tls_certificates/server_cert.pem";
     dual_cfg.quic.tls.private_key_file = "./test/tls_certificates/server_key.pem";
     dual_cfg.quic.endpoint.connection.enable_0rtt = true;
     http::Server dual(dual_cfg);

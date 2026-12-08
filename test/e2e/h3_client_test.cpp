@@ -27,7 +27,7 @@ http::ServerConfig make_config(std::uint16_t quic_port = 0) {
     config.listen = corosio::endpoint(corosio::ipv4_address::loopback(), 0);
     config.quic.enable = true;
     config.quic.port = quic_port;
-    config.quic.tls.cert_chain_file = kCertChain;
+    config.quic.tls.certificate_chain_file = kCertChain;
     config.quic.tls.private_key_file = kPrivateKey;
     return config;
 }

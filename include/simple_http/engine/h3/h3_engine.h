@@ -78,14 +78,14 @@ inline constexpr std::uint64_t kH3MessageError = NGHTTP3_H3_MESSAGE_ERROR;
 // installed but the peer's stream credit not applied, or a late registration).
 inline constexpr std::size_t kMaxPendingReadBytes = 64 * 1024;
 
-class Http3Engine;
+class H3Engine;
 
 // ResponseSink for one HTTP/3 request stream. Holds a weak_ptr to the engine so
 // an operation issued after the connection closed fails instead of reaching a
 // destroyed nghttp3 connection. Model A: only used on the connection executor.
 class H3Sink final : public ResponseSink {
   public:
-    H3Sink(std::weak_ptr<Http3Engine> engine, std::int64_t stream_id, bool head_request, std::stop_token cancelled = {})
+    H3Sink(std::weak_ptr<H3Engine> engine, std::int64_t stream_id, bool head_request, std::stop_token cancelled = {})
         : m_engine(std::move(engine)), m_stream_id(stream_id), m_head_request(head_request),
           m_cancelled(std::move(cancelled)) {}
 
@@ -99,27 +99,27 @@ class H3Sink final : public ResponseSink {
     void close_after() noexcept override {}
 
   private:
-    std::weak_ptr<Http3Engine> m_engine;
+    std::weak_ptr<H3Engine> m_engine;
     std::int64_t m_stream_id;
     bool m_head_request;
     std::stop_token m_cancelled;
 };
 
-class Http3Engine : public std::enable_shared_from_this<Http3Engine>, public quic::Protocol, public H3CallbackSink {
+class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Protocol, public H3CallbackSink {
   public:
     using Stream = H3Stream;
     using StreamPtr = std::shared_ptr<Stream>;
 
-    Http3Engine(std::shared_ptr<quic::QuicConnection> connection, EngineLimits limits = {})
+    H3Engine(std::shared_ptr<quic::QuicConnection> connection, EngineLimits limits = {})
         : m_conn(std::move(connection)), m_context(m_conn->get_executor()), m_limits(std::move(limits)) {
         const corosio::endpoint peer = m_conn->peer().to_corosio();
         m_peer = peer.address().to_string();
     }
 
-    Http3Engine(const Http3Engine &) = delete;
-    Http3Engine &operator=(const Http3Engine &) = delete;
+    H3Engine(const H3Engine &) = delete;
+    H3Engine &operator=(const H3Engine &) = delete;
 
-    ~Http3Engine() override {
+    ~H3Engine() override {
         if (m_h3 != nullptr)
             nghttp3_conn_del(m_h3);
     }
@@ -183,7 +183,7 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine>, public qui
         nghttp3_data_reader reader{};
         const nghttp3_data_reader *reader_ptr = nullptr;
         if (!bodyless) {
-            reader.read_data = &Http3Engine::read_data_trampoline;
+            reader.read_data = &H3Engine::read_data_trampoline;
             reader_ptr = &reader;
         }
 
@@ -883,7 +883,7 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine>, public qui
         stream->body = std::make_shared<ByteQueue>(kBodyQueueFrames);
         // Credit inbound request-body bytes back as the handler consumes them;
         // without this the connection receive window is spent exactly once.
-        std::weak_ptr<Http3Engine> weak = weak_from_this();
+        std::weak_ptr<H3Engine> weak = weak_from_this();
         stream->body->set_on_consumed([weak, stream_id](std::size_t n) {
             if (auto engine = weak.lock())
                 engine->on_body_consumed(stream_id, n);
@@ -972,7 +972,7 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine>, public qui
         }
     }
 
-    static capy::task<> run_handler(std::shared_ptr<Http3Engine> self, std::int64_t stream_id);
+    static capy::task<> run_handler(std::shared_ptr<H3Engine> self, std::int64_t stream_id);
 
     void handler_finished(std::int64_t stream_id) {
         if (m_active_handlers > 0)
@@ -1095,7 +1095,7 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine>, public qui
             stream->body->fail(make_error_code(std::errc::connection_reset));
     }
 
-    static capy::task<> dispatch_loop(std::shared_ptr<Http3Engine> self) {
+    static capy::task<> dispatch_loop(std::shared_ptr<H3Engine> self) {
         for (;;) {
             if (!self->m_alive)
                 co_return;
@@ -1110,7 +1110,7 @@ class Http3Engine : public std::enable_shared_from_this<Http3Engine>, public qui
         }
     }
 
-    static capy::task<> finish_loop(std::shared_ptr<Http3Engine> self) {
+    static capy::task<> finish_loop(std::shared_ptr<H3Engine> self) {
         co_await self->m_conn->await_closed();
         if (self->m_done) {
             auto done = std::move(self->m_done);
@@ -1197,7 +1197,7 @@ inline bool H3Sink::keep_alive() const noexcept {
 
 // --- handler coroutine -----------------------------------------------------
 
-inline capy::task<> Http3Engine::run_handler(std::shared_ptr<Http3Engine> self, std::int64_t stream_id) {
+inline capy::task<> H3Engine::run_handler(std::shared_ptr<H3Engine> self, std::int64_t stream_id) {
     auto it = self->m_streams.find(stream_id);
     if (it == self->m_streams.end()) {
         self->handler_finished(stream_id);
@@ -1220,7 +1220,7 @@ inline capy::task<> Http3Engine::run_handler(std::shared_ptr<Http3Engine> self, 
     // therefore report false; true always means "delivered early" and is the
     // conservative signal. See AGENTS.md §10.
     request.set_used_0rtt(stream->used_0rtt);
-    std::weak_ptr<Http3Engine> weak_self = self;
+    std::weak_ptr<H3Engine> weak_self = self;
     request.set_cancel_handler([weak_self, stream_id] {
         if (auto engine = weak_self.lock())
             engine->cancel_stream(stream_id);

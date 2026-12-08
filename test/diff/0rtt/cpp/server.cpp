@@ -39,7 +39,7 @@ int main(int argc, char **argv) {
     config.listen = corosio::endpoint(corosio::ipv4_address::loopback(), port);
     config.quic.enable = true;
     config.quic.port = port;
-    config.quic.tls.cert_chain_file = kCertChain;
+    config.quic.tls.certificate_chain_file = kCertChain;
     config.quic.tls.private_key_file = kPrivateKey;
     config.quic.endpoint.connection.enable_0rtt = enable_0rtt;
 

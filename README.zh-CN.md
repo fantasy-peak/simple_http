@@ -114,7 +114,7 @@ config.tls = simple_http::TlsConfig{
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
 config.quic.enable = true;
 config.quic.port = 8443;
-config.quic.tls.cert_chain_file = "server_cert.pem";
+config.quic.tls.certificate_chain_file = "server_cert.pem";
 config.quic.tls.private_key_file = "server_key.pem";
 #endif
 ```
@@ -213,7 +213,7 @@ server.router()
   `group(prefix, middleware, registrar)` 嵌套前缀。
 - 内置中间件：`access_log`、`request_id`、`recovery`、`timeout`、
   `basic_auth`、`real_ip`、`clean_path`、`strip_prefix`、`redirect_slashes`、
-  `secure_headers`、`make_cors_middleware`（或 `server.cors(cfg)`）、
+  `secure_headers`、`cors`（或 `server.cors(cfg)`）、
   `compress`、`decompress_request`、`rate_limit`、`session`、`csrf`、`jwt`、
   `require_scope`、`require_role`。
 - 条件请求不是中间件：handler 调用
@@ -295,7 +295,7 @@ auto [read_ec, event] = co_await sse->read();
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
 config.quic.enable = true;
 config.quic.port = 7789;
-config.quic.tls.cert_chain_file = "cert.pem";
+config.quic.tls.certificate_chain_file = "cert.pem";
 config.quic.tls.private_key_file = "key.pem";
 #endif
 ```

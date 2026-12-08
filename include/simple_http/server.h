@@ -502,7 +502,7 @@ class Server {
     }
 
     Server &cors(middleware::CorsConfig config) {
-        m_router.use(middleware::make_cors_middleware(std::move(config)));
+        m_router.use(middleware::cors(std::move(config)));
         return *this;
     }
 
@@ -673,7 +673,7 @@ class Server {
             m_quic_cids = std::make_shared<quic::SharedCidRegistry<quic::QuicConnection>>();
 
             const auto serve = [this](std::shared_ptr<quic::QuicConnection> connection, std::function<void()> done) {
-                auto engine = std::make_shared<h3::Http3Engine>(std::move(connection), m_quic_limits);
+                auto engine = std::make_shared<h3::H3Engine>(std::move(connection), m_quic_limits);
                 engine->run(m_router, std::move(done));
             };
 

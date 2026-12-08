@@ -126,7 +126,7 @@ template <typename T> std::string to_json(const T &value) {
 // so the handler returns). Validation itself is the library's read_body — the
 // runtime half of the document's requestBody schema.
 template <typename TReq> capy::task<std::optional<TReq>> read_body_api(http::Request &req, http::Response &res) {
-    openapi::BodyError err;
+    openapi::BodyReadError err;
     auto in = co_await openapi::async_read_body<TReq>(req, err);
     if (!in) {
         co_await res.status(err.status).content_type(mime::app_json).send(to_json(ErrorBody{.error = err.message}));

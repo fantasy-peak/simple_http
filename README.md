@@ -117,7 +117,7 @@ config.tls = simple_http::TlsConfig{
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
 config.quic.enable = true;
 config.quic.port = 8443;
-config.quic.tls.cert_chain_file = "server_cert.pem";
+config.quic.tls.certificate_chain_file = "server_cert.pem";
 config.quic.tls.private_key_file = "server_key.pem";
 #endif
 ```
@@ -222,7 +222,7 @@ server.router()
   `group(prefix, middleware, registrar)` nests a prefix.
 - Built-in middleware: `access_log`, `request_id`, `recovery`, `timeout`,
   `basic_auth`, `real_ip`, `clean_path`, `strip_prefix`, `redirect_slashes`,
-  `secure_headers`, `make_cors_middleware` (or `server.cors(cfg)`),
+  `secure_headers`, `cors` (or `server.cors(cfg)`),
   `compress`, `decompress_request`, `rate_limit`, `session`, `csrf`, `jwt`,
   `require_scope`, `require_role`.
 - Conditional responses are not a middleware: call
@@ -306,7 +306,7 @@ Build with `SIMPLE_HTTP_ENABLE_HTTP3` and ngtcp2/nghttp3 available:
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
 config.quic.enable = true;
 config.quic.port = 7789;
-config.quic.tls.cert_chain_file = "cert.pem";
+config.quic.tls.certificate_chain_file = "cert.pem";
 config.quic.tls.private_key_file = "key.pem";
 #endif
 ```

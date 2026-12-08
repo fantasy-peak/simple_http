@@ -64,7 +64,7 @@ struct TestRouter {
     Router router;
 
     void use(Middleware mw) { router.use(std::move(mw)); }
-    void cors(CorsConfig cfg) { router.use(middleware::make_cors_middleware(std::move(cfg))); }
+    void cors(CorsConfig cfg) { router.use(middleware::cors(std::move(cfg))); }
     void route(const std::vector<Method> &methods, std::string path, Handler handler) {
         if (methods.empty()) {
             for (const Method method : {Method::Get, Method::Post, Method::Put, Method::Delete, Method::Patch,

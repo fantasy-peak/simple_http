@@ -6,7 +6,7 @@
 
 int main() {
     simple_http::quic::QuicTlsConfig config{
-        .cert_chain_file = "test/tls_certificates/server_cert.pem",
+        .certificate_chain_file = "test/tls_certificates/server_cert.pem",
         .private_key_file = "test/tls_certificates/server_key.pem",
     };
     try {

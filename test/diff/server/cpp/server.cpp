@@ -387,7 +387,7 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
         .cookie_name = "csrf", .header_name = "x-csrf-token", .secure = false, .exempt_paths = {"/csrf/exempt"}});
     auto jwt_mw = http::middleware::jwt(
         http::JwtConfig{.algorithms = {"HS256"}, .secret = "secret", .issuer = "iss", .audience = "aud"});
-    auto cors_mw = http::middleware::make_cors_middleware(
+    auto cors_mw = http::middleware::cors(
         http::middleware::CorsConfig{.allow_origins = {"https://*.example.com"}, .allow_credentials = true});
     auto secure_mw = http::middleware::secure_headers(http::middleware::SecureHeadersConfig{
         .content_security_policy = "default-src 'self'", .hsts_max_age = std::chrono::seconds{60}});
@@ -811,7 +811,7 @@ int main(int argc, char **argv) {
     h3_cfg.tls = http::TlsConfig{.certificate_chain_file = cert, .private_key_file = key, .h2 = false};
     h3_cfg.quic.enable = true;
     h3_cfg.quic.port = 7823;
-    h3_cfg.quic.tls.cert_chain_file = cert;
+    h3_cfg.quic.tls.certificate_chain_file = cert;
     h3_cfg.quic.tls.private_key_file = key;
     h3_cfg.quic.h3_limits.max_body_bytes = 1024 * 1024;
     auto h3 = make_listener(std::move(h3_cfg), false, base);

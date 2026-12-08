@@ -159,7 +159,7 @@ inline Middleware secure_headers(SecureHeadersConfig cfg = {}) {
 // A CORS policy. Every member is a plain aggregate field, so a policy reads as
 // designated initializers:
 //
-//   router.use(middleware::make_cors_middleware(
+//   router.use(middleware::cors(
 //       CorsConfig{.allow_origins = {"https://app.example"}}));
 //
 // Installing one is what turns CORS on: there is no `enabled` flag, and an
@@ -389,7 +389,7 @@ inline void apply_preflight(const CorsConfig &cfg, std::string_view allow_method
 // Note: the current Router runs middleware only after it has matched a route,
 // so an OPTIONS preflight reaches this code only when an OPTIONS route exists;
 // without one the Router answers 405 first.
-inline Middleware make_cors_middleware(CorsConfig cfg) {
+inline Middleware cors(CorsConfig cfg) {
     std::string allow_methods_value = detail::join(cfg.allow_methods, ", ");
     std::string allow_headers_value = detail::join(cfg.allow_headers, ", ");
     std::string expose_headers_value = detail::join(cfg.expose_headers, ", ");

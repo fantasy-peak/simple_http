@@ -100,7 +100,7 @@ struct ProxyConfig {
 struct ClientConfig {
     bool verify_peer = true;
     std::string ca_file;
-    std::string cert_chain_file;
+    std::string certificate_chain_file;
     std::string private_key_file;
     int max_redirects = 10;
     bool http2 = false;
@@ -1722,8 +1722,8 @@ inline Error configure_client_tls(corosio::tls_context &tls, const ClientConfig 
             return ec;
         }
     }
-    if (!config.cert_chain_file.empty()) {
-        if (auto ec = tls.use_certificate_chain_file(config.cert_chain_file)) {
+    if (!config.certificate_chain_file.empty()) {
+        if (auto ec = tls.use_certificate_chain_file(config.certificate_chain_file)) {
             return ec;
         }
     }
@@ -4319,7 +4319,7 @@ class Client {
             h3::H3ClientConfig h3_config;
             h3_config.verify_peer = m_config.verify_peer;
             h3_config.ca_file = m_config.ca_file;
-            h3_config.cert_chain_file = m_config.cert_chain_file;
+            h3_config.certificate_chain_file = m_config.certificate_chain_file;
             h3_config.private_key_file = m_config.private_key_file;
             h3_config.max_header_bytes = m_config.max_header_bytes;
             h3_config.max_body_bytes = options.max_body_bytes != 0 ? options.max_body_bytes : m_config.max_body_bytes;

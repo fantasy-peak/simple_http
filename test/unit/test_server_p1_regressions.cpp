@@ -171,7 +171,7 @@ TEST_CASE("server: h1 response advertises Alt-Svc when QUIC is enabled", "[revie
     config.shutdown_grace = std::chrono::milliseconds{100};
     config.quic.enable = true;
     config.quic.port = 0;
-    config.quic.tls.cert_chain_file = "test/tls_certificates/server_cert.pem";
+    config.quic.tls.certificate_chain_file = "test/tls_certificates/server_cert.pem";
     config.quic.tls.private_key_file = "test/tls_certificates/server_key.pem";
 
     Server server{config};

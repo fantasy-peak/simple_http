@@ -124,7 +124,7 @@ struct Fixture {
 
 bool construct_server(corosio::io_context &context, Fixture &fixture) {
     fixture.tls = std::make_shared<quic::QuicTlsContext>(
-        quic::QuicTlsConfig{.cert_chain_file = kCertChain, .private_key_file = kPrivateKey});
+        quic::QuicTlsConfig{.certificate_chain_file = kCertChain, .private_key_file = kPrivateKey});
     if (fixture.tls->native_handle() == nullptr) {
         std::fprintf(stderr, "server QuicTlsContext is null\n");
         return false;

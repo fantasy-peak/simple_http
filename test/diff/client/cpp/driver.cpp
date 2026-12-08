@@ -429,7 +429,7 @@ http::ClientConfig make_config(const diff_client::ClientSpec &spec) {
         if (!spec.ca_file.empty()) {
             cfg.ca_file = spec.ca_file;
         }
-        cfg.cert_chain_file = spec.cert_chain_file;
+        cfg.certificate_chain_file = spec.cert_chain_file;
         cfg.private_key_file = spec.private_key_file;
     }
     if (spec.max_body_bytes != 0) {

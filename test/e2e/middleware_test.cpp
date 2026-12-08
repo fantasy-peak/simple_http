@@ -330,7 +330,7 @@ int main() {
     // --- CORS -----------------------------------------------------------------
     {
         TestServer server;
-        server.router().use(middleware::make_cors_middleware(middleware::CorsConfig{
+        server.router().use(middleware::cors(middleware::CorsConfig{
             .allow_origins = {"https://app.example"},
             .allow_credentials = true,
             .allow_methods = {"GET", "POST"},
@@ -401,7 +401,7 @@ int main() {
     // Credentials with an empty allowlist must fail closed.
     {
         TestServer server;
-        server.router().use(middleware::make_cors_middleware(middleware::CorsConfig{.allow_credentials = true}));
+        server.router().use(middleware::cors(middleware::CorsConfig{.allow_credentials = true}));
         server.router().get(
             "/thing", [](coro::Request &, coro::Response &response) -> coro::Task { co_await response.send("thing"); });
         if (start(server, "cors-fail-closed")) {
