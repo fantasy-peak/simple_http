@@ -34,7 +34,9 @@ router.get("/hello", [](Request &, Response &res) -> Task {
   HTTP 与 SOCKS5 代理。
 - **Web 框架**：路径模板、中间件链、类型化提取器、校验器、会话、CSRF、
   JWT/JWKS、限流、CORS、压缩。
-- **OpenAPI**：按路由声明生成 OAS 3.1 文档，可选 Swagger UI。
+- **OpenAPI**：按路由声明生成 OAS 3.1 文档（组件按 C++ 类型名命名，
+  `required` 由 nullable 字段推导，schema 注解提供 format/边界/示例），
+  可选 Swagger UI。
 - **可预期的错误模型**：`std::error_code` + `Result<T...>`；库内部不以异常
   做控制流。
 - **一个连接上下文一个线程**：请求路径无锁；对象仅限 owner 线程；
@@ -406,7 +408,7 @@ test/run.sh unit '[h2]'
 
 ## 状态与限制
 
-版本 `0.9.1`，尚未到 1.0：API 仍可能调整。已知限制包括：
+版本 `0.9.2`，尚未到 1.0：API 仍可能调整。已知限制包括：
 
 - HTTP/3 服务端不支持 WebSocket、请求 trailers、`Expect: 100-continue` 与
   push；HTTP/3 客户端不支持代理、请求 trailers 与 1xx。

@@ -19,16 +19,22 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <deque>
 #include <glaze/glaze.hpp>
 #include <glaze/json/schema.hpp>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -46,9 +52,11 @@ namespace openapi {
 // `#/$defs/...` references. Spliced into an OpenAPI document those references
 // resolve against the document root, where no `$defs` exists — swagger-ui's
 // resolver fails loudly on every `$ref`. So schemas are generated here by hand
-// from glaze's reflection (field names, order and types): inline, ref-free,
-// a narrow JSON Schema subset every Swagger UI can render. glaze still drives
-// it — the types themselves need no metadata.
+// from glaze's reflection: nested types inline, top-level models hoisted into
+// components.schemas under their C++ type name and referenced from the
+// document root. Object properties emit `required` for every non-nullable
+// field, matching glaze's error_on_missing_keys rule; glz::schema annotations
+// supply formats, bounds, examples and enum values.
 
 namespace schema_detail {
 template <typename T> struct is_optional : std::false_type {};
@@ -56,32 +64,204 @@ template <typename U> struct is_optional<std::optional<U>> : std::true_type {};
 template <typename T> struct is_vector : std::false_type {};
 template <typename U, typename A> struct is_vector<std::vector<U, A>> : std::true_type {};
 
+inline void emit_schema_number(JsonOut &j, std::string_view key, const glz::schema::schema_number &value) {
+    if (value.ptr == nullptr) {
+        return;
+    }
+    j.key(key);
+    std::visit(
+        [&j](auto number) {
+            using V = std::decay_t<decltype(number)>;
+            if constexpr (std::is_same_v<V, std::int64_t>) {
+                j.integer(number);
+            } else if constexpr (std::is_same_v<V, std::uint64_t>) {
+                j.uinteger(number);
+            } else {
+                j.number(static_cast<double>(number));
+            }
+        },
+        *value.ptr);
+}
+
+// defaultValue / constant accept any JSON scalar.
+inline void emit_schema_any(JsonOut &j, std::string_view key, const glz::schema::schema_any &value) {
+    if (value.index() == 0) { // monostate = not set
+        return;
+    }
+    j.key(key);
+    std::visit(
+        [&j](auto scalar) {
+            using V = std::decay_t<decltype(scalar)>;
+            if constexpr (std::is_same_v<V, bool>) {
+                j.boolean(scalar);
+            } else if constexpr (std::is_same_v<V, std::int64_t>) {
+                j.integer(scalar);
+            } else if constexpr (std::is_same_v<V, std::uint64_t>) {
+                j.uinteger(scalar);
+            } else if constexpr (std::is_same_v<V, double>) {
+                j.number(scalar);
+            } else if constexpr (std::is_same_v<V, std::string_view>) {
+                j.str(scalar);
+            }
+        },
+        value);
+}
+
+inline std::string_view defined_format_name(glz::detail::defined_formats format) {
+    constexpr const auto &keys = glz::meta<glz::detail::defined_formats>::keys;
+    constexpr const auto &values = glz::meta<glz::detail::defined_formats>::value;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (values[i] == format) {
+            return keys[i];
+        }
+    }
+    return {};
+}
+
 // A field's glaze_json_schema decoration: the annotation struct may name a
 // subset of the data fields, so the match is by member name, not by index.
-// Emits description and enum list — enough to make a field readable and to
-// give swagger-ui a dropdown.
-template <typename T> void render_field_annotations(JsonOut &j, std::string_view field_name) {
+// Mirrors the metadata/validation keywords glz::schema exposes; utoipa's field
+// attributes cover the same ground.
+template <typename T, typename F> void render_field_annotations(JsonOut &j, std::string_view field_name) {
     if constexpr (requires { typename T::glaze_json_schema; }) {
         using Ann = typename T::glaze_json_schema;
         Ann ann{};
         std::size_t i = 0;
         glz::for_each_field(ann, [&](auto &a) {
-            if (std::string_view{glz::reflect<Ann>::keys[i]} == field_name) {
-                if constexpr (requires { a.description; }) {
-                    if (a.description.has_value()) {
-                        j.key("description");
-                        j.str(a.description.value());
+            if (std::string_view{glz::reflect<Ann>::keys[i]} != field_name) {
+                ++i;
+                return;
+            }
+            if constexpr (requires { a.title; }) {
+                if (a.title.has_value()) {
+                    j.key("title");
+                    j.str(a.title.value());
+                }
+            }
+            if constexpr (requires { a.description; }) {
+                if (a.description.has_value()) {
+                    j.key("description");
+                    j.str(a.description.value());
+                }
+            }
+            if constexpr (requires { a.defaultValue; }) {
+                if (a.defaultValue.ptr) {
+                    emit_schema_any(j, "default", *a.defaultValue);
+                }
+            }
+            if constexpr (requires { a.deprecated; }) {
+                if (a.deprecated.has_value()) {
+                    j.key("deprecated");
+                    j.boolean(*a.deprecated);
+                }
+            }
+            if constexpr (requires { a.readOnly; }) {
+                if (a.readOnly.has_value()) {
+                    j.key("readOnly");
+                    j.boolean(*a.readOnly);
+                }
+            }
+            if constexpr (requires { a.writeOnly; }) {
+                if (a.writeOnly.has_value()) {
+                    j.key("writeOnly");
+                    j.boolean(*a.writeOnly);
+                }
+            }
+            if constexpr (requires { a.constant; }) {
+                if (a.constant.ptr) {
+                    emit_schema_any(j, "const", *a.constant);
+                }
+            }
+            if constexpr (requires { a.examples; }) {
+                if (a.examples.ptr) {
+                    j.key("examples");
+                    j.begin_array();
+                    for (const auto example : *a.examples) {
+                        j.str(example);
+                    }
+                    j.end_array();
+                }
+            }
+            if constexpr (requires { a.format; }) {
+                if (a.format.has_value()) {
+                    const std::string_view format = defined_format_name(*a.format);
+                    if (!format.empty()) {
+                        j.key("format");
+                        j.str(format);
                     }
                 }
-                if constexpr (requires { a.enumeration; }) {
-                    if (a.enumeration.ptr) {
-                        j.key("enum");
-                        j.begin_array();
-                        for (const auto e : *a.enumeration.ptr) {
-                            j.str(e);
-                        }
-                        j.end_array();
+            }
+            if constexpr (requires { a.minLength; }) {
+                if (a.minLength.ptr) {
+                    j.key("minLength");
+                    j.uinteger(*a.minLength);
+                }
+            }
+            if constexpr (requires { a.maxLength; }) {
+                if (a.maxLength.ptr) {
+                    j.key("maxLength");
+                    j.uinteger(*a.maxLength);
+                }
+            }
+            if constexpr (requires { a.pattern; }) {
+                if (a.pattern.has_value()) {
+                    j.key("pattern");
+                    j.str(a.pattern.value());
+                }
+            }
+            if constexpr (requires { a.minimum; }) {
+                emit_schema_number(j, "minimum", a.minimum);
+            }
+            if constexpr (requires { a.maximum; }) {
+                emit_schema_number(j, "maximum", a.maximum);
+            }
+            if constexpr (requires { a.exclusiveMinimum; }) {
+                emit_schema_number(j, "exclusiveMinimum", a.exclusiveMinimum);
+            }
+            if constexpr (requires { a.exclusiveMaximum; }) {
+                emit_schema_number(j, "exclusiveMaximum", a.exclusiveMaximum);
+            }
+            if constexpr (requires { a.multipleOf; }) {
+                emit_schema_number(j, "multipleOf", a.multipleOf);
+            }
+            if constexpr (requires { a.minProperties; }) {
+                if (a.minProperties.ptr) {
+                    j.key("minProperties");
+                    j.uinteger(*a.minProperties);
+                }
+            }
+            if constexpr (requires { a.maxProperties; }) {
+                if (a.maxProperties.ptr) {
+                    j.key("maxProperties");
+                    j.uinteger(*a.maxProperties);
+                }
+            }
+            if constexpr (requires { a.minItems; }) {
+                if (a.minItems.ptr) {
+                    j.key("minItems");
+                    j.uinteger(*a.minItems);
+                }
+            }
+            if constexpr (requires { a.maxItems; }) {
+                if (a.maxItems.ptr) {
+                    j.key("maxItems");
+                    j.uinteger(*a.maxItems);
+                }
+            }
+            if constexpr (requires { a.uniqueItems; }) {
+                if (a.uniqueItems.has_value()) {
+                    j.key("uniqueItems");
+                    j.boolean(*a.uniqueItems);
+                }
+            }
+            if constexpr (requires { a.enumeration; }) {
+                if (!glz::glaze_enum_t<F> && a.enumeration.ptr) {
+                    j.key("enum");
+                    j.begin_array();
+                    for (const auto value : *a.enumeration.ptr) {
+                        j.str(value);
                     }
+                    j.end_array();
                 }
             }
             ++i;
@@ -112,17 +292,64 @@ template <typename T> struct is_map : std::false_type {};
 template <typename K, typename V> struct is_map<std::map<K, V>> : std::true_type {};
 template <typename K, typename V> struct is_map<std::unordered_map<K, V>> : std::true_type {};
 
+template <typename T> struct is_set : std::false_type {};
+template <typename T, typename C, typename A> struct is_set<std::set<T, C, A>> : std::true_type {};
+template <typename T, typename H, typename E, typename A>
+struct is_set<std::unordered_set<T, H, E, A>> : std::true_type {};
+
+template <typename T> struct is_sequence : std::false_type {};
+template <typename T, typename A> struct is_sequence<std::deque<T, A>> : std::true_type {};
+template <typename T, typename A> struct is_sequence<std::list<T, A>> : std::true_type {};
+
 template <typename T> struct is_variant : std::false_type {};
 template <typename... A> struct is_variant<std::variant<A...>> : std::true_type {};
 
-template <typename T, typename... Seen> void emit_type(JsonOut &j, type_list<Seen...> seen = {}, std::size_t depth = 0);
+template <typename T> struct is_time_point : std::false_type {};
+template <typename Clock, typename Duration>
+struct is_time_point<std::chrono::time_point<Clock, Duration>> : std::true_type {};
+
+// glaze's requiredness rule: with error_on_missing_keys a member is required
+// unless it is nullable; meta<T>::requires_key may override it per field.
+template <typename T, typename F> constexpr bool field_required(std::string_view key) {
+    if constexpr (requires { glz::meta<T>::requires_key(key, glz::nullable_like<F>); }) {
+        return glz::meta<T>::requires_key(key, glz::nullable_like<F>);
+    } else {
+        return !glz::nullable_like<F>;
+    }
+}
+
+// Whether a field's annotation declares `format`, so emit_type leaves its
+// type-derived format out and the annotation wins (no duplicate key).
+template <typename T> bool annotation_has_format(std::string_view field_name) {
+    if constexpr (requires { typename T::glaze_json_schema; }) {
+        using Ann = typename T::glaze_json_schema;
+        Ann ann{};
+        bool found = false;
+        std::size_t i = 0;
+        glz::for_each_field(ann, [&](auto &a) {
+            if (std::string_view{glz::reflect<Ann>::keys[i]} == field_name) {
+                if constexpr (requires { a.format; }) {
+                    found = a.format.has_value();
+                }
+            }
+            ++i;
+        });
+        return found;
+    } else {
+        return false;
+    }
+}
+
+template <typename T, typename... Seen>
+void emit_type(JsonOut &j, type_list<Seen...> seen = {}, std::size_t depth = 0, bool skip_default_format = false);
 
 // The value-or-null shape used by optional and the owning pointers.
-template <typename V, typename... Seen> void emit_nullable(JsonOut &j, type_list<Seen...> seen, std::size_t depth) {
+template <typename V, typename... Seen>
+void emit_nullable(JsonOut &j, type_list<Seen...> seen, std::size_t depth, bool skip_default_format = false) {
     j.key("anyOf");
     j.begin_array();
     j.begin_object();
-    emit_type<V>(j, seen, depth + 1);
+    emit_type<V>(j, seen, depth + 1, skip_default_format);
     j.end_object();
     j.begin_object();
     j.key("type");
@@ -139,10 +366,20 @@ void emit_variant(JsonOut &j, type_list<Seen...> seen, std::size_t depth, std::i
     j.end_array();
 }
 
+// OpenAPI's standard integer formats, the same int32/int64 split utoipa emits.
+template <typename D> constexpr std::string_view integer_format() {
+    if constexpr (std::is_signed_v<D>) {
+        return sizeof(D) <= 4 ? std::string_view{"int32"} : std::string_view{"int64"};
+    } else {
+        return sizeof(D) <= 4 ? std::string_view{"uint32"} : std::string_view{"uint64"};
+    }
+}
+
 // Writes the JSON Schema *content* of an already-open object for type T: the
 // "type"/"anyOf"/"items"/"properties" keys, never the enclosing braces.
 // Nothing here relies on glaze's schema output — only its reflection.
-template <typename T, typename... Seen> void emit_type(JsonOut &j, type_list<Seen...> seen, std::size_t depth) {
+template <typename T, typename... Seen>
+void emit_type(JsonOut &j, type_list<Seen...> seen, std::size_t depth, bool skip_default_format) {
     using D = std::remove_cvref_t<T>;
     // A type already on this path is recursive: close it as "any" rather than
     // expanding forever. The depth check is a backstop for pathologically deep
@@ -166,23 +403,69 @@ template <typename T, typename... Seen> void emit_type(JsonOut &j, type_list<See
         } else if constexpr (std::is_integral_v<D>) {
             j.key("type");
             j.str("integer");
+            constexpr std::string_view format = integer_format<D>();
+            if constexpr (!format.empty()) {
+                if (!skip_default_format) {
+                    j.key("format");
+                    j.str(format);
+                }
+            }
         } else if constexpr (std::is_floating_point_v<D>) {
             j.key("type");
             j.str("number");
+            if (!skip_default_format) {
+                j.key("format");
+                j.str(std::is_same_v<D, float> ? "float" : "double");
+            }
         } else if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::string_view>) {
             j.key("type");
             j.str("string");
         } else if constexpr (std::is_enum_v<D>) {
-            // The enumerators are not recoverable without per-type glaze metadata;
-            // a string schema is still valid and, unlike the old aggregate branch,
-            // compiles.
             j.key("type");
             j.str("string");
+            // glz::meta<T> enumerate(...) makes the wire values recoverable.
+            if constexpr (glz::glaze_enum_t<D>) {
+                j.key("enum");
+                j.begin_array();
+                for (std::size_t i = 0; i < glz::reflect<D>::size; ++i) {
+                    j.str(std::string_view{glz::reflect<D>::keys[i]});
+                }
+                j.end_array();
+            }
+        } else if constexpr (is_time_point<D>::value) {
+            j.key("type");
+            j.str("string");
+            if (!skip_default_format) {
+                j.key("format");
+                j.str("date-time");
+            }
         } else if constexpr (is_optional<D>::value) {
-            emit_nullable<typename D::value_type>(j, next_list{}, depth);
+            emit_nullable<typename D::value_type>(j, next_list{}, depth, skip_default_format);
         } else if constexpr (is_shared_ptr<D>::value || is_unique_ptr<D>::value) {
-            emit_nullable<typename D::element_type>(j, next_list{}, depth);
+            emit_nullable<typename D::element_type>(j, next_list{}, depth, skip_default_format);
         } else if constexpr (is_vector<D>::value || is_std_array<D>::value) {
+            j.key("type");
+            j.str("array");
+            j.key("items");
+            j.begin_object();
+            emit_type<typename D::value_type>(j, next_list{}, depth + 1);
+            j.end_object();
+            if constexpr (is_std_array<D>::value) {
+                j.key("minItems");
+                j.uinteger(std::tuple_size_v<D>);
+                j.key("maxItems");
+                j.uinteger(std::tuple_size_v<D>);
+            }
+        } else if constexpr (is_set<D>::value) {
+            j.key("type");
+            j.str("array");
+            j.key("uniqueItems");
+            j.boolean(true);
+            j.key("items");
+            j.begin_object();
+            emit_type<typename D::value_type>(j, next_list{}, depth + 1);
+            j.end_object();
+        } else if constexpr (is_sequence<D>::value) {
             j.key("type");
             j.str("array");
             j.key("items");
@@ -202,21 +485,36 @@ template <typename T, typename... Seen> void emit_type(JsonOut &j, type_list<See
             j.key("type");
             j.str("object");
             if constexpr (std::is_default_constructible_v<D>) {
-                // One property per reflected field.
+                // One property per reflected field; glaze's own requiredness
+                // rule is mirrored so the document matches
+                // error_on_missing_keys (non-nullable fields are required).
+                std::vector<std::string_view> required_fields;
                 j.key("properties");
                 j.begin_object();
                 D dummy{};
                 std::size_t field_index = 0;
                 glz::for_each_field(dummy, [&](auto &field) {
                     using F = std::remove_cvref_t<decltype(field)>;
-                    j.key(std::string_view{glz::reflect<D>::keys[field_index]});
+                    const std::string_view field_name{glz::reflect<D>::keys[field_index]};
+                    j.key(field_name);
                     j.begin_object();
-                    emit_type<F>(j, next_list{}, depth + 1);
-                    render_field_annotations<D>(j, std::string_view{glz::reflect<D>::keys[field_index]});
+                    emit_type<F>(j, next_list{}, depth + 1, annotation_has_format<D>(field_name));
+                    render_field_annotations<D, F>(j, field_name);
                     j.end_object();
+                    if (field_required<D, F>(field_name)) {
+                        required_fields.push_back(field_name);
+                    }
                     ++field_index;
                 });
                 j.end_object();
+                if (!required_fields.empty()) {
+                    j.key("required");
+                    j.begin_array();
+                    for (const auto field_name : required_fields) {
+                        j.str(field_name);
+                    }
+                    j.end_array();
+                }
             }
             // A non-default-constructible aggregate is documented as an open object:
             // reflection needs an instance, and refusing to compile would be worse.
@@ -238,6 +536,11 @@ template <typename T> std::string schema_json() {
     j.end_object();
     return std::move(j).take();
 }
+
+// The type's glaze name ("ns::Pet", "std::vector<...>"). OpenApiSpec turns it
+// into a components.schemas key; utoipa/swaggo name components after the type
+// the same way.
+template <typename T> std::string schema_name() { return std::string{glz::name_v<std::remove_cvref_t<T>>}; }
 
 // --- request-body validation (400 / 422)
 // -------------------------------------- The outcome of validating a request
@@ -346,14 +649,14 @@ template <typename T> ResponseHeader response_header(std::string description = {
 //                   .error<Conflict>(status::conflict, "name taken"));
 template <typename T>
 Response resp(int status, std::string description = {}, std::string content_type = "application/json") {
-    return Response{status, std::move(description), std::move(content_type), schema_json<T>()};
+    return Response{status, std::move(description), std::move(content_type), schema_json<T>(), {}, schema_name<T>()};
 }
 
 // utoipa's params(IntoParams): a parameter declaration. The name and location
 // are explicit (C++23 reflection cannot derive member names into parameters),
 // but the schema still comes from the type automatically:
 //     openapi::query<std::string>("q", {.description = "search term"}),
-//     openapi::path<std::int64_t>("id", {.required = true}),
+//     openapi::path<std::int64_t>("id"),  // path params are always required
 //     openapi::header<std::string>("x-token", {.required = true})
 struct ParamOptions {
     bool required{false};
@@ -370,6 +673,9 @@ template <typename T> Param query(std::string name, ParamOptions opts = {}) {
     return detail::make_param<T>(std::move(name), ParamIn::Query, std::move(opts));
 }
 template <typename T> Param path(std::string name, ParamOptions opts = {}) {
+    // OAS requires every path parameter to be required; a caller cannot
+    // accidentally emit an invalid document.
+    opts.required = true;
     return detail::make_param<T>(std::move(name), ParamIn::Path, std::move(opts));
 }
 template <typename T> Param header(std::string name, ParamOptions opts = {}) {
@@ -419,11 +725,13 @@ class Operation {
     // --- typed slots: the type is reduced to its schema string right here ---
     template <typename T> Operation &request_body() {
         m_request_schema = schema_json<T>();
+        m_request_schema_name = schema_name<T>();
         return *this;
     }
     // The success response body and status (200 unless declared otherwise).
     template <typename T> Operation &response(int status = 200) {
         m_response_schema = schema_json<T>();
+        m_response_schema_name = schema_name<T>();
         m_info.success_status = status;
         return *this;
     }
@@ -517,6 +825,8 @@ class Operation {
     const OperationInfo &info() const { return m_info; }
     const std::string &request_schema() const { return m_request_schema; }
     const std::string &response_schema() const { return m_response_schema; }
+    const std::string &request_schema_name() const { return m_request_schema_name; }
+    const std::string &response_schema_name() const { return m_response_schema_name; }
     const std::vector<Param> &params() const { return m_params; }
     const std::vector<Response> &extras() const { return m_extras; }
     // Whether the path-parameter struct (when one was declared) matches the
@@ -529,6 +839,8 @@ class Operation {
     OperationInfo m_info;
     std::string m_request_schema;
     std::string m_response_schema;
+    std::string m_request_schema_name;
+    std::string m_response_schema_name;
     std::vector<Param> m_params;
     std::vector<Response> m_extras;
     std::vector<std::string> m_path_field_names;
@@ -546,7 +858,7 @@ inline void record_operation(OpenApiSpec &spec, const Operation &op, const std::
     std::vector<Param> params = op.params();
     merge_path_params(params, path);
     spec.add_operation(methods, path, op.info(), op.request_schema(), op.response_schema(), std::move(params),
-                       op.extras());
+                       op.extras(), op.request_schema_name(), op.response_schema_name());
 }
 
 } // namespace openapi

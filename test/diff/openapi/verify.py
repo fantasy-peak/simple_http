@@ -220,6 +220,34 @@ def check_document(reporter: Reporter, document: dict) -> None:
     reporter.check(not (documented & UNDOCUMENTED),
                    "undocumented route is absent from the document")
 
+    # --- schema shape ------------------------------------------------------
+    # Object schemas follow glaze's requiredness rule: non-nullable fields are
+    # required, std::optional fields are not. A generated client must be able
+    # to distinguish them.
+    schemas = (document.get("components") or {}).get("schemas") or {}
+    reporter.check(
+        not any(name.startswith("schema_") for name in schemas),
+        "components.schemas are named after their types",
+        ", ".join(sorted(schemas)),
+    )
+    for name, required_fields in {
+        "Pet": ["id", "name", "status"],
+        "CreatePetReq": ["name"],
+        "CreateOrderReq": ["pet_id"],
+    }.items():
+        reporter.check(
+            (schemas.get(name) or {}).get("required") == required_fields,
+            f"{name} required fields are explicit",
+            f"got {(schemas.get(name) or {}).get('required')}",
+        )
+    reporter.check(
+        "format" in ((schemas.get("Pet") or {}).get("properties", {}).get("id") or {}),
+        "integer fields carry an int format",
+    )
+
+    for template, methods in paths.items():
+        reporter.check("connect" not in methods, f"{template} has no CONNECT path-item key")
+
     # --- $ref integrity ----------------------------------------------------
     refs = list(walk_refs(document))
     missing = []

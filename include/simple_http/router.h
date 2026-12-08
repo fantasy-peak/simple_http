@@ -15,6 +15,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <stdexcept>
@@ -270,9 +271,14 @@ class Router {
     Router &serve_openapi(std::string path = "/openapi.json") {
         verify_openapi();
         auto spec = m_openapi;
-        add(Method::Get, std::move(path), [spec](Request &, Response &res) -> capy::task<void> {
+        // Routes are frozen once the server starts; render once on the first
+        // request and serve the same bytes to every worker thereafter.
+        auto document = std::make_shared<std::string>();
+        auto rendered = std::make_shared<std::once_flag>();
+        add(Method::Get, std::move(path), [spec, document, rendered](Request &, Response &res) -> capy::task<void> {
+            std::call_once(*rendered, [&] { *document = spec->render_json(); });
             res.status(status::ok).content_type(mime::app_json);
-            co_await res.send(spec->render_json());
+            co_await res.send(*document);
         });
         return *this;
     }

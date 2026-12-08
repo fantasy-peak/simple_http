@@ -4,7 +4,7 @@
 头文件注释、README 或本文与代码冲突时以代码为准，并顺手修正文档。
 
 - 最后核对：2026-12-08
-- 版本：`0.9.1`（`include/simple_http/core/version.h`）
+- 版本：`0.9.2`（`include/simple_http/core/version.h`）
 
 ---
 
@@ -12,7 +12,7 @@
 
 | 项 | 当前值 |
 |---|---|
-| 版本 | `0.9.1` |
+| 版本 | `0.9.2` |
 | 形态 | 纯头文件；`include/` 下没有 `.cpp` |
 | 入口头 | `#include <simple_http.h>` |
 | 最低标准 | C++23 |
@@ -448,6 +448,11 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 
 - 只有带 `openapi::doc()` 的路由进入文档；`{name}` 必须与 `path_params<T>`
   的字段名一致；regex 路由不能附带 descriptor。
+- 对象 schema 的 `required` 按 glaze 规则生成（非 nullable 字段必需，与
+  `error_on_missing_keys` 一致）；组件按 `glz::name_v<T>` 写入
+  `components.schemas`，`path<T>()` 强制 `required: true`。
+- 一个 descriptor 挂多个 method 时 operationId 自动加 `_<method>` 后缀；
+  `Method::Connect`（WebSocket 升级）不是合法的 OAS path-item key，不写入文档。
 - JSON 辅助：`json.h` 的 `async_read_json_body` / `async_write_json`；错误体：
   `error_body.h` 的 `JsonError` / `ProblemDetails`。
 - multipart：

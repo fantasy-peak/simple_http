@@ -12,6 +12,10 @@
 // by hand here.
 
 #include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <cstdint>
 #include <map>
 #include <string>
 #include <string_view>
@@ -100,6 +104,9 @@ struct Response {
     std::string content_type{"application/json"};
     std::string schema; // raw JSON; empty = no body declared
     std::vector<std::pair<std::string, ResponseHeader>> headers;
+    // Suggested components.schemas name (glz::name_v<T>); empty falls back to a
+    // synthetic schema_N.
+    std::string schema_name;
 };
 
 // A minimal JSON emitter for the fixed document shape. Two value kinds:
@@ -125,6 +132,25 @@ class JsonOut {
     void boolean(bool b) {
         value_();
         m_out.append(b ? "true" : "false");
+    }
+    void integer(std::int64_t v) {
+        value_();
+        m_out += std::to_string(v);
+    }
+    void uinteger(std::uint64_t v) {
+        value_();
+        m_out += std::to_string(v);
+    }
+    void number(double v) {
+        value_();
+        constexpr std::size_t buffer_size{64};
+        std::array<char, buffer_size> buffer{};
+        const auto [end, ec] = std::to_chars(buffer.begin(), buffer.end(), v);
+        if (ec == std::errc{}) {
+            m_out.append(buffer.data(), end);
+        } else {
+            m_out += '0';
+        }
     }
     void begin_object() {
         value_();
@@ -185,7 +211,7 @@ class JsonOut {
     bool m_after_key{false};
 };
 
-// The OAS 3.0 document collected from typed routes. Immutable once rendered:
+// The OAS 3.1 document collected from typed routes. Immutable once rendered:
 // the typed route overloads append operations, and render_json() reads them
 // all.
 class OpenApiSpec {
@@ -210,10 +236,12 @@ class OpenApiSpec {
     // `params` the operation's parameters (utoipa's params(...)).
     void add_operation(const std::vector<Method> &methods, std::string path, OperationInfo info,
                        std::string request_schema, std::string response_schema, std::vector<Param> params = {},
-                       std::vector<Response> extras = {}) {
+                       std::vector<Response> extras = {}, std::string request_schema_name = {},
+                       std::string response_schema_name = {}) {
         auto &ops = m_paths[std::move(path)];
         ops.push_back(Operation{methods, std::move(info), std::move(request_schema), std::move(response_schema),
-                                std::move(params), std::move(extras)});
+                                std::move(params), std::move(extras), std::move(request_schema_name),
+                                std::move(response_schema_name)});
     }
 
     // A components.securitySchemes entry — utoipa's
@@ -237,24 +265,45 @@ class OpenApiSpec {
     }
 
     // Renders the whole document as compact JSON (OAS 3.1.0). Object schemas
-    // are hoisted into components.schemas with synthetic names and referenced
-    // by $ref (swagger resolves #/components/schemas/... from the document
-    // root); scalars stay inline. Paths are sorted for determinism; operations
-    // keep registration order.
+    // are hoisted into components.schemas under their producer-supplied type
+    // name (schema_N when unnamed) and referenced by $ref; scalars stay inline.
+    // Request, success and error bodies all share the component table. Paths
+    // are sorted for determinism; operations keep registration order.
     std::string render_json() const {
-        // Pass 1: collect object schemas to hoist into components.
-        std::map<std::string, std::string> component_names; // schema JSON -> "schema_N"
-        std::size_t component_count = 0;
-        auto hoist = [&](const std::string &schema) {
-            if (schema.find("\"properties\"") != std::string::npos &&
-                component_names.find(schema) == component_names.end()) {
-                component_names[schema] = "schema_" + std::to_string(component_count++);
+        // Pass 1: collect object schemas to hoist into components. A schema
+        // keeps the type name its producer supplied (glz::name_v<T>, sanitized
+        // to the OAS component-key alphabet); unnamed schemas fall back to
+        // schema_N in registration order.
+        std::map<std::string, std::string> component_names; // schema JSON -> component key
+        std::map<std::string, std::string> used_names;      // component key -> schema JSON
+        std::vector<std::pair<std::string, std::string>> components;
+        std::size_t synthetic_count = 0;
+        auto hoist = [&](const std::string &schema, std::string_view suggested) {
+            if (schema.find("\"properties\"") == std::string::npos || component_names.contains(schema)) {
+                return;
             }
+            std::string name = suggested.empty() ? std::string{} : component_name(suggested);
+            if (name.empty()) {
+                name = "schema_" + std::to_string(synthetic_count++);
+            }
+            if (const auto it = used_names.find(name); it != used_names.end() && it->second != schema) {
+                const std::string base = name;
+                std::size_t suffix = 2;
+                do {
+                    name = base + "_" + std::to_string(suffix++);
+                } while (used_names.contains(name) && used_names[name] != schema);
+            }
+            used_names[name] = schema;
+            component_names[schema] = name;
+            components.emplace_back(std::move(name), schema);
         };
         for (const auto &[path, ops] : m_paths) {
             for (const auto &op : ops) {
-                hoist(op.request_schema);
-                hoist(op.response_schema);
+                hoist(op.request_schema, op.request_schema_name);
+                hoist(op.response_schema, op.response_schema_name);
+                for (const auto &extra : op.extras) {
+                    hoist(extra.schema, extra.schema_name);
+                }
             }
         }
         JsonOut j;
@@ -277,7 +326,7 @@ class OpenApiSpec {
             j.end_object();
             j.end_array();
         }
-        if (!m_security_schemes.empty() || !component_names.empty()) {
+        if (!m_security_schemes.empty() || !components.empty()) {
             j.key("components");
             j.begin_object();
             if (!m_security_schemes.empty()) {
@@ -304,10 +353,10 @@ class OpenApiSpec {
                 }
                 j.end_object();
             }
-            if (!component_names.empty()) {
+            if (!components.empty()) {
                 j.key("schemas");
                 j.begin_object();
-                for (const auto &[schema, name] : component_names) {
+                for (const auto &[name, schema] : components) {
                     j.key(name);
                     j.raw(schema);
                 }
@@ -322,10 +371,20 @@ class OpenApiSpec {
             j.begin_object();
             std::vector<std::string_view> emitted_methods;
             for (const auto &op : ops) {
+                // A descriptor attached to several methods is one operation
+                // shape; give each an operationId suffix so the document-wide
+                // uniqueness requirement holds. Method::Connect (h2 extended
+                // CONNECT/WebSocket) is not a valid OAS path-item key.
+                std::size_t renderable_methods = 0;
+                for (const Method candidate : op.methods) {
+                    if (candidate != Method::Connect && !method_name_lower(candidate).empty()) {
+                        ++renderable_methods;
+                    }
+                }
                 for (Method m : op.methods) {
                     const std::string_view method = method_name_lower(m);
-                    if (method.empty()) {
-                        continue; // Method::Unknown is not an operation
+                    if (method.empty() || m == Method::Connect) {
+                        continue; // Method::Unknown / CONNECT are not OAS operations
                     }
                     if (std::find(emitted_methods.begin(), emitted_methods.end(), method) != emitted_methods.end()) {
                         continue; // one operation object per method key
@@ -349,7 +408,11 @@ class OpenApiSpec {
                     }
                     if (!op.info.operation_id.empty()) {
                         j.key("operationId");
-                        j.str(op.info.operation_id);
+                        if (renderable_methods > 1) {
+                            j.str(op.info.operation_id + "_" + std::string(method));
+                        } else {
+                            j.str(op.info.operation_id);
+                        }
                     }
                     if (op.info.deprecated) {
                         j.key("deprecated");
@@ -440,7 +503,28 @@ class OpenApiSpec {
         std::string response_schema; // raw JSON; empty = no success body declared
         std::vector<Param> params;
         std::vector<Response> extras; // declared error / other responses
+        std::string request_schema_name;
+        std::string response_schema_name;
     };
+
+    // OAS component keys are limited to [A-Za-z0-9._-]; glz::name_v<T> may carry
+    // "ns::Type" or template punctuation, so normalize those characters.
+    static std::string component_name(std::string_view raw) {
+        std::string out;
+        out.reserve(raw.size());
+        for (std::size_t i = 0; i < raw.size(); ++i) {
+            const char c = raw[i];
+            if (c == ':' && i + 1 < raw.size() && raw[i + 1] == ':') {
+                out += '.';
+                ++i;
+            } else if (std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '.' || c == '_' || c == '-') {
+                out += c;
+            } else {
+                out += '_';
+            }
+        }
+        return out;
+    }
 
     static constexpr std::string_view param_in_string(ParamIn in) noexcept {
         switch (in) {

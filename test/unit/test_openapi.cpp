@@ -8,10 +8,12 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <variant>
 #include <vector>
@@ -50,6 +52,26 @@ struct RecursiveNode {
 
 enum class Color { red, green, blue };
 
+enum class Shade { light, dark };
+
+// A type that exercises the schema keywords and standard formats.
+struct RichTypes {
+    std::int64_t id{};
+    std::chrono::system_clock::time_point when{};
+    std::set<int> tags;
+    std::array<int, 3> points{};
+    Shade shade{};
+    struct glaze_json_schema {
+        glz::schema id{
+            .examples = std::vector<std::string_view>{"x"}, .format = glz::detail::defined_formats::uuid, .minimum = 1};
+    };
+};
+
+struct RequiredReq {
+    std::string name;
+    std::optional<int> age;
+};
+
 // The common shapes the schema emitter must map to a real JSON type.
 struct CommonTypes {
     Color color{};
@@ -61,6 +83,11 @@ struct CommonTypes {
 };
 
 } // namespace openapi_types
+
+template <> struct glz::meta<openapi_types::Shade> {
+    using enum openapi_types::Shade;
+    static constexpr auto value = glz::enumerate(light, dark);
+};
 
 namespace {
 
@@ -223,12 +250,17 @@ TEST_CASE("openapi: a recursive type is documented without recursing forever", "
 TEST_CASE("openapi: enum, map, array, variant, shared_ptr and char get real schemas", "[openapi]") {
     const std::string schema = openapi::schema_json<openapi_types::CommonTypes>();
     CHECK(schema.find(R"("color":{"type":"string"})") != std::string::npos);
-    CHECK(schema.find(R"("counts":{"type":"object","additionalProperties":{"type":"integer"}})") != std::string::npos);
-    CHECK(schema.find(R"("triple":{"type":"array","items":{"type":"integer"}})") != std::string::npos);
-    CHECK(schema.find(R"("choice":{"anyOf":[{"type":"integer"},{"type":"string"}]})") != std::string::npos);
-    CHECK(schema.find(
-              R"("owner":{"anyOf":[{"type":"object","properties":{"error":{"type":"string"}}},{"type":"null"}]})") !=
+    CHECK(schema.find(R"("counts":{"type":"object","additionalProperties":{"type":"integer","format":"int64"}})") !=
           std::string::npos);
+    CHECK(schema.find(
+              R"("triple":{"type":"array","items":{"type":"integer","format":"int32"},"minItems":3,"maxItems":3})") !=
+          std::string::npos);
+    CHECK(schema.find(R"("choice":{"anyOf":[{"type":"integer","format":"int32"},{"type":"string"}]})") !=
+          std::string::npos);
+    CHECK(
+        schema.find(
+            R"("owner":{"anyOf":[{"type":"object","properties":{"error":{"type":"string"}},"required":["error"]},{"type":"null"}]})") !=
+        std::string::npos);
     CHECK(schema.find(R"("letter":{"type":"string"})") != std::string::npos);
 }
 
@@ -265,8 +297,7 @@ TEST_CASE("openapi: parameters and security render utoipa-style", "[openapi]") {
                        {openapi::resp<ErrorBody>(400, "bad request")});
 
     const std::string doc = spec.render_json();
-    CHECK(doc.find(R"("components":{"securitySchemes":{"bearer":{"type":"http","scheme":"bearer"}}})") !=
-          std::string::npos);
+    CHECK(doc.find(R"("securitySchemes":{"bearer":{"type":"http","scheme":"bearer"}})") != std::string::npos);
     CHECK(doc.find(R"("security":[{"bearer":[]}])") != std::string::npos);
     CHECK(doc.find(R"("operationId":"listUsers")") != std::string::npos);
     CHECK(doc.find(R"("parameters":[{"name":"q","in":"query","description":"search term","schema":)") !=
@@ -318,4 +349,66 @@ TEST_CASE("openapi: duplicate path/method entries render one operation key", "[o
         ++count;
     }
     CHECK(count == 1);
+}
+
+TEST_CASE("openapi: non-nullable fields are required, optional fields are not", "[openapi]") {
+    const std::string schema = openapi::schema_json<openapi_types::RequiredReq>();
+    CHECK(schema.find(R"("required":["name"])") != std::string::npos);
+    CHECK(schema.find(R"("required":["name","age"])") == std::string::npos);
+    CHECK(schema.find(R"("age":{"anyOf":[{"type":"integer","format":"int32"},{"type":"null"}]})") != std::string::npos);
+}
+
+TEST_CASE("openapi: path parameters are always required", "[openapi]") {
+    // OAS 3.1 rejects a path parameter without required:true, so the factory
+    // cannot emit one.
+    CHECK(openapi::path<std::int64_t>("id").required);
+    CHECK_FALSE(openapi::query<std::string>("q").required);
+}
+
+TEST_CASE("openapi: a multi-method descriptor gets unique operationIds and drops CONNECT", "[openapi]") {
+    openapi::OpenApiSpec spec;
+    openapi::OperationInfo shared;
+    shared.operation_id = "shared";
+    spec.add_operation({Method::Get, Method::Post}, "/a", shared, "", "");
+    openapi::OperationInfo websocket;
+    websocket.operation_id = "ws";
+    spec.add_operation({Method::Get, Method::Connect}, "/ws", websocket, "", "");
+
+    const std::string doc = spec.render_json();
+    CHECK(doc.find(R"("operationId":"shared_get")") != std::string::npos);
+    CHECK(doc.find(R"("operationId":"shared_post")") != std::string::npos);
+    CHECK(doc.find(R"("operationId":"shared")") == std::string::npos);
+    CHECK(doc.find(R"("operationId":"ws")") != std::string::npos);
+    CHECK(doc.find(R"("connect")") == std::string::npos);
+}
+
+TEST_CASE("openapi: annotations and standard type formats reach the schema", "[openapi]") {
+    const std::string schema = openapi::schema_json<openapi_types::RichTypes>();
+    CHECK(schema.find(R"("id":{"type":"integer","examples":["x"],"format":"uuid","minimum":1})") != std::string::npos);
+    CHECK(schema.find(R"("when":{"type":"string","format":"date-time"})") != std::string::npos);
+    CHECK(schema.find(R"("tags":{"type":"array","uniqueItems":true,"items":{"type":"integer","format":"int32"}})") !=
+          std::string::npos);
+    CHECK(schema.find(
+              R"("points":{"type":"array","items":{"type":"integer","format":"int32"},"minItems":3,"maxItems":3})") !=
+          std::string::npos);
+    // The enum's wire values come from glz::meta.
+    CHECK(schema.find(R"("shade":{"type":"string","enum":["light","dark"]})") != std::string::npos);
+}
+
+TEST_CASE("openapi: components are named after their C++ types", "[openapi]") {
+    Router router;
+    router.route(
+        Method::Get, "/rich",
+        [](Request &, Response &res) -> Task {
+            res.status(status::ok);
+            co_await res.send("rich");
+        },
+        openapi::doc().response<openapi_types::RichTypes>().error<ErrorBody>(status::bad_request, "bad"));
+
+    const std::string doc = router.openapi().render_json();
+    // namespace-qualified types keep their glaze name, normalized for OAS keys.
+    CHECK(doc.find(R"("openapi_types.RichTypes":{)") != std::string::npos);
+    CHECK(doc.find(R"("openapi_types.ErrorBody":{)") != std::string::npos);
+    CHECK(doc.find(R"("$ref":"#/components/schemas/openapi_types.RichTypes")") != std::string::npos);
+    CHECK(doc.find(R"("$ref":"#/components/schemas/openapi_types.ErrorBody")") != std::string::npos);
 }

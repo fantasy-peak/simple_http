@@ -35,8 +35,9 @@ Headers and compile time:
   retries, transparent gzip/brotli decoding, HTTP and SOCKS5 proxies.
 - **Web framework:** path templates, middleware chains, typed extractors,
   validators, sessions, CSRF, JWT/JWKS, rate limiting, CORS, compression.
-- **OpenAPI:** per-route descriptors generate an OAS 3.1 document; optional
-  Swagger UI.
+- **OpenAPI:** per-route descriptors generate an OAS 3.1 document (typed
+  components named after their C++ types, `required` derived from nullable
+  fields, schema annotations for formats/bounds/examples); optional Swagger UI.
 - **Predictable errors:** `std::error_code` plus `Result<T...>`; the library
   does not use exceptions for control flow.
 - **One thread per connection context.** No locks on the request path; objects
@@ -421,7 +422,7 @@ tools.
 
 ## Status and limitations
 
-Version `0.9.1`, pre-1.0: the API may still change. Known limitations include:
+Version `0.9.2`, pre-1.0: the API may still change. Known limitations include:
 
 - HTTP/3 server lacks WebSocket, request trailers, `Expect: 100-continue` and
   push; the HTTP/3 client lacks proxies, request trailers and 1xx.
