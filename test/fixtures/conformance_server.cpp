@@ -106,7 +106,7 @@ int main() {
     sniff_cfg.h2c = true;
     // Autobahn 12.* / 13.* exercise RFC 7692 once the 101 negotiates the
     // extension; without this they are reported as UNIMPLEMENTED.
-    sniff_cfg.h1_limits.ws_compression = true;
+    sniff_cfg.h1_limits.websocket_compression = true;
     http::Server sniff(sniff_cfg);
     register_routes(sniff.router());
 

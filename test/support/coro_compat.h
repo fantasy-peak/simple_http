@@ -52,7 +52,7 @@ inline asio::awaitable<std::expected<ReadResult, error_code>> body_read(Body &bo
     return as_expected(body.async_read(asio::as_tuple(asio::use_awaitable)));
 }
 
-inline asio::awaitable<std::expected<WsMessage, error_code>> ws_read(WebSocket &ws) {
+inline asio::awaitable<std::expected<WebSocketMessage, error_code>> ws_read(WebSocket &ws) {
     return as_expected(ws.async_read(asio::as_tuple(asio::use_awaitable)));
 }
 
@@ -171,7 +171,7 @@ inline asio::awaitable<error_code> ws_write_binary(WebSocket &ws, std::string da
     return as_ec(ws.async_write_binary(std::move(data), asio::as_tuple(asio::use_awaitable)));
 }
 
-inline asio::awaitable<error_code> ws_close(WebSocket &ws) {
+inline asio::awaitable<error_code> websocket_close(WebSocket &ws) {
     return as_ec(ws.async_close(asio::as_tuple(asio::use_awaitable)));
 }
 

@@ -49,9 +49,9 @@ inline Handler upgrade_handler(MessageHandler handler, std::function<bool(const 
             threw = true;
         }
         if (threw) {
-            (void)co_await ws->close(ws_close::internal_error);
+            (void)co_await ws->close(websocket_close::internal_error);
         } else if (ws->is_open()) {
-            (void)co_await ws->close(ws_close::normal);
+            (void)co_await ws->close(websocket_close::normal);
         }
     };
 }

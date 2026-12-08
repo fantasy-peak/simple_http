@@ -1,4 +1,4 @@
-// core/validators.h: cache validators and byte ranges.
+// core/conditional.h: cache validators and byte ranges.
 //
 // The two are tested together because they share one input in practice: a
 // request carries the validator and the range, and If-Range is the point where

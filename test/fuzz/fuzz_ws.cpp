@@ -7,17 +7,17 @@
 #include <cstdint>
 #include <string_view>
 
-#include "simple_http/proto/ws_frame.h"
+#include "simple_http/proto/websocket_frame.h"
 
 namespace {
 
 void drain(bool expect_masked, std::string_view bytes) {
-    simple_http::WsFrameParser parser(1u << 20, expect_masked, /*allow_rsv1=*/true);
+    simple_http::WebSocketFrameParser parser(1u << 20, expect_masked, /*allow_rsv1=*/true);
     parser.append(bytes);
-    simple_http::WsFrame frame;
+    simple_http::WebSocketFrame frame;
     for (int i = 0; i < 256; ++i) {
         const auto status = parser.next(frame);
-        if (status != simple_http::WsFrameParser::Status::Frame) {
+        if (status != simple_http::WebSocketFrameParser::Status::Frame) {
             break;
         }
         volatile auto size = frame.payload.size();

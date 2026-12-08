@@ -51,7 +51,7 @@
 #include "simple_http/core/url_parse.h" // http_port / https_port
 #include "simple_http/engine/h1/h1_parser.h"
 #include "simple_http/proto/headers.h"
-#include "simple_http/proto/ws_frame.h"
+#include "simple_http/proto/websocket_frame.h"
 #include "simple_http/websocket_reverse_proxy_target.h"
 
 namespace simple_http::detail {

@@ -9,7 +9,7 @@
 #include <string>
 #include <utility>
 
-#include "simple_http/config.h"
+#include "simple_http/core/async_types.h"
 #include "simple_http/proto/headers.h"
 
 namespace simple_http {

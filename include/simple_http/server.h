@@ -27,7 +27,7 @@
 #include <openssl/rand.h>
 #include <utility>
 
-#include "simple_http/config.h"
+#include "simple_http/core/async_types.h"
 #include "simple_http/core/logging.h"
 #include "simple_http/detail/h1_session.h"
 #include "simple_http/detail/h2_session.h"

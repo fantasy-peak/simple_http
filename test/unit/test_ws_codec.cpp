@@ -9,13 +9,13 @@
 #include <string_view>
 #include <vector>
 
-#include <simple_http/proto/ws_frame.h>
+#include <simple_http/proto/websocket_frame.h>
 
 using namespace simple_http;
 
 namespace {
 
-std::string client_frame(WsOpcode opcode, std::string_view payload) {
+std::string client_frame(WebSocketOpcode opcode, std::string_view payload) {
     static constexpr unsigned char kMask[4] = {0x11, 0x22, 0x33, 0x44};
     const std::size_t n = payload.size();
     std::string frame;
@@ -39,7 +39,7 @@ std::string client_frame(WsOpcode opcode, std::string_view payload) {
     return frame;
 }
 
-std::string ws_client_frame(WsOpcode opcode, std::string_view payload, bool fin = true,
+std::string ws_client_frame(WebSocketOpcode opcode, std::string_view payload, bool fin = true,
                             const unsigned char (&mask)[4] = {0x37, 0xfa, 0x21, 0x3d}, bool rsv1 = false) {
     std::string out;
     const std::uint8_t flags = (fin ? 0x80 : 0x00) | (rsv1 ? 0x40 : 0x00) | static_cast<unsigned char>(opcode);
@@ -58,7 +58,7 @@ std::string ws_client_frame(WsOpcode opcode, std::string_view payload, bool fin 
     }
     out.append(reinterpret_cast<const char *>(mask), 4);
     std::string masked{payload};
-    ws_unmask(masked.data(), masked.size(), mask);
+    websocket_unmask(masked.data(), masked.size(), mask);
     out.append(masked);
     return out;
 }
@@ -77,10 +77,10 @@ std::string hex_of(std::string_view bytes) {
 
 TEST_CASE("ws/handshake: the RFC 6455 accept key", "[ws]") {
     // RFC 6455 §1.3 example.
-    CHECK(ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    CHECK(websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
     // Another key: the digest changes with the nonce.
-    CHECK(ws_accept_key("x3JJHMbDL1EzLkh9GBhXDw==") == "HSmrc0sMlYUkAGmm5OPpG2HaGWk=");
-    CHECK(ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") != ws_accept_key("different"));
+    CHECK(websocket_accept_key("x3JJHMbDL1EzLkh9GBhXDw==") == "HSmrc0sMlYUkAGmm5OPpG2HaGWk=");
+    CHECK(websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==") != websocket_accept_key("different"));
 }
 
 TEST_CASE("ws/mask: unmasking in place, byte for byte", "[ws]") {
@@ -92,7 +92,7 @@ TEST_CASE("ws/mask: unmasking in place, byte for byte", "[ws]") {
 
         const unsigned char key[4] = {0x37, 0xFA, 0x21, 0x3D};
         std::string masked = data;
-        ws_unmask(masked.data(), masked.size(), key);
+        websocket_unmask(masked.data(), masked.size(), key);
 
         std::string expected = data;
         for (std::size_t i = 0; i < expected.size(); ++i) {
@@ -100,7 +100,7 @@ TEST_CASE("ws/mask: unmasking in place, byte for byte", "[ws]") {
         }
         CHECK(masked == expected);
 
-        ws_unmask(masked.data(), masked.size(), key); // and back
+        websocket_unmask(masked.data(), masked.size(), key); // and back
         CHECK(masked == data);
     }
 
@@ -108,12 +108,12 @@ TEST_CASE("ws/mask: unmasking in place, byte for byte", "[ws]") {
     const unsigned char zero[4] = {0, 0, 0, 0};
     std::string plain = "hello world";
     std::string copy = plain;
-    ws_unmask(copy.data(), copy.size(), zero);
+    websocket_unmask(copy.data(), copy.size(), zero);
     CHECK(copy == plain);
 
     const unsigned char ones[4] = {0xFF, 0xFF, 0xFF, 0xFF};
-    ws_unmask(copy.data(), copy.size(),
-              ones); // XOR with all ones flips every bit
+    websocket_unmask(copy.data(), copy.size(),
+                     ones); // XOR with all ones flips every bit
     for (std::size_t i = 0; i < copy.size(); ++i) {
         CHECK(static_cast<unsigned char>(copy[i]) == (static_cast<unsigned char>(plain[i]) ^ 0xFF));
     }
@@ -122,8 +122,8 @@ TEST_CASE("ws/mask: unmasking in place, byte for byte", "[ws]") {
     const unsigned char key[4] = {0x80, 0x01, 0xFE, 0x7F};
     std::string high = "\x80\xFF\x00\x7F";
     const std::string high_original = high;
-    ws_unmask(high.data(), high.size(), key);
-    ws_unmask(high.data(), high.size(), key);
+    websocket_unmask(high.data(), high.size(), key);
+    websocket_unmask(high.data(), high.size(), key);
     CHECK(high == high_original);
 }
 
@@ -132,7 +132,7 @@ TEST_CASE("ws/mask: unmasking in place, byte for byte", "[ws]") {
 TEST_CASE("ws/encode: length framing boundaries", "[ws]") {
     auto header_for = [](std::uint64_t len) {
         char buf[10] = {};
-        const std::size_t n = ws_encode_header(buf, WsOpcode::Binary, len);
+        const std::size_t n = websocket_encode_header(buf, WebSocketOpcode::Binary, len);
         return std::string{buf, n};
     };
 
@@ -144,80 +144,80 @@ TEST_CASE("ws/encode: length framing boundaries", "[ws]") {
 
     // Control opcodes share the framing.
     char buf[10] = {};
-    CHECK(ws_encode_header(buf, WsOpcode::Ping, 0) == 2);
+    CHECK(websocket_encode_header(buf, WebSocketOpcode::Ping, 0) == 2);
     CHECK(hex_of(std::string{buf, 2}) == "8900");
-    CHECK(hex_of(std::string{buf, ws_encode_header(buf, WsOpcode::Close, 2)}) == "8802");
+    CHECK(hex_of(std::string{buf, websocket_encode_header(buf, WebSocketOpcode::Close, 2)}) == "8802");
 }
 
 TEST_CASE("ws/encode: frames round-trip through the parser", "[ws]") {
     const std::string payload = "payload with \x01\x02 binary bytes";
-    for (auto opcode : {WsOpcode::Text, WsOpcode::Binary}) {
+    for (auto opcode : {WebSocketOpcode::Text, WebSocketOpcode::Binary}) {
         const std::string frame = client_frame(opcode, payload);
-        WsFrameParser parser;
+        WebSocketFrameParser parser;
         parser.append(frame);
-        WsFrame out;
-        REQUIRE(parser.next(out) == WsFrameParser::Status::Frame);
+        WebSocketFrame out;
+        REQUIRE(parser.next(out) == WebSocketFrameParser::Status::Frame);
         CHECK(out.opcode == opcode);
         CHECK(out.fin);
         CHECK(out.payload == payload);
     }
 
-    const std::string close = client_frame(WsOpcode::Close, ws_close_payload(1001));
-    WsFrameParser parser;
+    const std::string close = client_frame(WebSocketOpcode::Close, websocket_close_payload(1001));
+    WebSocketFrameParser parser;
     parser.append(close);
-    WsFrame out;
-    REQUIRE(parser.next(out) == WsFrameParser::Status::Frame);
-    CHECK(out.opcode == WsOpcode::Close);
-    CHECK(out.payload == ws_close_payload(1001)); // the two helpers agree
-    CHECK(hex_of(ws_close_payload(1000)) == "03e8");
-    CHECK(hex_of(ws_close_payload(1001)) == "03e9");
+    WebSocketFrame out;
+    REQUIRE(parser.next(out) == WebSocketFrameParser::Status::Frame);
+    CHECK(out.opcode == WebSocketOpcode::Close);
+    CHECK(out.payload == websocket_close_payload(1001)); // the two helpers agree
+    CHECK(hex_of(websocket_close_payload(1000)) == "03e8");
+    CHECK(hex_of(websocket_close_payload(1001)) == "03e9");
 }
 
 // --- frame parsing -----------------------------------------------------------
 
 TEST_CASE("ws/parser: incremental input and several frames per buffer", "[ws]") {
-    const std::string a = client_frame(WsOpcode::Text, "first");
-    const std::string b = client_frame(WsOpcode::Binary, "second");
+    const std::string a = client_frame(WebSocketOpcode::Text, "first");
+    const std::string b = client_frame(WebSocketOpcode::Binary, "second");
     const std::string two = a + b;
 
     {
-        WsFrameParser parser;
+        WebSocketFrameParser parser;
         parser.append(two);
-        WsFrame out;
-        REQUIRE(parser.next(out) == WsFrameParser::Status::Frame);
+        WebSocketFrame out;
+        REQUIRE(parser.next(out) == WebSocketFrameParser::Status::Frame);
         CHECK(out.payload == "first");
-        REQUIRE(parser.next(out) == WsFrameParser::Status::Frame);
-        CHECK(out.opcode == WsOpcode::Binary);
+        REQUIRE(parser.next(out) == WebSocketFrameParser::Status::Frame);
+        CHECK(out.opcode == WebSocketOpcode::Binary);
         CHECK(out.payload == "second");
     }
     {
         // One byte at a time, with the frame split across calls.
-        WsFrameParser parser;
-        WsFrame out;
+        WebSocketFrameParser parser;
+        WebSocketFrame out;
         for (std::size_t i = 0; i + 1 < two.size(); ++i) {
             parser.append(std::string_view{two}.substr(i, 1));
             const auto status = parser.next(out);
-            if (status == WsFrameParser::Status::Frame) {
+            if (status == WebSocketFrameParser::Status::Frame) {
                 CHECK(out.payload == "first");
             } else {
-                REQUIRE(status == WsFrameParser::Status::NeedMore);
+                REQUIRE(status == WebSocketFrameParser::Status::NeedMore);
             }
         }
         parser.append(std::string_view{two}.substr(two.size() - 1));
         // The first frame already came out; the remainder completes the second.
-        while (parser.next(out) == WsFrameParser::Status::NeedMore) {
+        while (parser.next(out) == WebSocketFrameParser::Status::NeedMore) {
         }
         CHECK(out.payload == "second");
     }
 }
 
 TEST_CASE("ws/parser: client frames arrive masked", "[ws]") {
-    const std::string framed = ws_client_frame(WsOpcode::Text, "masked hello");
-    WsFrameParser parser;
+    const std::string framed = ws_client_frame(WebSocketOpcode::Text, "masked hello");
+    WebSocketFrameParser parser;
     parser.append(framed);
-    WsFrame out;
-    REQUIRE(parser.next(out) == WsFrameParser::Status::Frame);
-    CHECK(out.opcode == WsOpcode::Text);
+    WebSocketFrame out;
+    REQUIRE(parser.next(out) == WebSocketFrameParser::Status::Frame);
+    CHECK(out.opcode == WebSocketOpcode::Text);
     CHECK(out.payload == "masked hello"); // the parser unmasks for us
 }
 
@@ -227,21 +227,21 @@ TEST_CASE("ws/parser: a partial payload is delivered once across reads", "[ws]")
     // every call; it must keep the partial-delivery offset rather than reset it,
     // or take_partial_payload() re-delivers (and the caller re-validates) the
     // whole prefix each time — which rejected valid fragmented text messages.
-    const std::string frame = client_frame(WsOpcode::Continuation, "\xe2\x82\xac");
+    const std::string frame = client_frame(WebSocketOpcode::Continuation, "\xe2\x82\xac");
     REQUIRE(frame.size() == 9); // 2 header + 4 mask key + 3 payload
 
-    WsFrameParser parser;
-    WsFrame out;
+    WebSocketFrameParser parser;
+    WebSocketFrame out;
     parser.append(std::string_view{frame}.substr(0, 7)); // header + key + 1 payload octet
-    REQUIRE(parser.next(out) == WsFrameParser::Status::NeedMore);
+    REQUIRE(parser.next(out) == WebSocketFrameParser::Status::NeedMore);
     auto partial = parser.take_partial_payload();
     CHECK(partial.first);
     REQUIRE(partial.bytes.size() == 1);
     CHECK(static_cast<unsigned char>(partial.bytes[0]) == 0xE2);
 
     parser.append(std::string_view{frame}.substr(7)); // the remaining two octets
-    REQUIRE(parser.next(out) == WsFrameParser::Status::Frame);
-    CHECK(out.opcode == WsOpcode::Continuation);
+    REQUIRE(parser.next(out) == WebSocketFrameParser::Status::Frame);
+    CHECK(out.opcode == WebSocketOpcode::Continuation);
     CHECK(out.payload == std::string{"\xe2\x82\xac"});
     CHECK(out.already_delivered == 1); // the caller skips the octet it already saw
 }
@@ -249,35 +249,35 @@ TEST_CASE("ws/parser: a partial payload is delivered once across reads", "[ws]")
 TEST_CASE("ws/parser: protocol violations are errors, not data", "[ws]") {
     {
         // A non-final control frame (RFC 6455 §5.5).
-        WsFrameParser parser;
-        parser.append(ws_client_frame(WsOpcode::Ping, "x", /*fin=*/false));
-        WsFrame out;
-        CHECK(parser.next(out) == WsFrameParser::Status::Error);
+        WebSocketFrameParser parser;
+        parser.append(ws_client_frame(WebSocketOpcode::Ping, "x", /*fin=*/false));
+        WebSocketFrame out;
+        CHECK(parser.next(out) == WebSocketFrameParser::Status::Error);
     }
     {
         // A control frame payload above 125 octets.
-        WsFrameParser parser;
-        parser.append(ws_client_frame(WsOpcode::Ping, std::string(126, 'p')));
-        WsFrame out;
-        CHECK(parser.next(out) == WsFrameParser::Status::Error);
+        WebSocketFrameParser parser;
+        parser.append(ws_client_frame(WebSocketOpcode::Ping, std::string(126, 'p')));
+        WebSocketFrame out;
+        CHECK(parser.next(out) == WebSocketFrameParser::Status::Error);
     }
     {
         // An unknown opcode.
-        WsFrameParser parser;
-        parser.append(ws_client_frame(static_cast<WsOpcode>(0x3), "x"));
-        WsFrame out;
-        CHECK(parser.next(out) == WsFrameParser::Status::Error);
+        WebSocketFrameParser parser;
+        parser.append(ws_client_frame(static_cast<WebSocketOpcode>(0x3), "x"));
+        WebSocketFrame out;
+        CHECK(parser.next(out) == WebSocketFrameParser::Status::Error);
     }
     {
         // A payload larger than the configured bound: refused as soon as the
         // length is known, without waiting for the body to arrive.
-        WsFrameParser parser{/*max_payload=*/16};
+        WebSocketFrameParser parser{/*max_payload=*/16};
         std::string header;
         char buf[10] = {};
-        header.append(buf, ws_encode_header(buf, WsOpcode::Binary, 1024));
+        header.append(buf, websocket_encode_header(buf, WebSocketOpcode::Binary, 1024));
         parser.append(header); // length only, no payload
-        WsFrame out;
-        CHECK(parser.next(out) == WsFrameParser::Status::TooLarge);
+        WebSocketFrame out;
+        CHECK(parser.next(out) == WebSocketFrameParser::Status::TooLarge);
     }
 }
 
@@ -349,15 +349,15 @@ TEST_CASE("ws: incremental UTF-8 validation", "[ws][utf8]") {
 TEST_CASE("ws: client mask keys come from the CSPRNG", "[ws]") {
     unsigned char a[4]{};
     unsigned char b[4]{};
-    REQUIRE(ws_fill_mask_key(a));
-    REQUIRE(ws_fill_mask_key(b));
+    REQUIRE(websocket_fill_mask_key(a));
+    REQUIRE(websocket_fill_mask_key(b));
     // std::rand() with a seeded/global sequence can repeat; RAND_bytes must not.
     CHECK(std::memcmp(a, b, sizeof a) != 0);
 }
 
 TEST_CASE("ws/codec: a 64-bit payload length with the high bit set is rejected", "[ws][ws-codec]") {
-    WsFrameParser parser(std::numeric_limits<std::uint64_t>::max(), /*expect_masked=*/true,
-                         /*allow_rsv1=*/false);
+    WebSocketFrameParser parser(std::numeric_limits<std::uint64_t>::max(), /*expect_masked=*/true,
+                                /*allow_rsv1=*/false);
     std::string bytes;
     bytes.push_back(static_cast<char>(0x82));       // FIN + binary
     bytes.push_back(static_cast<char>(0x80 | 127)); // masked, 64-bit length
@@ -367,8 +367,8 @@ TEST_CASE("ws/codec: a 64-bit payload length with the high bit set is rejected",
     bytes.append("\x01\x02\x03\x04", 4); // mask key
     parser.append(bytes);
 
-    WsFrame frame;
-    WsFrameParser::Status status = WsFrameParser::Status::NeedMore;
+    WebSocketFrame frame;
+    WebSocketFrameParser::Status status = WebSocketFrameParser::Status::NeedMore;
     bool threw = false;
     try {
         status = parser.next(frame);
@@ -376,5 +376,5 @@ TEST_CASE("ws/codec: a 64-bit payload length with the high bit set is rejected",
         threw = true;
     }
     CHECK_FALSE(threw);
-    CHECK(status == WsFrameParser::Status::Error);
+    CHECK(status == WebSocketFrameParser::Status::Error);
 }

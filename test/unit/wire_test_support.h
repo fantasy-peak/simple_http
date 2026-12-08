@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-#include <simple_http/config.h>
+#include <simple_http/core/async_types.h>
 #include <simple_http/engine/h2/h2_frame.h>
 #include <simple_http/engine/h2/hpack_decode.h>
 #include <simple_http/engine/h2/hpack_encoder.h>

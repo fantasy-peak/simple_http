@@ -1256,7 +1256,7 @@ capy::task<> run_ws_group(corosio::io_context &ioc) {
 
     {
         // The raw fixture reports whether the client actually sent RSV1.
-        http::WsOptions options;
+        http::WebSocketOptions options;
         options.deflate.enabled = true;
         auto [open_ec, ws_ptr] = co_await client.open_websocket("ws://127.0.0.1:7820/ws", options);
         Observation obs;

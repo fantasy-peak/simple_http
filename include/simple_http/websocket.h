@@ -1,7 +1,7 @@
 #pragma once
 
 // Coroutine-native WebSocket over a byte stream. Reuses the strict frame
-// parser/encoder from proto/ws_frame.h; transport is type-erased so the same
+// parser/encoder from proto/websocket_frame.h; transport is type-erased so the same
 // class serves plaintext and TLS upgrades.
 
 #include <boost/capy/cond.hpp>
@@ -21,31 +21,31 @@
 #include <tuple>
 #include <utility>
 
-#include "simple_http/config.h"
-#include "simple_http/proto/ws_deflate.h"
-#include "simple_http/proto/ws_frame.h"
+#include "simple_http/core/async_types.h"
+#include "simple_http/proto/websocket_deflate.h"
+#include "simple_http/proto/websocket_frame.h"
 
 namespace simple_http {
 
-namespace ws_close {
+namespace websocket_close {
 inline constexpr std::uint16_t normal = 1000;
 inline constexpr std::uint16_t protocol_error = 1002;
 inline constexpr std::uint16_t invalid_payload = 1007;
 inline constexpr std::uint16_t message_too_big = 1009;
 inline constexpr std::uint16_t internal_error = 1011;
-} // namespace ws_close
+} // namespace websocket_close
 
-inline constexpr std::size_t ws_read_buffer_size = 8192;
-inline constexpr std::size_t ws_default_max_message_bytes = 16 * 1024 * 1024;
+inline constexpr std::size_t websocket_read_buffer_size = 8192;
+inline constexpr std::size_t websocket_default_max_message_bytes = 16 * 1024 * 1024;
 
-struct WsOptions {
+struct WebSocketOptions {
     std::size_t max_message_bytes = 16 * 1024 * 1024;
     // Server semantics by default: client frames are masked, server frames are
     // not. The HTTP/1.1 client flips both.
     bool expect_masked = true;
     bool mask_frames = false;
     // permessage-deflate. Disabled unless a handshake negotiated it.
-    WsDeflateConfig deflate{};
+    WebSocketDeflateConfig deflate{};
     // Compress outbound non-empty messages once deflate is negotiated.
     bool write_compression = true;
     // Idle timeout for reads and writes after the upgrade; 0 disables. Servers
@@ -53,7 +53,7 @@ struct WsOptions {
     std::chrono::milliseconds idle_timeout{0};
 };
 
-struct WsMessage {
+struct WebSocketMessage {
     std::string data;
     bool text = true;
 };
@@ -61,17 +61,17 @@ struct WsMessage {
 class WebSocket {
   public:
     // `stream` must outlive this object (any_stream is a non-owning wrapper).
-    explicit WebSocket(capy::any_stream stream, WsOptions options = {}, std::string initial = {})
+    explicit WebSocket(capy::any_stream stream, WebSocketOptions options = {}, std::string initial = {})
         : m_stream(std::move(stream)),
-          m_parser(options.max_message_bytes != 0 ? options.max_message_bytes : ws_default_max_message_bytes,
+          m_parser(options.max_message_bytes != 0 ? options.max_message_bytes : websocket_default_max_message_bytes,
                    options.expect_masked, options.deflate.enabled),
           m_options(std::move(options)) {
         if (m_options.max_message_bytes == 0) {
-            m_options.max_message_bytes = ws_default_max_message_bytes;
+            m_options.max_message_bytes = websocket_default_max_message_bytes;
         }
         if (m_options.deflate.enabled) {
-            m_deflater = std::make_unique<WsDeflater>(m_options.deflate.server_window_bits);
-            m_inflater = std::make_unique<WsInflater>(m_options.deflate.client_window_bits);
+            m_deflater = std::make_unique<WebSocketDeflater>(m_options.deflate.server_window_bits);
+            m_inflater = std::make_unique<WebSocketInflater>(m_options.deflate.client_window_bits);
             m_compress_active = m_deflater->ok() && m_inflater->ok();
             if (!m_compress_active) {
                 m_deflater.reset();
@@ -92,25 +92,25 @@ class WebSocket {
     [[nodiscard]] bool is_open() const noexcept { return !m_closed; }
 
     // nullopt means the peer closed the connection.
-    capy::task<Result<std::optional<WsMessage>>> read() {
+    capy::task<Result<std::optional<WebSocketMessage>>> read() {
         if (m_closed) {
-            co_return Result<std::optional<WsMessage>>{m_pending_error.value_or(Error{}), std::nullopt};
+            co_return Result<std::optional<WebSocketMessage>>{m_pending_error.value_or(Error{}), std::nullopt};
         }
         for (;;) {
             if (m_closed) {
-                co_return Result<std::optional<WsMessage>>{m_pending_error.value_or(Error{}), std::nullopt};
+                co_return Result<std::optional<WebSocketMessage>>{m_pending_error.value_or(Error{}), std::nullopt};
             }
-            WsFrame frame;
+            WebSocketFrame frame;
             const auto status = m_parser.next(frame);
-            if (status == WsFrameParser::Status::TooLarge) {
-                co_await fail(ws_close::message_too_big, make_error_code(std::errc::message_size));
+            if (status == WebSocketFrameParser::Status::TooLarge) {
+                co_await fail(websocket_close::message_too_big, make_error_code(std::errc::message_size));
                 continue;
             }
-            if (status == WsFrameParser::Status::Error) {
-                co_await fail(ws_close::protocol_error, make_error_code(std::errc::protocol_error));
+            if (status == WebSocketFrameParser::Status::Error) {
+                co_await fail(websocket_close::protocol_error, make_error_code(std::errc::protocol_error));
                 continue;
             }
-            if (status == WsFrameParser::Status::NeedMore) {
+            if (status == WebSocketFrameParser::Status::NeedMore) {
                 // RFC 6455 §8.1: fail as soon as an invalid octet arrives, not
                 // after the whole frame. The parser hands out the payload of
                 // the in-flight frame; validate text incrementally. Compressed
@@ -118,86 +118,90 @@ class WebSocket {
                 // their octets are not UTF-8 and must not be inspected here.
                 if (!m_parser.pending_rsv1() && !m_fragment_compressed) {
                     const auto opcode = m_parser.pending_opcode();
-                    if (opcode.has_value() &&
-                        (*opcode == WsOpcode::Text || (*opcode == WsOpcode::Continuation && m_fragment_text))) {
+                    if (opcode.has_value() && (*opcode == WebSocketOpcode::Text ||
+                                               (*opcode == WebSocketOpcode::Continuation && m_fragment_text))) {
                         auto partial = m_parser.take_partial_payload();
                         if (!partial.bytes.empty()) {
-                            if (*opcode == WsOpcode::Text && partial.first) {
+                            if (*opcode == WebSocketOpcode::Text && partial.first) {
                                 m_utf8 = Utf8Validator{};
                             }
                             if (!m_utf8.feed(partial.bytes)) {
-                                co_await fail(ws_close::invalid_payload, make_error_code(std::errc::invalid_argument));
+                                co_await fail(websocket_close::invalid_payload,
+                                              make_error_code(std::errc::invalid_argument));
                                 continue;
                             }
                         }
                     }
                 }
-                std::array<char, ws_read_buffer_size> buffer{};
+                std::array<char, websocket_read_buffer_size> buffer{};
                 auto [ec, n] = co_await read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
                 if (ec) {
-                    co_return Result<std::optional<WsMessage>>{ec, std::nullopt};
+                    co_return Result<std::optional<WebSocketMessage>>{ec, std::nullopt};
                 }
                 if (n == 0) {
-                    co_return Result<std::optional<WsMessage>>{make_error_code(std::errc::connection_reset),
-                                                               std::nullopt};
+                    co_return Result<std::optional<WebSocketMessage>>{make_error_code(std::errc::connection_reset),
+                                                                      std::nullopt};
                 }
                 m_parser.append(buffer.data(), n);
                 continue;
             }
 
             switch (frame.opcode) {
-            case WsOpcode::Ping:
-                if (auto ec = co_await write_frame(WsOpcode::Pong, frame.payload)) {
-                    co_return Result<std::optional<WsMessage>>{ec, std::nullopt};
+            case WebSocketOpcode::Ping:
+                if (auto ec = co_await write_frame(WebSocketOpcode::Pong, frame.payload)) {
+                    co_return Result<std::optional<WebSocketMessage>>{ec, std::nullopt};
                 }
                 continue;
-            case WsOpcode::Pong:
+            case WebSocketOpcode::Pong:
                 continue;
-            case WsOpcode::Close: {
+            case WebSocketOpcode::Close: {
                 co_await acknowledge_close(frame.payload);
-                co_return Result<std::optional<WsMessage>>{m_pending_error.value_or(Error{}), std::nullopt};
+                co_return Result<std::optional<WebSocketMessage>>{m_pending_error.value_or(Error{}), std::nullopt};
             }
-            case WsOpcode::Text:
-            case WsOpcode::Binary: {
+            case WebSocketOpcode::Text:
+            case WebSocketOpcode::Binary: {
                 if (m_fragment_active) {
-                    co_await fail(ws_close::protocol_error, make_error_code(std::errc::protocol_error));
+                    co_await fail(websocket_close::protocol_error, make_error_code(std::errc::protocol_error));
                     continue;
                 }
-                const bool text = frame.opcode == WsOpcode::Text;
+                const bool text = frame.opcode == WebSocketOpcode::Text;
                 if (frame.rsv1 && !m_compress_active) { // no compression negotiated
-                    co_await fail(ws_close::protocol_error, make_error_code(std::errc::protocol_error));
+                    co_await fail(websocket_close::protocol_error, make_error_code(std::errc::protocol_error));
                     continue;
                 }
                 const bool compressed = m_compress_active && frame.rsv1;
                 if (frame.fin) {
                     if (compressed) {
                         std::string message;
-                        const WsInflateStatus inflate_status =
+                        const WebSocketInflateStatus inflate_status =
                             inflate_message(frame.payload, message, /*finalize=*/true);
-                        if (inflate_status != WsInflateStatus::Ok) {
+                        if (inflate_status != WebSocketInflateStatus::Ok) {
                             co_await fail(inflate_close_code(inflate_status), inflate_error(inflate_status));
                             continue;
                         }
                         if (text && !valid_utf8(message)) {
-                            co_await fail(ws_close::invalid_payload, make_error_code(std::errc::invalid_argument));
+                            co_await fail(websocket_close::invalid_payload,
+                                          make_error_code(std::errc::invalid_argument));
                             continue;
                         }
-                        co_return Result<std::optional<WsMessage>>{Error{}, WsMessage{std::move(message), text}};
+                        co_return Result<std::optional<WebSocketMessage>>{Error{},
+                                                                          WebSocketMessage{std::move(message), text}};
                     }
                     if (text && !valid_utf8(frame.payload)) {
-                        co_await fail(ws_close::invalid_payload, make_error_code(std::errc::invalid_argument));
+                        co_await fail(websocket_close::invalid_payload, make_error_code(std::errc::invalid_argument));
                         continue;
                     }
-                    co_return Result<std::optional<WsMessage>>{Error{}, WsMessage{std::move(frame.payload), text}};
+                    co_return Result<std::optional<WebSocketMessage>>{Error{},
+                                                                      WebSocketMessage{std::move(frame.payload), text}};
                 }
                 m_fragment_text = text;
                 m_fragment_active = true;
                 m_fragment_compressed = compressed;
                 if (compressed) {
                     m_fragment.clear();
-                    const WsInflateStatus inflate_status =
+                    const WebSocketInflateStatus inflate_status =
                         m_inflater->feed(frame.payload, m_fragment, m_options.max_message_bytes);
-                    if (inflate_status != WsInflateStatus::Ok) {
+                    if (inflate_status != WebSocketInflateStatus::Ok) {
                         co_await fail(inflate_close_code(inflate_status), inflate_error(inflate_status));
                         continue;
                     }
@@ -205,38 +209,39 @@ class WebSocket {
                     m_fragment = std::move(frame.payload);
                     m_utf8 = Utf8Validator{};
                     if (text && !m_utf8.feed(m_fragment)) {
-                        co_await fail(ws_close::invalid_payload, make_error_code(std::errc::invalid_argument));
+                        co_await fail(websocket_close::invalid_payload, make_error_code(std::errc::invalid_argument));
                         continue;
                     }
                 }
                 continue;
             }
-            case WsOpcode::Continuation: {
+            case WebSocketOpcode::Continuation: {
                 if (!m_fragment_active) {
-                    co_await fail(ws_close::protocol_error, make_error_code(std::errc::protocol_error));
+                    co_await fail(websocket_close::protocol_error, make_error_code(std::errc::protocol_error));
                     continue;
                 }
                 if (frame.rsv1) { // RSV1 belongs to the first frame only
-                    co_await fail(ws_close::protocol_error, make_error_code(std::errc::protocol_error));
+                    co_await fail(websocket_close::protocol_error, make_error_code(std::errc::protocol_error));
                     continue;
                 }
                 if (m_fragment_compressed) {
-                    const WsInflateStatus inflate_status =
+                    const WebSocketInflateStatus inflate_status =
                         m_inflater->feed(frame.payload, m_fragment, m_options.max_message_bytes);
-                    if (inflate_status != WsInflateStatus::Ok) {
+                    if (inflate_status != WebSocketInflateStatus::Ok) {
                         co_await fail(inflate_close_code(inflate_status), inflate_error(inflate_status));
                         continue;
                     }
                 } else {
                     if (m_fragment.size() + frame.payload.size() > m_options.max_message_bytes) {
-                        co_await fail(ws_close::message_too_big, make_error_code(std::errc::message_size));
+                        co_await fail(websocket_close::message_too_big, make_error_code(std::errc::message_size));
                         continue;
                     }
                     m_fragment.append(frame.payload);
                     if (m_fragment_text) {
                         const std::size_t skip = std::min(frame.already_delivered, frame.payload.size());
                         if (!m_utf8.feed(std::string_view{frame.payload}.substr(skip))) {
-                            co_await fail(ws_close::invalid_payload, make_error_code(std::errc::invalid_argument));
+                            co_await fail(websocket_close::invalid_payload,
+                                          make_error_code(std::errc::invalid_argument));
                             continue;
                         }
                     }
@@ -245,9 +250,9 @@ class WebSocket {
                     continue;
                 }
                 if (m_fragment_compressed) {
-                    const WsInflateStatus inflate_status = m_inflater->finish(
+                    const WebSocketInflateStatus inflate_status = m_inflater->finish(
                         m_fragment, m_options.max_message_bytes, m_options.deflate.client_no_context_takeover);
-                    if (inflate_status != WsInflateStatus::Ok) {
+                    if (inflate_status != WebSocketInflateStatus::Ok) {
                         co_await fail(inflate_close_code(inflate_status), inflate_error(inflate_status));
                         continue;
                     }
@@ -255,14 +260,14 @@ class WebSocket {
                 // Text is validated on the decompressed message, never on the
                 // still-deflated octets.
                 if (m_fragment_text && (m_fragment_compressed ? !valid_utf8(m_fragment) : !m_utf8.complete())) {
-                    co_await fail(ws_close::invalid_payload, make_error_code(std::errc::invalid_argument));
+                    co_await fail(websocket_close::invalid_payload, make_error_code(std::errc::invalid_argument));
                     continue;
                 }
-                WsMessage message{std::move(m_fragment), m_fragment_text};
+                WebSocketMessage message{std::move(m_fragment), m_fragment_text};
                 m_fragment.clear();
                 m_fragment_active = false;
                 m_fragment_compressed = false;
-                co_return Result<std::optional<WsMessage>>{Error{}, std::move(message)};
+                co_return Result<std::optional<WebSocketMessage>>{Error{}, std::move(message)};
             }
             }
         }
@@ -272,25 +277,25 @@ class WebSocket {
         if (!valid_utf8(message)) {
             co_return make_error_code(std::errc::invalid_argument);
         }
-        co_return co_await write_message(WsOpcode::Text, std::move(message));
+        co_return co_await write_message(WebSocketOpcode::Text, std::move(message));
     }
 
     capy::task<Error> write_binary(std::string message) {
-        co_return co_await write_message(WsOpcode::Binary, std::move(message));
+        co_return co_await write_message(WebSocketOpcode::Binary, std::move(message));
     }
 
-    capy::task<Error> close(std::uint16_t code = ws_close::normal, std::string_view reason = {}) {
+    capy::task<Error> close(std::uint16_t code = websocket_close::normal, std::string_view reason = {}) {
         if (m_close_sent) {
             m_closed = true;
             co_return Error{};
         }
-        if (!ws_valid_close_code(code) || !valid_utf8(reason)) {
+        if (!websocket_valid_close_code(code) || !valid_utf8(reason)) {
             co_return make_error_code(std::errc::invalid_argument);
         }
         if (reason.size() > 123) {
             reason = truncate_utf8(reason, 123);
         }
-        std::string payload = ws_close_payload(code);
+        std::string payload = websocket_close_payload(code);
         payload.append(reason);
         const auto ec = co_await send_close(payload);
         m_closed = true;
@@ -337,20 +342,21 @@ class WebSocket {
         return text.substr(0, end);
     }
 
-    static std::uint16_t inflate_close_code(WsInflateStatus status) {
-        return status == WsInflateStatus::Overflow ? ws_close::message_too_big : ws_close::protocol_error;
+    static std::uint16_t inflate_close_code(WebSocketInflateStatus status) {
+        return status == WebSocketInflateStatus::Overflow ? websocket_close::message_too_big
+                                                          : websocket_close::protocol_error;
     }
 
-    static Error inflate_error(WsInflateStatus status) {
-        return make_error_code(status == WsInflateStatus::Overflow ? std::errc::message_size
-                                                                   : std::errc::invalid_argument);
+    static Error inflate_error(WebSocketInflateStatus status) {
+        return make_error_code(status == WebSocketInflateStatus::Overflow ? std::errc::message_size
+                                                                          : std::errc::invalid_argument);
     }
 
     // Feeds one frame's payload, optionally ending the message (re-feeds the
     // stripped sync-flush tail and applies no-context-takeover).
-    WsInflateStatus inflate_message(std::string_view in, std::string &out, bool finalize) {
-        WsInflateStatus status = m_inflater->feed(in, out, m_options.max_message_bytes);
-        if (status == WsInflateStatus::Ok && finalize) {
+    WebSocketInflateStatus inflate_message(std::string_view in, std::string &out, bool finalize) {
+        WebSocketInflateStatus status = m_inflater->feed(in, out, m_options.max_message_bytes);
+        if (status == WebSocketInflateStatus::Ok && finalize) {
             status = m_inflater->finish(out, m_options.max_message_bytes, m_options.deflate.client_no_context_takeover);
         }
         return status;
@@ -358,7 +364,7 @@ class WebSocket {
 
     // Compresses a whole message when negotiated, setting RSV1 for a non-empty
     // message, then writes it as one frame.
-    capy::task<Error> write_message(WsOpcode opcode, std::string message) {
+    capy::task<Error> write_message(WebSocketOpcode opcode, std::string message) {
         bool rsv1 = false;
         if (m_compress_active && m_options.write_compression) {
             std::string compressed;
@@ -373,8 +379,8 @@ class WebSocket {
         co_return co_await write_frame(opcode, message, rsv1);
     }
 
-    capy::task<Error> write_frame(WsOpcode opcode, std::string_view payload, bool rsv1 = false) {
-        if (m_closed && opcode != WsOpcode::Close) {
+    capy::task<Error> write_frame(WebSocketOpcode opcode, std::string_view payload, bool rsv1 = false) {
+        if (m_closed && opcode != WebSocketOpcode::Close) {
             co_return make_error_code(std::errc::not_connected);
         }
         auto [lock_ec, guard] = co_await m_write_mutex.scoped_lock();
@@ -384,17 +390,17 @@ class WebSocket {
         std::string frame;
         frame.reserve(14 + payload.size());
         std::array<char, 10> header{};
-        const std::size_t header_size = ws_encode_header(header.data(), opcode, payload.size(), rsv1);
+        const std::size_t header_size = websocket_encode_header(header.data(), opcode, payload.size(), rsv1);
         frame.append(header.data(), header_size);
         if (m_options.mask_frames) {
             unsigned char key[4]{};
-            if (!ws_fill_mask_key(key)) {
+            if (!websocket_fill_mask_key(key)) {
                 co_return make_error_code(std::errc::io_error);
             }
             frame[1] = static_cast<char>(static_cast<unsigned char>(frame[1]) | 0x80U);
             frame.append(reinterpret_cast<const char *>(key), sizeof(key));
             std::string masked(payload);
-            ws_unmask(masked.data(), masked.size(), key);
+            websocket_unmask(masked.data(), masked.size(), key);
             frame.append(masked);
         } else {
             frame.append(payload);
@@ -416,31 +422,31 @@ class WebSocket {
 
     capy::task<Error> send_close(std::string_view payload) {
         m_close_sent = true;
-        co_return co_await write_frame(WsOpcode::Close, payload);
+        co_return co_await write_frame(WebSocketOpcode::Close, payload);
     }
 
     capy::task<void> acknowledge_close(std::string_view payload) {
-        std::uint16_t code = ws_close::normal;
+        std::uint16_t code = websocket_close::normal;
         if (payload.size() == 1) {
-            co_await fail(ws_close::protocol_error, make_error_code(std::errc::protocol_error));
+            co_await fail(websocket_close::protocol_error, make_error_code(std::errc::protocol_error));
             co_return;
         }
         if (payload.size() >= 2) {
             code = static_cast<std::uint16_t>((static_cast<unsigned char>(payload[0]) << 8) |
                                               static_cast<unsigned char>(payload[1]));
-            if (!ws_valid_close_code(code)) {
-                co_await fail(ws_close::protocol_error, make_error_code(std::errc::protocol_error));
+            if (!websocket_valid_close_code(code)) {
+                co_await fail(websocket_close::protocol_error, make_error_code(std::errc::protocol_error));
                 co_return;
             }
             const std::string_view reason = payload.substr(2);
             if (!reason.empty() && !valid_utf8(reason)) {
-                (void)co_await send_close(ws_close_payload(ws_close::invalid_payload));
+                (void)co_await send_close(websocket_close_payload(websocket_close::invalid_payload));
                 m_closed = true;
                 co_return;
             }
         }
         if (!m_close_sent) {
-            (void)co_await send_close(ws_close_payload(code));
+            (void)co_await send_close(websocket_close_payload(code));
         }
         m_closed = true;
     }
@@ -449,17 +455,17 @@ class WebSocket {
     // the underlying transport is not held open waiting for the peer's Close.
     capy::task<void> fail(std::uint16_t code, Error error) {
         if (!m_close_sent) {
-            (void)co_await send_close(ws_close_payload(code));
+            (void)co_await send_close(websocket_close_payload(code));
         }
         m_pending_error = error;
         m_closed = true;
     }
 
     capy::any_stream m_stream;
-    WsFrameParser m_parser;
-    WsOptions m_options;
-    std::unique_ptr<WsDeflater> m_deflater;
-    std::unique_ptr<WsInflater> m_inflater;
+    WebSocketFrameParser m_parser;
+    WebSocketOptions m_options;
+    std::unique_ptr<WebSocketDeflater> m_deflater;
+    std::unique_ptr<WebSocketInflater> m_inflater;
     bool m_compress_active = false;
     capy::async_mutex m_write_mutex;
     Utf8Validator m_utf8;

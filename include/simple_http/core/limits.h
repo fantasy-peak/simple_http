@@ -32,9 +32,9 @@ struct H1Limits {
     std::size_t max_header_bytes = 64 * 1024;
     std::size_t max_body_bytes = 64 * 1024 * 1024;
     std::size_t drain_limit_bytes = 256 * 1024;
-    std::size_t ws_max_message_bytes = 16 * 1024 * 1024;
+    std::size_t websocket_max_message_bytes = 16 * 1024 * 1024;
     // Negotiate permessage-deflate on WebSocket upgrades.
-    bool ws_compression{false};
+    bool websocket_compression{false};
     // Rendered Alt-Svc value (RFC 7838); empty disables advertisement.
     std::string alt_svc;
 };
@@ -64,9 +64,9 @@ struct H2Limits {
     std::size_t max_queued_streams = 0;
     bool enable_connect_protocol = true;
     // Negotiate permessage-deflate on RFC 8441 WebSocket streams.
-    bool ws_compression{false};
+    bool websocket_compression{false};
     // Largest reassembled WebSocket message; 0 uses the 16 MiB default.
-    std::size_t ws_max_message_bytes = 16 * 1024 * 1024;
+    std::size_t websocket_max_message_bytes = 16 * 1024 * 1024;
     // Rendered Alt-Svc value; see H1Limits::alt_svc.
     std::string alt_svc;
 
@@ -96,7 +96,7 @@ struct EngineLimits {
     // in both directions. Off by default: it adds per-connection CPU cost, so a
     // server opts in. A WebSocket handle can further tune a single connection
     // at runtime (WebSocket::enable_write_compression / set_compression_level).
-    bool ws_compression{false};
+    bool websocket_compression{false};
 
     // --- HTTP/2 ---
     // SETTINGS_MAX_CONCURRENT_STREAMS advertised to the peer.

@@ -22,7 +22,7 @@
 #include <vector>
 
 #include "simple_http/body.h"
-#include "simple_http/config.h"
+#include "simple_http/core/async_types.h"
 #include "simple_http/core/http_date.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_method.h"
@@ -1582,9 +1582,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     // One RFC 8441 stream as a byte stream for WebSocket. Reads come from the
     // stream's inbound DATA queue (and return the flow-control credit), writes
     // become outbound DATA frames.
-    class WsH2Stream {
+    class WebSocketH2Stream {
       public:
-        WsH2Stream(H2Connection &connection, std::uint32_t id, std::shared_ptr<ByteQueue> queue)
+        WebSocketH2Stream(H2Connection &connection, std::uint32_t id, std::shared_ptr<ByteQueue> queue)
             : m_connection(connection), m_id(id), m_queue(std::move(queue)) {}
 
         template <class Buffers> capy::task<capy::results<std::size_t>> read_some(Buffers buffers) {
@@ -1646,10 +1646,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         std::string m_pending;
     };
 
-    // Owns the WsH2Stream so an accepted WebSocket outlives the PreparedUpgrade.
-    class SharedWsH2Stream {
+    // Owns the WebSocketH2Stream so an accepted WebSocket outlives the PreparedUpgrade.
+    class SharedWebSocketH2Stream {
       public:
-        explicit SharedWsH2Stream(std::shared_ptr<WsH2Stream> stream) noexcept : m_stream(std::move(stream)) {}
+        explicit SharedWebSocketH2Stream(std::shared_ptr<WebSocketH2Stream> stream) noexcept
+            : m_stream(std::move(stream)) {}
 
         template <class Buffers> capy::task<capy::results<std::size_t>> read_some(Buffers buffers) {
             co_return co_await m_stream->read_some(buffers);
@@ -1659,12 +1660,12 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         }
 
       private:
-        std::shared_ptr<WsH2Stream> m_stream;
+        std::shared_ptr<WebSocketH2Stream> m_stream;
     };
 
     class H2TunnelStream final : public TunnelStream {
       public:
-        H2TunnelStream(std::shared_ptr<WsH2Stream> stream, std::chrono::milliseconds idle)
+        H2TunnelStream(std::shared_ptr<WebSocketH2Stream> stream, std::chrono::milliseconds idle)
             : m_stream(std::move(stream)), m_idle(idle) {}
 
         capy::task<capy::results<std::size_t>> read_some(capy::mutable_buffer buffer) override {
@@ -1686,14 +1687,15 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         capy::task<Error> finish() override { co_return co_await m_stream->finish(); }
 
       private:
-        std::shared_ptr<WsH2Stream> m_stream;
+        std::shared_ptr<WebSocketH2Stream> m_stream;
         std::chrono::milliseconds m_idle;
     };
 
     class H2PreparedUpgrade final : public PreparedUpgrade {
       public:
         H2PreparedUpgrade(H2Connection &connection, std::uint32_t id, std::shared_ptr<ByteQueue> queue,
-                          Response &response, const H2Limits &limits, std::string protocol, WsDeflateConfig deflate)
+                          Response &response, const H2Limits &limits, std::string protocol,
+                          WebSocketDeflateConfig deflate)
             : m_connection(connection), m_id(id), m_queue(std::move(queue)), m_response(response), m_limits(limits),
               m_protocol(std::move(protocol)), m_deflate(deflate) {}
 
@@ -1707,14 +1709,14 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             if (const auto ec = co_await m_connection.send_response_head(m_id, status_block(nullptr), false)) {
                 co_return Result<std::unique_ptr<WebSocket>>{ec, nullptr};
             }
-            auto stream = std::make_shared<WsH2Stream>(m_connection, m_id, m_queue);
-            WsOptions options;
-            options.max_message_bytes = m_limits.ws_max_message_bytes;
+            auto stream = std::make_shared<WebSocketH2Stream>(m_connection, m_id, m_queue);
+            WebSocketOptions options;
+            options.max_message_bytes = m_limits.websocket_max_message_bytes;
             options.idle_timeout = m_limits.idle_timeout;
             options.deflate = m_deflate;
             co_return Result<std::unique_ptr<WebSocket>>{
-                Error{},
-                std::make_unique<WebSocket>(capy::any_stream(SharedWsH2Stream{std::move(stream)}), std::move(options))};
+                Error{}, std::make_unique<WebSocket>(capy::any_stream(SharedWebSocketH2Stream{std::move(stream)}),
+                                                     std::move(options))};
         }
 
         capy::task<Result<std::unique_ptr<TunnelStream>>> accept_tunnel(Headers response_headers,
@@ -1731,8 +1733,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 co_return Result<std::unique_ptr<TunnelStream>>{ec, nullptr};
             }
             co_return Result<std::unique_ptr<TunnelStream>>{
-                Error{}, std::make_unique<H2TunnelStream>(std::make_shared<WsH2Stream>(m_connection, m_id, m_queue),
-                                                          options.idle_timeout)};
+                Error{}, std::make_unique<H2TunnelStream>(
+                             std::make_shared<WebSocketH2Stream>(m_connection, m_id, m_queue), options.idle_timeout)};
         }
 
       private:
@@ -1749,7 +1751,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 if (!m_protocol.empty()) {
                     h2::hpack_append_literal(block, "sec-websocket-protocol", m_protocol);
                 }
-                if (const auto extensions = ws_deflate_response_value(m_deflate); !extensions.empty()) {
+                if (const auto extensions = websocket_deflate_response_value(m_deflate); !extensions.empty()) {
                     h2::hpack_append_literal(block, "sec-websocket-extensions", extensions);
                 }
             } else {
@@ -1769,7 +1771,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         Response &m_response;
         const H2Limits &m_limits;
         std::string m_protocol;
-        WsDeflateConfig m_deflate;
+        WebSocketDeflateConfig m_deflate;
         bool m_done = false;
     };
 
@@ -1789,17 +1791,17 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                                                                    nullptr};
             }
 
-            WsDeflateConfig deflate;
-            if (const auto negotiated = ::simple_http::detail::ws_negotiate_deflate(
-                    req, options.compression.value_or(m_limits.ws_compression))) {
+            WebSocketDeflateConfig deflate;
+            if (const auto negotiated = ::simple_http::detail::websocket_negotiate_deflate(
+                    req, options.compression.value_or(m_limits.websocket_compression))) {
                 deflate = *negotiated;
             }
 
             std::string protocol;
             if (options.select_protocol) {
-                const auto offered = ::simple_http::detail::ws_offered_protocols(req);
+                const auto offered = ::simple_http::detail::websocket_offered_protocols(req);
                 protocol = options.select_protocol(req, offered);
-                if (!::simple_http::detail::ws_protocol_offered(offered, protocol) || !is_http_token(protocol)) {
+                if (!::simple_http::detail::websocket_protocol_offered(offered, protocol) || !is_http_token(protocol)) {
                     protocol.clear();
                 }
             }

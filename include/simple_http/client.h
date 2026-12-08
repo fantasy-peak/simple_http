@@ -38,8 +38,8 @@
 
 #include "simple_http/client_errors.h"
 #include "simple_http/client_stream.h"
-#include "simple_http/config.h"
 #include "simple_http/cookie_jar.h"
+#include "simple_http/core/async_types.h"
 #include "simple_http/core/base64.h"
 #include "simple_http/core/content_encoding.h"
 #include "simple_http/core/http_field.h"
@@ -2163,7 +2163,7 @@ capy::task<Error> socks5_tunnel(Stream &stream, const ParsedUrl &url, const Prox
 
 template <ByteStream Stream>
 capy::task<Result<std::unique_ptr<WebSocket>>> websocket_handshake(Stream stream, const ParsedUrl &url,
-                                                                   WsOptions options, Headers headers,
+                                                                   WebSocketOptions options, Headers headers,
                                                                    std::size_t max_header_bytes = 64 * 1024) {
     std::array<unsigned char, 16> nonce{};
     if (RAND_bytes(nonce.data(), static_cast<int>(nonce.size())) != 1) {
@@ -2225,7 +2225,7 @@ capy::task<Result<std::unique_ptr<WebSocket>>> websocket_handshake(Stream stream
         co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::protocol_error), nullptr};
     }
     const auto accept = parser.head().headers.get("sec-websocket-accept");
-    if (!accept.has_value() || *accept != ws_accept_key(key)) {
+    if (!accept.has_value() || *accept != websocket_accept_key(key)) {
         co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::protocol_error), nullptr};
     }
     bool connection_upgrade = false;
@@ -2243,12 +2243,12 @@ capy::task<Result<std::unique_ptr<WebSocket>>> websocket_handshake(Stream stream
 
     if (options.deflate.enabled) {
         const auto extensions = parser.head().headers.get("sec-websocket-extensions");
-        const auto negotiation =
-            extensions.has_value() ? ws_client_deflate_negotiation(*extensions) : WsDeflateClientNegotiation::none;
-        if (negotiation == WsDeflateClientNegotiation::invalid) {
+        const auto negotiation = extensions.has_value() ? websocket_client_deflate_negotiation(*extensions)
+                                                        : WebSocketDeflateClientNegotiation::none;
+        if (negotiation == WebSocketDeflateClientNegotiation::invalid) {
             co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::protocol_error), nullptr};
         }
-        if (negotiation == WsDeflateClientNegotiation::accepted) {
+        if (negotiation == WebSocketDeflateClientNegotiation::accepted) {
             // The class names fields from the server's view: server_* drives
             // our encoder, client_* our decoder. Both modes were negotiated.
             options.deflate.server_no_context_takeover = true;
@@ -3415,10 +3415,10 @@ class Client {
     using WebSocketResult = Result<std::unique_ptr<WebSocket>>;
 
     capy::task<WebSocketResult> open_websocket(std::string url, Headers headers = {}) {
-        return open_websocket(std::move(url), WsOptions{}, std::move(headers));
+        return open_websocket(std::move(url), WebSocketOptions{}, std::move(headers));
     }
 
-    capy::task<WebSocketResult> open_websocket(std::string url, WsOptions options, Headers headers = {}) {
+    capy::task<WebSocketResult> open_websocket(std::string url, WebSocketOptions options, Headers headers = {}) {
         auto parsed = detail::parse_url(url);
         if (!parsed.has_value() || (parsed->scheme != "ws" && parsed->scheme != "wss")) {
             co_return WebSocketResult{make_error_code(std::errc::invalid_argument), nullptr};

@@ -1,5 +1,5 @@
 // Request decoding: Content-Encoding parsing, the decoded-size boundary and the
-// decompress_request bookkeeping. Ported from test/unit/test_request_decoding.cpp.
+// request_decompression bookkeeping. Ported from test/unit/test_request_decoding.cpp.
 // The old Body read-side decoder (enable_decoding/pull provider) was not carried
 // into the coroutine Body; the middleware now decodes into a replacement Body.
 
@@ -11,7 +11,7 @@
 #include <utility>
 
 #include <simple_http/body.h>
-#include <simple_http/config.h>
+#include <simple_http/core/async_types.h>
 #include <simple_http/core/content_encoding.h>
 #include <simple_http/core/http_field.h>
 #include <simple_http/core/http_status.h>
@@ -61,7 +61,7 @@ TEST_CASE("request decoding: the decoded-size budget is inclusive at the cap", "
     {
         Router router;
         std::string seen;
-        router.use(middleware::decompress_request(RequestDecompressionConfig{.max_decoded_bytes = 1000}));
+        router.use(middleware::request_decompression(RequestDecompressionConfig{.max_decoded_bytes = 1000}));
         router.post("/x", capture_handler(seen));
         auto req = make_request("/x", Method::Post, {{"content-encoding", "gzip"}}, body_from(wire));
         auto sink = dispatch(router, req);
@@ -71,7 +71,7 @@ TEST_CASE("request decoding: the decoded-size budget is inclusive at the cap", "
     {
         Router router;
         bool ran = false;
-        router.use(middleware::decompress_request(RequestDecompressionConfig{.max_decoded_bytes = 999}));
+        router.use(middleware::request_decompression(RequestDecompressionConfig{.max_decoded_bytes = 999}));
         router.post("/x", [&ran](Request &, Response &res) -> Task {
             ran = true;
             co_await res.send("ok");
@@ -86,7 +86,7 @@ TEST_CASE("request decoding: the decoded-size budget is inclusive at the cap", "
 TEST_CASE("request decoding: stale representation headers are removed", "[request-decoding]") {
     Router router;
     std::string seen;
-    router.use(middleware::decompress_request());
+    router.use(middleware::request_decompression());
     router.post("/x", capture_handler(seen));
 
     const std::string text = "decoded by the middleware";
@@ -108,7 +108,7 @@ TEST_CASE("request decoding: stale representation headers are removed", "[reques
 TEST_CASE("request decoding: a skip predicate leaves the body raw", "[request-decoding]") {
     Router router;
     std::string seen;
-    router.use(middleware::decompress_request({}, [](const Request &req) { return req.path() == "/proxy/up"; }));
+    router.use(middleware::request_decompression({}, [](const Request &req) { return req.path() == "/proxy/up"; }));
     router.post("/proxy/up", capture_handler(seen));
 
     const std::string text = "proxy passthrough";
@@ -122,7 +122,7 @@ TEST_CASE("request decoding: a skip predicate leaves the body raw", "[request-de
 TEST_CASE("request decoding: a body read error is 400 before the handler", "[request-decoding]") {
     Router router;
     bool ran = false;
-    router.use(middleware::decompress_request());
+    router.use(middleware::request_decompression());
     router.post("/x", [&ran](Request &, Response &res) -> Task {
         ran = true;
         co_await res.send("ok");

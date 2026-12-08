@@ -7,7 +7,7 @@
 // (auth failure, CORS preflight, redirect, 400) or `co_await next()` to run the
 // rest of the chain.
 //
-// compress installs a CompressingSink on the Response for the duration of the
+// compression installs a CompressingSink on the Response for the duration of the
 // chain, so it also covers streaming responses. conditionals is not a
 // middleware: the handler owns the validators, so it calls maybe_not_modified()
 // before writing the body.
@@ -33,10 +33,11 @@
 #include <boost/capy/ex/this_coro.hpp>
 #include <boost/corosio/timeout.hpp>
 
-#include "simple_http/config.h"
 #include "simple_http/core/accept_encoding.h"
+#include "simple_http/core/async_types.h"
 #include "simple_http/core/base64.h"
 #include "simple_http/core/compression.h"
+#include "simple_http/core/conditional.h"
 #include "simple_http/core/content_encoding.h"
 #include "simple_http/core/http_date.h"
 #include "simple_http/core/http_field.h"
@@ -44,7 +45,6 @@
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/logging.h"
 #include "simple_http/core/types.h"
-#include "simple_http/core/validators.h"
 #include "simple_http/detail/compressing_sink.h"
 #include "simple_http/request.h"
 #include "simple_http/response.h"
@@ -809,15 +809,15 @@ inline Middleware timeout(std::chrono::milliseconds deadline) {
 }
 
 // ---------------------------------------------------------------------------
-// decompress_request / compress
+// request_decompression / compression
 // ---------------------------------------------------------------------------
 
 // Decodes a single gzip/br request body before the handler runs and removes the
 // now-stale encoding fields. A coding list is refused with 415: guessing the
 // layer order would corrupt bytes. The decoded body is buffered and replaces
 // the request's Body, bounded by config.max_decoded_bytes (413).
-inline Middleware decompress_request(RequestDecompressionConfig config = {},
-                                     std::function<bool(const Request &)> skip = {}) {
+inline Middleware request_decompression(RequestDecompressionConfig config = {},
+                                        std::function<bool(const Request &)> skip = {}) {
     return [config = std::move(config), skip = std::move(skip)](Request &req, Response &res,
                                                                 Next next) -> capy::task<void> {
         bool covered = !detail::path_is_excluded(config.excluded_paths, req.path());
@@ -922,7 +922,7 @@ inline Middleware decompress_request(RequestDecompressionConfig config = {},
 // Compresses the response when the client's Accept-Encoding negotiates a codec
 // this build produces. The decorator is installed on the Response for the
 // duration of the chain, so streaming responses compress too.
-inline Middleware compress(CompressionConfig config = {}, std::function<bool(const Request &)> skip = {}) {
+inline Middleware compression(CompressionConfig config = {}, std::function<bool(const Request &)> skip = {}) {
     config.enabled = true;
     return [config = std::move(config), skip = std::move(skip)](Request &req, Response &res,
                                                                 Next next) -> capy::task<void> {

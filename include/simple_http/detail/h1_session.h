@@ -20,7 +20,7 @@
 #include <string_view>
 #include <utility>
 
-#include "simple_http/config.h"
+#include "simple_http/core/async_types.h"
 #include "simple_http/core/http_date.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_status.h"
@@ -920,8 +920,8 @@ template <ByteStream Stream> class H1TunnelStream final : public TunnelStream {
 
 template <ByteStream Stream> class H1PreparedUpgrade final : public PreparedUpgrade {
   public:
-    H1PreparedUpgrade(Stream &stream, std::string &input, Response &response, WsOptions options, std::string accept_key,
-                      std::string protocol, std::string extensions)
+    H1PreparedUpgrade(Stream &stream, std::string &input, Response &response, WebSocketOptions options,
+                      std::string accept_key, std::string protocol, std::string extensions)
         : m_stream(stream), m_input(input), m_response(response), m_options(std::move(options)),
           m_accept_key(std::move(accept_key)), m_protocol(std::move(protocol)), m_extensions(std::move(extensions)) {}
 
@@ -996,7 +996,7 @@ template <ByteStream Stream> class H1PreparedUpgrade final : public PreparedUpgr
     Stream &m_stream;
     std::string &m_input;
     Response &m_response;
-    WsOptions m_options;
+    WebSocketOptions m_options;
     std::string m_accept_key;
     std::string m_protocol;
     std::string m_extensions;
@@ -1026,30 +1026,30 @@ template <ByteStream Stream> class H1UpgradeCapability final : public UpgradeCap
             co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::origin_denied), nullptr};
         }
 
-        WsDeflateConfig deflate;
-        if (const auto negotiated = ::simple_http::detail::ws_negotiate_deflate(
-                req, options.compression.value_or(m_limits.ws_compression))) {
+        WebSocketDeflateConfig deflate;
+        if (const auto negotiated = ::simple_http::detail::websocket_negotiate_deflate(
+                req, options.compression.value_or(m_limits.websocket_compression))) {
             deflate = *negotiated;
         }
 
         std::string protocol;
         if (options.select_protocol) {
-            const auto offered = ::simple_http::detail::ws_offered_protocols(req);
+            const auto offered = ::simple_http::detail::websocket_offered_protocols(req);
             protocol = options.select_protocol(req, offered);
-            if (!::simple_http::detail::ws_protocol_offered(offered, protocol) || !is_http_token(protocol)) {
+            if (!::simple_http::detail::websocket_protocol_offered(offered, protocol) || !is_http_token(protocol)) {
                 protocol.clear();
             }
         }
 
-        WsOptions ws_options;
-        ws_options.max_message_bytes = m_limits.ws_max_message_bytes;
+        WebSocketOptions ws_options;
+        ws_options.max_message_bytes = m_limits.websocket_max_message_bytes;
         ws_options.idle_timeout = m_limits.idle_timeout;
         ws_options.deflate = deflate;
 
         co_return Result<std::unique_ptr<PreparedUpgrade>>{
             Error{}, std::make_unique<H1PreparedUpgrade<Stream>>(m_stream, m_input, res, std::move(ws_options),
-                                                                 ws_accept_key(*key), std::move(protocol),
-                                                                 ws_deflate_response_value(deflate))};
+                                                                 websocket_accept_key(*key), std::move(protocol),
+                                                                 websocket_deflate_response_value(deflate))};
     }
 
   private:

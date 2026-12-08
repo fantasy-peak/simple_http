@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include <simple_http/config.h>
+#include <simple_http/core/async_types.h>
 #include <simple_http/core/http_status.h>
 #include <simple_http/http_reverse_proxy.h>
 #include <simple_http/request.h>

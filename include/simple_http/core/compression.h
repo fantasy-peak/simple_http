@@ -3,7 +3,7 @@
 // CompressionConfig: whether and how the server compresses response bodies.
 //
 // This lives on its own (rather than inside content_encoding.h) so that
-// middleware::compress() can take it without pulling in the codec headers.
+// middleware::compression() can take it without pulling in the codec headers.
 //
 // Compiled in unconditionally; `enabled` is the runtime decision to use it.
 
@@ -15,7 +15,7 @@
 namespace simple_http {
 
 struct CompressionConfig {
-    // Whether to compress. middleware::compress() enables it for its scope.
+    // Whether to compress. middleware::compression() enables it for its scope.
     bool enabled{false};
 
     // Paths (exact request targets) this policy does not apply to, the
@@ -64,7 +64,7 @@ struct CompressionConfig {
 };
 
 // RequestDecompressionConfig: the server-side counterpart, used by
-// middleware::decompress_request(). The server does nothing automatically -
+// middleware::request_decompression(). The server does nothing automatically -
 // this policy only exists while that middleware is mounted for a scope, just
 // like CompressionConfig only applies while middleware::compress is mounted.
 struct RequestDecompressionConfig {

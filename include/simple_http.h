@@ -6,7 +6,7 @@
 #include "simple_http/body.h"
 #include "simple_http/client.h"
 #include "simple_http/client/multipart_stream.h"
-#include "simple_http/config.h"
+#include "simple_http/core/async_types.h"
 #include "simple_http/csrf.h"
 #include "simple_http/error_body.h"
 #include "simple_http/extract.h"

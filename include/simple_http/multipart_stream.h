@@ -21,7 +21,7 @@
 #include <utility>
 
 #include "simple_http/body.h"
-#include "simple_http/config.h"
+#include "simple_http/core/async_types.h"
 #include "simple_http/core/types.h"
 #include "simple_http/multipart.h"
 

@@ -30,7 +30,7 @@ namespace simple_http {
 
 // Accepted permessage-deflate parameters, named from the server's point of
 // view: server_* govern our encoder, client_* the decoder of inbound messages.
-struct WsDeflateConfig {
+struct WebSocketDeflateConfig {
     bool enabled = false;
     bool server_no_context_takeover = false;        // reset our encoder per message
     bool client_no_context_takeover = false;        // reset our decoder per message
@@ -42,19 +42,19 @@ struct WsDeflateConfig {
 
 namespace detail {
 
-inline bool ws_part_is_permessage_deflate(std::string_view part) {
+inline bool websocket_part_is_permessage_deflate(std::string_view part) {
     const std::size_t semi = part.find(';');
     return iequals_ci(trim_ows(part.substr(0, semi)), "permessage-deflate");
 }
 
 } // namespace detail
 
-std::optional<WsDeflateConfig> ws_parse_one_deflate_part(std::string_view part);
+std::optional<WebSocketDeflateConfig> websocket_parse_one_deflate_part(std::string_view part);
 
 // Parses a client's Sec-WebSocket-Extensions value. Returns the config to
 // enable when a valid permessage-deflate offer is present. A declined offer is
 // a non-negotiation, not a handshake failure (RFC 7692 §5).
-inline std::optional<WsDeflateConfig> ws_parse_deflate_offer(std::string_view extensions) {
+inline std::optional<WebSocketDeflateConfig> websocket_parse_deflate_offer(std::string_view extensions) {
     std::size_t pos = 0;
     while (pos <= extensions.size()) {
         const std::size_t comma = extensions.find(',', pos);
@@ -64,10 +64,10 @@ inline std::optional<WsDeflateConfig> ws_parse_deflate_offer(std::string_view ex
         if (part.empty()) {
             continue;
         }
-        if (!detail::ws_part_is_permessage_deflate(part)) {
+        if (!detail::websocket_part_is_permessage_deflate(part)) {
             continue; // some other extension
         }
-        if (auto cfg = ws_parse_one_deflate_part(part)) {
+        if (auto cfg = websocket_parse_one_deflate_part(part)) {
             return cfg; // client preference order: first acceptable offer wins
         }
         // Malformed alternative: a later one may be valid.
@@ -77,8 +77,8 @@ inline std::optional<WsDeflateConfig> ws_parse_deflate_offer(std::string_view ex
 
 // Parses one permessage-deflate offer. nullopt when it cannot be honoured:
 // unknown/duplicate parameter, value on a valueless parameter, bad bits.
-inline std::optional<WsDeflateConfig> ws_parse_one_deflate_part(std::string_view part) {
-    WsDeflateConfig cfg;
+inline std::optional<WebSocketDeflateConfig> websocket_parse_one_deflate_part(std::string_view part) {
+    WebSocketDeflateConfig cfg;
     std::optional<bool> offered_snct, offered_cnct;
     std::optional<int> offered_server_bits, offered_client_bits;
     bool client_bits_bare = false;
@@ -165,18 +165,18 @@ inline std::optional<WsDeflateConfig> ws_parse_one_deflate_part(std::string_view
     return cfg;
 }
 
-enum class WsDeflateClientNegotiation { none, accepted, invalid };
+enum class WebSocketDeflateClientNegotiation { none, accepted, invalid };
 
 // Client side: gorilla offers both no_context_takeover parameters and requires
 // both in the response (otherwise the handshake fails).
-inline WsDeflateClientNegotiation ws_client_deflate_negotiation(std::string_view extensions) {
+inline WebSocketDeflateClientNegotiation websocket_client_deflate_negotiation(std::string_view extensions) {
     std::size_t pos = 0;
     while (pos <= extensions.size()) {
         const std::size_t comma = extensions.find(',', pos);
         const std::string_view part =
             trim_ows(extensions.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos));
         pos = comma == std::string_view::npos ? extensions.size() + 1 : comma + 1;
-        if (part.empty() || !detail::ws_part_is_permessage_deflate(part)) {
+        if (part.empty() || !detail::websocket_part_is_permessage_deflate(part)) {
             continue;
         }
         bool server_no_takeover = false;
@@ -196,14 +196,14 @@ inline WsDeflateClientNegotiation ws_client_deflate_negotiation(std::string_view
                 client_no_takeover = true;
             }
         }
-        return server_no_takeover && client_no_takeover ? WsDeflateClientNegotiation::accepted
-                                                        : WsDeflateClientNegotiation::invalid;
+        return server_no_takeover && client_no_takeover ? WebSocketDeflateClientNegotiation::accepted
+                                                        : WebSocketDeflateClientNegotiation::invalid;
     }
-    return WsDeflateClientNegotiation::none;
+    return WebSocketDeflateClientNegotiation::none;
 }
 
 // Sec-WebSocket-Extensions response value, empty when nothing was negotiated.
-[[nodiscard]] inline std::string ws_deflate_response_value(const WsDeflateConfig &cfg) {
+[[nodiscard]] inline std::string websocket_deflate_response_value(const WebSocketDeflateConfig &cfg) {
     if (!cfg.enabled) {
         return {};
     }
@@ -227,20 +227,20 @@ inline WsDeflateClientNegotiation ws_client_deflate_negotiation(std::string_view
 
 // Outbound encoder: one stream, LZ77 window survives across messages unless
 // `reset` asks for a reset after each one.
-class WsDeflater {
+class WebSocketDeflater {
   public:
-    explicit WsDeflater(int window_bits, int level = 0) {
+    explicit WebSocketDeflater(int window_bits, int level = 0) {
         std::memset(&m_strm, 0, sizeof(m_strm));
         m_ok = ::deflateInit2(&m_strm, level <= 0 ? Z_DEFAULT_COMPRESSION : level, Z_DEFLATED, -window_bits, 8,
                               Z_DEFAULT_STRATEGY) == Z_OK;
     }
-    ~WsDeflater() {
+    ~WebSocketDeflater() {
         if (m_ok) {
             ::deflateEnd(&m_strm);
         }
     }
-    WsDeflater(const WsDeflater &) = delete;
-    WsDeflater &operator=(const WsDeflater &) = delete;
+    WebSocketDeflater(const WebSocketDeflater &) = delete;
+    WebSocketDeflater &operator=(const WebSocketDeflater &) = delete;
 
     [[nodiscard]] bool ok() const { return m_ok; }
 
@@ -298,47 +298,47 @@ class WsDeflater {
     bool m_ok = false;
 };
 
-enum class WsInflateStatus { Ok, Overflow, Error };
+enum class WebSocketInflateStatus { Ok, Overflow, Error };
 
 // Inbound decoder. feed() consumes fragment payloads; finish() re-feeds the
 // four stripped marker octets and optionally resets the stream.
-class WsInflater {
+class WebSocketInflater {
   public:
-    explicit WsInflater(int window_bits) {
+    explicit WebSocketInflater(int window_bits) {
         std::memset(&m_strm, 0, sizeof(m_strm));
         m_ok = ::inflateInit2(&m_strm, -window_bits) == Z_OK;
     }
-    ~WsInflater() {
+    ~WebSocketInflater() {
         if (m_ok) {
             ::inflateEnd(&m_strm);
         }
     }
-    WsInflater(const WsInflater &) = delete;
-    WsInflater &operator=(const WsInflater &) = delete;
+    WebSocketInflater(const WebSocketInflater &) = delete;
+    WebSocketInflater &operator=(const WebSocketInflater &) = delete;
 
     [[nodiscard]] bool ok() const { return m_ok; }
 
-    WsInflateStatus feed(std::string_view data, std::string &out, std::size_t budget) {
+    WebSocketInflateStatus feed(std::string_view data, std::string &out, std::size_t budget) {
         return pump(data, Z_NO_FLUSH, out, budget);
     }
 
-    WsInflateStatus finish(std::string &out, std::size_t budget, bool reset) {
+    WebSocketInflateStatus finish(std::string &out, std::size_t budget, bool reset) {
         static constexpr char kTail[4] = {0x00, 0x00, static_cast<char>(0xFF), static_cast<char>(0xFF)};
-        const WsInflateStatus st = pump(std::string_view{kTail, sizeof(kTail)}, Z_SYNC_FLUSH, out, budget);
-        if (st == WsInflateStatus::Ok && reset) {
+        const WebSocketInflateStatus st = pump(std::string_view{kTail, sizeof(kTail)}, Z_SYNC_FLUSH, out, budget);
+        if (st == WebSocketInflateStatus::Ok && reset) {
             ::inflateReset(&m_strm);
         }
         return st;
     }
 
   private:
-    WsInflateStatus pump(std::string_view in, int flush, std::string &out, std::size_t budget) {
+    WebSocketInflateStatus pump(std::string_view in, int flush, std::string &out, std::size_t budget) {
         if (!m_ok) {
-            return WsInflateStatus::Error;
+            return WebSocketInflateStatus::Error;
         }
         if (in.size() > std::numeric_limits<uInt>::max()) {
             m_ok = false;
-            return WsInflateStatus::Error;
+            return WebSocketInflateStatus::Error;
         }
         m_strm.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(in.data()));
         m_strm.avail_in = static_cast<uInt>(in.size());
@@ -348,18 +348,18 @@ class WsInflater {
             m_strm.avail_out = static_cast<uInt>(tmp.size());
             const int rc = ::inflate(&m_strm, flush);
             if (rc != Z_OK && rc != Z_BUF_ERROR) {
-                return WsInflateStatus::Error;
+                return WebSocketInflateStatus::Error;
             }
             const std::size_t produced = tmp.size() - m_strm.avail_out;
             if (produced > budget - out.size()) {
-                return WsInflateStatus::Overflow; // zip bomb: bounded
+                return WebSocketInflateStatus::Overflow; // zip bomb: bounded
             }
             out.append(tmp.data(), produced);
             if (m_strm.avail_out != 0) {
                 break;
             }
         }
-        return WsInflateStatus::Ok;
+        return WebSocketInflateStatus::Ok;
     }
 
     z_stream m_strm{};

@@ -36,7 +36,7 @@
 #include <type_traits>
 #include <utility>
 
-#include "simple_http/config.h"
+#include "simple_http/core/async_types.h"
 #include "simple_http/core/glaze_support.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/types.h"

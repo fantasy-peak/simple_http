@@ -7,7 +7,7 @@
 #include <string>
 #include <string_view>
 
-#include "simple_http/config.h"
+#include "simple_http/core/async_types.h"
 #include "simple_http/response.h"
 
 namespace simple_http {

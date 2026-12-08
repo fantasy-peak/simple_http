@@ -14,7 +14,7 @@
 // Encoders and decoders share the wire-format code here; the policies are
 // separate:
 //   * server responses: middleware::compress (opt-in, per scope);
-//   * server requests: middleware::decompress_request (opt-in, per scope);
+//   * server requests: middleware::request_decompression (opt-in, per scope);
 //   * client responses: ClientConfig::auto_decompress (Go-like default).
 // The server does not touch Content-Encoding unless that middleware is mounted.
 

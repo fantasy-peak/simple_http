@@ -23,7 +23,7 @@
 #include <cstdint>
 #include <cstring>
 
-#include "simple_http/config.h"
+#include "simple_http/core/async_types.h"
 
 namespace simple_http::quic {
 

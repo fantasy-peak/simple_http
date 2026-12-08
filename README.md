@@ -18,7 +18,7 @@ router.get("/hello", [](Request &, Response &res) -> Task {
 Headers and compile time:
 
 - `#include <simple_http.h>` — the full API (server, client, OpenAPI, JWT).
-- `#include <simple_http/basic.h>` — server, client, routing and middleware
+- `#include <simple_http/no_glaze.h>` — server, client, routing and middleware
   without glaze.
 - `#include <simple_http/server.h>` or `client.h` — one direction only.
 - `#include <simple_http/proto.h>` — the version-agnostic model and helpers.
@@ -184,8 +184,8 @@ if (!ec) {
 ```
 
 permessage-deflate is negotiated with
-`WsOptions{.deflate.enabled = true}` on the client, or
-`H1Limits::ws_compression` / `H2Limits::ws_compression` on the server.
+`WebSocketOptions{.deflate.enabled = true}` on the client, or
+`H1Limits::websocket_compression` / `H2Limits::websocket_compression` on the server.
 
 Local upgrades validate `Origin` against `Host` by default (gorilla semantics:
 a missing `Origin` is allowed). Override `check_origin` in
@@ -223,7 +223,7 @@ server.router()
 - Built-in middleware: `access_log`, `request_id`, `recovery`, `timeout`,
   `basic_auth`, `real_ip`, `clean_path`, `strip_prefix`, `redirect_slashes`,
   `secure_headers`, `cors` (or `server.cors(cfg)`),
-  `compress`, `decompress_request`, `rate_limit`, `session`, `csrf`, `jwt`,
+  `compression`, `request_decompression`, `rate_limit`, `session`, `csrf`, `jwt`,
   `require_scope`, `require_role`.
 - Conditional responses are not a middleware: call
   `maybe_not_modified(req, res, etag, last_modified)` from the handler, which

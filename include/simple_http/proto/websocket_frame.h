@@ -3,11 +3,11 @@
 // WebSocket wire codec (RFC 6455) — hand-written, transport-agnostic.
 //
 // It provides:
-//   * WsOpcode           : frame opcodes.
-//   * WsFrameParser      : an incremental parser that turns a byte stream into
+//   * WebSocketOpcode           : frame opcodes.
+//   * WebSocketFrameParser      : an incremental parser that turns a byte stream into
 //                          decoded frames (fin/opcode/payload), unmasking the
 //                          client->server payload as required by the protocol.
-//   * ws_accept_key      : the Sec-WebSocket-Accept value (SHA1 + base64).
+//   * websocket_accept_key      : the Sec-WebSocket-Accept value (SHA1 + base64).
 //   * encode_frame / *   : server->client frame serialization (text/binary/
 //                          close/ping/pong), 7/16/64-bit length framing.
 //
@@ -34,7 +34,7 @@
 namespace simple_http {
 
 // WebSocket frame opcodes (RFC 6455 §5.2).
-enum class WsOpcode : std::uint8_t {
+enum class WebSocketOpcode : std::uint8_t {
     Continuation = 0x0,
     Text = 0x1,
     Binary = 0x2,
@@ -44,21 +44,21 @@ enum class WsOpcode : std::uint8_t {
 };
 
 // The RFC 6455 handshake GUID appended to the client key before hashing.
-inline constexpr std::string_view ws_handshake_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+inline constexpr std::string_view websocket_handshake_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 // Fills the 4-byte mask key a client must send (RFC 6455 §5.3). The key has to
 // come from a source of strong entropy: std::rand() is a predictable,
 // process-global sequence, and a predictable mask defeats its purpose against a
 // cache-poisoning intermediary. Returns false only if the platform RNG failed.
-inline bool ws_fill_mask_key(unsigned char (&key)[4]) noexcept {
+inline bool websocket_fill_mask_key(unsigned char (&key)[4]) noexcept {
     return ::RAND_bytes(key, static_cast<int>(sizeof key)) == 1;
 }
 
-inline std::string ws_accept_key(std::string_view client_key) {
+inline std::string websocket_accept_key(std::string_view client_key) {
     std::string material;
-    material.reserve(client_key.size() + ws_handshake_guid.size());
+    material.reserve(client_key.size() + websocket_handshake_guid.size());
     material.append(client_key);
-    material.append(ws_handshake_guid);
+    material.append(websocket_handshake_guid);
 
     unsigned char digest[SHA_DIGEST_LENGTH];
     SHA1(reinterpret_cast<const unsigned char *>(material.data()), material.size(), digest);
@@ -66,9 +66,9 @@ inline std::string ws_accept_key(std::string_view client_key) {
 }
 
 // One fully decoded WebSocket frame (payload already unmasked).
-struct WsFrame {
+struct WebSocketFrame {
     bool fin = true;
-    WsOpcode opcode = WsOpcode::Text;
+    WebSocketOpcode opcode = WebSocketOpcode::Text;
     std::string payload;
     // How many leading octets of `payload` were already handed out by
     // take_partial_payload() while the frame was still arriving, and so have
@@ -76,7 +76,7 @@ struct WsFrame {
     // prefix rather than feeding the same octets through twice.
     std::size_t already_delivered = 0;
     // Whether RSV1 was set on this frame. Only meaningful on data frames and
-    // only when a compression extension was negotiated (see WsFrameParser's
+    // only when a compression extension was negotiated (see WebSocketFrameParser's
     // `allow_rsv1`); a set RSV1 marks the first frame of a compressed message.
     bool rsv1 = false;
 };
@@ -89,7 +89,7 @@ struct WsFrame {
 // 64-bit key can be XORed against each word. The trailing 0..7 bytes fall back
 // to the byte-wise form. memcpy is used for the word loads/stores so no
 // alignment or strict-aliasing assumptions are made.
-inline void ws_unmask(char *data, std::size_t len, const unsigned char (&key)[4]) {
+inline void websocket_unmask(char *data, std::size_t len, const unsigned char (&key)[4]) {
     // Build the 8-byte key: key repeated twice, matching offsets 0..7.
     unsigned char key8[8] = {key[0], key[1], key[2], key[3], key[0], key[1], key[2], key[3]};
     std::uint64_t mask64;
@@ -114,7 +114,7 @@ inline void ws_unmask(char *data, std::size_t len, const unsigned char (&key)[4]
 // next() to pop complete frames. The parser handles the variable-length header
 // (7 / 16 / 64-bit payload length) and client masking; it does not reassemble
 // fragmented messages (that is the WebSocket layer's job).
-class WsFrameParser {
+class WebSocketFrameParser {
   public:
     // Result of a next() call.
     enum class Status {
@@ -131,8 +131,8 @@ class WsFrameParser {
     };
 
     // Payload size cap; frames larger than this are rejected as TooLarge.
-    // Sessions set it from H1Limits/H2Limits::ws_max_message_bytes through
-    // WsOptions; 0 means unlimited here (WebSocket turns 0 into the 16 MiB
+    // Sessions set it from H1Limits/H2Limits::websocket_max_message_bytes through
+    // WebSocketOptions; 0 means unlimited here (WebSocket turns 0 into the 16 MiB
     // default).
     //
     // `expect_masked`: RFC 6455 §5.1 — every frame a *client* sends MUST be
@@ -146,8 +146,8 @@ class WsFrameParser {
     // 7692) requires once compression is negotiated. RSV2/RSV3 stay rejected
     // outright, and RSV1 on a control frame is still a protocol error — the
     // extension defines the bit on data frames only.
-    explicit WsFrameParser(std::uint64_t max_payload = 16u * 1024 * 1024, bool expect_masked = true,
-                           bool allow_rsv1 = false)
+    explicit WebSocketFrameParser(std::uint64_t max_payload = 16u * 1024 * 1024, bool expect_masked = true,
+                                  bool allow_rsv1 = false)
         : m_max_payload(max_payload), m_expect_masked(expect_masked), m_allow_rsv1(allow_rsv1) {}
 
     void append(std::string_view bytes) { m_buf.append(bytes); }
@@ -155,7 +155,7 @@ class WsFrameParser {
     void append(const char *data, std::size_t n) { m_buf.append(data, n); }
 
     // Attempts to decode the next complete frame from the buffer.
-    Status next(WsFrame &out) {
+    Status next(WebSocketFrame &out) {
         // Read from the unconsumed suffix. The consumed prefix is only erased
         // in a batch (see the compaction at the end of a frame), so parsing a
         // run of small frames no longer memmoves the whole remaining buffer
@@ -279,7 +279,7 @@ class WsFrameParser {
             m_partial_rsv1 = rsv1; // known from the frame's first octet
         }
         m_partial_active = true;
-        m_partial_opcode = static_cast<WsOpcode>(opcode);
+        m_partial_opcode = static_cast<WebSocketOpcode>(opcode);
         std::memcpy(m_partial_key, mask_key, sizeof(m_partial_key));
 
         // Compare the other way round: `pos + payload_len` would wrap for a huge
@@ -289,12 +289,12 @@ class WsFrameParser {
             return Status::NeedMore;
 
         out.fin = fin;
-        out.opcode = static_cast<WsOpcode>(opcode);
+        out.opcode = static_cast<WebSocketOpcode>(opcode);
         out.rsv1 = rsv1;
         out.payload.assign(reinterpret_cast<const char *>(data + pos), static_cast<std::size_t>(payload_len));
         out.already_delivered = m_partial_off;
         if (m_expect_masked) {
-            ws_unmask(out.payload.data(), out.payload.size(), mask_key);
+            websocket_unmask(out.payload.data(), out.payload.size(), mask_key);
         }
 
         m_partial_active = false;
@@ -338,7 +338,7 @@ class WsFrameParser {
             for (std::size_t i = 0; i < 4; ++i) {
                 rotated[i] = m_partial_key[(m_partial_off + i) % 4];
             }
-            ws_unmask(out.bytes.data(), out.bytes.size(), rotated);
+            websocket_unmask(out.bytes.data(), out.bytes.size(), rotated);
         }
         m_partial_off = have;
         return out;
@@ -346,7 +346,7 @@ class WsFrameParser {
 
     // The opcode of the frame being accumulated, if one is in flight. Lets the
     // caller decide whether the arriving octets are worth inspecting at all.
-    std::optional<WsOpcode> pending_opcode() const {
+    std::optional<WebSocketOpcode> pending_opcode() const {
         if (!m_partial_active)
             return std::nullopt;
         return m_partial_opcode;
@@ -372,7 +372,7 @@ class WsFrameParser {
 
     // In-flight frame bookkeeping for take_partial_payload().
     bool m_partial_active = false;
-    WsOpcode m_partial_opcode = WsOpcode::Text;
+    WebSocketOpcode m_partial_opcode = WebSocketOpcode::Text;
     bool m_partial_rsv1 = false;     // the in-flight frame's RSV1 (byte 0)
     std::size_t m_partial_start = 0; // the payload's offset within m_buf
     std::size_t m_partial_len = 0;   // the frame's declared payload length
@@ -386,7 +386,7 @@ class WsFrameParser {
 // + payload" in one scatter-gather write, with no per-frame buffer to
 // concatenate into. `rsv1` marks the first frame of a compressed message
 // (permessage-deflate, RFC 7692).
-inline std::size_t ws_encode_header(char *out, WsOpcode opcode, std::uint64_t len, bool rsv1 = false) {
+inline std::size_t websocket_encode_header(char *out, WebSocketOpcode opcode, std::uint64_t len, bool rsv1 = false) {
     std::size_t n = 0;
     const std::uint8_t first =
         0x80 | (rsv1 ? 0x40 : 0x00) | static_cast<std::uint8_t>(opcode); // FIN=1 (+RSV1) + opcode
@@ -417,7 +417,7 @@ inline std::size_t ws_encode_header(char *out, WsOpcode opcode, std::uint64_t le
 // Gateway). They are in the wild — browsers and proxies use them — so treating
 // them as protocol errors failed a connection the peer closed cleanly, and
 // refused close(1013, ...) to an application.
-inline bool ws_valid_close_code(std::uint16_t code) {
+inline bool websocket_valid_close_code(std::uint16_t code) {
     if (code >= 3000 && code <= 4999)
         return true;
     switch (code) {
@@ -531,7 +531,7 @@ class Utf8Validator {
 };
 
 // The payload of a Close frame: an optional status code as a 2-byte prefix.
-inline std::string ws_close_payload(std::uint16_t code = 1000) {
+inline std::string websocket_close_payload(std::uint16_t code = 1000) {
     std::string payload;
     payload.push_back(static_cast<char>((code >> 8) & 0xFF));
     payload.push_back(static_cast<char>(code & 0xFF));

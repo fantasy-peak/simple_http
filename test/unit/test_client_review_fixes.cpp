@@ -327,15 +327,16 @@ TEST_CASE("client: SSE rejects an ambiguous Transfer-Encoding plus Content-Lengt
 // --- WebSocket compression --------------------------------------------------
 
 TEST_CASE("client: permessage-deflate response negotiation follows gorilla", "[review][client][ws]") {
-    using Negotiation = WsDeflateClientNegotiation;
-    CHECK(ws_client_deflate_negotiation("") == Negotiation::none);
-    CHECK(ws_client_deflate_negotiation("x-other") == Negotiation::none);
-    CHECK(ws_client_deflate_negotiation("permessage-deflate") == Negotiation::invalid);
-    CHECK(ws_client_deflate_negotiation("permessage-deflate; server_no_context_takeover") == Negotiation::invalid);
-    CHECK(ws_client_deflate_negotiation("permessage-deflate; server_no_context_takeover; client_no_context_takeover") ==
-          Negotiation::accepted);
-    CHECK(ws_client_deflate_negotiation("PerMessage-Deflate; SERVER_NO_CONTEXT_TAKEOVER; Client_No_Context_Takeover") ==
-          Negotiation::accepted);
+    using Negotiation = WebSocketDeflateClientNegotiation;
+    CHECK(websocket_client_deflate_negotiation("") == Negotiation::none);
+    CHECK(websocket_client_deflate_negotiation("x-other") == Negotiation::none);
+    CHECK(websocket_client_deflate_negotiation("permessage-deflate") == Negotiation::invalid);
+    CHECK(websocket_client_deflate_negotiation("permessage-deflate; server_no_context_takeover") ==
+          Negotiation::invalid);
+    CHECK(websocket_client_deflate_negotiation(
+              "permessage-deflate; server_no_context_takeover; client_no_context_takeover") == Negotiation::accepted);
+    CHECK(websocket_client_deflate_negotiation(
+              "PerMessage-Deflate; SERVER_NO_CONTEXT_TAKEOVER; Client_No_Context_Takeover") == Negotiation::accepted);
 }
 
 // --- HTTP/2 framing and flow control ---------------------------------------

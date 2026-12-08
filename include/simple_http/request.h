@@ -19,7 +19,7 @@
 
 #include "simple_http/app_state.h"
 #include "simple_http/body.h"
-#include "simple_http/config.h"
+#include "simple_http/core/async_types.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/types.h"

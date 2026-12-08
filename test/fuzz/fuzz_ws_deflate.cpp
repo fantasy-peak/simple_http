@@ -1,6 +1,6 @@
 // WebSocket permessage-deflate decoder fuzz target.
 //
-// Feeds arbitrary bytes to WsInflater, split across two fragments and then
+// Feeds arbitrary bytes to WebSocketInflater, split across two fragments and then
 // finished with and without a context reset. Reaches zlib error handling, the
 // zip-bomb budget in pump(), and the reset/stream-reuse path — the frame-codec
 // target only parses framing and never inflates.
@@ -10,14 +10,14 @@
 #include <string>
 #include <string_view>
 
-#include "simple_http/proto/ws_deflate.h"
+#include "simple_http/proto/websocket_deflate.h"
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size) {
     if (size > (1u << 20)) {
         return 0;
     }
 
-    simple_http::WsInflater inflater{15};
+    simple_http::WebSocketInflater inflater{15};
     if (!inflater.ok()) {
         return 0;
     }

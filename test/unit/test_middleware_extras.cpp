@@ -1,4 +1,4 @@
-// middleware extras: recovery, timeout, compress, decompress_request, and the
+// middleware extras: recovery, timeout, compression, request_decompression, and the
 // conditional-request helper.
 
 #include <catch2/catch_test_macros.hpp>
@@ -15,12 +15,12 @@
 
 #include <boost/corosio/delay.hpp>
 
-#include <simple_http/config.h>
+#include <simple_http/core/async_types.h>
+#include <simple_http/core/conditional.h>
 #include <simple_http/core/content_encoding.h>
 #include <simple_http/core/http_date.h>
 #include <simple_http/core/http_field.h>
 #include <simple_http/core/http_status.h>
-#include <simple_http/core/validators.h>
 #include <simple_http/middleware.h>
 #include <simple_http/request.h>
 #include <simple_http/response.h>
@@ -235,7 +235,7 @@ TEST_CASE("timeout: a fast chain is untouched", "[middleware][timeout]") {
 
 TEST_CASE("compress: gzip negotiation compresses a one-shot text body", "[middleware][compress]") {
     Router router;
-    router.use(middleware::compress(policy()));
+    router.use(middleware::compression(policy()));
     const std::string text = big_text();
     router.get("/text", [&text](Request &, Response &res) -> Task {
         res.status(status::ok).content_type("text/plain");
@@ -254,7 +254,7 @@ TEST_CASE("compress: brotli and q-values choose the coding", "[middleware][compr
     const std::string text = big_text();
     const auto run = [&text](const std::string &accept) {
         Router router;
-        router.use(middleware::compress(policy()));
+        router.use(middleware::compression(policy()));
         router.get("/t", [&text](Request &, Response &res) -> Task {
             res.status(status::ok).content_type("text/plain");
             co_await res.send(text);
@@ -277,7 +277,7 @@ TEST_CASE("compress: brotli and q-values choose the coding", "[middleware][compr
     CHECK(run("gzip;q=0, br;q=0, identity;q=0")->last_status == status::not_acceptable);
     // Missing Accept-Encoding means no compression.
     Router router;
-    router.use(middleware::compress(policy()));
+    router.use(middleware::compression(policy()));
     router.get("/t", [&text](Request &, Response &res) -> Task {
         res.status(status::ok).content_type("text/plain");
         co_await res.send(text);
@@ -290,7 +290,7 @@ TEST_CASE("compress: HEAD, no-transform, encoded and untyped bodies pass through
 
     SECTION("HEAD has no body to compress") {
         Router router;
-        router.use(middleware::compress(policy()));
+        router.use(middleware::compression(policy()));
         router.get("/t", [&text](Request &, Response &res) -> Task {
             res.status(status::ok).content_type("text/plain");
             co_await res.send(text);
@@ -302,7 +302,7 @@ TEST_CASE("compress: HEAD, no-transform, encoded and untyped bodies pass through
     }
     SECTION("Cache-Control: no-transform") {
         Router router;
-        router.use(middleware::compress(policy()));
+        router.use(middleware::compression(policy()));
         router.get("/t", [&text](Request &, Response &res) -> Task {
             res.status(status::ok)
                 .content_type("text/plain")
@@ -315,7 +315,7 @@ TEST_CASE("compress: HEAD, no-transform, encoded and untyped bodies pass through
     }
     SECTION("already encoded by someone else") {
         Router router;
-        router.use(middleware::compress(policy()));
+        router.use(middleware::compression(policy()));
         router.get("/t", [&text](Request &, Response &res) -> Task {
             res.status(status::ok).content_type("text/plain").header(std::string{field::content_encoding}, "br");
             co_await res.send(text);
@@ -327,7 +327,7 @@ TEST_CASE("compress: HEAD, no-transform, encoded and untyped bodies pass through
     }
     SECTION("a body below min_bytes") {
         Router router;
-        router.use(middleware::compress(policy(1024)));
+        router.use(middleware::compression(policy(1024)));
         router.get("/t", [](Request &, Response &res) -> Task {
             res.status(status::ok).content_type("text/plain");
             co_await res.send("tiny");
@@ -338,7 +338,7 @@ TEST_CASE("compress: HEAD, no-transform, encoded and untyped bodies pass through
     }
     SECTION("a type that is already entropy-coded") {
         Router router;
-        router.use(middleware::compress(policy()));
+        router.use(middleware::compression(policy()));
         router.get("/t", [&text](Request &, Response &res) -> Task {
             res.status(status::ok).content_type("image/png");
             co_await res.send(text);
@@ -354,7 +354,7 @@ TEST_CASE("compress: streaming responses are compressed", "[middleware][compress
     const std::string part2 = big_text();
 
     Router router;
-    router.use(middleware::compress(policy()));
+    router.use(middleware::compression(policy()));
     router.get("/stream", [&](Request &, Response &res) -> Task {
         res.status(status::ok).content_type("text/plain");
         co_await res.begin();
@@ -380,7 +380,7 @@ TEST_CASE("compress: compress_streamed=false leaves a stream alone", "[middlewar
     config.compress_streamed = false;
 
     Router router;
-    router.use(middleware::compress(config));
+    router.use(middleware::compression(config));
     router.get("/stream", [&part1](Request &, Response &res) -> Task {
         res.status(status::ok).content_type("text/plain");
         co_await res.begin();
@@ -398,7 +398,7 @@ TEST_CASE("compress: excluded paths and a skip predicate opt out", "[middleware]
     CompressionConfig config = policy();
     config.excluded_paths = {"/health", "/assets/"};
     Router router;
-    router.use(middleware::compress(config));
+    router.use(middleware::compression(config));
     router.get("/health", [&text](Request &, Response &res) -> Task {
         res.status(status::ok).content_type("text/plain");
         co_await res.send(text);
@@ -407,7 +407,7 @@ TEST_CASE("compress: excluded paths and a skip predicate opt out", "[middleware]
         dispatch(router, make_request("/health", {{"accept-encoding", "gzip"}}))->has_header(field::content_encoding));
 
     Router skipped;
-    skipped.use(middleware::compress(policy(), [](const Request &req) { return req.path() == "/events"; }));
+    skipped.use(middleware::compression(policy(), [](const Request &req) { return req.path() == "/events"; }));
     skipped.get("/events", [&text](Request &, Response &res) -> Task {
         res.status(status::ok).content_type("text/plain");
         co_await res.send(text);
@@ -416,16 +416,16 @@ TEST_CASE("compress: excluded paths and a skip predicate opt out", "[middleware]
         dispatch(skipped, make_request("/events", {{"accept-encoding", "gzip"}}))->has_header(field::content_encoding));
 }
 
-// --- decompress_request -----------------------------------------------------
+// --- request_decompression -----------------------------------------------------
 
-TEST_CASE("decompress_request: gzip and br roundtrip, headers removed", "[middleware][decompress]") {
+TEST_CASE("request_decompression: gzip and br roundtrip, headers removed", "[middleware][decompress]") {
     for (const std::string coding : {"gzip", "br"}) {
         const std::string text = "decoded by the middleware: " + coding;
         const std::string wire = compress_all(coding, text, CompressionConfig{});
 
         Router router;
         std::string seen;
-        router.use(middleware::decompress_request());
+        router.use(middleware::request_decompression());
         router.post("/x", capture_handler(seen));
 
         auto req = make_request("/x", {{"content-encoding", coding}, {"content-length", std::to_string(wire.size())}},
@@ -438,10 +438,10 @@ TEST_CASE("decompress_request: gzip and br roundtrip, headers removed", "[middle
     }
 }
 
-TEST_CASE("decompress_request: unsupported coding is 415 before the handler", "[middleware][decompress]") {
+TEST_CASE("request_decompression: unsupported coding is 415 before the handler", "[middleware][decompress]") {
     Router router;
     bool ran = false;
-    router.use(middleware::decompress_request());
+    router.use(middleware::request_decompression());
     router.post("/x", [&ran](Request &, Response &res) -> Task {
         ran = true;
         co_await res.send("ok");
@@ -453,10 +453,10 @@ TEST_CASE("decompress_request: unsupported coding is 415 before the handler", "[
     CHECK(writer->header(field::accept_encoding) == "gzip, br");
 }
 
-TEST_CASE("decompress_request: a coding list is refused", "[middleware][decompress]") {
+TEST_CASE("request_decompression: a coding list is refused", "[middleware][decompress]") {
     Router router;
     bool ran = false;
-    router.use(middleware::decompress_request());
+    router.use(middleware::request_decompression());
     router.post("/x", [&ran](Request &, Response &res) -> Task {
         ran = true;
         co_await res.send("ok");
@@ -468,13 +468,13 @@ TEST_CASE("decompress_request: a coding list is refused", "[middleware][decompre
     CHECK(writer->last_status == status::unsupported_media_type);
 }
 
-TEST_CASE("decompress_request: the decoded-size budget is enforced", "[middleware][decompress]") {
+TEST_CASE("request_decompression: the decoded-size budget is enforced", "[middleware][decompress]") {
     const std::string text(2 * 1024 * 1024, 'x');
     const std::string wire = compress_all("gzip", text, CompressionConfig{});
 
     Router router;
     bool ran = false;
-    router.use(middleware::decompress_request(RequestDecompressionConfig{.max_decoded_bytes = 1024}));
+    router.use(middleware::request_decompression(RequestDecompressionConfig{.max_decoded_bytes = 1024}));
     router.post("/x", [&ran](Request &, Response &res) -> Task {
         ran = true;
         co_await res.send("ok");
@@ -485,10 +485,10 @@ TEST_CASE("decompress_request: the decoded-size budget is enforced", "[middlewar
     CHECK(writer->last_status == status::payload_too_large);
 }
 
-TEST_CASE("decompress_request: a malformed stream is 400", "[middleware][decompress]") {
+TEST_CASE("request_decompression: a malformed stream is 400", "[middleware][decompress]") {
     Router router;
     bool ran = false;
-    router.use(middleware::decompress_request());
+    router.use(middleware::request_decompression());
     router.post("/x", [&ran](Request &, Response &res) -> Task {
         ran = true;
         co_await res.send("ok");
@@ -500,14 +500,14 @@ TEST_CASE("decompress_request: a malformed stream is 400", "[middleware][decompr
     CHECK(writer->last_status == status::bad_request);
 }
 
-TEST_CASE("decompress_request: excluded paths and identity stay raw", "[middleware][decompress]") {
+TEST_CASE("request_decompression: excluded paths and identity stay raw", "[middleware][decompress]") {
     const std::string text = "proxy passthrough";
     const std::string wire = compress_all("gzip", text, CompressionConfig{});
 
     SECTION("excluded path") {
         Router router;
         std::string seen;
-        router.use(middleware::decompress_request(RequestDecompressionConfig{.excluded_paths = {"/proxy/"}}));
+        router.use(middleware::request_decompression(RequestDecompressionConfig{.excluded_paths = {"/proxy/"}}));
         router.post("/proxy/up", capture_handler(seen));
         auto req = make_request("/proxy/up", {{"content-encoding", "gzip"}}, Method::Post, make_body(wire));
         dispatch(router, req);
@@ -517,7 +517,7 @@ TEST_CASE("decompress_request: excluded paths and identity stay raw", "[middlewa
     SECTION("identity") {
         Router router;
         std::string seen;
-        router.use(middleware::decompress_request());
+        router.use(middleware::request_decompression());
         router.post("/x", capture_handler(seen));
         auto req = make_request("/x", {{"content-encoding", "identity"}}, Method::Post, make_body(text));
         dispatch(router, req);
@@ -526,10 +526,10 @@ TEST_CASE("decompress_request: excluded paths and identity stay raw", "[middlewa
     }
 }
 
-TEST_CASE("decompress_request: brotli can be disabled", "[middleware][decompress]") {
+TEST_CASE("request_decompression: brotli can be disabled", "[middleware][decompress]") {
     const std::string wire = compress_all("br", "brotli body", CompressionConfig{});
     Router router;
-    router.use(middleware::decompress_request(RequestDecompressionConfig{.gzip = true, .brotli = false}));
+    router.use(middleware::request_decompression(RequestDecompressionConfig{.gzip = true, .brotli = false}));
     router.post("/x", [](Request &, Response &res) -> Task { co_await res.send("ok"); });
 
     auto writer = dispatch(router, make_request("/x", {{"content-encoding", "br"}}, Method::Post, make_body(wire)));

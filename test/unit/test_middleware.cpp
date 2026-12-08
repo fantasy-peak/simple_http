@@ -13,7 +13,7 @@
 #include <vector>
 
 #include <simple_http/access_log.h>
-#include <simple_http/config.h>
+#include <simple_http/core/async_types.h>
 #include <simple_http/core/base64.h>
 #include <simple_http/core/http_field.h>
 #include <simple_http/core/http_status.h>

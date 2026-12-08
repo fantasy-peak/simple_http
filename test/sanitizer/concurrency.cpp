@@ -185,7 +185,7 @@ int main(int argc, char **argv) {
     });
     http::CompressionConfig compression;
     compression.min_bytes = 1;
-    server.router().route(http::Method::Get, "/compress", {http::middleware::compress(compression)},
+    server.router().route(http::Method::Get, "/compress", {http::middleware::compression(compression)},
                           [](http::Request &, http::Response &res) -> capy::task<> {
                               res.status(200).content_type("text/plain");
                               co_await res.send(std::string(kCompressedBodySize, 'c'));

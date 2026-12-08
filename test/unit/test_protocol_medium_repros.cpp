@@ -23,7 +23,7 @@
 #include <simple_http/detail/h1_session.h>
 #include <simple_http/detail/h2_session.h>
 #include <simple_http/middleware.h>
-#include <simple_http/proto/ws_frame.h>
+#include <simple_http/proto/websocket_frame.h>
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
 #include <simple_http/detail/h3_client.h>
 #endif
@@ -703,9 +703,10 @@ TEST_CASE("M-405: WS origin defaults to same-origin, check_origin overrides it",
         return !origin.has_value() || *origin == "https://app.example.com";
     };
 
-    CHECK(ws_default_origin_allowed(*request({{"host", "example.com"}}))); // no Origin
-    CHECK(ws_default_origin_allowed(*request({{"host", "example.com"}, {"origin", "https://example.com"}})));
-    CHECK_FALSE(ws_default_origin_allowed(*request({{"host", "example.com"}, {"origin", "https://evil.example"}})));
+    CHECK(websocket_default_origin_allowed(*request({{"host", "example.com"}}))); // no Origin
+    CHECK(websocket_default_origin_allowed(*request({{"host", "example.com"}, {"origin", "https://example.com"}})));
+    CHECK_FALSE(
+        websocket_default_origin_allowed(*request({{"host", "example.com"}, {"origin", "https://evil.example"}})));
     CHECK(allow_app(*request({{"host", "example.com"}, {"origin", "https://app.example.com"}})));
     CHECK_FALSE(allow_app(*request({{"host", "example.com"}, {"origin", "https://evil.example"}})));
 }
@@ -721,15 +722,15 @@ TEST_CASE("M-406/M-403: WS parser treats 0 as unlimited and reports TooLarge", "
         frame.push_back(static_cast<char>(payload[i] ^ mask[i % mask.size()]));
     }
 
-    WsFrameParser unlimited(0);
+    WebSocketFrameParser unlimited(0);
     unlimited.append(frame);
-    WsFrame f;
-    CHECK(unlimited.next(f) == WsFrameParser::Status::Frame);
+    WebSocketFrame f;
+    CHECK(unlimited.next(f) == WebSocketFrameParser::Status::Frame);
     CHECK(f.payload == "hello");
 
-    WsFrameParser small(2);
+    WebSocketFrameParser small(2);
     small.append(frame);
-    CHECK(small.next(f) == WsFrameParser::Status::TooLarge);
+    CHECK(small.next(f) == WebSocketFrameParser::Status::TooLarge);
 }
 
 TEST_CASE("repro M-101: invalid Host values are rejected like Go", "[repro][h1][medium]") {

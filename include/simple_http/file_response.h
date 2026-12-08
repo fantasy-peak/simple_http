@@ -28,11 +28,11 @@
 #include <unistd.h>
 #endif
 
-#include "simple_http/config.h"
+#include "simple_http/core/async_types.h"
+#include "simple_http/core/conditional.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/mime.h"
 #include "simple_http/core/types.h"
-#include "simple_http/core/validators.h"
 #include "simple_http/response.h"
 
 namespace simple_http {
@@ -93,7 +93,7 @@ inline std::string content_range_value(std::uint64_t first, std::uint64_t last, 
 } // namespace detail
 
 // Streams `path` as the response body. `range` is an inclusive byte range
-// (core/validators.h); when set the status becomes 206 and Content-Range is
+// (core/conditional.h); when set the status becomes 206 and Content-Range is
 // sent. Errors are reported before the head is written: a missing or
 // non-regular file is std::errc::no_such_file_or_directory, a range past the
 // end is std::errc::invalid_argument, a read failure is std::errc::io_error.

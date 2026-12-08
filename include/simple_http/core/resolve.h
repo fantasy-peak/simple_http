@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "simple_http/config.h"
+#include "simple_http/core/async_types.h"
 #include <boost/corosio/endpoint.hpp>
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/resolver.hpp>

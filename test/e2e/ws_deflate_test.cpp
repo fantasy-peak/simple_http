@@ -42,7 +42,7 @@ template <class Stream> http::capy::task<bool> read_byte(Stream &stream, char &o
 }
 
 // Strips the RFC 7692 sync-flush marker from a complete compressed message.
-std::optional<std::string> deflate_message(http::WsDeflater &deflater, std::string_view plain, bool reset) {
+std::optional<std::string> deflate_message(http::WebSocketDeflater &deflater, std::string_view plain, bool reset) {
     std::string out;
     bool compressed = false;
     if (!deflater.compress(plain, out, reset, compressed)) {
@@ -51,12 +51,12 @@ std::optional<std::string> deflate_message(http::WsDeflater &deflater, std::stri
     return out;
 }
 
-std::optional<std::string> inflate_message(http::WsInflater &inflater, std::string_view compressed, bool reset) {
+std::optional<std::string> inflate_message(http::WebSocketInflater &inflater, std::string_view compressed, bool reset) {
     std::string out;
-    if (inflater.feed(compressed, out, 1 << 20) != http::WsInflateStatus::Ok) {
+    if (inflater.feed(compressed, out, 1 << 20) != http::WebSocketInflateStatus::Ok) {
         return std::nullopt;
     }
-    if (inflater.finish(out, 1 << 20, reset) != http::WsInflateStatus::Ok) {
+    if (inflater.finish(out, 1 << 20, reset) != http::WebSocketInflateStatus::Ok) {
         return std::nullopt;
     }
     return out;
@@ -64,59 +64,62 @@ std::optional<std::string> inflate_message(http::WsInflater &inflater, std::stri
 
 void test_negotiation() {
     {
-        auto cfg = http::ws_parse_deflate_offer("permessage-deflate");
+        auto cfg = http::websocket_parse_deflate_offer("permessage-deflate");
         check(cfg.has_value() && cfg->enabled, "bare offer accepted");
         check(cfg && cfg->server_window_bits == 15 && cfg->client_window_bits == 15, "bare offer defaults");
-        check(cfg && http::ws_deflate_response_value(*cfg) == "permessage-deflate", "bare response value");
+        check(cfg && http::websocket_deflate_response_value(*cfg) == "permessage-deflate", "bare response value");
     }
     {
-        auto cfg = http::ws_parse_deflate_offer("permessage-deflate; client_max_window_bits");
+        auto cfg = http::websocket_parse_deflate_offer("permessage-deflate; client_max_window_bits");
         check(cfg && cfg->enabled && cfg->client_window_bits == 15, "bare client_max_window_bits");
         check(cfg && !cfg->echo_client_window_bits, "bare client_max_window_bits not echoed");
     }
     {
-        auto cfg =
-            http::ws_parse_deflate_offer("permessage-deflate; client_no_context_takeover; server_no_context_takeover");
+        auto cfg = http::websocket_parse_deflate_offer(
+            "permessage-deflate; client_no_context_takeover; server_no_context_takeover");
         check(cfg && cfg->client_no_context_takeover && cfg->server_no_context_takeover, "no context takeover flags");
-        check(cfg && http::ws_deflate_response_value(*cfg) ==
+        check(cfg && http::websocket_deflate_response_value(*cfg) ==
                          "permessage-deflate; server_no_context_takeover; client_no_context_takeover",
               "no context takeover response");
     }
     {
-        auto cfg =
-            http::ws_parse_deflate_offer("permessage-deflate; server_max_window_bits=10; client_max_window_bits=12");
+        auto cfg = http::websocket_parse_deflate_offer(
+            "permessage-deflate; server_max_window_bits=10; client_max_window_bits=12");
         check(cfg && cfg->server_window_bits == 10 && cfg->client_window_bits == 12, "window bits accepted");
         check(cfg && cfg->client_offered_server_window_bits && cfg->echo_client_window_bits, "window bits echo flags");
-        const std::string value = cfg ? http::ws_deflate_response_value(*cfg) : std::string{};
+        const std::string value = cfg ? http::websocket_deflate_response_value(*cfg) : std::string{};
         check(value == "permessage-deflate; server_max_window_bits=10; client_max_window_bits=12",
               "window bits response");
     }
     // Declined offers: the upgrade continues uncompressed.
-    check(!http::ws_parse_deflate_offer("").has_value(), "empty offer declined");
-    check(!http::ws_parse_deflate_offer("x-webkit-deflate-frame").has_value(), "unknown extension declined");
-    check(!http::ws_parse_deflate_offer("permessage-deflate; server_max_window_bits=8").has_value(),
+    check(!http::websocket_parse_deflate_offer("").has_value(), "empty offer declined");
+    check(!http::websocket_parse_deflate_offer("x-webkit-deflate-frame").has_value(), "unknown extension declined");
+    check(!http::websocket_parse_deflate_offer("permessage-deflate; server_max_window_bits=8").has_value(),
           "window bits 8 declined");
-    check(!http::ws_parse_deflate_offer("permessage-deflate; server_max_window_bits=16").has_value(),
+    check(!http::websocket_parse_deflate_offer("permessage-deflate; server_max_window_bits=16").has_value(),
           "window bits 16 declined");
-    check(!http::ws_parse_deflate_offer("permessage-deflate; server_no_context_takeover=1").has_value(),
+    check(!http::websocket_parse_deflate_offer("permessage-deflate; server_no_context_takeover=1").has_value(),
           "value on valueless parameter declined");
-    check(!http::ws_parse_deflate_offer("permessage-deflate; unknown_param").has_value(), "unknown parameter declined");
-    check(!http::ws_parse_deflate_offer("permessage-deflate; client_max_window_bits=10; client_max_window_bits=11")
-               .has_value(),
-          "duplicate parameter declined");
+    check(!http::websocket_parse_deflate_offer("permessage-deflate; unknown_param").has_value(),
+          "unknown parameter declined");
+    check(
+        !http::websocket_parse_deflate_offer("permessage-deflate; client_max_window_bits=10; client_max_window_bits=11")
+             .has_value(),
+        "duplicate parameter declined");
     // Alternative offers: the first malformed one is skipped.
     {
-        auto cfg = http::ws_parse_deflate_offer(
+        auto cfg = http::websocket_parse_deflate_offer(
             "permessage-deflate; server_max_window_bits=8, permessage-deflate; client_max_window_bits=11");
         check(cfg && cfg->client_window_bits == 11, "later valid alternative accepted");
     }
-    check(http::ws_deflate_response_value(http::WsDeflateConfig{}).empty(), "disabled response value empty");
+    check(http::websocket_deflate_response_value(http::WebSocketDeflateConfig{}).empty(),
+          "disabled response value empty");
 }
 
 void test_codec() {
     {
-        http::WsDeflater deflater(15);
-        http::WsInflater inflater(15);
+        http::WebSocketDeflater deflater(15);
+        http::WebSocketInflater inflater(15);
         check(deflater.ok() && inflater.ok(), "codec initialises");
 
         const std::string first(2000, 'a');
@@ -134,7 +137,7 @@ void test_codec() {
     }
     {
         // Empty messages are never compressed.
-        http::WsDeflater deflater(15);
+        http::WebSocketDeflater deflater(15);
         std::string out;
         bool compressed = true;
         check(deflater.compress("", out, false, compressed), "empty compress succeeds");
@@ -146,8 +149,8 @@ void test_codec() {
     }
     {
         // No context takeover: both sides reset every message.
-        http::WsDeflater deflater(15);
-        http::WsInflater inflater(15);
+        http::WebSocketDeflater deflater(15);
+        http::WebSocketInflater inflater(15);
         for (int i = 0; i < 3; ++i) {
             const std::string text = "no takeover " + std::to_string(i);
             auto compressed = deflate_message(deflater, text, true);
@@ -157,37 +160,38 @@ void test_codec() {
     }
     {
         // Fragmented delivery: feed the compressed bytes in pieces.
-        http::WsDeflater deflater(15);
-        http::WsInflater inflater(15);
+        http::WebSocketDeflater deflater(15);
+        http::WebSocketInflater inflater(15);
         const std::string text = "fragmented compressed payload with \xe4\xb8\xad\xe6\x96\x87";
         auto compressed = deflate_message(deflater, text, false);
         std::string out;
         bool ok = compressed.has_value();
         if (ok) {
             const std::size_t half = compressed->size() / 2;
-            ok =
-                inflater.feed(std::string_view{*compressed}.substr(0, half), out, 1 << 20) == http::WsInflateStatus::Ok;
-            ok = ok &&
-                 inflater.feed(std::string_view{*compressed}.substr(half), out, 1 << 20) == http::WsInflateStatus::Ok;
-            ok = ok && inflater.finish(out, 1 << 20, false) == http::WsInflateStatus::Ok;
+            ok = inflater.feed(std::string_view{*compressed}.substr(0, half), out, 1 << 20) ==
+                 http::WebSocketInflateStatus::Ok;
+            ok = ok && inflater.feed(std::string_view{*compressed}.substr(half), out, 1 << 20) ==
+                           http::WebSocketInflateStatus::Ok;
+            ok = ok && inflater.finish(out, 1 << 20, false) == http::WebSocketInflateStatus::Ok;
         }
         check(ok && out == text, "fragmented compressed round trip");
     }
     {
         // Bounded output: a zip bomb stops at the budget, not at OOM.
-        http::WsDeflater deflater(15);
-        http::WsInflater inflater(15);
+        http::WebSocketDeflater deflater(15);
+        http::WebSocketInflater inflater(15);
         const std::string bomb(100000, '\0');
         auto compressed = deflate_message(deflater, bomb, false);
         std::string out;
-        const auto status = compressed ? inflater.feed(*compressed, out, 1024) : http::WsInflateStatus::Error;
-        check(status == http::WsInflateStatus::Overflow, "inflate output bounded");
+        const auto status = compressed ? inflater.feed(*compressed, out, 1024) : http::WebSocketInflateStatus::Error;
+        check(status == http::WebSocketInflateStatus::Overflow, "inflate output bounded");
     }
     {
-        http::WsInflater inflater(15);
+        http::WebSocketInflater inflater(15);
         std::string out;
         const std::string garbage("\xff\xff\xff\xff", 4);
-        check(inflater.feed(garbage, out, 1 << 20) == http::WsInflateStatus::Error, "malformed deflate rejected");
+        check(inflater.feed(garbage, out, 1 << 20) == http::WebSocketInflateStatus::Error,
+              "malformed deflate rejected");
     }
 }
 
@@ -202,28 +206,29 @@ struct Outcome {
     bool malformed_close_ok = false;
 };
 
-std::string encode_client_frame(http::WsOpcode opcode, std::string_view payload, bool rsv1) {
+std::string encode_client_frame(http::WebSocketOpcode opcode, std::string_view payload, bool rsv1) {
     const unsigned char mask[4] = {0x12, 0x34, 0x56, 0x78};
     std::array<char, 10> header{};
-    const std::size_t header_size = http::ws_encode_header(header.data(), opcode, payload.size(), rsv1);
+    const std::size_t header_size = http::websocket_encode_header(header.data(), opcode, payload.size(), rsv1);
     std::string frame(header.data(), header_size);
     frame[1] = static_cast<char>(static_cast<unsigned char>(frame[1]) | 0x80U);
     frame.append(reinterpret_cast<const char *>(mask), sizeof(mask));
     std::string masked(payload);
-    http::ws_unmask(masked.data(), masked.size(), mask);
+    http::websocket_unmask(masked.data(), masked.size(), mask);
     frame.append(masked);
     return frame;
 }
 
 template <class Stream>
-http::capy::task<std::optional<http::WsFrame>> next_server_frame(Stream &stream, http::WsFrameParser &parser) {
+http::capy::task<std::optional<http::WebSocketFrame>> next_server_frame(Stream &stream,
+                                                                        http::WebSocketFrameParser &parser) {
     for (;;) {
-        http::WsFrame frame;
+        http::WebSocketFrame frame;
         const auto status = parser.next(frame);
-        if (status == http::WsFrameParser::Status::Frame) {
+        if (status == http::WebSocketFrameParser::Status::Frame) {
             co_return frame;
         }
-        if (status == http::WsFrameParser::Status::Error) {
+        if (status == http::WebSocketFrameParser::Status::Error) {
             co_return std::nullopt;
         }
         std::array<char, 4096> buffer{};
@@ -274,23 +279,24 @@ http::capy::task<> run_client(corosio::io_context &ioc, std::uint16_t port, Outc
         co_return;
     }
 
-    http::WsFrameParser parser(16 * 1024 * 1024, /*expect_masked=*/false, /*allow_rsv1=*/true);
+    http::WebSocketFrameParser parser(16 * 1024 * 1024, /*expect_masked=*/false, /*allow_rsv1=*/true);
     // Client -> server and server -> client streams both keep context takeover
     // (the offer did not request either no_context_takeover).
-    http::WsDeflater deflater(15);
-    http::WsInflater inflater(15);
+    http::WebSocketDeflater deflater(15);
+    http::WebSocketInflater inflater(15);
 
     // 1. Compressed text message with RSV1.
     {
         const std::string text = "hello compressed websocket";
         auto compressed = deflate_message(deflater, text, false);
-        if (!compressed || !co_await write_all(socket, encode_client_frame(http::WsOpcode::Text, *compressed, true))) {
+        if (!compressed ||
+            !co_await write_all(socket, encode_client_frame(http::WebSocketOpcode::Text, *compressed, true))) {
             ioc.stop();
             co_return;
         }
         auto frame = co_await next_server_frame(socket, parser);
         std::optional<std::string> plain;
-        if (frame && frame->opcode == http::WsOpcode::Text && frame->rsv1) {
+        if (frame && frame->opcode == http::WebSocketOpcode::Text && frame->rsv1) {
             plain = inflate_message(inflater, frame->payload, false);
         }
         out.text_ok = plain && *plain == text;
@@ -305,13 +311,13 @@ http::capy::task<> run_client(corosio::io_context &ioc, std::uint16_t port, Outc
         const std::string binary("binary\x00\x01\xff", 9);
         auto compressed = deflate_message(deflater, binary, false);
         if (!compressed ||
-            !co_await write_all(socket, encode_client_frame(http::WsOpcode::Binary, *compressed, true))) {
+            !co_await write_all(socket, encode_client_frame(http::WebSocketOpcode::Binary, *compressed, true))) {
             ioc.stop();
             co_return;
         }
         auto frame = co_await next_server_frame(socket, parser);
         std::optional<std::string> plain;
-        if (frame && frame->opcode == http::WsOpcode::Binary && frame->rsv1) {
+        if (frame && frame->opcode == http::WebSocketOpcode::Binary && frame->rsv1) {
             plain = inflate_message(inflater, frame->payload, false);
         }
         out.binary_ok = plain && *plain == binary;
@@ -322,13 +328,13 @@ http::capy::task<> run_client(corosio::io_context &ioc, std::uint16_t port, Outc
     }
 
     // 3. Empty message: sent uncompressed, echoed uncompressed (no RSV1).
-    if (!co_await write_all(socket, encode_client_frame(http::WsOpcode::Text, {}, false))) {
+    if (!co_await write_all(socket, encode_client_frame(http::WebSocketOpcode::Text, {}, false))) {
         ioc.stop();
         co_return;
     }
     {
         auto frame = co_await next_server_frame(socket, parser);
-        out.empty_ok = frame && frame->opcode == http::WsOpcode::Text && !frame->rsv1 && frame->payload.empty();
+        out.empty_ok = frame && frame->opcode == http::WebSocketOpcode::Text && !frame->rsv1 && frame->payload.empty();
         if (!out.empty_ok) {
             ioc.stop();
             co_return;
@@ -338,15 +344,15 @@ http::capy::task<> run_client(corosio::io_context &ioc, std::uint16_t port, Outc
     // 4. Malformed compressed payload closes with 1002.
     {
         const std::string garbage("\xff\xff\xff\xff", 4);
-        if (!co_await write_all(socket, encode_client_frame(http::WsOpcode::Text, garbage, true))) {
+        if (!co_await write_all(socket, encode_client_frame(http::WebSocketOpcode::Text, garbage, true))) {
             ioc.stop();
             co_return;
         }
         auto frame = co_await next_server_frame(socket, parser);
-        if (frame && frame->opcode == http::WsOpcode::Close && frame->payload.size() >= 2) {
+        if (frame && frame->opcode == http::WebSocketOpcode::Close && frame->payload.size() >= 2) {
             const auto code = static_cast<std::uint16_t>((static_cast<unsigned char>(frame->payload[0]) << 8) |
                                                          static_cast<unsigned char>(frame->payload[1]));
-            out.malformed_close_ok = code == http::ws_close::protocol_error;
+            out.malformed_close_ok = code == http::websocket_close::protocol_error;
         }
     }
 
@@ -370,7 +376,7 @@ http::Task echo_handler(http::Request &, http::WebSocket &ws) {
 
 void test_server_e2e() {
     http::ServerConfig config;
-    config.h1_limits.ws_compression = true;
+    config.h1_limits.websocket_compression = true;
 
     http::Server server(config);
     http::ws_test::ws(server.router(), "/echo", echo_handler);

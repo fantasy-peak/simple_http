@@ -44,7 +44,7 @@
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
 
-#include "simple_http/config.h"
+#include "simple_http/core/async_types.h"
 #include "simple_http/core/logging.h"
 #include "simple_http/core/span.h"
 #include "simple_http/core/types.h"

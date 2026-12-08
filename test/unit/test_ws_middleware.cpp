@@ -174,7 +174,7 @@ TEST_CASE("ws: h1 global and group middleware run before the handler", "[ws][mid
             const auto value = req.get_request_state<int>();
             handler_value = value ? *value : 0;
             handler_method = req.method();
-            co_await ws.close(ws_close::normal);
+            co_await ws.close(websocket_close::normal);
         });
     });
 
@@ -359,7 +359,7 @@ TEST_CASE("ws: select_protocol negotiates one offered subprotocol", "[ws][upgrad
         if (ec) {
             co_return;
         }
-        (void)co_await ws->close(ws_close::normal);
+        (void)co_await ws->close(websocket_close::normal);
     });
 
     H1Limits limits;

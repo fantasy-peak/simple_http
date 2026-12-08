@@ -16,10 +16,10 @@
 #include <utility>
 #include <vector>
 
-#include "simple_http/config.h"
+#include "simple_http/core/async_types.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/proto/headers.h"
-#include "simple_http/proto/ws_deflate.h"
+#include "simple_http/proto/websocket_deflate.h"
 #include "simple_http/request.h"
 #include "simple_http/response.h"
 #include "simple_http/websocket.h"
@@ -72,7 +72,7 @@ inline std::error_code make_error_code(WebSocketErrc value) noexcept {
 
 // gorilla's default CheckOrigin: an absent Origin is allowed (non-browser
 // client); otherwise the Origin's host[:port] must equal the request's Host.
-inline bool ws_default_origin_allowed(const Request &req) {
+inline bool websocket_default_origin_allowed(const Request &req) {
     const auto origin = req.header(field::origin);
     if (!origin.has_value()) {
         return true;
@@ -92,10 +92,10 @@ inline bool ws_default_origin_allowed(const Request &req) {
 
 struct WebSocketUpgradeOptions {
     // Default: gorilla's same-origin rule (an absent Origin is allowed).
-    std::function<bool(const Request &)> check_origin = ws_default_origin_allowed;
+    std::function<bool(const Request &)> check_origin = websocket_default_origin_allowed;
     // Picks one of the client's offered subprotocols; empty declines all.
     std::function<std::string(const Request &, std::span<const std::string>)> select_protocol;
-    // nullopt follows the listener's H1Limits/H2Limits::ws_compression.
+    // nullopt follows the listener's H1Limits/H2Limits::websocket_compression.
     std::optional<bool> compression;
 };
 
@@ -130,7 +130,7 @@ class UpgradeCapability {
 
 namespace detail {
 
-inline std::vector<std::string> ws_offered_protocols(const Request &req) {
+inline std::vector<std::string> websocket_offered_protocols(const Request &req) {
     std::vector<std::string> protocols;
     req.headers().for_each("sec-websocket-protocol", [&protocols](std::string_view value) {
         std::size_t pos = 0;
@@ -147,7 +147,7 @@ inline std::vector<std::string> ws_offered_protocols(const Request &req) {
     return protocols;
 }
 
-inline bool ws_protocol_offered(const std::vector<std::string> &offered, std::string_view selected) {
+inline bool websocket_protocol_offered(const std::vector<std::string> &offered, std::string_view selected) {
     for (const auto &item : offered) {
         if (item == selected) {
             return true;
@@ -156,7 +156,7 @@ inline bool ws_protocol_offered(const std::vector<std::string> &offered, std::st
     return false;
 }
 
-inline std::optional<WsDeflateConfig> ws_negotiate_deflate(const Request &req, bool enabled) {
+inline std::optional<WebSocketDeflateConfig> websocket_negotiate_deflate(const Request &req, bool enabled) {
     if (!enabled) {
         return std::nullopt;
     }
@@ -164,7 +164,7 @@ inline std::optional<WsDeflateConfig> ws_negotiate_deflate(const Request &req, b
     if (!offered.has_value()) {
         return std::nullopt;
     }
-    return ws_parse_deflate_offer(*offered);
+    return websocket_parse_deflate_offer(*offered);
 }
 
 // Response headers a tunnel may relay to the frontend; hop-by-hop and framing

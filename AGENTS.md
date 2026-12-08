@@ -73,7 +73,7 @@ token API。
 - `middleware::conditionals` **不是**中间件；条件请求由 handler 调用
   `maybe_not_modified(req, res, etag, last_modified)` 处理。
 - `WebSocket` 没有 `enable_write_compression` / `set_compression_level`；
-  压缩由 `WsOptions::deflate` 与握手协商决定。
+  压缩由 `WebSocketOptions::deflate` 与握手协商决定。
 - 没有 HTTP/2 / HTTP/3 server push。
 - HTTP/3 服务端没有 WebSocket、请求 trailers、`Expect: 100-continue`；
   客户端 h3 没有代理、请求 trailers、1xx。
@@ -96,7 +96,7 @@ include/
   simple_http/
     server.h                        服务端门面 + ServerConfig/监听
     client.h                        Client / RequestBuilder / ClientResponse
-    basic.h                         无 glaze 聚合头（server + client + 路由/中间件）
+    no_glaze.h                         无 glaze 聚合头（server + client + 路由/中间件）
     proto.h                         core + proto 聚合头
     body.h  request.h  response.h  websocket.h
     router.h  middleware.h  extract.h  validation.h
@@ -106,7 +106,7 @@ include/
     rate_limit.h  file_response.h  upload.h
     multipart.h  multipart_stream.h  params.h  json.h  error_body.h
     openapi.h  openapi_doc.h  http_reverse_proxy.h  sse.h  sse_writer.h
-    app_state.h  config.h
+    app_state.h  core/async_types.h
     client/                         multipart_stream（客户端流式上传）
     core/                           协议无关基础设施（limits/url_*/logging/压缩）
     detail/                         内部实现（会话、h3 客户端、sink、字节队列）
@@ -133,9 +133,9 @@ test/
 
 ### 2.1 编译开销
 
-- 伞形头会拉入 glaze（JSON/OpenAPI/JWT）；不需要 typed JSON 时用 `basic.h`，
+- 伞形头会拉入 glaze（JSON/OpenAPI/JWT）；不需要 typed JSON 时用 `no_glaze.h`，
   只用一个方向时用 `server.h` / `client.h`。
-- `config.h` 只提供 capy/corosio 别名、`Task`、`Error`、`Result`、`ByteStream`，
+- `core/async_types.h` 只提供 capy/corosio 别名、`Task`、`Error`、`Result`、`ByteStream`，
   不转出 corosio 伞形头；用到 `corosio::*` 的头必须显式包含具体的
   `boost/corosio/...`。
 - `detail/` 是内部实现，公共头可以包含，用户代码不应直接包含。
@@ -286,7 +286,7 @@ router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
 - 内置中间件（`simple_http::middleware`）：`access_log`、`request_id`、
   `recovery`、`timeout`、`basic_auth`、`real_ip`、`clean_path`、
   `strip_prefix`、`redirect_slashes`、`secure_headers`、`cors`
-  （或 `server.cors(cfg)`）、`compress`、`decompress_request`、`rate_limit`、
+  （或 `server.cors(cfg)`）、`compression`、`request_decompression`、`rate_limit`、
   `session`、`csrf`、`jwt`、`require_scope`、`require_role`。
 - WS 升级是普通路由 + `WebSocketUpgrade`：h1 方法为 `Get`，h2 extended
   CONNECT 为 `Connect`，两者都置 `req.is_websocket()`。路由应显式注册
@@ -373,15 +373,15 @@ server.router().route({Method::Get, Method::Connect}, "/chat",
     });
 ```
 
-- `read()` → `Result<std::optional<WsMessage>>`；自动重组分片、Ping→Pong、
+- `read()` → `Result<std::optional<WebSocketMessage>>`；自动重组分片、Ping→Pong、
   文本增量 UTF-8 校验、Close 处理。同一 `WebSocket` 上并发 `read()` 不受支持。
 - `write_text` / `write_binary` 按值收 payload；`close(code, reason)`。
 - `WebSocketUpgrade::prepare` 只校验不写 wire（key/version/Origin/`:protocol`）；
   `PreparedUpgrade::accept` 写 101/200 返回 `WebSocket`，`accept_tunnel` 返回
   字节透明的 `TunnelStream`。反代用 `make_websocket_reverse_proxy(target)`（返回普通 `Handler`）。
 - 服务端支持 h1 Upgrade 与 h2 extended CONNECT；h3 不支持。
-- permessage-deflate 由 `H1Limits::ws_compression` / `H2Limits::ws_compression`
-  开启；客户端用 `open_websocket(url, WsOptions{.deflate.enabled = true})` 协商。
+- permessage-deflate 由 `H1Limits::websocket_compression` / `H2Limits::websocket_compression`
+  开启；客户端用 `open_websocket(url, WebSocketOptions{.deflate.enabled = true})` 协商。
   与 gorilla 一致：offer 同时带 `server_no_context_takeover` 和
   `client_no_context_takeover`；服务端回了 permessage-deflate 但缺少任一参数
   则握手失败，未回该扩展则按未压缩继续。
@@ -398,7 +398,7 @@ auto [ec, r] = co_await client.get(url).send();
 auto [ec2, r2] = co_await client.post(url).content_type("application/json")
                                      .body(json).bearer_auth(token).send();
 auto [ws_ec, ws] = co_await client.open_websocket("wss://host/chat");
-WsOptions ws_options;
+WebSocketOptions ws_options;
 ws_options.deflate.enabled = true;
 auto [z_ec, zws] = co_await client.open_websocket("wss://host/chat", ws_options);
 auto [sse_ec, sse] = co_await client.open_sse(url);
@@ -515,7 +515,7 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 
 ### 5.4 WebSocket
 
-- 帧编解码手写（`proto/ws_frame.h`），transport 无关。
+- 帧编解码手写（`proto/websocket_frame.h`），transport 无关。
 - h2 入站 DATA 经按帧计数的有界 `ByteQueue`；Close 顺序、UTF-8 校验、
   mask key CSPRNG、64 位长度最高位为 0、部分帧 payload 只交付一次。
 - 压缩帧在解压前不做 UTF-8 增量校验；空消息不压缩。
@@ -528,7 +528,7 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 
 - 服务端 TLS 默认最低 1.2（`TlsConfig::min_version`）；1.0/1.1 不允许。
 - 服务端握手默认 10s 超时（`TlsConfig::handshake_timeout`，≤ 0 禁用）。
-- TCP TLS ALPN 由 `TlsConfig::h2` 决定：开启时 `h2` + `http/1.1`，
+- TCP TLS ALPN 由 `TlsConfig::alpn_http2` 决定：开启时 `h2` + `http/1.1`，
   默认只有 `http/1.1`；QUIC 固定 `h3`。
 - mTLS：`TlsConfig::mutual` + `ca_file`。
 - 启用 QUIC 时，Server 把实际绑定端口渲染成 Alt-Svc，并写入所有 TCP
@@ -546,7 +546,7 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 | `H1Limits::max_header_bytes` | 64 KiB（431） |
 | `H1Limits::max_body_bytes` | 64 MiB（413）；0 = 不限 |
 | `H1Limits::drain_limit_bytes` | 256 KiB |
-| `H1Limits::ws_max_message_bytes` | 16 MiB |
+| `H1Limits::websocket_max_message_bytes` | 16 MiB |
 | `H2Limits::idle_timeout` | 120 s（仅无 open stream 时；≤ 0 禁用） |
 | `H2Limits::write_timeout` | 30 s（≤ 0 禁用） |
 | `H2Limits::max_concurrent_streams` | 200 |
@@ -555,8 +555,8 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 | `H2Limits::max_header_list_size` | 64 KiB |
 | `H2Limits::max_body_bytes` | 64 MiB |
 | `H2Limits::body_queue_frames` | 16 |
-| `H2Limits::ws_compression` | false |
-| `H2Limits::ws_max_message_bytes` | 16 MiB（0 使用默认值） |
+| `H2Limits::websocket_compression` | false |
+| `H2Limits::websocket_max_message_bytes` | 16 MiB（0 使用默认值） |
 | `EngineLimits::idle_timeout` | 120 s（h3） |
 | `EngineLimits::h2_max_concurrent_streams` | 200 |
 | `EngineLimits::h2_max_frame_size` | 16384 |

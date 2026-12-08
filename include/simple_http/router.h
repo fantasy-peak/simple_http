@@ -27,7 +27,8 @@
 #include <vector>
 
 #include "simple_http/app_state.h"
-#include "simple_http/config.h"
+#include "simple_http/core/async_types.h"
+#include "simple_http/core/conditional.h"
 #include "simple_http/core/http_date.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_method.h"
@@ -37,7 +38,6 @@
 #include "simple_http/core/resolve.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/url_path.h"
-#include "simple_http/core/validators.h"
 #include "simple_http/openapi_doc.h"
 #include "simple_http/request.h"
 #include "simple_http/response.h"

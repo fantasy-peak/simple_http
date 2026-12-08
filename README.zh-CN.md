@@ -18,7 +18,7 @@ router.get("/hello", [](Request &, Response &res) -> Task {
 头文件与编译开销：
 
 - `#include <simple_http.h>`：完整 API（服务端、客户端、OpenAPI、JWT）。
-- `#include <simple_http/basic.h>`：server + client + 路由/中间件，不拉 glaze。
+- `#include <simple_http/no_glaze.h>`：server + client + 路由/中间件，不拉 glaze。
 - `#include <simple_http/server.h>` / `client.h`：只用一侧时选其一。
 - `#include <simple_http/proto.h>`：与版本无关的模型与辅助类型。
 
@@ -178,8 +178,8 @@ if (!ec) {
 }
 ```
 
-permessage-deflate：客户端用 `WsOptions{.deflate.enabled = true}` 协商；
-服务端用 `H1Limits::ws_compression` / `H2Limits::ws_compression` 开启。
+permessage-deflate：客户端用 `WebSocketOptions{.deflate.enabled = true}` 协商；
+服务端用 `H1Limits::websocket_compression` / `H2Limits::websocket_compression` 开启。
 
 本地 WS 升级默认校验 `Origin` 与 `Host` 同源（gorilla 语义：缺少 `Origin`
 放行）。用 `WebSocketUpgradeOptions::check_origin` 覆盖；WebSocket 反向代理用
@@ -214,7 +214,7 @@ server.router()
 - 内置中间件：`access_log`、`request_id`、`recovery`、`timeout`、
   `basic_auth`、`real_ip`、`clean_path`、`strip_prefix`、`redirect_slashes`、
   `secure_headers`、`cors`（或 `server.cors(cfg)`）、
-  `compress`、`decompress_request`、`rate_limit`、`session`、`csrf`、`jwt`、
+  `compression`、`request_decompression`、`rate_limit`、`session`、`csrf`、`jwt`、
   `require_scope`、`require_role`。
 - 条件请求不是中间件：handler 调用
   `maybe_not_modified(req, res, etag, last_modified)`，返回 true 时跳过 body。
