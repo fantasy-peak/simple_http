@@ -29,7 +29,7 @@ http::ServerConfig make_config() {
     config.quic.port = 0;
     config.quic.tls.certificate_chain_file = kCertChain;
     config.quic.tls.private_key_file = kPrivateKey;
-    config.quic.endpoint.connection.enable_0rtt = true;
+    config.quic.endpoint.connection.enable_zero_rtt = true;
     return config;
 }
 

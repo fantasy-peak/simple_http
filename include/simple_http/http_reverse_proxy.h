@@ -57,7 +57,7 @@ inline capy::task<void> forward_http_request(Request &req, Response &res, const 
                       "method not allowed");
         co_return;
     }
-    if (req.context() == nullptr) {
+    if (req.io_context() == nullptr) {
         co_await fail(status::internal_server_error, make_error_code(std::errc::invalid_argument),
                       "proxy requires a server context");
         co_return;
@@ -87,7 +87,7 @@ inline capy::task<void> forward_http_request(Request &req, Response &res, const 
             xff.assign(*inbound);
         }
     }
-    xff = xff.empty() ? std::string(req.peer()) : xff + ", " + std::string(req.peer());
+    xff = xff.empty() ? std::string(req.peer_address()) : xff + ", " + std::string(req.peer_address());
     out_headers.add_lower("x-forwarded-for", std::move(xff));
     out_headers.add_lower("x-forwarded-proto", req.secure() ? "https" : "http");
     if (const auto host = req.header("host")) {
@@ -108,7 +108,7 @@ inline capy::task<void> forward_http_request(Request &req, Response &res, const 
     }
 
     Request outbound(req.method(), std::string(req.method_token()), Version::Http11, forwarded, std::move(out_headers),
-                     Body(Body::Reader{}), std::string(req.peer()), true, req.secure(), req.context());
+                     Body(Body::Reader{}), std::string(req.peer_address()), true, req.secure(), req.io_context());
     if (target.hooks.rewrite) {
         target.hooks.rewrite(req, outbound);
     }
@@ -137,7 +137,7 @@ inline capy::task<void> forward_http_request(Request &req, Response &res, const 
     url.append(std::to_string(port));
     url.append(outbound.target());
 
-    Client client{*req.context(), std::move(config)};
+    Client client{*req.io_context(), std::move(config)};
     auto [ec, upstream] =
         co_await client.send(outbound.method(), std::move(url), std::move(outbound.headers()), std::move(body));
     if (ec) {

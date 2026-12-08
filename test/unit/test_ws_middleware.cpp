@@ -156,14 +156,14 @@ TEST_CASE("ws: h1 global and group middleware run before the handler", "[ws][mid
     router.use([&](Request &req, Response &, Next next) -> capy::task<void> {
         order.push_back(1);
         saw_ws = req.is_websocket();
-        req.set_state(std::make_shared<int>(1));
+        req.set_request_state(std::make_shared<int>(1));
         co_await next();
     });
     Middleware group_middleware = [&](Request &req, Response &, Next next) -> capy::task<void> {
         order.push_back(2);
-        const auto value = req.get_state<int>();
+        const auto value = req.get_request_state<int>();
         if (value) {
-            req.set_state(std::make_shared<int>(*value + 1));
+            req.set_request_state(std::make_shared<int>(*value + 1));
         }
         co_await next();
     };
@@ -171,7 +171,7 @@ TEST_CASE("ws: h1 global and group middleware run before the handler", "[ws][mid
     Method handler_method = Method::Unknown;
     router.group("/api", {group_middleware}, [&](Router &api) {
         ws_test::ws(api, "/chat", [&](Request &req, WebSocket &ws) -> capy::task<void> {
-            const auto value = req.get_state<int>();
+            const auto value = req.get_request_state<int>();
             handler_value = value ? *value : 0;
             handler_method = req.method();
             co_await ws.close(ws_close::normal);

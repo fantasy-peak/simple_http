@@ -131,10 +131,10 @@ TEST_CASE("framework: {*rest} captures the remaining path", "[framework][wildcar
     Router router;
     router.get("/files/static", text_handler("static"));
     router.route({Method::Get}, "/files/{id}", [](Request &req, Response &res) -> Task {
-        co_await res.status(status::ok).send("id=" + std::string{req.param("id")});
+        co_await res.status(status::ok).send("id=" + std::string{req.path_param("id")});
     });
     router.route({Method::Get}, "/files/{*rest}", [](Request &req, Response &res) -> Task {
-        co_await res.status(status::ok).send("rest=" + std::string{req.param("rest")});
+        co_await res.status(status::ok).send("rest=" + std::string{req.path_param("rest")});
     });
 
     CHECK(dispatch(router, make_request("/files/static"))->last_body == "static");
@@ -145,7 +145,7 @@ TEST_CASE("framework: {*rest} captures the remaining path", "[framework][wildcar
     // the path first.
     Router rest_only;
     rest_only.route({Method::Get}, "/assets/{*rest}", [](Request &req, Response &res) -> Task {
-        co_await res.status(status::ok).send("rest=" + std::string{req.param("rest")});
+        co_await res.status(status::ok).send("rest=" + std::string{req.path_param("rest")});
     });
     CHECK(dispatch(rest_only, make_request("/assets/"))->last_body == "rest=");
 }
@@ -165,7 +165,7 @@ TEST_CASE("framework: Path/Query/State extractors run before the handler", "[fra
         }));
 
     auto with_state = make_request("/users/42");
-    with_state->set_state(std::make_shared<FrameworkState>(FrameworkState{"state"}));
+    with_state->set_request_state(std::make_shared<FrameworkState>(FrameworkState{"state"}));
     CHECK(dispatch(router, with_state)->last_body == "42:state");
     CHECK(dispatch(router, make_request("/list?q=x&page=2"))->last_body == "x:2");
 

@@ -239,7 +239,7 @@ namespace detail {
 // forwarded client back into Request::peer(), so a proxied address throttles
 // together wherever it appears.
 inline std::string request_key(const Request &req) {
-    const std::string_view peer = req.peer();
+    const std::string_view peer = req.peer_address();
     if (!peer.empty() && peer.front() == '[') {
         const auto close = peer.find(']');
         return close == std::string_view::npos ? std::string{peer} : std::string{peer.substr(1, close - 1)};

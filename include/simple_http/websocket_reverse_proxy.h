@@ -55,13 +55,13 @@ inline Handler make_websocket_reverse_proxy(WebSocketReverseProxyTarget target) 
             co_await detail::websocket_reverse_proxy_error(res, code, reason_phrase(code));
             co_return;
         }
-        if (req.context() == nullptr) {
+        if (req.io_context() == nullptr) {
             co_await detail::websocket_reverse_proxy_error(res, status::internal_server_error,
                                                            "proxy requires a server context\n");
             co_return;
         }
 
-        auto tunnel = co_await detail::open_websocket_tunnel(*req.context(), req, target);
+        auto tunnel = co_await detail::open_websocket_tunnel(*req.io_context(), req, target);
         if (tunnel.ec) {
             SIMPLE_HTTP_ERROR_LOG("websocket reverse proxy {} -> {}:{} failed: {}", req.path(), target.host,
                                   target.port, tunnel.ec.message());

@@ -109,7 +109,7 @@ inline std::string encode_ticket_settings(const Settings &settings) {
 // Mirrors quic-go's settingsCompatibleFor0RTT, with the QPACK values included:
 // an early HEADERS block encoded under a larger dynamic table or with more
 // blocked streams than we now advertise must not be accepted.
-inline bool ticket_settings_compatible_for_0rtt(std::string_view ticket, const Settings &current) {
+inline bool ticket_settings_compatible_for_zero_rtt(std::string_view ticket, const Settings &current) {
     if (ticket.size() < kTicketSettingsPrefix.size() ||
         ticket.substr(0, kTicketSettingsPrefix.size()) != kTicketSettingsPrefix) {
         return false;

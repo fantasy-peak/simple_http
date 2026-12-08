@@ -101,7 +101,7 @@ TEST_CASE("server: h2c sniff answers a short HTTP/1.0 request", "[review][server
 
     TcpListenerConfig config;
     config.plaintext = PlaintextProtocols::Both;
-    config.limits.idle_timeout = std::chrono::milliseconds{300};
+    config.h1_limits.idle_timeout = std::chrono::milliseconds{300};
 
     corosio::io_context context{1};
     const auto out = stream.out;

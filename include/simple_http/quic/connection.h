@@ -271,7 +271,7 @@ struct QuicClientOptions {
     // needs before any 0-RTT stream may be opened.
     std::shared_ptr<SSL_SESSION> session_ticket;
     std::vector<std::uint8_t> zero_rtt_transport_params;
-    bool allow_0rtt{false};
+    bool allow_zero_rtt{false};
     // OpenSSL hands a NewSessionTicket to the connection after the handshake.
     // The connection pairs it with the peer's 0-RTT transport parameters and
     // invokes this on its own executor, never from inside the OpenSSL callback.
@@ -357,7 +357,7 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
         std::copy_n(reset_secret.begin(), m_reset_secret_len, m_reset_secret.begin());
         ngtcp2_ccerr_default(&m_last_error);
         m_client = false;
-        if (!m_crypto.init(ssl_ctx, /*client=*/false, {}, m_config.enable_0rtt)) {
+        if (!m_crypto.init(ssl_ctx, /*client=*/false, {}, m_config.enable_zero_rtt)) {
             m_init_failed = true;
         } else if (SSL *ssl = m_crypto.ssl(); ssl != nullptr) {
             (void)SSL_set_ex_data(ssl, session_owner_ex_index(), static_cast<ConnectionCryptoBase *>(this));
@@ -391,7 +391,7 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
                 SIMPLE_HTTP_ERROR_LOG("quic: SSL_set_session failed");
                 return std::make_error_code(std::errc::invalid_argument);
             }
-            if (m_client_options.allow_0rtt && !m_client_options.zero_rtt_transport_params.empty() &&
+            if (m_client_options.allow_zero_rtt && !m_client_options.zero_rtt_transport_params.empty() &&
                 SSL_SESSION_get_max_early_data(m_client_options.session_ticket.get()) != 0) {
                 if (SSL_set_quic_tls_early_data_enabled(ssl, 1) != 1) {
                     SIMPLE_HTTP_ERROR_LOG("quic: SSL_set_quic_tls_early_data_enabled failed");
@@ -442,12 +442,14 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
     // True once this connection has processed 0-RTT data: on the server when
     // early keys/stream data arrived, on the client when the server accepted
     // the early data it sent.
-    [[nodiscard]] bool used_0rtt() const noexcept { return m_used_0rtt; }
+    [[nodiscard]] bool used_zero_rtt() const noexcept { return m_used_zero_rtt; }
 
     // Client only: an early session was installed and the peer's 0-RTT
     // transport parameters were accepted, so opening a stream now really is
     // early data. The HTTP/3 client gates its early submissions on this.
-    [[nodiscard]] bool can_send_0rtt() const noexcept { return m_client && m_early_attempted && m_early_params_set; }
+    [[nodiscard]] bool can_send_zero_rtt() const noexcept {
+        return m_client && m_early_attempted && m_early_params_set;
+    }
 
     // ConnectionCryptoBase: OpenSSL produced a NewSessionTicket. Only the
     // client can resume, and the session must be paired with the peer's 0-RTT
@@ -515,9 +517,9 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
         if (protocol == nullptr)
             return;
 
-        if (m_0rtt_keys_pending) {
-            m_0rtt_keys_pending = false;
-            protocol->on_0rtt_keys_ready();
+        if (m_zero_rtt_keys_pending) {
+            m_zero_rtt_keys_pending = false;
+            protocol->on_zero_rtt_keys_ready();
         }
         if (m_early_rejected_pending) {
             m_early_rejected_pending = false;
@@ -778,11 +780,11 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
     std::vector<PendingStreamData> m_pending_stream_data;
     std::size_t m_pending_stream_bytes{0};
     bool m_tx_keys_pending{false};
-    // 0-RTT state. `m_0rtt_keys_pending` / `m_early_rejected_pending` replay
+    // 0-RTT state. `m_zero_rtt_keys_pending` / `m_early_rejected_pending` replay
     // events that arrived before the engine registered (see set_protocol).
-    bool m_0rtt_keys_pending{false};
+    bool m_zero_rtt_keys_pending{false};
     bool m_early_rejected_pending{false};
-    bool m_used_0rtt{false};
+    bool m_used_zero_rtt{false};
     bool m_early_attempted{false};
     bool m_early_params_set{false};
     bool m_session_ticket_pending{false};
@@ -1611,7 +1613,7 @@ inline int QuicConnection::cb_recv_stream_data(ngtcp2_conn *, std::uint32_t flag
     if ((flags & NGTCP2_STREAM_DATA_FLAG_0RTT) != 0)
         translated |= quic::kStreamData0Rtt;
     if ((flags & NGTCP2_STREAM_DATA_FLAG_0RTT) != 0)
-        self->m_used_0rtt = true;
+        self->m_used_zero_rtt = true;
     if (auto proto = self->protocol()) {
         proto->on_stream_data(translated, stream_id, span<const std::uint8_t>{data, datalen});
         return 0;
@@ -1693,9 +1695,9 @@ inline int QuicConnection::cb_recv_tx_key(ngtcp2_conn *, ngtcp2_encryption_level
         // The client may now open early streams. The HTTP/3 engine creates
         // nghttp3 at this point; the handshake is still in progress.
         if (auto proto = self->protocol()) {
-            proto->on_0rtt_keys_ready();
+            proto->on_zero_rtt_keys_ready();
         } else {
-            self->m_0rtt_keys_pending = true;
+            self->m_zero_rtt_keys_pending = true;
         }
         self->poke();
         return 0;
@@ -1720,11 +1722,11 @@ inline int QuicConnection::cb_recv_rx_key(ngtcp2_conn *, ngtcp2_encryption_level
     if (level != NGTCP2_ENCRYPTION_LEVEL_0RTT)
         return 0;
     auto *self = from(user_data);
-    self->m_used_0rtt = true;
+    self->m_used_zero_rtt = true;
     if (auto proto = self->protocol()) {
-        proto->on_0rtt_keys_ready();
+        proto->on_zero_rtt_keys_ready();
     } else {
-        self->m_0rtt_keys_pending = true;
+        self->m_zero_rtt_keys_pending = true;
     }
     self->poke();
     return 0;
@@ -1732,7 +1734,7 @@ inline int QuicConnection::cb_recv_rx_key(ngtcp2_conn *, ngtcp2_encryption_level
 
 inline int QuicConnection::cb_tls_early_data_rejected(ngtcp2_conn *, void *user_data) noexcept {
     auto *self = from(user_data);
-    self->m_used_0rtt = false;
+    self->m_used_zero_rtt = false;
     if (auto proto = self->protocol()) {
         proto->on_early_data_rejected();
     } else {
@@ -1748,7 +1750,7 @@ inline int QuicConnection::cb_handshake_completed(ngtcp2_conn *conn, void *user_
         SSL *ssl = self->m_crypto.ssl();
         const int status = ssl != nullptr ? SSL_get_early_data_status(ssl) : SSL_EARLY_DATA_NOT_SENT;
         if (status == SSL_EARLY_DATA_ACCEPTED) {
-            self->m_used_0rtt = true;
+            self->m_used_zero_rtt = true;
         } else {
             // Tell ngtcp2 to discard the early streams and invoke our
             // tls_early_data_rejected callback. This is the same call the

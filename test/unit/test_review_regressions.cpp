@@ -508,7 +508,7 @@ TEST_CASE("router: a failed template match leaves no route parameters", "[review
     });
     std::string leaked;
     router.fallback([&leaked](Request &req, Response &res) -> capy::task<void> {
-        leaked = std::string(req.param("a"));
+        leaked = std::string(req.path_param("a"));
         res.status(404);
         co_await res.send("fallback");
     });

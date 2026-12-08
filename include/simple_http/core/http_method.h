@@ -25,13 +25,13 @@ enum class Method : std::uint8_t {
     Unknown,
     // API-only sentinels for HTTP/3 0-RTT. They serialize as GET/HEAD, and
     // method_from_string() never produces them, so they cannot arrive off the
-    // wire. Use is_0rtt() / wire_method() rather than comparing the enum.
+    // wire. Use is_zero_rtt() / wire_method() rather than comparing the enum.
     Get0RTT,
     Head0RTT,
 };
 
 // Whether this is the 0-RTT sentinel (client-side opt-in).
-inline constexpr bool is_0rtt(Method m) noexcept { return m == Method::Get0RTT || m == Method::Head0RTT; }
+inline constexpr bool is_zero_rtt(Method m) noexcept { return m == Method::Get0RTT || m == Method::Head0RTT; }
 
 // The method that actually goes on the wire. Sentinels map to GET/HEAD.
 inline constexpr Method wire_method(Method m) noexcept {

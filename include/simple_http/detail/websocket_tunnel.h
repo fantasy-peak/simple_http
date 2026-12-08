@@ -177,11 +177,11 @@ inline std::string build_websocket_tunnel_head(const Request &req, const WebSock
             xff.append(prior);
         }
     }
-    if (!req.peer().empty()) {
+    if (!req.peer_address().empty()) {
         if (!xff.empty()) {
             xff.append(", ");
         }
-        xff.append(req.peer());
+        xff.append(req.peer_address());
     }
     if (!xff.empty()) {
         out.append("x-forwarded-for: ");

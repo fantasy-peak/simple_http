@@ -370,7 +370,7 @@ http::Task echo_handler(http::Request &, http::WebSocket &ws) {
 
 void test_server_e2e() {
     http::ServerConfig config;
-    config.limits.ws_compression = true;
+    config.h1_limits.ws_compression = true;
 
     http::Server server(config);
     http::ws_test::ws(server.router(), "/echo", echo_handler);

@@ -207,7 +207,7 @@ server.router()
     .use(middleware::access_log())
     .use(middleware::secure_headers())
     .get("/users/{id}", [](Request &req, Response &res) -> Task {
-        co_await res.send("user " + std::string(req.param("id")));
+        co_await res.send("user " + std::string(req.path_param("id")));
     })
     .route(Method::Post, "/admin", {middleware::basic_auth("svc", "s3cret")},
            [](Request &, Response &res) -> Task {
@@ -256,8 +256,8 @@ Available extractors: `Path`, `Query`, `Json`, `Form`, `State`,
 ```cpp
 req.method(); req.method_token(); req.version(); req.target();
 req.path(); req.query(); req.header("host"); req.headers(); req.trailers();
-req.cookie("sid"); req.param("id"); req.peer();
-req.used_0rtt(); req.cancel(); req.cancelled(); req.stop_token();
+req.cookie("sid"); req.path_param("id"); req.peer_address();
+req.used_zero_rtt(); req.cancel(); req.cancelled(); req.stop_token();
 
 auto [ec, body]  = co_await req.body().read_all();   // Result<std::string>
 auto [ec2, chunk] = co_await req.body().read();      // Result<ReadResult>
@@ -312,17 +312,17 @@ config.quic.tls.private_key_file = "key.pem";
 ```
 
 Clients opt in explicitly with `HttpVersionPolicy::Http3`; 0-RTT is limited to
-GET/HEAD via `client.get_0rtt(url)` / `head_0rtt(url)` or
-`RequestBuilder::allow_0rtt()`:
+GET/HEAD via `client.get_zero_rtt(url)` / `head_zero_rtt(url)` or
+`RequestBuilder::allow_zero_rtt()`:
 
 ```cpp
-auto [ec, response] = co_await client.get_0rtt("https://example.com/").send();
+auto [ec, response] = co_await client.get_zero_rtt("https://example.com/").send();
 if (is_client_error(ec, ClientErrc::zero_rtt_rejected)) {
     // The server refused the early data; the request is not retried.
 }
 ```
 
-`Request::used_0rtt()` is true only when the header section was delivered
+`Request::used_zero_rtt()` is true only when the header section was delivered
 before the handshake completed; data retransmitted at 1-RTT reports false.
 
 ## Protocol support

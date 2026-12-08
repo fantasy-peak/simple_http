@@ -374,7 +374,7 @@ void add_any(http::Router &router, const std::string &path, http::Handler handle
 void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &options, std::string_view tls_cert,
                      std::string_view tls_key, std::string_view tls_ca) {
     router.use([](http::Request &req, http::Response &res, http::Next next) -> http::Task {
-        req.set_state(std::make_shared<AppState>());
+        req.set_request_state(std::make_shared<AppState>());
         co_await next();
     });
 
@@ -445,14 +445,14 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
 
     router.get("/status/{code}", [](http::Request &req, http::Response &res) -> http::Task {
         int code = 200;
-        if (const auto value = req.param("code"); !value.empty()) {
+        if (const auto value = req.path_param("code"); !value.empty()) {
             code = parse_int(value, 200);
         }
         co_await send_text(res, code, "status");
     });
     router.get("/redirect/{code}", [](http::Request &req, http::Response &res) -> http::Task {
         int code = 302;
-        if (const auto value = req.param("code"); !value.empty()) {
+        if (const auto value = req.path_param("code"); !value.empty()) {
             code = parse_int(value, 302);
         }
         res.status(code).content_type("text/plain").header("location", "/echo");
@@ -464,10 +464,10 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
         co_await send_text(res, http::status::ok, "static");
     });
     router.get("/files/{id}", [](http::Request &req, http::Response &res) -> http::Task {
-        co_await send_text(res, http::status::ok, "id=" + std::string{req.param("id")});
+        co_await send_text(res, http::status::ok, "id=" + std::string{req.path_param("id")});
     });
     router.get("/files/{*rest}", [](http::Request &req, http::Response &res) -> http::Task {
-        co_await send_text(res, http::status::ok, "rest=" + std::string{req.param("rest")});
+        co_await send_text(res, http::status::ok, "rest=" + std::string{req.path_param("rest")});
     });
     router.route_regex(http::Method::Get, "/api/.*", [](http::Request &req, http::Response &res) -> http::Task {
         co_await send_text(res, http::status::ok, "api path: " + std::string{req.path()});
@@ -485,7 +485,7 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
                                       co_await send_text(res, http::status::ok, "id=" + std::to_string(params.id));
                                   }));
     router.get("/state", [](http::Request &req, http::Response &res) -> http::Task {
-        const auto state = req.get_state<AppState>();
+        const auto state = req.get_request_state<AppState>();
         co_await send_text(res, http::status::ok, state ? state->name : "missing");
     });
     router.get("/list", http::extract<http::Query<ListQuery>>(
@@ -616,11 +616,11 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
         co_await send_text(res, http::status::ok, "ok");
     });
     add_any(router, "/request-id", [](http::Request &req, http::Response &res) -> http::Task {
-        const auto id = req.get_state<http::RequestId>();
+        const auto id = req.get_request_state<http::RequestId>();
         co_await send_text(res, http::status::ok, id ? id->value : "missing");
     });
     add_any(router, "/client-ip", [](http::Request &req, http::Response &res) -> http::Task {
-        co_await send_text(res, http::status::ok, std::string{req.peer()});
+        co_await send_text(res, http::status::ok, std::string{req.peer_address()});
     });
     // strip_prefix rewrites before route selection, so the handler is mounted at
     // the rewritten path.
@@ -754,43 +754,43 @@ int main(int argc, char **argv) {
     sniff_cfg.listen = any(7820);
     sniff_cfg.worker_threads = 1;
     sniff_cfg.h2c = true;
-    sniff_cfg.limits.max_body_bytes = 1024 * 1024;
-    sniff_cfg.h2.max_body_bytes = 1024 * 1024;
+    sniff_cfg.h1_limits.max_body_bytes = 1024 * 1024;
+    sniff_cfg.h2_limits.max_body_bytes = 1024 * 1024;
     auto sniff = make_listener(std::move(sniff_cfg), false, base);
 
     http::ServerConfig h2c_cfg;
     h2c_cfg.listen = any(7821);
     h2c_cfg.worker_threads = 1;
     h2c_cfg.h2_only = true;
-    h2c_cfg.limits.max_body_bytes = 1024 * 1024;
-    h2c_cfg.h2.max_body_bytes = 1024 * 1024;
+    h2c_cfg.h1_limits.max_body_bytes = 1024 * 1024;
+    h2c_cfg.h2_limits.max_body_bytes = 1024 * 1024;
     // The raw Rapid Reset probe needs the dispatch-queue bound reachable. With
     // the default (queued == concurrent) a reset stream frees its wire slot but
     // the executing handlers stay saturating the cap, so the queue must be
     // small for the probe to overflow it.
-    h2c_cfg.h2.max_queued_streams = 1;
+    h2c_cfg.h2_limits.max_queued_streams = 1;
     auto h2c = make_listener(std::move(h2c_cfg), false, base);
 
     http::ServerConfig h1_cfg;
     h1_cfg.listen = any(7824);
     h1_cfg.worker_threads = 1;
-    h1_cfg.limits.max_body_bytes = 1024 * 1024;
+    h1_cfg.h1_limits.max_body_bytes = 1024 * 1024;
     auto h1 = make_listener(std::move(h1_cfg), false, base);
 
     http::ServerConfig tls_cfg;
     tls_cfg.listen = any(7822);
     tls_cfg.worker_threads = 1;
-    tls_cfg.limits.max_body_bytes = 1024 * 1024;
-    tls_cfg.h2.max_body_bytes = 1024 * 1024;
-    tls_cfg.tls = http::TlsConfig{.certificate_chain_file = cert, .private_key_file = key, .h2 = true};
+    tls_cfg.h1_limits.max_body_bytes = 1024 * 1024;
+    tls_cfg.h2_limits.max_body_bytes = 1024 * 1024;
+    tls_cfg.tls = http::TlsConfig{.certificate_chain_file = cert, .private_key_file = key, .alpn_http2 = true};
     auto tls = make_listener(std::move(tls_cfg), false, base);
 
     http::ServerConfig mtls_cfg;
     mtls_cfg.listen = any(7825);
     mtls_cfg.worker_threads = 1;
-    mtls_cfg.limits.max_body_bytes = 1024 * 1024;
+    mtls_cfg.h1_limits.max_body_bytes = 1024 * 1024;
     mtls_cfg.tls = http::TlsConfig{
-        .certificate_chain_file = cert, .private_key_file = key, .h2 = false, .mutual = true, .ca_file = ca};
+        .certificate_chain_file = cert, .private_key_file = key, .alpn_http2 = false, .mutual = true, .ca_file = ca};
     auto mtls = make_listener(std::move(mtls_cfg), true, base);
 
     bool ok = !sniff->server.start() && !h2c->server.start() && !h1->server.start() && !tls->server.start() &&
@@ -807,8 +807,8 @@ int main(int argc, char **argv) {
     http::ServerConfig h3_cfg;
     h3_cfg.listen = any(7823);
     h3_cfg.worker_threads = 1;
-    h3_cfg.limits.max_body_bytes = 1024 * 1024;
-    h3_cfg.tls = http::TlsConfig{.certificate_chain_file = cert, .private_key_file = key, .h2 = false};
+    h3_cfg.h1_limits.max_body_bytes = 1024 * 1024;
+    h3_cfg.tls = http::TlsConfig{.certificate_chain_file = cert, .private_key_file = key, .alpn_http2 = false};
     h3_cfg.quic.enable = true;
     h3_cfg.quic.port = 7823;
     h3_cfg.quic.tls.certificate_chain_file = cert;

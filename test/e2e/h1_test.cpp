@@ -197,7 +197,7 @@ int main() {
              })
         .get("/users/{id}",
              [](coro::Request &request, coro::Response &response) -> coro::Task {
-                 co_await response.send("user:" + std::string(request.param("id")));
+                 co_await response.send("user:" + std::string(request.path_param("id")));
              })
         .post("/echo",
               [](coro::Request &request, coro::Response &response) -> coro::Task {
@@ -315,7 +315,7 @@ int main() {
     // count as an active request.
     {
         coro::ServerConfig idle_config;
-        idle_config.limits.idle_timeout = std::chrono::milliseconds(100);
+        idle_config.h1_limits.idle_timeout = std::chrono::milliseconds(100);
         coro::Server idle_server(std::move(idle_config));
         if (auto ec = idle_server.start()) {
             std::fprintf(stderr, "idle server start failed: %s\n", ec.message().c_str());

@@ -305,7 +305,7 @@ int main() {
     {
         http::ServerConfig idle_config;
         idle_config.h2_only = true;
-        idle_config.h2.idle_timeout = std::chrono::milliseconds(100);
+        idle_config.h2_limits.idle_timeout = std::chrono::milliseconds(100);
         http::Server idle_server(std::move(idle_config));
         if (auto ec = idle_server.start()) {
             std::fprintf(stderr, "h2 idle server start failed: %s\n", ec.message().c_str());

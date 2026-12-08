@@ -106,7 +106,7 @@ int main() {
     sniff_cfg.h2c = true;
     // Autobahn 12.* / 13.* exercise RFC 7692 once the 101 negotiates the
     // extension; without this they are reported as UNIMPLEMENTED.
-    sniff_cfg.limits.ws_compression = true;
+    sniff_cfg.h1_limits.ws_compression = true;
     http::Server sniff(sniff_cfg);
     register_routes(sniff.router());
 
@@ -135,7 +135,7 @@ int main() {
     dual_cfg.quic.port = 7792;
     dual_cfg.quic.tls.certificate_chain_file = "./test/tls_certificates/server_cert.pem";
     dual_cfg.quic.tls.private_key_file = "./test/tls_certificates/server_key.pem";
-    dual_cfg.quic.endpoint.connection.enable_0rtt = true;
+    dual_cfg.quic.endpoint.connection.enable_zero_rtt = true;
     http::Server dual(dual_cfg);
     register_routes(dual.router());
     const bool dual_ok = !dual.start();

@@ -278,7 +278,7 @@ http::capy::task<> get_slow_body(corosio::io_context &ioc, std::uint16_t port, B
 // --- per-request timeout applies to the pooled h2 path -------------------
 http::capy::task<> get_slow_h2(corosio::io_context &ioc, std::uint16_t port, BodyResult &out) {
     http::ClientConfig config;
-    config.http2 = true;
+    config.enable_http2 = true;
     http::Client client(ioc, config);
     const auto start = std::chrono::steady_clock::now();
     auto [ec, response] =
@@ -316,7 +316,7 @@ http::capy::task<> upload_one(http::Client &client, const std::string &url, Wind
 
 http::capy::task<> run_window_race(corosio::io_context &ioc, std::uint16_t port, WindowRace &race) {
     http::ClientConfig config;
-    config.http2 = true;
+    config.enable_http2 = true;
     http::Client client(ioc, config);
     const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/upload";
     for (int i = 0; i < 8; ++i) {
@@ -336,7 +336,7 @@ struct HeaderResult {
 
 http::capy::task<> get_injected(corosio::io_context &ioc, std::uint16_t port, HeaderResult &out) {
     http::ClientConfig config;
-    config.http2 = true;
+    config.enable_http2 = true;
     http::Client client(ioc, config);
     auto [ec, response] = co_await client.get("http://127.0.0.1:" + std::to_string(port) + "/inject").send();
     out.ec = ec;
@@ -354,7 +354,7 @@ struct UploadResult {
 
 http::capy::task<> post_early(corosio::io_context &ioc, std::uint16_t port, UploadResult &out) {
     http::ClientConfig config;
-    config.http2 = true; // request_timeout stays 0
+    config.enable_http2 = true; // request_timeout stays 0
     http::Client client(ioc, config);
     auto [ec, response] = co_await client.post("http://127.0.0.1:" + std::to_string(port) + "/early")
                               .body(std::string(10u << 20, 'u'))
@@ -372,7 +372,7 @@ struct FallbackResult {
 
 http::capy::task<> fallback_requests(corosio::io_context &ioc, std::uint16_t port, FallbackResult &out) {
     http::ClientConfig config;
-    config.http2 = true;
+    config.enable_http2 = true;
     config.verify_peer = false;
     http::Client client(ioc, config);
     const std::string url = "https://127.0.0.1:" + std::to_string(port) + "/hello";

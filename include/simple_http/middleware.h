@@ -616,7 +616,7 @@ inline bool peer_is_trusted(std::string_view peer, const std::vector<std::string
 // coroutine Request exposes a client identity (there is no state map here).
 inline Middleware real_ip(std::vector<std::string> trusted_proxies = {}) {
     return [trusted = std::move(trusted_proxies)](Request &req, Response &, Next next) -> capy::task<void> {
-        const std::string_view peer = detail::host_part(req.peer());
+        const std::string_view peer = detail::host_part(req.peer_address());
         if (detail::peer_is_trusted(peer, trusted)) {
             bool have_real = false;
             if (const auto x_real = req.header("x-real-ip"); x_real && !x_real->empty()) {

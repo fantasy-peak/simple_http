@@ -70,15 +70,15 @@ inline Middleware access_log() {
         }
         attrs.emplace_back("status", static_cast<std::int64_t>(status));
         attrs.emplace_back("duration_ms", static_cast<double>(elapsed_us) / 1000.0);
-        attrs.emplace_back("peer", req.peer());
+        attrs.emplace_back("peer", req.peer_address());
         attrs.emplace_back("http_version", to_string(req.version()));
-        if (const auto id = req.get_state<RequestId>()) {
+        if (const auto id = req.get_request_state<RequestId>()) {
             attrs.emplace_back("request_id", id->value);
         }
-        if (const auto ip = req.get_state<ClientIp>()) {
+        if (const auto ip = req.get_request_state<ClientIp>()) {
             attrs.emplace_back("client_ip", ip->value);
         }
-        if (const auto fields = req.get_state<LogFields>()) {
+        if (const auto fields = req.get_request_state<LogFields>()) {
             for (const auto &[key, value] : fields->kv) {
                 attrs.emplace_back(key, value);
             }
@@ -100,7 +100,7 @@ inline Middleware request_id() {
             id = access_detail::random_hex(16);
         }
         res.header(std::string(field::x_request_id), id);
-        req.set_state(std::make_shared<RequestId>(RequestId{std::move(id)}));
+        req.set_request_state(std::make_shared<RequestId>(RequestId{std::move(id)}));
         co_await next();
     };
 }

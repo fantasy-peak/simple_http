@@ -66,7 +66,7 @@ http::capy::task<> run_client(corosio::io_context &ioc, std::uint16_t port, bool
 
 http::capy::task<> run_h2_client(corosio::io_context &ioc, std::uint16_t port, bool use_tls, bool &ok) {
     http::ClientConfig config;
-    config.http2 = true;
+    config.enable_http2 = true;
     config.verify_peer = false;
     http::Client client(ioc, std::move(config));
     const std::string base = (use_tls ? "https://" : "http://") + std::string("127.0.0.1:") + std::to_string(port);
@@ -233,7 +233,7 @@ int main() {
     bool stale_ok = false;
     {
         http::ServerConfig stale_config;
-        stale_config.limits.idle_timeout = std::chrono::milliseconds{100};
+        stale_config.h1_limits.idle_timeout = std::chrono::milliseconds{100};
         http::Server stale_server(std::move(stale_config));
         stale_server.router().get(
             "/hello", [](http::Request &, http::Response &response) -> http::Task { co_await response.send("hello"); });
@@ -376,7 +376,7 @@ int main() {
     h2_tls_config.tls = http::TlsConfig{
         .certificate_chain_file = "test/tls_certificates/server_cert.pem",
         .private_key_file = "test/tls_certificates/server_key.pem",
-        .h2 = true,
+        .alpn_http2 = true,
     };
     http::Server h2_tls_server(std::move(h2_tls_config));
     h2_tls_server.router()

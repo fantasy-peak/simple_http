@@ -267,7 +267,7 @@ int main() {
     // asks for it, so the missing-state path is reachable too.
     router.use([](coro::Request &req, coro::Response &, coro::Next next) -> coro::Task {
         if (req.header("x-app-state")) {
-            req.set_state(std::make_shared<AppState>(AppState{42}));
+            req.set_request_state(std::make_shared<AppState>(AppState{42}));
         }
         co_await next();
     });

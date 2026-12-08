@@ -199,7 +199,7 @@ server.router()
     .use(middleware::access_log())
     .use(middleware::secure_headers())
     .get("/users/{id}", [](Request &req, Response &res) -> Task {
-        co_await res.send("user " + std::string(req.param("id")));
+        co_await res.send("user " + std::string(req.path_param("id")));
     })
     .route(Method::Post, "/admin", {middleware::basic_auth("svc", "s3cret")},
            [](Request &, Response &res) -> Task {
@@ -245,8 +245,8 @@ body extractor（`Json` / `Form`）。可用提取器：`Path`、`Query`、`Json
 ```cpp
 req.method(); req.method_token(); req.version(); req.target();
 req.path(); req.query(); req.header("host"); req.headers(); req.trailers();
-req.cookie("sid"); req.param("id"); req.peer();
-req.used_0rtt(); req.cancel(); req.cancelled(); req.stop_token();
+req.cookie("sid"); req.path_param("id"); req.peer_address();
+req.used_zero_rtt(); req.cancel(); req.cancelled(); req.stop_token();
 
 auto [ec, body]   = co_await req.body().read_all();  // Result<std::string>
 auto [ec2, chunk] = co_await req.body().read();     // Result<ReadResult>
@@ -301,17 +301,17 @@ config.quic.tls.private_key_file = "key.pem";
 ```
 
 客户端需显式选择 `HttpVersionPolicy::Http3`；0-RTT 仅支持 GET/HEAD，使用
-`client.get_0rtt(url)` / `head_0rtt(url)` 或
-`RequestBuilder::allow_0rtt()`：
+`client.get_zero_rtt(url)` / `head_zero_rtt(url)` 或
+`RequestBuilder::allow_zero_rtt()`：
 
 ```cpp
-auto [ec, response] = co_await client.get_0rtt("https://example.com/").send();
+auto [ec, response] = co_await client.get_zero_rtt("https://example.com/").send();
 if (is_client_error(ec, ClientErrc::zero_rtt_rejected)) {
     // 服务端拒绝了早期数据；请求不会自动重试。
 }
 ```
 
-`Request::used_0rtt()` 仅在 header 段于握手完成前交付时为 true；以 1-RTT
+`Request::used_zero_rtt()` 仅在 header 段于握手完成前交付时为 true；以 1-RTT
 重传的数据会报告 false。
 
 ## 协议支持

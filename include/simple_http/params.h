@@ -167,7 +167,7 @@ template <typename T> std::optional<T> parse_params(const QueryParams &query) {
 // parameter list so an empty capture is still a present (empty) value.
 template <typename T> std::optional<T> path_params(const Request &req) {
     const auto get = [&req](std::string_view name) -> std::optional<std::string_view> {
-        for (const auto &[key, value] : req.params()) {
+        for (const auto &[key, value] : req.path_params()) {
             if (key == name) {
                 return std::string_view{value};
             }

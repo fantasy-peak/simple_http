@@ -140,7 +140,7 @@ class Protocol {
     // The 0-RTT keys are installed: the server has the early read keys, the
     // client has the early write keys. The engine may create nghttp3 and its
     // control/QPACK streams now, before the handshake completes.
-    virtual void on_0rtt_keys_ready() noexcept {}
+    virtual void on_zero_rtt_keys_ready() noexcept {}
 
     // The server rejected our early data (client only). The engine must fail
     // the streams it opened in 0-RTT; the connection itself continues its

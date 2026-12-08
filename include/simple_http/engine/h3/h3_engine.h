@@ -337,7 +337,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
             // The request was sent as early data, whatever the current handshake
             // state is when this slice is finally processed.
             if (auto stream = ensure_stream(stream_id))
-                stream->used_0rtt = true;
+                stream->used_zero_rtt = true;
         }
         if (h3() == nullptr) {
             if (m_h3_dead)
@@ -450,7 +450,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
 
     void on_tx_keys_ready() noexcept override { (void)ensure_h3(false); }
 
-    void on_0rtt_keys_ready() noexcept override { (void)ensure_h3(true); }
+    void on_zero_rtt_keys_ready() noexcept override { (void)ensure_h3(true); }
 
     void on_connection_closed() noexcept override {
         m_alive = false;
@@ -1219,7 +1219,7 @@ inline capy::task<> H3Engine::run_handler(std::shared_ptr<H3Engine> self, std::i
     // request whose first packet was lost and retransmitted in 1-RTT can
     // therefore report false; true always means "delivered early" and is the
     // conservative signal. See AGENTS.md §10.
-    request.set_used_0rtt(stream->used_0rtt);
+    request.set_used_zero_rtt(stream->used_zero_rtt);
     std::weak_ptr<H3Engine> weak_self = self;
     request.set_cancel_handler([weak_self, stream_id] {
         if (auto engine = weak_self.lock())

@@ -155,7 +155,7 @@ http::capy::task<> client(corosio::io_context &ioc, std::uint16_t port, bool &ok
 
 int main() {
     http::ServerConfig config;
-    config.limits.idle_timeout = std::chrono::milliseconds{300};
+    config.h1_limits.idle_timeout = std::chrono::milliseconds{300};
     http::Server server{config};
     http::ws_test::ws(server.router(), "/echo", [](http::Request &, http::WebSocket &ws) -> http::Task {
         for (;;) {

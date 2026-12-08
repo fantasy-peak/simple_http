@@ -74,7 +74,7 @@ TEST_CASE("middleware: request_id adopts, generates, echoes and publishes", "[mi
         std::string seen;
         router.use(middleware::request_id());
         router.get("/echo", [&seen](Request &req, Response &res) -> Task {
-            if (const auto id = req.get_state<RequestId>()) {
+            if (const auto id = req.get_request_state<RequestId>()) {
                 seen = id->value;
             }
             co_await res.status(status::ok).send("ok");
@@ -91,7 +91,7 @@ TEST_CASE("middleware: request_id adopts, generates, echoes and publishes", "[mi
         std::string seen;
         router.use(middleware::request_id());
         router.get("/echo", [&seen](Request &req, Response &res) -> Task {
-            if (const auto id = req.get_state<RequestId>()) {
+            if (const auto id = req.get_request_state<RequestId>()) {
                 seen = id->value;
             }
             co_await res.status(status::ok).send("ok");
@@ -177,7 +177,7 @@ TEST_CASE("middleware: real_ip trusts forwarded headers only from a trusted peer
         std::string seen;
         auto sink = run_middleware(middleware::real_ip(std::move(trusted)), req,
                                    [&seen](Request &request, Response &res) -> Task {
-                                       seen = std::string{request.peer()};
+                                       seen = std::string{request.peer_address()};
                                        co_await res.status(status::ok).send("ok");
                                    });
         REQUIRE(sink->last_status == status::ok);

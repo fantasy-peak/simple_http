@@ -73,7 +73,7 @@ capy::task<Result<std::size_t>> h1_read_some(Stream &stream, capy::mutable_buffe
 // the sniffing listener passes it; TLS never allows Upgrade, and a declared
 // HTTP/1.x listener must answer 200, not 101.
 struct H2cUpgradeConfig {
-    H2Limits limits{};
+    H2Limits h2_limits{};
     corosio::io_context *context = nullptr;
 };
 
@@ -1139,7 +1139,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                     stream, "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: h2c\r\n\r\n")) {
                 break;
             }
-            co_await h2::session(std::move(stream), router, h2c->limits, std::move(peer), *h2c->context,
+            co_await h2::session(std::move(stream), router, h2c->h2_limits, std::move(peer), *h2c->context,
                                  std::move(input), secure, std::move(replay));
             co_return;
         }

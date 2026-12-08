@@ -54,7 +54,7 @@ void add_routes(http::Server &server) {
     // Server-side proof that the request really arrived as early data.
     server.router().get("/early", [](http::Request &req, http::Response &res) -> capy::task<void> {
         res.status(200).content_type("text/plain");
-        co_await res.send(req.used_0rtt() ? "early" : "normal");
+        co_await res.send(req.used_zero_rtt() ? "early" : "normal");
     });
 }
 
@@ -121,15 +121,15 @@ capy::task<> run_client(http::Client &client, const std::string &base, int &fail
 
     // The GETs above completed a TLS handshake, so the Client has cached a
     // session ticket for this origin. Opting in reuses it as early data.
-    auto [early_ec, early_response] = co_await client.get_0rtt(base + "/early").send();
-    if (early_ec || early_response.status != 200 || early_response.body != "early" || !early_response.used_0rtt) {
-        std::fprintf(stderr, "0-RTT GET failed: %s status=%d used_0rtt=%d body=%s\n", early_ec.message().c_str(),
-                     early_response.status, early_response.used_0rtt ? 1 : 0, early_response.body.c_str());
+    auto [early_ec, early_response] = co_await client.get_zero_rtt(base + "/early").send();
+    if (early_ec || early_response.status != 200 || early_response.body != "early" || !early_response.used_zero_rtt) {
+        std::fprintf(stderr, "0-RTT GET failed: %s status=%d used_zero_rtt=%d body=%s\n", early_ec.message().c_str(),
+                     early_response.status, early_response.used_zero_rtt ? 1 : 0, early_response.body.c_str());
         ++failures;
     }
 
     // 0-RTT is limited to safe methods; a POST opt-in is rejected before dial.
-    auto [bad_ec, bad_response] = co_await client.post(base + "/echo").body("x").allow_0rtt().send();
+    auto [bad_ec, bad_response] = co_await client.post(base + "/echo").body("x").allow_zero_rtt().send();
     if (bad_ec != std::errc::invalid_argument) {
         std::fprintf(stderr, "0-RTT POST was not rejected: %s status=%d\n", bad_ec.message().c_str(),
                      bad_response.status);
@@ -142,18 +142,18 @@ capy::task<> run_client(http::Client &client, const std::string &base, int &fail
         std::fprintf(stderr, "plain HEAD failed: %s status=%d\n", plain_head_ec.message().c_str(), plain_head.status);
         ++failures;
     }
-    auto [head_ec, head_response] = co_await client.head_0rtt(base + "/hello").send();
-    if (head_ec || head_response.status != 200 || !head_response.body.empty() || !head_response.used_0rtt) {
-        std::fprintf(stderr, "0-RTT HEAD failed: %s status=%d used_0rtt=%d body=%s\n", head_ec.message().c_str(),
-                     head_response.status, head_response.used_0rtt ? 1 : 0, head_response.body.c_str());
+    auto [head_ec, head_response] = co_await client.head_zero_rtt(base + "/hello").send();
+    if (head_ec || head_response.status != 200 || !head_response.body.empty() || !head_response.used_zero_rtt) {
+        std::fprintf(stderr, "0-RTT HEAD failed: %s status=%d used_zero_rtt=%d body=%s\n", head_ec.message().c_str(),
+                     head_response.status, head_response.used_zero_rtt ? 1 : 0, head_response.body.c_str());
         ++failures;
     }
 
     // A plain request after the 0-RTT one still works (fresh ticket cached).
     auto [again_ec, again_response] = co_await client.get(base + "/hello").send();
-    if (again_ec || again_response.status != 200 || again_response.body != "hello h3" || again_response.used_0rtt) {
-        std::fprintf(stderr, "post-0-RTT GET failed: %s status=%d used_0rtt=%d\n", again_ec.message().c_str(),
-                     again_response.status, again_response.used_0rtt ? 1 : 0);
+    if (again_ec || again_response.status != 200 || again_response.body != "hello h3" || again_response.used_zero_rtt) {
+        std::fprintf(stderr, "post-0-RTT GET failed: %s status=%d used_zero_rtt=%d\n", again_ec.message().c_str(),
+                     again_response.status, again_response.used_zero_rtt ? 1 : 0);
         ++failures;
     }
 }
@@ -162,10 +162,10 @@ capy::task<> run_client(http::Client &client, const std::string &base, int &fail
 // cannot be decrypted: the peer completes a full handshake and rejects early
 // data. The client must report zero_rtt_rejected rather than replay.
 capy::task<> run_rejection(http::Client &client, const std::string &base, int &failures) {
-    auto [ec, response] = co_await client.get_0rtt(base + "/hello").send();
+    auto [ec, response] = co_await client.get_zero_rtt(base + "/hello").send();
     if (!http::is_client_error(ec, http::ClientErrc::zero_rtt_rejected)) {
-        std::fprintf(stderr, "0-RTT rejection was not reported: %s status=%d used_0rtt=%d\n", ec.message().c_str(),
-                     response.status, response.used_0rtt ? 1 : 0);
+        std::fprintf(stderr, "0-RTT rejection was not reported: %s status=%d used_zero_rtt=%d\n", ec.message().c_str(),
+                     response.status, response.used_zero_rtt ? 1 : 0);
         ++failures;
     }
 }

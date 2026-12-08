@@ -138,7 +138,7 @@ struct JwtClaims {
 using Principal = JwtClaims;
 
 inline const JwtClaims *claims(const Request &req) {
-    auto state = req.get_state<JwtClaims>();
+    auto state = req.get_request_state<JwtClaims>();
     return state ? state.get() : nullptr;
 }
 
@@ -538,7 +538,7 @@ inline Middleware jwt(JwtConfig config = {}) {
             co_await jwt_reject(res, status::unauthorized, ec.message());
             co_return;
         }
-        req.set_state(std::make_shared<JwtClaims>(std::move(verified)));
+        req.set_request_state(std::make_shared<JwtClaims>(std::move(verified)));
         co_await next();
     };
 }

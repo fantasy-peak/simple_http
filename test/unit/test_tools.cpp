@@ -162,7 +162,7 @@ TEST_CASE("real_ip: trusted entries accept CIDR prefixes", "[tools]") {
     std::string seen;
     router.use(middleware::real_ip({"10.0.0.0/8", "192.168.1.1"}));
     router.route(Method::Get, "/ip", [&](Request &req, Response &res) -> Task {
-        seen = std::string(req.peer());
+        seen = std::string(req.peer_address());
         res.status(status::ok);
         co_await res.send("ok");
     });

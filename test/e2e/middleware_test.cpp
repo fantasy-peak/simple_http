@@ -529,7 +529,7 @@ int main() {
         TestServer server;
         server.router().use(middleware::real_ip({"127.0.0.1"}));
         server.router().get("/ip", [](coro::Request &request, coro::Response &response) -> coro::Task {
-            co_await response.send(std::string(request.peer()));
+            co_await response.send(std::string(request.peer_address()));
         });
         if (start(server, "real_ip")) {
             Response response;

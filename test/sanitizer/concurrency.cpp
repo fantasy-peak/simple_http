@@ -169,7 +169,7 @@ int main(int argc, char **argv) {
     http::ServerConfig config;
     config.listen = corosio::endpoint(corosio::ipv4_address::loopback(), requested_port);
     config.worker_threads = 4;
-    config.limits.max_body_bytes = 1 << 20;
+    config.h1_limits.max_body_bytes = 1 << 20;
     http::Server server{config};
 
     auto limiter = std::make_shared<http::middleware::RateLimiter>(/*rate=*/1000.0, /*burst=*/10000,

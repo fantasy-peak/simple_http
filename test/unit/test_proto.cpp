@@ -95,18 +95,18 @@ TEST_CASE("proto/request: target splitting and method tokens", "[proto]") {
 
 TEST_CASE("proto/request: typed state survives a move", "[proto]") {
     Request source = make_request("/x");
-    source.set_state(std::make_shared<std::string>("principal"));
-    source.set_state(std::make_shared<int>(42));
+    source.set_request_state(std::make_shared<std::string>("principal"));
+    source.set_request_state(std::make_shared<int>(42));
 
     Request moved{std::move(source)};
-    REQUIRE(moved.get_state<std::string>() != nullptr);
-    CHECK(*moved.get_state<std::string>() == "principal");
-    REQUIRE(moved.get_state<int>() != nullptr);
-    CHECK(*moved.get_state<int>() == 42);
+    REQUIRE(moved.get_request_state<std::string>() != nullptr);
+    CHECK(*moved.get_request_state<std::string>() == "principal");
+    REQUIRE(moved.get_request_state<int>() != nullptr);
+    CHECK(*moved.get_request_state<int>() == 42);
 
     Request assigned = make_request("/");
     assigned = std::move(moved);
-    REQUIRE(assigned.get_state<std::string>() != nullptr);
-    CHECK(*assigned.get_state<std::string>() == "principal");
+    REQUIRE(assigned.get_request_state<std::string>() != nullptr);
+    CHECK(*assigned.get_request_state<std::string>() == "principal");
     CHECK(assigned.target() == "/x");
 }

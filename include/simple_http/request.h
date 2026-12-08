@@ -110,12 +110,12 @@ class Request {
     // Trailer fields received after the request body (h1 chunked trailers,
     // h2 trailing HEADERS). Empty when the peer sent none.
     [[nodiscard]] const Headers &trailers() const noexcept { return m_body.trailers(); }
-    [[nodiscard]] std::string_view peer() const noexcept { return m_peer; }
+    [[nodiscard]] std::string_view peer_address() const noexcept { return m_peer; }
     [[nodiscard]] bool keep_alive() const noexcept { return m_keep_alive; }
     [[nodiscard]] bool secure() const noexcept { return m_secure; }
-    [[nodiscard]] corosio::io_context *context() const noexcept { return m_context; }
-    [[nodiscard]] bool used_0rtt() const noexcept { return m_used_0rtt; }
-    void set_used_0rtt(bool value) noexcept { m_used_0rtt = value; }
+    [[nodiscard]] corosio::io_context *io_context() const noexcept { return m_context; }
+    [[nodiscard]] bool used_zero_rtt() const noexcept { return m_used_zero_rtt; }
+    void set_used_zero_rtt(bool value) noexcept { m_used_zero_rtt = value; }
 
     // Set by the session before middleware runs for a WebSocket upgrade
     // (h1 Upgrade or h2 RFC 8441 extended CONNECT).
@@ -126,7 +126,7 @@ class Request {
     // capy uses for per-operation cancellation). `cancel()` is idempotent and
     // may be called from any thread. The session installs a transport action
     // with set_cancel_handler(); std::stop_callback runs it at most once,
-    // marshalled to the connection executor through `context()`. `cancelled()`
+    // marshalled to the connection executor through `io_context()`. `cancelled()`
     // is a cheap stop-token poll.
     void cancel() {
         if (m_cancel != nullptr) {
@@ -175,9 +175,11 @@ class Request {
     void set_peer(std::string peer) { m_peer = std::move(peer); }
 
     // Route parameters, filled by Router before the handler runs.
-    void clear_params() { m_params.clear(); }
-    void set_param(std::string name, std::string value) { m_params.emplace_back(std::move(name), std::move(value)); }
-    [[nodiscard]] std::string_view param(std::string_view name) const noexcept {
+    void clear_path_params() { m_params.clear(); }
+    void set_path_param(std::string name, std::string value) {
+        m_params.emplace_back(std::move(name), std::move(value));
+    }
+    [[nodiscard]] std::string_view path_param(std::string_view name) const noexcept {
         for (const auto &p : m_params) {
             if (p.first == name) {
                 return p.second;
@@ -185,8 +187,10 @@ class Request {
         }
         return {};
     }
-    std::vector<std::pair<std::string, std::string>> &params_mutable() noexcept { return m_params; }
-    [[nodiscard]] const std::vector<std::pair<std::string, std::string>> &params() const noexcept { return m_params; }
+    std::vector<std::pair<std::string, std::string>> &path_params_mutable() noexcept { return m_params; }
+    [[nodiscard]] const std::vector<std::pair<std::string, std::string>> &path_params() const noexcept {
+        return m_params;
+    }
 
     // Per-request extension state. Middleware publishes values here for later
     // middleware and handlers (the session handle, the CSRF token). Values are
@@ -196,12 +200,12 @@ class Request {
     // Request.
     template <typename T>
         requires std::is_object_v<T>
-    void set_state(std::shared_ptr<T> state) {
+    void set_request_state(std::shared_ptr<T> state) {
         m_state.insert_or_assign(std::type_index{typeid(T)}, std::move(state));
     }
     template <typename T>
         requires std::is_object_v<T>
-    [[nodiscard]] std::shared_ptr<T> get_state() const {
+    [[nodiscard]] std::shared_ptr<T> get_request_state() const {
         const auto it = m_state.find(std::type_index{typeid(T)});
         if (it == m_state.end()) {
             return nullptr;
@@ -251,7 +255,7 @@ class Request {
     bool m_secure;
     corosio::io_context *m_context = nullptr;
     const AppStateRegistry *m_app_state = nullptr;
-    bool m_used_0rtt = false;
+    bool m_used_zero_rtt = false;
     bool m_websocket = false;
     std::vector<std::pair<std::string, std::string>> m_params;
     std::unordered_map<std::type_index, std::shared_ptr<void>> m_state;

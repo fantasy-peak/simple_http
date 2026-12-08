@@ -131,7 +131,7 @@ struct H3ClientConfig {
     std::shared_ptr<SessionCache> session_cache;
     std::string session_key;
     // Offer the cached ticket as 0-RTT early data (GET/HEAD only).
-    bool allow_0rtt{false};
+    bool allow_zero_rtt{false};
     // Whole-exchange deadline; 0 = rely on the caller's timeout.
     std::chrono::milliseconds timeout{30000};
 };
@@ -141,7 +141,7 @@ struct H3Response {
     Headers headers;
     std::string body;
     // True when the request was sent as 0-RTT and the server accepted it.
-    bool used_0rtt{false};
+    bool used_zero_rtt{false};
 };
 
 namespace detail {
@@ -210,7 +210,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         }
         // Only an early submission the peer accepted counts; a server that
         // rejects early data never reaches a response.
-        m_response.used_0rtt = m_sent_early && !m_early_rejected && m_conn != nullptr && m_conn->used_0rtt();
+        m_response.used_zero_rtt = m_sent_early && !m_early_rejected && m_conn != nullptr && m_conn->used_zero_rtt();
         co_return Result<H3Response>{Error{}, std::move(m_response)};
     }
 
@@ -357,8 +357,8 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     // The early write keys are installed. If this request opted into 0-RTT and
     // the cached transport parameters let us open the control/QPACK streams,
     // create nghttp3 and submit now; the handshake is still in progress.
-    void on_0rtt_keys_ready() noexcept override {
-        if (m_submitted || m_completed || !m_config.allow_0rtt || !m_conn->can_send_0rtt()) {
+    void on_zero_rtt_keys_ready() noexcept override {
+        if (m_submitted || m_completed || !m_config.allow_zero_rtt || !m_conn->can_send_zero_rtt()) {
             return;
         }
         if (!ensure_h3(/*early=*/true)) {
@@ -976,7 +976,7 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
         if (auto entry = session_cache->take(session_key)) {
             options.session_ticket = std::move(entry->session);
             options.zero_rtt_transport_params = std::move(entry->transport_params);
-            options.allow_0rtt = config.allow_0rtt;
+            options.allow_zero_rtt = config.allow_zero_rtt;
         }
         options.on_session_ticket = [session_cache, session_key](std::shared_ptr<SSL_SESSION> session,
                                                                  std::vector<std::uint8_t> params) {

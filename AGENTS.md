@@ -49,7 +49,7 @@ token API。
 | h2c Upgrade | 支持 | 支持（`HttpVersionPolicy::Http2Upgrade`，仅明文，请求体需预先就绪） |
 | h2c prior knowledge | 支持 | 支持（`HttpVersionPolicy::Http2`，明文） |
 | HTTP/3 over QUIC | 可选（`SIMPLE_HTTP_ENABLE_HTTP3`，Linux） | 可选，显式 `HttpVersionPolicy::Http3` |
-| HTTP/3 0-RTT | 支持 | 支持（`get_0rtt` / `head_0rtt` / `allow_0rtt`，仅 GET/HEAD） |
+| HTTP/3 0-RTT | 支持 | 支持（`get_zero_rtt` / `head_zero_rtt` / `allow_zero_rtt`，仅 GET/HEAD） |
 | WebSocket over HTTP/1.1 | 支持 | 支持 |
 | WebSocket over HTTP/2（RFC 8441） | 支持 | 未实现 |
 | WebSocket over HTTP/3 | 未实现 | 未实现 |
@@ -318,7 +318,7 @@ server.router().route(Method::Post, "/users/{id}",
   路由捕获的原始路径段，不做百分号解码；需要解码时应用自行处理。
 - `Validator<T>` 提供 `static ValidationResult validate(const T&)`；
   `ValidationResult` 有 `.errors`、`has_value()`、`operator bool`。
-- `req.set_state<T>(...)` / `get_state<T>()` / `app_state<T>()`；state 用
+- `req.set_request_state<T>(...)` / `get_request_state<T>()` / `app_state<T>()`；state 用
   `shared_ptr`，按类型键 last-set-wins。
 
 ### 4.4 Request / Body / Response
@@ -326,8 +326,8 @@ server.router().route(Method::Post, "/users/{id}",
 ```cpp
 req.method(); method_token(); version(); target(); path(); query();
 req.header("host"); headers(); trailers(); cookie("sid"); peer();
-req.param("id"); params(); body(); context(); stop_token();
-req.cancel(); req.cancelled(); is_websocket(); used_0rtt(); app_state<T>();
+req.path_param("id"); path_params(); body(); io_context(); stop_token();
+req.cancel(); req.cancelled(); is_websocket(); used_zero_rtt(); app_state<T>();
 req.set_target(...); req.set_path(...); req.set_peer(...);
 ```
 
@@ -406,23 +406,23 @@ auto [st_ec, stream] = co_await client.open_stream(url, StreamOptions{});
 ```
 
 - `ClientConfig`：`verify_peer`、`ca_file`、`certificate_chain_file`、
-  `private_key_file`、`max_redirects`、`http2`、`default_version`、
+  `private_key_file`、`max_redirects`、`enable_http2`、`default_version`、
   `auto_decompress`、`accept_encodings`、`cookies`、`retry_statuses`、
   `max_retries`、`retry_non_idempotent`、`retry_initial_backoff`、
   `request_timeout`、`connect_timeout`、`tls_handshake_timeout`、
   `max_header_bytes`、`max_body_bytes`、`tcp_no_delay`、`tcp_keep_alive`、
   `keep_alive`、`max_idle_connections_per_host`、`max_idle_connections`、
   `max_connections_per_host`、`idle_connection_timeout`、`proxy`、`no_proxy`、
-  `resolve`、`quic_max_udp_payload_size`、`h3_enable_0rtt`。
+  `resolve`、`quic_max_udp_payload_size`、`h3_enable_zero_rtt`。
 - 空闲连接按 `(scheme, authority, proxy)` 分桶，LIFO 取用、独占；超过
   `max_connections_per_host` 时 FIFO 等待。HTTP/2 每个 key 一个持久会话，
   请求在会话上并发开流。`Client` 绑定单个 executor，池与会话不做线程同步。
 - `RequestBuilder`：`header`、`content_type`、`basic_auth`、`bearer_auth`、
-  `body`、`max_body_bytes`、`timeout`、`version`、`allow_0rtt`、`send`。
+  `body`、`max_body_bytes`、`timeout`、`version`、`allow_zero_rtt`、`send`。
 - `send()` 返回 `Result<ClientResponse>`；自动跟随重定向、Cookie、状态码重试、
   自动解压（默认只 gzip）。没有 `.json(...)`。
 - `ClientResponse`：`status`、`version`、`headers`、`body`、`uncompressed`、
-  `used_0rtt`、`ok()`、`header()`。
+  `used_zero_rtt`、`ok()`、`header()`。
 - 流式入口：`open_stream` → `ClientStream`（`write` / `finish` /
   `finish_trailers` / `read_head` / `read` / `read_all` / `trailers`）；
   `open_sse` → `SseStream`（`read` → `SseEvent`）；`open_websocket`。
@@ -504,10 +504,10 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   QUIC 由 ngtcp2；本库只做适配层。
 - 服务端每 stream 一个 handler；请求体队列满时停放该流；读取后回补流控。
 - 服务端不支持 WebSocket、请求 trailers、100-continue、push；响应 trailers 支持。
-- 0-RTT：服务端默认接受；客户端显式 `get_0rtt`/`head_0rtt`/`allow_0rtt`，
+- 0-RTT：服务端默认接受；客户端显式 `get_zero_rtt`/`head_zero_rtt`/`allow_zero_rtt`，
   仅 GET/HEAD；被拒绝返回 `ClientErrc::zero_rtt_rejected`，不自动重试。
 - 服务端在 header 段完成、派发 handler 前用 `!handshake_completed()` 标记
-  `used_0rtt()`。
+  `used_zero_rtt()`。
 - QUIC 收发缓冲按 `max_udp_payload_size` 定尺寸；缺
   `quic_transport_parameters` 按 RFC 9001 §8.2 关闭。
 - 0-RTT 在 nghttp3 就绪前有 64 KiB 待处理缓冲；已知会误杀 64–256 KiB 的
@@ -777,7 +777,7 @@ clang-tidy、CMake 构建。
 - HTTP/3 服务端不支持 WebSocket、请求 trailers、100-continue、push；
   客户端 h3 不支持代理、请求 trailers、1xx。
 - 0-RTT 无重放保护；被拒绝的早期请求不自动重试；服务端票据不跨进程重启。
-- `Request::used_0rtt()` 基于 ngtcp2 的交付时标志：数据在握手完成后才交付
+- `Request::used_zero_rtt()` 基于 ngtcp2 的交付时标志：数据在握手完成后才交付
   （例如 0-RTT 首包丢失后以 1-RTT 重传）会报告 false。
 - HTTP/3 的畸形字段由 nghttp3 定夺，与 quic-go 的流级 reset 粒度不同；
   `known_diffs.json` 的 `h3raw.*` 登记了这些差异。

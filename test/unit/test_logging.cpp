@@ -78,13 +78,13 @@ TEST_CASE("core/logging: log_with_attrs reaches the sink with its fields", "[cor
 TEST_CASE("core/logging: request LogFields accumulate for the access log", "[core][logging]") {
     Request req(Method::Get, "GET", Version::Http11, "/", Headers{}, Body(Body::Reader{}), "", false);
 
-    CHECK(req.get_state<LogFields>() == nullptr);
+    CHECK(req.get_request_state<LogFields>() == nullptr);
     auto fields_value = std::make_shared<LogFields>();
     fields_value->add("user_id", "u1");
     fields_value->add("tenant", "acme");
-    req.set_state(fields_value);
+    req.set_request_state(fields_value);
 
-    const auto fields = req.get_state<LogFields>();
+    const auto fields = req.get_request_state<LogFields>();
     REQUIRE(fields != nullptr);
     REQUIRE(fields->kv.size() == 2);
     CHECK(fields->kv[0].first == "user_id");

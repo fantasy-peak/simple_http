@@ -51,7 +51,7 @@ struct CsrfToken {
 // The token for the current request, or empty when the middleware is not
 // mounted. On a safe request it is the value of the CSRF cookie.
 inline std::string_view csrf_token(const Request &req) {
-    const auto token = req.get_state<CsrfToken>();
+    const auto token = req.get_request_state<CsrfToken>();
     return token ? std::string_view{token->value} : std::string_view{};
 }
 
@@ -100,11 +100,11 @@ inline Middleware csrf(CsrfConfig config = {}) {
         }
 
         if (!token.empty()) {
-            req.set_state(std::make_shared<CsrfToken>(CsrfToken{std::move(token)}));
+            req.set_request_state(std::make_shared<CsrfToken>(CsrfToken{std::move(token)}));
         }
 
         if (!safe && !exempt) {
-            const auto state = req.get_state<CsrfToken>();
+            const auto state = req.get_request_state<CsrfToken>();
             const auto supplied = req.header(config.header_name);
             if (!state || !supplied || !constant_time_equal(state->value, *supplied)) {
                 res.status(status::forbidden);

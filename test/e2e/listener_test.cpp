@@ -62,7 +62,7 @@ int main() {
     h1_listener.name = "h1";
     h1_listener.listen = corosio::endpoint(corosio::ipv4_address::loopback(), 0);
     h1_listener.plaintext = http::PlaintextProtocols::Http1;
-    h1_listener.limits.max_body_bytes = 8;
+    h1_listener.h1_limits.max_body_bytes = 8;
     h1_listener.listener_setup = [&listener_setup_called](corosio::tcp_acceptor &) { listener_setup_called = true; };
     h1_listener.socket_setup = [&h1_accepted](corosio::tcp_socket &) { ++h1_accepted; };
 

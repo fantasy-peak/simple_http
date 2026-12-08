@@ -58,7 +58,7 @@ struct TlsConfig {
     std::string certificate_chain_file;
     std::string private_key_file;
     corosio::tls_version min_version = corosio::tls_version::tls_1_2;
-    bool h2 = false;
+    bool alpn_http2 = false;
     // Mutual TLS: require a client certificate signed by `ca_file`.
     bool mutual = false;
     std::string ca_file;
@@ -92,8 +92,8 @@ enum class PlaintextProtocols { Http1, Http2, Both, Http1WithH2cUpgrade };
 struct TcpListenerConfig {
     std::string name;
     corosio::endpoint listen{};
-    H1Limits limits{};
-    H2Limits h2{};
+    H1Limits h1_limits{};
+    H2Limits h2_limits{};
     PlaintextProtocols plaintext = PlaintextProtocols::Http1;
     bool tcp_no_delay = true;
     std::size_t max_connections = 0;
@@ -104,8 +104,8 @@ struct TcpListenerConfig {
 
 struct ServerConfig {
     corosio::endpoint listen{};
-    H1Limits limits{};
-    H2Limits h2{};
+    H1Limits h1_limits{};
+    H2Limits h2_limits{};
     bool tcp_no_delay = true;
     bool h2c = false;                // sniff the HTTP/2 preface on plaintext connections
     bool h2_only = false;            // plaintext: require the HTTP/2 preface, never fall back to h1
@@ -141,8 +141,8 @@ template <ByteStream Stream>
 capy::task<> plain_session(Stream stream, Router &router, const TcpListenerConfig &config, std::string peer,
                            corosio::io_context &context) {
     Result<std::string> head;
-    if (config.limits.idle_timeout.count() > 0) {
-        head = co_await corosio::timeout(h2::detail::h2_read_preface_prefix(stream), config.limits.idle_timeout);
+    if (config.h1_limits.idle_timeout.count() > 0) {
+        head = co_await corosio::timeout(h2::detail::h2_read_preface_prefix(stream), config.h1_limits.idle_timeout);
     } else {
         head = co_await h2::detail::h2_read_preface_prefix(stream);
     }
@@ -151,10 +151,10 @@ capy::task<> plain_session(Stream stream, Router &router, const TcpListenerConfi
         co_return;
     }
     if (initial == h2::kH2ClientPreface) {
-        co_await h2::session(std::move(stream), router, config.h2, std::move(peer), context, std::move(initial));
+        co_await h2::session(std::move(stream), router, config.h2_limits, std::move(peer), context, std::move(initial));
     } else {
-        co_await h1::session(std::move(stream), router, config.limits, std::move(peer), std::move(initial), false,
-                             h1::H2cUpgradeConfig{config.h2, &context}, &context);
+        co_await h1::session(std::move(stream), router, config.h1_limits, std::move(peer), std::move(initial), false,
+                             h1::H2cUpgradeConfig{config.h2_limits, &context}, &context);
     }
 }
 
@@ -174,10 +174,10 @@ inline capy::task<> tls_session(corosio::tcp_socket socket, const corosio::tls_c
         co_return;
     }
     const std::string_view alpn = tls.alpn_protocol();
-    if (alpn == "h2" && config.tls.has_value() && config.tls->h2) {
-        co_await h2::session(std::move(tls), router, config.h2, std::move(peer), io_context, {}, true);
+    if (alpn == "h2" && config.tls.has_value() && config.tls->alpn_http2) {
+        co_await h2::session(std::move(tls), router, config.h2_limits, std::move(peer), io_context, {}, true);
     } else if (alpn.empty() || alpn == "http/1.1") {
-        co_await h1::session(std::move(tls), router, config.limits, std::move(peer), {}, true, std::nullopt,
+        co_await h1::session(std::move(tls), router, config.h1_limits, std::move(peer), {}, true, std::nullopt,
                              &io_context);
     }
 }
@@ -231,9 +231,9 @@ inline capy::task<> accept_loop(corosio::io_context &context, corosio::tcp_accep
         }
         switch (listener.config.plaintext) {
         case PlaintextProtocols::Http2:
-            capy::run_async(executor, token)(
-                counted_session(h2::session(std::move(peer), router, listener.config.h2, std::move(peer_text), context),
-                                &runtime, listener.active.get()));
+            capy::run_async(executor, token)(counted_session(
+                h2::session(std::move(peer), router, listener.config.h2_limits, std::move(peer_text), context),
+                &runtime, listener.active.get()));
             break;
         case PlaintextProtocols::Both:
             capy::run_async(executor, token)(
@@ -242,15 +242,15 @@ inline capy::task<> accept_loop(corosio::io_context &context, corosio::tcp_accep
             break;
         case PlaintextProtocols::Http1WithH2cUpgrade:
             // By value: the coroutine frame must own it across suspension.
-            capy::run_async(executor, token)(
-                counted_session(h1::session(std::move(peer), router, listener.config.limits, std::move(peer_text), {},
-                                            false, h1::H2cUpgradeConfig{listener.config.h2, &context}, &context),
-                                &runtime, listener.active.get()));
+            capy::run_async(executor, token)(counted_session(
+                h1::session(std::move(peer), router, listener.config.h1_limits, std::move(peer_text), {}, false,
+                            h1::H2cUpgradeConfig{listener.config.h2_limits, &context}, &context),
+                &runtime, listener.active.get()));
             break;
         case PlaintextProtocols::Http1:
         default:
             capy::run_async(executor,
-                            token)(counted_session(h1::session(std::move(peer), router, listener.config.limits,
+                            token)(counted_session(h1::session(std::move(peer), router, listener.config.h1_limits,
                                                                std::move(peer_text), {}, false, std::nullopt, &context),
                                                    &runtime, listener.active.get()));
             break;
@@ -607,7 +607,7 @@ class Server {
                 return ec;
             }
         }
-        return config.h2 ? tls.set_alpn({"h2", "http/1.1"}) : tls.set_alpn({"http/1.1"});
+        return config.alpn_http2 ? tls.set_alpn({"h2", "http/1.1"}) : tls.set_alpn({"http/1.1"});
     }
 
     // Effective listener set: explicit listeners win, else one synthesized from
@@ -623,8 +623,8 @@ class Server {
         } else {
             ListenerRuntime listener;
             listener.config.listen = m_config.listen;
-            listener.config.limits = m_config.limits;
-            listener.config.h2 = m_config.h2;
+            listener.config.h1_limits = m_config.h1_limits;
+            listener.config.h2_limits = m_config.h2_limits;
             listener.config.tcp_no_delay = m_config.tcp_no_delay;
             listener.config.max_connections = m_config.max_connections;
             listener.config.tls = m_config.tls;
@@ -652,10 +652,10 @@ class Server {
         try {
             const h3::Settings settings = h3::make_settings(m_config.quic.h3_limits);
             quic::QuicEarlyDataConfig early;
-            early.enabled = m_config.quic.endpoint.connection.enable_0rtt;
+            early.enabled = m_config.quic.endpoint.connection.enable_zero_rtt;
             early.ticket_appdata = h3::encode_ticket_settings(settings);
             early.validate_ticket_appdata = [settings](std::string_view ticket) {
-                return h3::ticket_settings_compatible_for_0rtt(ticket, settings);
+                return h3::ticket_settings_compatible_for_zero_rtt(ticket, settings);
             };
             m_quic_tls = std::make_shared<quic::QuicTlsContext>(m_config.quic.tls, std::move(early));
 
@@ -701,8 +701,8 @@ class Server {
             m_quic_limits.alt_svc = m_quic_limits.render_alt_svc(port);
             // Every TCP listener advertises the QUIC endpoint, not just h3.
             for (auto &listener : m_listeners) {
-                listener.config.limits.alt_svc = m_quic_limits.alt_svc;
-                listener.config.h2.alt_svc = m_quic_limits.alt_svc;
+                listener.config.h1_limits.alt_svc = m_quic_limits.alt_svc;
+                listener.config.h2_limits.alt_svc = m_quic_limits.alt_svc;
             }
             for (auto &endpoint : m_quic_endpoints) {
                 endpoint->start();

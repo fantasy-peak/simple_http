@@ -21,7 +21,7 @@ client_errc::zero_rtt_rejected, not a protocol error.
 
 A dropped-data case runs the quic-go client through a UDP proxy that removes
 every 0-RTT packet. The request is retransmitted at 1-RTT after the handshake,
-so both the C++ and the Go server must report `normal`: `used_0rtt()` follows
+so both the C++ and the Go server must report `normal`: `used_zero_rtt()` follows
 the handshake state at header completion, not the fact that the connection
 once had 0-RTT keys.
 """
@@ -192,7 +192,7 @@ class Drops0RttProxy:
 
 def check_dropped_early(label: str, client: Path, upstream_port: int, proxy_port: int) -> bool:
     """The quic-go client's 0-RTT packets are all dropped; the request reaches
-    the server after the handshake, so used_0rtt() must be false on both
+    the server after the handshake, so used_zero_rtt() must be false on both
     implementations."""
     proxy = Drops0RttProxy(proxy_port, upstream_port)
     try:
@@ -212,15 +212,15 @@ def check_dropped_early(label: str, client: Path, upstream_port: int, proxy_port
 
 
 def check_cpp_client(name: str, client: Path, url: str, expect_early: bool,
-                     client_0rtt: bool) -> bool:
-    result = run([str(client), url, "1" if expect_early else "0", "1" if client_0rtt else "0"],
+                     client_zero_rtt: bool) -> bool:
+    result = run([str(client), url, "1" if expect_early else "0", "1" if client_zero_rtt else "0"],
                  cwd=ROOT, timeout=60)
     print(f"--- {name} ---")
     print(result.stdout, end="")
     if result.stderr:
         print(result.stderr, end="", file=sys.stderr)
     observed = "second=early" if expect_early else "second=normal"
-    used = "used_0rtt=1" if expect_early else "used_0rtt=0"
+    used = "used_zero_rtt=1" if expect_early else "used_zero_rtt=0"
     ok = result.returncode == 0 and "first=normal" in result.stdout and \
         observed in result.stdout and used in result.stdout
     print(f"{name}: {'PASS' if ok else 'FAIL'}")
@@ -228,8 +228,8 @@ def check_cpp_client(name: str, client: Path, url: str, expect_early: bool,
 
 
 def check_go_client(name: str, client: Path, url: str, expect_early: bool,
-                    client_0rtt: bool) -> bool:
-    result = run([str(client), url, "1" if expect_early else "0", "1" if client_0rtt else "0"],
+                    client_zero_rtt: bool) -> bool:
+    result = run([str(client), url, "1" if expect_early else "0", "1" if client_zero_rtt else "0"],
                  cwd=ROOT, timeout=60)
     print(f"--- {name} ---")
     print(result.stdout, end="")
@@ -337,9 +337,9 @@ def main() -> int:
         )
         failures = 0
         for case in cases:
-            label, check, binary, target, expect_early, client_0rtt = case
+            label, check, binary, target, expect_early, client_zero_rtt = case
             try:
-                if not check(label, binary, target, expect_early, client_0rtt):
+                if not check(label, binary, target, expect_early, client_zero_rtt):
                     failures += 1
             except subprocess.TimeoutExpired:
                 print(f"{label}: FAIL (timeout)")

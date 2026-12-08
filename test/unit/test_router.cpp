@@ -318,21 +318,21 @@ TEST_CASE("router: middleware state flows to the handler", "[router]") {
     Router router;
     // Two middlewares set the same type: last set wins.
     router.use([&](Request &req, Response &, Next next) -> Task {
-        req.set_state(std::make_shared<AuthPrincipal>(AuthPrincipal{"outer", false}));
+        req.set_request_state(std::make_shared<AuthPrincipal>(AuthPrincipal{"outer", false}));
         co_await next();
     });
     router.use([&](Request &req, Response &, Next next) -> Task {
-        req.set_state(std::make_shared<AuthPrincipal>(AuthPrincipal{"alice", true}));
+        req.set_request_state(std::make_shared<AuthPrincipal>(AuthPrincipal{"alice", true}));
         co_await next();
     });
     router.route(Method::Get, "/who", [](Request &req, Response &res) -> Task {
-        const auto user = req.get_state<AuthPrincipal>();
+        const auto user = req.get_request_state<AuthPrincipal>();
         res.status(status::ok);
         co_await res.send(user ? user->name : "anonymous");
     });
     router.route(Method::Get, "/none", [](Request &req, Response &res) -> Task {
         res.status(status::ok);
-        co_await res.send(req.get_state<std::string>() ? "string" : "no-string");
+        co_await res.send(req.get_request_state<std::string>() ? "string" : "no-string");
     });
 
     CHECK(dispatch(router, "/who")->last_body == "alice");
@@ -753,11 +753,11 @@ TEST_CASE("router: {*rest} captures the remaining path", "[router][wildcard]") {
     router.route(Method::Get, "/files/static", body_handler("static"));
     router.route(Method::Get, "/files/{id}", [](Request &req, Response &res) -> Task {
         res.status(status::ok);
-        co_await res.send("id=" + std::string(req.param("id")));
+        co_await res.send("id=" + std::string(req.path_param("id")));
     });
     router.route(Method::Get, "/files/{*rest}", [](Request &req, Response &res) -> Task {
         res.status(status::ok);
-        co_await res.send("rest=" + std::string(req.param("rest")));
+        co_await res.send("rest=" + std::string(req.path_param("rest")));
     });
 
     CHECK(dispatch(router, "/files/static")->last_body == "static");

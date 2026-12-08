@@ -136,7 +136,7 @@ template <typename TReq> capy::task<std::optional<TReq>> read_body_api(http::Req
 
 // Demo "database": path params and bodies resolve against fixed records.
 std::int64_t parse_id(const http::Request &req, std::string_view name, std::int64_t fallback) {
-    const std::string_view v = req.param(name);
+    const std::string_view v = req.path_param(name);
     return v.empty() ? fallback : std::strtoll(std::string{v}.c_str(), nullptr, 10);
 }
 
@@ -501,8 +501,8 @@ int main() {
     // No typed Params, no document entry: the base route() still treats a `{x}`
     // path as a template and the handler reads the captures with req.param.
     server.route({Method::Get}, "/echo/{what}/times/{n}", [](http::Request &req, http::Response &res) -> http::Task {
-        const std::string what{req.param("what")};
-        const std::string n{req.param("n")};
+        const std::string what{req.path_param("what")};
+        const std::string n{req.path_param("n")};
         co_await res.status(status::ok).content_type(mime::text_plain).send(std::string{"what="} + what + " n=" + n);
     });
 

@@ -220,7 +220,7 @@ template <typename T> struct Extractor<State<T>> {
     using value_type = std::shared_ptr<T>;
 
     static capy::task<ExtractionResult<value_type>> run(Request &req) {
-        auto state = req.get_state<T>();
+        auto state = req.get_request_state<T>();
         if (!state) {
             co_return ExtractionResult<value_type>{ExtractError{status::internal_server_error,
                                                                 "state_missing",

@@ -48,50 +48,50 @@ h3::Settings snapshot(std::uint64_t max_field = 65536, std::uint64_t qpack_capac
 TEST_CASE("h3 settings: the encoded snapshot is compatible with itself", "[h3][0rtt]") {
     const h3::Settings current = snapshot();
     const std::string ticket = h3::encode_ticket_settings(current);
-    CHECK(h3::ticket_settings_compatible_for_0rtt(ticket, current));
+    CHECK(h3::ticket_settings_compatible_for_zero_rtt(ticket, current));
 }
 
 TEST_CASE("h3 settings: a smaller current field section rejects the ticket", "[h3][0rtt]") {
     const std::string ticket = h3::encode_ticket_settings(snapshot(65536));
-    CHECK_FALSE(h3::ticket_settings_compatible_for_0rtt(ticket, snapshot(32768)));
-    CHECK(h3::ticket_settings_compatible_for_0rtt(ticket, snapshot(131072)));
+    CHECK_FALSE(h3::ticket_settings_compatible_for_zero_rtt(ticket, snapshot(32768)));
+    CHECK(h3::ticket_settings_compatible_for_zero_rtt(ticket, snapshot(131072)));
 }
 
 TEST_CASE("h3 settings: QPACK limits may not shrink", "[h3][0rtt]") {
     const std::string capacity = h3::encode_ticket_settings(snapshot(65536, 8192, 16));
-    CHECK_FALSE(h3::ticket_settings_compatible_for_0rtt(capacity, snapshot(65536, 4096, 16)));
+    CHECK_FALSE(h3::ticket_settings_compatible_for_zero_rtt(capacity, snapshot(65536, 4096, 16)));
 
     const std::string blocked = h3::encode_ticket_settings(snapshot(65536, 4096, 32));
-    CHECK_FALSE(h3::ticket_settings_compatible_for_0rtt(blocked, snapshot(65536, 4096, 16)));
+    CHECK_FALSE(h3::ticket_settings_compatible_for_zero_rtt(blocked, snapshot(65536, 4096, 16)));
 
     const std::string smaller = h3::encode_ticket_settings(snapshot(65536, 1024, 4));
-    CHECK(h3::ticket_settings_compatible_for_0rtt(smaller, snapshot(65536, 4096, 16)));
+    CHECK(h3::ticket_settings_compatible_for_zero_rtt(smaller, snapshot(65536, 4096, 16)));
 }
 
 TEST_CASE("h3 settings: datagram and extended CONNECT may not disappear", "[h3][0rtt]") {
     const std::string datagram = h3::encode_ticket_settings(snapshot(65536, 4096, 16, true, false));
-    CHECK_FALSE(h3::ticket_settings_compatible_for_0rtt(datagram, snapshot()));
-    CHECK(h3::ticket_settings_compatible_for_0rtt(datagram, snapshot(65536, 4096, 16, true, false)));
+    CHECK_FALSE(h3::ticket_settings_compatible_for_zero_rtt(datagram, snapshot()));
+    CHECK(h3::ticket_settings_compatible_for_zero_rtt(datagram, snapshot(65536, 4096, 16, true, false)));
 
     const std::string connect = h3::encode_ticket_settings(snapshot(65536, 4096, 16, false, true));
-    CHECK_FALSE(h3::ticket_settings_compatible_for_0rtt(connect, snapshot()));
-    CHECK(h3::ticket_settings_compatible_for_0rtt(connect, snapshot(65536, 4096, 16, false, true)));
+    CHECK_FALSE(h3::ticket_settings_compatible_for_zero_rtt(connect, snapshot()));
+    CHECK(h3::ticket_settings_compatible_for_zero_rtt(connect, snapshot(65536, 4096, 16, false, true)));
 }
 
 TEST_CASE("h3 settings: malformed or unknown snapshots reject 0-RTT", "[h3][0rtt]") {
     const h3::Settings current = snapshot();
-    CHECK_FALSE(h3::ticket_settings_compatible_for_0rtt("", current));
-    CHECK_FALSE(h3::ticket_settings_compatible_for_0rtt("not a ticket", current));
-    CHECK_FALSE(h3::ticket_settings_compatible_for_0rtt(make_ticket({{0x06, 65536}}, 0x05), current));
-    CHECK_FALSE(h3::ticket_settings_compatible_for_0rtt(make_ticket({{0x42, 1}}), current));
-    CHECK_FALSE(h3::ticket_settings_compatible_for_0rtt(make_ticket({{0x06, 1}, {0x06, 1}}), current));
-    CHECK_FALSE(h3::ticket_settings_compatible_for_0rtt(make_ticket({{0x01, 4096}, {0x07, 16}}), current));
-    CHECK_FALSE(h3::ticket_settings_compatible_for_0rtt(make_ticket({{0x33, 2}}), current));
+    CHECK_FALSE(h3::ticket_settings_compatible_for_zero_rtt("", current));
+    CHECK_FALSE(h3::ticket_settings_compatible_for_zero_rtt("not a ticket", current));
+    CHECK_FALSE(h3::ticket_settings_compatible_for_zero_rtt(make_ticket({{0x06, 65536}}, 0x05), current));
+    CHECK_FALSE(h3::ticket_settings_compatible_for_zero_rtt(make_ticket({{0x42, 1}}), current));
+    CHECK_FALSE(h3::ticket_settings_compatible_for_zero_rtt(make_ticket({{0x06, 1}, {0x06, 1}}), current));
+    CHECK_FALSE(h3::ticket_settings_compatible_for_zero_rtt(make_ticket({{0x01, 4096}, {0x07, 16}}), current));
+    CHECK_FALSE(h3::ticket_settings_compatible_for_zero_rtt(make_ticket({{0x33, 2}}), current));
 
     // A frame whose length does not consume the rest of the payload.
     std::string bad = make_ticket({{0x06, 65536}});
     bad.push_back('x');
-    CHECK_FALSE(h3::ticket_settings_compatible_for_0rtt(bad, current));
+    CHECK_FALSE(h3::ticket_settings_compatible_for_zero_rtt(bad, current));
 }
 
 #endif

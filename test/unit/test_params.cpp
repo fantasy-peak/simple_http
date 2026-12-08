@@ -36,8 +36,8 @@ Request make_request(std::string target) {
 
 TEST_CASE("proto/params: path_params parses template captures by type", "[params]") {
     auto req = make_request("/orders/A-42/items/7");
-    req.set_param("order_id", "A-42");
-    req.set_param("item_id", "7");
+    req.set_path_param("order_id", "A-42");
+    req.set_path_param("item_id", "7");
 
     const auto p = path_params<ItemParams>(req);
     REQUIRE(p.has_value());
@@ -45,12 +45,12 @@ TEST_CASE("proto/params: path_params parses template captures by type", "[params
     CHECK(p->item_id == 7);
 
     auto partial = make_request("/orders/A-42");
-    partial.set_param("order_id", "A-42");
+    partial.set_path_param("order_id", "A-42");
     CHECK_FALSE(path_params<ItemParams>(partial).has_value());
 
     auto bad = make_request("/orders/A-42/items/not-a-number");
-    bad.set_param("order_id", "A-42");
-    bad.set_param("item_id", "not-a-number");
+    bad.set_path_param("order_id", "A-42");
+    bad.set_path_param("item_id", "not-a-number");
     CHECK_FALSE(path_params<ItemParams>(bad).has_value());
 }
 

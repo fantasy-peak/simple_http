@@ -315,11 +315,11 @@ class Session {
 
 // The current request's session, or nullptr when the middleware is not mounted.
 inline Session *session(Request &req) {
-    auto state = req.get_state<Session>();
+    auto state = req.get_request_state<Session>();
     return state ? state.get() : nullptr;
 }
 inline const Session *session(const Request &req) {
-    auto state = req.get_state<Session>();
+    auto state = req.get_request_state<Session>();
     return state ? state.get() : nullptr;
 }
 
@@ -368,7 +368,7 @@ inline Middleware session(std::shared_ptr<SessionStore> store, SessionConfig con
         };
 
         auto current = std::make_shared<Session>(std::move(id), std::move(data), set_cookie);
-        req.set_state(current);
+        req.set_request_state(current);
         if (fresh || config.rolling) {
             set_cookie(current->id());
         }

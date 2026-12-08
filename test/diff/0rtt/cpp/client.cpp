@@ -38,7 +38,7 @@ capy::task<> run(http::Client &client, std::string url, bool expect_early, bool 
     const auto wait = expect_reject ? std::chrono::milliseconds{15000} : std::chrono::milliseconds{1200};
     co_await corosio::delay(wait);
 
-    auto [ec, response] = co_await client.get_0rtt(url).send();
+    auto [ec, response] = co_await client.get_zero_rtt(url).send();
     if (expect_reject) {
         if (http::is_client_error(ec, http::ClientErrc::zero_rtt_rejected)) {
             std::printf("second=rejected\n");
@@ -48,7 +48,7 @@ capy::task<> run(http::Client &client, std::string url, bool expect_early, bool 
         } else {
             // An accepted early request and a plain 1-RTT fallback both
             // complete without an error.
-            std::printf("second=%s used_0rtt=%d\n", response.body.c_str(), response.used_0rtt ? 1 : 0);
+            std::printf("second=%s used_zero_rtt=%d\n", response.body.c_str(), response.used_zero_rtt ? 1 : 0);
         }
         co_return;
     }
@@ -57,9 +57,9 @@ capy::task<> run(http::Client &client, std::string url, bool expect_early, bool 
         co_return;
     }
     std::printf("second=%s\n", response.body.c_str());
-    std::printf("used_0rtt=%d\n", response.used_0rtt ? 1 : 0);
-    const bool early_ok = response.used_0rtt && response.body == "early";
-    const bool normal_ok = !response.used_0rtt && response.body == "normal";
+    std::printf("used_zero_rtt=%d\n", response.used_zero_rtt ? 1 : 0);
+    const bool early_ok = response.used_zero_rtt && response.body == "early";
+    const bool normal_ok = !response.used_zero_rtt && response.body == "normal";
     ok = (expect_early ? early_ok : normal_ok) ? 1 : 0;
 }
 
@@ -67,18 +67,18 @@ capy::task<> run(http::Client &client, std::string url, bool expect_early, bool 
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: client <url> [expect_early=1] [client_0rtt=1] [expect_reject=0]\n");
+        std::fprintf(stderr, "usage: client <url> [expect_early=1] [client_zero_rtt=1] [expect_reject=0]\n");
         return 2;
     }
     const std::string url = argv[1];
     const bool expect_early = argc > 2 ? std::atoi(argv[2]) != 0 : true;
-    const bool client_0rtt = argc > 3 ? std::atoi(argv[3]) != 0 : true;
+    const bool client_zero_rtt = argc > 3 ? std::atoi(argv[3]) != 0 : true;
     const bool expect_reject = argc > 4 ? std::atoi(argv[4]) != 0 : false;
 
     corosio::io_context context{1};
     http::ClientConfig config;
     config.default_version = http::HttpVersionPolicy::Http3;
-    config.h3_enable_0rtt = client_0rtt;
+    config.h3_enable_zero_rtt = client_zero_rtt;
     config.verify_peer = false;
     http::Client client{context, config};
 

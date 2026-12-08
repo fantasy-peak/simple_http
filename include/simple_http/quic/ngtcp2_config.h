@@ -64,8 +64,8 @@ struct QuicConnectionConfig {
     bool disable_active_migration{false};
     // Accept TLS 1.3 early data, matching quic-go's http3.Server default. There
     // is no replay protection: only requests the application marks idempotent
-    // (GET/HEAD) should opt in, and handlers can inspect used_0rtt().
-    bool enable_0rtt{true};
+    // (GET/HEAD) should opt in, and handlers can inspect used_zero_rtt().
+    bool enable_zero_rtt{true};
 };
 
 // How ngtcp2 is told about one connection.

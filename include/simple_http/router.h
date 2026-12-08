@@ -324,7 +324,7 @@ class Router {
 
     capy::task<void> dispatch(Request &req, Response &res) {
         const CounterGuard guard{m_request_counter};
-        req.clear_params();
+        req.clear_path_params();
         co_await run_chain(0, req, res);
         if (!res.started()) {
             res.status(status::internal_server_error);
@@ -635,7 +635,7 @@ class Router {
     }
 
     capy::task<void> dispatch_route(Request &req, Response &res) {
-        req.clear_params();
+        req.clear_path_params();
 
         // A host route owns the request once its Host matches: the parent's
         // remaining stages (including its fallback) do not run.
@@ -646,7 +646,7 @@ class Router {
             co_return;
         }
 
-        const Route *route = find_route(req.path(), req.method(), req.params_mutable());
+        const Route *route = find_route(req.path(), req.method(), req.path_params_mutable());
         if (route != nullptr) {
             if (route->handler) {
                 co_await run_route_chain(route->middleware, 0, req, res, route->handler);
@@ -656,7 +656,7 @@ class Router {
         // A failed template match may have appended some of its captures before
         // a later segment failed. They belong to a route that did not match;
         // regex/static/fallback handlers must not see them.
-        req.clear_params();
+        req.clear_path_params();
         for (const auto &regex_route : m_regex) {
             if (methods_match(regex_route.methods, req.method()) &&
                 std::regex_match(req.path().begin(), req.path().end(), regex_route.regex)) {

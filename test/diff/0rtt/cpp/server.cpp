@@ -30,7 +30,7 @@ constexpr const char *kPrivateKey = "test/tls_certificates/server_key.pem";
 
 int main(int argc, char **argv) {
     const auto port = static_cast<std::uint16_t>(argc > 1 ? std::atoi(argv[1]) : 7931);
-    const bool enable_0rtt = argc > 2 ? std::atoi(argv[2]) != 0 : true;
+    const bool enable_zero_rtt = argc > 2 ? std::atoi(argv[2]) != 0 : true;
 
     std::signal(SIGINT, request_stop);
     std::signal(SIGTERM, request_stop);
@@ -41,12 +41,12 @@ int main(int argc, char **argv) {
     config.quic.port = port;
     config.quic.tls.certificate_chain_file = kCertChain;
     config.quic.tls.private_key_file = kPrivateKey;
-    config.quic.endpoint.connection.enable_0rtt = enable_0rtt;
+    config.quic.endpoint.connection.enable_zero_rtt = enable_zero_rtt;
 
     http::Server server{config};
     server.router().get("/0rtt", [](http::Request &req, http::Response &res) -> capy::task<> {
         res.status(200).content_type("text/plain");
-        co_await res.send(req.used_0rtt() ? "early" : "normal");
+        co_await res.send(req.used_zero_rtt() ? "early" : "normal");
     });
 
     if (auto ec = server.start()) {

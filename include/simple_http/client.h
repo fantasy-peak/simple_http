@@ -80,7 +80,8 @@ inline constexpr std::size_t max_chunk_line_bytes = 8 * 1024;
 inline constexpr std::uint32_t max_h2_frame_size = 16 * 1024 * 1024;
 
 enum class HttpVersionPolicy {
-    Auto,   // TLS: ALPN (h2 when `http2` is set); plaintext: h2 prior knowledge when `http2` is set, else HTTP/1.1
+    Auto,   // TLS: ALPN (h2 when `enable_http2` is set); plaintext: h2 prior knowledge when `enable_http2` is set, else
+            // HTTP/1.1
     Http11, // always HTTP/1.1
     Http2,  // h2 prior knowledge (plaintext) / ALPN h2 (TLS)
     Http2Upgrade, // plaintext h2c Upgrade, RFC 9113 §3.2
@@ -103,7 +104,7 @@ struct ClientConfig {
     std::string certificate_chain_file;
     std::string private_key_file;
     int max_redirects = 10;
-    bool http2 = false;
+    bool enable_http2 = false;
     HttpVersionPolicy default_version = HttpVersionPolicy::Auto;
     // Inject Accept-Encoding and decode the matching response (Go's default is
     // gzip only; callers may widen accept_encodings).
@@ -154,9 +155,9 @@ struct ClientConfig {
     // Optional name-resolution hook (cache / DoH / private upstream). Empty
     // means corosio::resolver.
     ResolveFn resolve;
-    // Offer HTTP/3 0-RTT for requests that opt in (get_0rtt / head_0rtt or
-    // allow_0rtt) when a ticket from this Client's cache can be resumed.
-    bool h3_enable_0rtt = true;
+    // Offer HTTP/3 0-RTT for requests that opt in (get_zero_rtt / head_zero_rtt or
+    // allow_zero_rtt) when a ticket from this Client's cache can be resumed.
+    bool h3_enable_zero_rtt = true;
 };
 
 struct ClientResponse {
@@ -166,7 +167,7 @@ struct ClientResponse {
     std::string body;
     bool uncompressed = false;
     // HTTP/3 only: the request was sent as 0-RTT and the server accepted it.
-    bool used_0rtt = false;
+    bool used_zero_rtt = false;
 
     [[nodiscard]] bool ok() const noexcept { return status >= 200 && status < 300; }
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const { return headers.get(name); }
@@ -180,7 +181,7 @@ struct RequestOptions {
     std::chrono::milliseconds head_timeout{0};
     std::chrono::milliseconds idle_timeout{0};
     // HTTP/3 only: offer cached resumption state as 0-RTT early data.
-    bool allow_0rtt = false;
+    bool allow_zero_rtt = false;
 };
 
 namespace detail {
@@ -3333,8 +3334,8 @@ class RequestBuilder {
     }
     // Opt this GET/HEAD into HTTP/3 0-RTT when a cached ticket exists. Other
     // methods are rejected by send() with std::errc::invalid_argument.
-    RequestBuilder &allow_0rtt() {
-        m_allow_0rtt = true;
+    RequestBuilder &allow_zero_rtt() {
+        m_allow_zero_rtt = true;
         return *this;
     }
     [[nodiscard]] capy::task<Result<ClientResponse>> send();
@@ -3346,7 +3347,7 @@ class RequestBuilder {
     Headers m_headers;
     std::string m_body;
     RequestOptions m_options;
-    bool m_allow_0rtt = false;
+    bool m_allow_zero_rtt = false;
 };
 
 class Client {
@@ -3402,8 +3403,8 @@ class Client {
 
     RequestBuilder get(std::string url) { return RequestBuilder(*this, Method::Get, std::move(url)); }
     // GET/HEAD that may be sent as HTTP/3 0-RTT when a cached ticket exists.
-    RequestBuilder get_0rtt(std::string url) { return RequestBuilder(*this, Method::Get0RTT, std::move(url)); }
-    RequestBuilder head_0rtt(std::string url) { return RequestBuilder(*this, Method::Head0RTT, std::move(url)); }
+    RequestBuilder get_zero_rtt(std::string url) { return RequestBuilder(*this, Method::Get0RTT, std::move(url)); }
+    RequestBuilder head_zero_rtt(std::string url) { return RequestBuilder(*this, Method::Head0RTT, std::move(url)); }
     RequestBuilder post(std::string url) { return RequestBuilder(*this, Method::Post, std::move(url)); }
     RequestBuilder put(std::string url) { return RequestBuilder(*this, Method::Put, std::move(url)); }
     RequestBuilder del(std::string url) { return RequestBuilder(*this, Method::Delete, std::move(url)); }
@@ -3451,11 +3452,11 @@ class Client {
         }
         // 0-RTT replays the request before the handshake, so only safe methods
         // are accepted (RFC 9114 §9.2.1 / RFC 9110 §9.2.2).
-        if (is_0rtt(method)) {
-            options.allow_0rtt = true;
+        if (is_zero_rtt(method)) {
+            options.allow_zero_rtt = true;
         }
         method = wire_method(method);
-        if (options.allow_0rtt && method != Method::Get && method != Method::Head) {
+        if (options.allow_zero_rtt && method != Method::Get && method != Method::Head) {
             co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
         }
         if (m_config.request_timeout.count() > 0) {
@@ -4327,7 +4328,7 @@ class Client {
             h3_config.resolve = m_config.resolve;
             h3_config.session_cache = m_h3_sessions;
             h3_config.session_key = "https://" + url.authority;
-            h3_config.allow_0rtt = options.allow_0rtt && m_config.h3_enable_0rtt;
+            h3_config.allow_zero_rtt = options.allow_zero_rtt && m_config.h3_enable_zero_rtt;
             h3_config.timeout =
                 options.head_timeout.count() > 0
                     ? options.head_timeout
@@ -4342,7 +4343,7 @@ class Client {
             response.version = Version::Http3;
             response.headers = std::move(h3_response.headers);
             response.body = std::move(h3_response.body);
-            response.used_0rtt = h3_response.used_0rtt;
+            response.used_zero_rtt = h3_response.used_zero_rtt;
             co_return Result<ClientResponse>{Error{}, std::move(response)};
 #else
             // This build has no HTTP/3 client.
@@ -4358,7 +4359,8 @@ class Client {
         if (options.max_body_bytes != 0) {
             effective.max_body_bytes = options.max_body_bytes;
         }
-        const bool h2 = policy == HttpVersionPolicy::Http2 || (policy == HttpVersionPolicy::Auto && m_config.http2);
+        const bool h2 =
+            policy == HttpVersionPolicy::Http2 || (policy == HttpVersionPolicy::Auto && m_config.enable_http2);
         // A previous h2 attempt on this origin negotiated http/1.1. Skip the
         // ALPN probe and use the h1 pool directly.
         bool h2_h1_only = false;
@@ -4522,7 +4524,7 @@ class Client {
 };
 
 inline capy::task<Result<ClientResponse>> RequestBuilder::send() {
-    m_options.allow_0rtt = is_0rtt(m_method) || m_allow_0rtt;
+    m_options.allow_zero_rtt = is_zero_rtt(m_method) || m_allow_zero_rtt;
     return m_client.send(wire_method(m_method), m_url, std::move(m_headers), std::move(m_body), m_options);
 }
 
