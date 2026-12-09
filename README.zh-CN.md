@@ -66,6 +66,8 @@ int main() {
     config.listen = simple_http::corosio::endpoint(
         simple_http::corosio::ipv4_address::any(), 7788);
     config.worker_threads = 4;
+    config.io_backend = simple_http::IoBackend::Epoll; // 或 Uring
+    config.thread_pool_size = 1;       // 每 worker 的阻塞文件/DNS 线程数
     config.h2c = true;                 // 明文连接接受 h2c
     config.shutdown_grace = std::chrono::milliseconds{5000};
 
@@ -399,9 +401,11 @@ test/run.sh unit '[h2]'
 ## 设计要点
 
 - **并发模型**：`ServerConfig::worker_threads` 个单线程 `io_context` 通过
-  `SO_REUSEPORT` 共享监听端口。连接及其引擎、`Request`、`Response`、
-  `Body`、`WebSocket` 整个生命周期都在同一个 executor 上。
-  `Request::cancel()` / `cancelled()` 是仅有的跨线程安全请求操作。
+  `SO_REUSEPORT` 共享监听端口。每个 worker 有自己的阻塞 I/O 线程池
+  （`ServerConfig::thread_pool_size`，默认 1），用于 POSIX 文件读取与 DNS
+  解析。连接及其引擎、`Request`、`Response`、`Body`、`WebSocket` 整个生命
+  周期都在同一个 executor 上。`Request::cancel()` / `cancelled()` 是仅有的
+  跨线程安全请求操作。
 - **错误处理**：异步操作返回 `Result<T>`，首元素是 `std::error_code`。
   handler 抛异常时转为 500（响应已开始则关闭连接）；客户端失败以值返回。
 - **反压**：HTTP/1.1 请求体按需拉取；HTTP/2 只暂停受影响的那条流；
@@ -416,7 +420,8 @@ test/run.sh unit '[h2]'
 - 0-RTT 无重放保护；被拒绝的早期请求不会自动重试。
 - 没有 HTTP/2 / HTTP/3 server push；没有 UNIX-domain 服务端监听。
 - `CookieJar` 不内置公共后缀列表（提供可选钩子）。
-- 文件 helper 与静态文件服务使用同步 I/O。
+- 文件 helper、上传、multipart 文件部分与静态文件服务通过 corosio 异步文件
+  后端读写；启动期 CA/证书读取仍为同步 I/O。
 - CI 不构建 CMake。
 - 未决审查项与修复状态见 [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md)。
 

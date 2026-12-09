@@ -232,6 +232,8 @@ engine（h1 / h2 / h3）
 ServerConfig cfg;
 cfg.listen = corosio::endpoint(corosio::ipv4_address::any(), 7788);
 cfg.worker_threads = 4;
+cfg.io_backend = IoBackend::Epoll; // 或 IoBackend::Uring
+cfg.thread_pool_size = 1;          // 每 worker 的阻塞 I/O 线程池（文件/DNS）
 cfg.h2c = true;                    // 嗅探 h2 preface（明文）
 cfg.h2_only = false;               // true: 纯 h2 端口
 cfg.max_connections = 0;           // 0 = 不限
@@ -252,6 +254,10 @@ server.stop();
   listener 可带自己的 `H1Limits`/`H2Limits`/TLS/ALPN/`socket_setup`/
   `listener_setup`。
 - `PlaintextProtocols::{Http1, Http2, Both, Http1WithH2cUpgrade}` 选择明文策略。
+- `cfg.io_backend` 选择 worker 的 corosio 后端：`IoBackend::Epoll`（默认）或
+  `IoBackend::Uring`。可用性直接使用 corosio 的 `BOOST_COROSIO_HAS_EPOLL` /
+  `BOOST_COROSIO_HAS_URING`；未编入时 `start()` 返回
+  `operation_not_supported`，运行时初始化失败则返回 `io_context` 的错误。
 - HTTP/3：`cfg.quic.enable = true; cfg.quic.port = p; cfg.quic.tls = ...;`
   （仅 `SIMPLE_HTTP_ENABLE_HTTP3`，Linux）。
 - 路由配置应在 `start()` 前完成；启动后修改路由不受支持（见
@@ -460,8 +466,8 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   - 服务端整块：`MultipartForm` 解析（`multipart.h`）；
   - 服务端增量：`MultipartStreamParser` / `read_multipart_stream`；
   - 客户端流式上传：`client/multipart_stream.h` 的 `MultipartStreamWriter`。
-- 上传：`upload.h` 的 `async_read_body_to_file`（同步文件 I/O）。
-- 静态文件：`router.static_files(prefix, root, max_bytes)`；支持
+- 上传：`upload.h` 的 `async_read_body_to_file`（corosio 异步文件写入）。
+- 静态文件：`router.static_files(prefix, root, max_bytes)`；按块异步流式发送；支持
   `index.html` SPA 回退与 `.br` / `.gz` 预压缩兄弟文件。
 - 反代：HTTP 用 `make_http_reverse_proxy(HttpReverseProxyTarget{...})`（缓冲式，
   响应 cap 64 MiB）；WebSocket 用
@@ -654,7 +660,8 @@ test/run.sh unit '[h2]'
 运行器行为：
 
 - 默认位置参数是 `fast`；`--suites a,b` 直接指定；`--jobs` 默认 12；
-  `--parallel` 默认 3。
+  `--parallel` 默认 3；构建阶段默认同时编译 5 个单 TU 目标
+  （`--build-parallel`）。
 - `conformance` 与 `stress` 共用 7788–7792，固定串行 lane。
 - `full` 缺外部工具 → 退出码 3；`--allow-skip` 放宽（`--strict-deps` 可强制）。
 - 报告在 `.cache/test-run/<timestamp>-<pid>/`；不产出聚合 JSON。
@@ -718,9 +725,10 @@ test/fuzz/run.sh --libfuzzer --time 60
 ### 7.5 CI
 
 `.github/workflows/ci.yml`：`xmake f -y -m release`，然后
-`standard`、`client-diff`、`server-diff`、`0rtt`、`concurrency`。
-CI 不跑 conformance/stress、sanitizer、coverage、fuzz、format check、
-clang-tidy、CMake 构建。
+`test/run.sh full --exclude-suites conformance,stress`，再跑
+`test/fuzz/run.sh`（默认 20k 次/目标的 ASan/UBSan 确定性变异 smoke，不是
+libFuzzer campaign）。CI 不跑外部 conformance/stress、sanitizer 套件、
+coverage、libFuzzer、format check、clang-tidy、CMake 构建。
 
 ---
 
@@ -801,8 +809,9 @@ clang-tidy、CMake 构建。
 - CORS 不覆盖 WebSocket 升级；Host 路由只作用于 HTTP dispatch。
 - JWT 只验证 HS256/RS256/ES256，`aud` 单字符串，无自动 JWKS 刷新。
 - 请求解压默认关闭；只支持单个 gzip/br coding。客户端自动解压默认只 gzip。
-- `async_send_file` / `async_read_body_to_file` / streaming multipart 文件读取
-  是同步 I/O；静态文件路由目前整文件读入（见 `REVIEW_FINDINGS.md` STA-01）。
+- 文件 helper、上传和 streaming multipart 通过 `corosio::stream_file` 异步读写
+  （POSIX 后端在 corosio 线程池执行 `preadv`/`pwritev`）；静态文件路由按块流式
+  发送，不再整文件读入。启动期 CA/证书读取仍是同步文件 I/O。
 - 反代是缓冲式（响应 cap 64 MiB）。
 - 不支持 UNIX-domain 服务端监听。
 - `Server::stop()` 会等待 `shutdown_grace` 内已进入 handler 的请求，然后用共享

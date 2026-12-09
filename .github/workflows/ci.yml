@@ -14,7 +14,7 @@ concurrency:
 env:
   # The runners have fewer cores than the development box; keep xmake from
   # oversubscribing and OOMing while the package graph compiles.
-  XMAKE_JOBS: "3"
+  XMAKE_JOBS: "4"
 
 jobs:
   build-and-test:
@@ -80,19 +80,14 @@ jobs:
       - name: Configure
         run: xmake f -y -m release
 
-      # Each suite builds the targets it needs through test/run.py; running
-      # them as separate steps keeps a failure attributable to one suite.
-      - name: Unit, end-to-end and OpenAPI
-        run: test/run.sh standard --jobs "$XMAKE_JOBS"
+      # Every suite except the external conformance/stress lanes. Those two
+      # need h2spec/h3spec/Autobahn/h2load-with-HTTP3 and are run manually or
+      # in the dedicated external jobs; the rest are self-contained here.
+      - name: All self-contained suites
+        run: test/run.sh full --exclude-suites conformance,stress \
+          --jobs "$XMAKE_JOBS" --parallel 3
 
-      - name: Client differential (C++ vs Go)
-        run: test/run.sh client-diff --jobs "$XMAKE_JOBS"
-
-      - name: Server differential (C++ vs Go)
-        run: test/run.sh server-diff --jobs "$XMAKE_JOBS"
-
-      - name: HTTP/3 0-RTT differential (C++ vs quic-go)
-        run: test/run.sh 0rtt --jobs "$XMAKE_JOBS"
-
-      - name: Concurrency smoke (sanitizer fixture, uninstrumented)
-        run: test/run.sh concurrency --jobs "$XMAKE_JOBS"
+      # Deterministic ASan/UBSan mutation smoke, not a coverage-guided
+      # libFuzzer campaign. The external conformance/stress lanes stay out.
+      - name: Parser fuzz smoke (ASan/UBSan)
+        run: test/fuzz/run.sh --jobs "$XMAKE_JOBS"

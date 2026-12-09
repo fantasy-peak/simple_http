@@ -876,26 +876,27 @@ template <ByteStream Stream> capy::task<Error> drain(H1BodyPump<Stream> &pump, s
 template <ByteStream Stream> class H1PreDrain {
   public:
     H1PreDrain(H1BodyPump<Stream> &pump, std::size_t limit, bool expect_continue) noexcept
-        : m_pump(pump), m_limit(limit), m_expect_continue(expect_continue) {}
+        : m_pump(&pump), m_limit(limit), m_expect_continue(expect_continue) {}
 
     capy::task<bool> operator()() const {
-        if (m_pump.done()) {
+        if (m_pump->done()) {
             co_return true;
         }
-        if (m_expect_continue && !m_pump.continue_sent()) {
+        if (m_expect_continue && !m_pump->continue_sent()) {
             // The client is waiting for 100 Continue and will not send the body.
             co_return false;
         }
-        if (const auto ec = co_await drain(m_pump, m_limit)) {
+        if (const auto ec = co_await drain(*m_pump, m_limit)) {
             co_return false;
         }
         co_return true;
     }
 
   private:
-    H1BodyPump<Stream> &m_pump;
-    const std::size_t m_limit;
-    const bool m_expect_continue;
+    // Non-owning; the constructor guarantees a valid pump for this callable.
+    H1BodyPump<Stream> *m_pump;
+    std::size_t m_limit;
+    bool m_expect_continue;
 };
 
 template <ByteStream Stream> capy::task<void> finish_stream(Stream &stream) {

@@ -124,18 +124,61 @@ def missing_deps(suite: Suite) -> list[str]:
     return missing
 
 
-def build_targets(targets: tuple[str, ...], jobs: int, log_path: Path) -> bool:
+def build_targets(targets: tuple[str, ...], jobs: int, build_parallel: int,
+                  log_path: Path) -> bool:
     if not targets:
         return True
-    with open(log_path, "a", encoding="utf-8") as log:
-        for target in targets:
-            log.write(f"\n$ xmake build -j {jobs} {target}\n")
-            log.flush()
-            result = subprocess.run(["xmake", "build", "-j", str(jobs), target],
-                                    cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT)
-            if result.returncode != 0:
-                return False
-    return True
+    log_lock = threading.Lock()
+    failed = False
+
+    def record(command: list[str], result: subprocess.CompletedProcess[str]) -> None:
+        with log_lock:
+            with open(log_path, "a", encoding="utf-8") as log:
+                log.write(f"\n$ {' '.join(command)}\n")
+                log.write(result.stdout or "")
+                log.write(result.stderr or "")
+                log.flush()
+
+    def run(command: list[str]) -> bool:
+        result = subprocess.run(command, cwd=str(ROOT), capture_output=True, text=True)
+        record(command, result)
+        return result.returncode == 0
+
+    # The static library and the multi-TU unit binary are shared dependencies;
+    # build them first so the per-target jobs below cannot race on them.
+    if not run(["xmake", "build", "-j", str(jobs), "simple_http"]):
+        return False
+    if "test_unit" in targets:
+        if not run(["xmake", "build", "-j", str(jobs), "test_unit"]):
+            return False
+        targets = tuple(target for target in targets if target != "test_unit")
+
+    # e2e is a single target group: one xmake process lets its job graph
+    # compile the group's targets in parallel. Concurrent xmake processes
+    # against the same build directory are not supported.
+    if any(target in E2E_TARGETS for target in targets):
+        if not run(["xmake", "build", "-j", str(jobs), "-g", "test/e2e"]):
+            return False
+        targets = tuple(target for target in targets if target not in E2E_TARGETS)
+
+    if not targets:
+        return True
+
+    # Each remaining target is a single translation unit. xmake serialises
+    # these targets when given one after another, so run several xmake
+    # processes at once instead. With one worker, let xmake use all jobs.
+    workers = max(1, min(build_parallel, len(targets)))
+    per_target_jobs = 1 if workers > 1 else jobs
+
+    def build_one(target: str) -> bool:
+        return run(["xmake", "build", "-j", str(per_target_jobs), target])
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(build_one, target): target for target in targets}
+        for future in concurrent.futures.as_completed(futures):
+            if not future.result():
+                failed = True
+    return not failed
 
 
 def run_suite(suite: Suite, args: list[str], report_dir: Path,
@@ -206,6 +249,9 @@ def selected_suites(args: argparse.Namespace) -> list[Suite]:
         suites = [suite for suite in SUITES if suite.name == wanted]
     else:
         suites = [suite for suite in SUITES if suite.tier in TIERS["fast"]]
+    if args.exclude_suites:
+        excluded = {name.strip() for name in args.exclude_suites.split(",") if name.strip()}
+        suites = [suite for suite in suites if suite.name not in excluded]
     if args.filter:
         suites = [suite for suite in suites if args.filter in suite.name]
     return suites
@@ -218,6 +264,8 @@ def main() -> int:
     parser.add_argument("--filter", default=None)
     parser.add_argument("--suites", default=None,
                         help="comma-separated suite names (alternative to the positional suite)")
+    parser.add_argument("--exclude-suites", default=None,
+                        help="comma-separated suite names to remove after tier/suite selection")
     parser.add_argument("--report-dir", default=None)
     parser.add_argument("--bin-dir", default=None,
                         help="directory holding the test binaries (default: build/linux/x86_64/release)")
@@ -226,6 +274,8 @@ def main() -> int:
     parser.add_argument("--allow-skip", action="store_true")
     parser.add_argument("--strict-deps", action="store_true")
     parser.add_argument("--jobs", type=int, default=12)
+    parser.add_argument("--build-parallel", type=int, default=5,
+                        help="number of single-TU targets to build concurrently (default 5; 1 = serial)")
     parser.add_argument("--parallel", type=int, default=3,
                         help="run independent suites concurrently (default 3; 1 = serial). "
                              "conformance and stress always share one serial lane.")
@@ -268,7 +318,7 @@ def main() -> int:
             if target not in targets:
                 targets.append(target)
     if not args.no_build:
-        if not build_targets(tuple(targets), args.jobs, build_log):
+        if not build_targets(tuple(targets), args.jobs, args.build_parallel, build_log):
             print(f"build failed; see {build_log}", file=sys.stderr)
             print(tail(build_log), file=sys.stderr)
             return 3

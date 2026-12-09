@@ -5,8 +5,9 @@
 // only after a clean EOF. A failed or oversized upload therefore removes the
 // partial file and leaves an existing target untouched.
 //
-// File I/O is synchronous; each chunk is bounded, so the executor blocks for
-// one write at a time. Multipart framing stays in multipart_stream.h.
+// Writes go through corosio::stream_file, whose POSIX backend runs the blocking
+// pwritev() calls on corosio's thread pool; the connection executor stays free
+// while the disk is busy. Multipart framing stays in multipart_stream.h.
 
 #include <cstddef>
 #include <filesystem>
@@ -15,6 +16,10 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+
+#include <boost/capy/ex/this_coro.hpp>
+#include <boost/corosio/file_base.hpp>
+#include <boost/corosio/stream_file.hpp>
 
 #if !defined(_WIN32)
 #include <cerrno>
@@ -28,7 +33,6 @@
 
 #include "simple_http/body.h"
 #include "simple_http/core/async_types.h"
-#include "simple_http/core/types.h"
 #include "simple_http/request.h"
 
 namespace simple_http {
@@ -41,18 +45,20 @@ inline capy::task<Result<std::size_t>> async_read_body_to_file(Request &request,
     std::random_device nonce;
     std::string temp_path = path + ".tmp." + std::to_string(nonce());
 
+    corosio::stream_file file{co_await capy::this_coro::executor};
+
 #if !defined(_WIN32)
     // O_EXCL refuses an existing name; O_NOFOLLOW refuses a symlink planted at
     // that name. Without both, a writer to the target directory could redirect
     // the upload elsewhere.
-    int fd = ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    const int fd = ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         const int saved = errno;
         const auto ec =
             (saved == ENOENT || saved == ENOTDIR) ? std::errc::no_such_file_or_directory : std::errc::io_error;
         co_return Result<std::size_t>{make_error_code(ec), 0};
     }
-    // Owns the descriptor and removes the partial file unless committed.
+    // Removes the partial file unless committed; stream_file owns the fd.
     struct TempFileGuard {
         int fd;
         std::string path;
@@ -71,75 +77,30 @@ inline capy::task<Result<std::size_t>> async_read_body_to_file(Request &request,
             }
         }
     } guard{fd, temp_path};
-
-    const auto write_chunk = [&guard](std::string_view data) {
-        while (!data.empty()) {
-            const ssize_t n = ::write(guard.fd, data.data(), data.size());
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                return false;
-            }
-            if (n == 0) {
-                return false;
-            }
-            data.remove_prefix(static_cast<std::size_t>(n));
-        }
-        return true;
-    };
-    const auto close_file = [&guard]() {
-        if (guard.fd < 0) {
-            return true;
-        }
-        const int open_fd = guard.fd;
-        guard.fd = -1;
-        return ::close(open_fd) == 0;
-    };
-#else
-    const int fd =
-        ::_open(temp_path.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
-    if (fd < 0) {
-        co_return Result<std::size_t>{make_error_code(std::errc::io_error), 0};
+    if (const auto assign_ec = file.assign(fd)) {
+        co_return Result<std::size_t>{assign_ec, 0};
     }
-    // Owns the descriptor and removes the partial file unless committed.
+    guard.fd = -1; // stream_file closes it.
+#else
+    if (const auto open_ec = file.open(temp_path, corosio::file_base::write_only | corosio::file_base::create |
+                                                      corosio::file_base::exclusive)) {
+        co_return Result<std::size_t>{open_ec, 0};
+    }
+    // Removes the partial file unless committed; stream_file owns the handle.
     struct TempFileGuard {
-        int fd;
         std::string path;
         bool committed{false};
 
-        TempFileGuard(int descriptor, std::string file_path) : fd(descriptor), path(std::move(file_path)) {}
+        explicit TempFileGuard(std::string file_path) : path(std::move(file_path)) {}
         TempFileGuard(const TempFileGuard &) = delete;
         TempFileGuard &operator=(const TempFileGuard &) = delete;
 
         ~TempFileGuard() {
-            if (fd >= 0) {
-                ::_close(fd);
-            }
             if (!committed) {
                 ::_unlink(path.c_str());
             }
         }
-    } guard{fd, temp_path};
-
-    const auto write_chunk = [&guard](std::string_view data) {
-        while (!data.empty()) {
-            const int n = ::_write(guard.fd, data.data(), static_cast<unsigned int>(data.size()));
-            if (n <= 0) {
-                return false;
-            }
-            data.remove_prefix(static_cast<std::size_t>(n));
-        }
-        return true;
-    };
-    const auto close_file = [&guard]() {
-        if (guard.fd < 0) {
-            return true;
-        }
-        const int open_fd = guard.fd;
-        guard.fd = -1;
-        return ::_close(open_fd) == 0;
-    };
+    } guard{temp_path};
 #endif
 
     std::size_t written = 0;
@@ -154,15 +115,20 @@ inline capy::task<Result<std::size_t>> async_read_body_to_file(Request &request,
         if (max_bytes != 0 && (written > max_bytes || chunk.data.size() > max_bytes - written)) {
             co_return Result<std::size_t>{make_error_code(std::errc::file_too_large), written};
         }
-        if (!write_chunk(chunk.data)) {
-            co_return Result<std::size_t>{make_error_code(std::errc::io_error), written};
+        for (std::string_view data = chunk.data; !data.empty();) {
+            const auto [write_ec, count] = co_await file.write_some(capy::const_buffer(data.data(), data.size()));
+            if (write_ec) {
+                co_return Result<std::size_t>{write_ec, written};
+            }
+            if (count == 0) {
+                co_return Result<std::size_t>{make_error_code(std::errc::io_error), written};
+            }
+            data.remove_prefix(count);
         }
         written += chunk.data.size();
     }
 
-    if (!close_file()) {
-        co_return Result<std::size_t>{make_error_code(std::errc::io_error), written};
-    }
+    file.close();
     std::error_code rename_ec;
     std::filesystem::rename(temp_path, path, rename_ec);
     if (rename_ec) {

@@ -67,6 +67,8 @@ int main() {
     config.listen = simple_http::corosio::endpoint(
         simple_http::corosio::ipv4_address::any(), 7788);
     config.worker_threads = 4;
+    config.io_backend = simple_http::IoBackend::Epoll; // or Uring
+    config.thread_pool_size = 1;       // blocking file/DNS threads per worker
     config.h2c = true;                 // accept h2c on plaintext
     config.shutdown_grace = std::chrono::milliseconds{5000};
 
@@ -410,10 +412,12 @@ tools.
 ## Design notes
 
 - **Concurrency model.** `ServerConfig::worker_threads` single-threaded
-  `io_context`s share the listening port via `SO_REUSEPORT`. A connection,
-  its engines, `Request`, `Response`, `Body` and `WebSocket` stay on one
-  executor for their whole life. `Request::cancel()` / `cancelled()` are the
-  only cross-thread-safe request operations.
+  `io_context`s share the listening port via `SO_REUSEPORT`. Each worker has
+  its own blocking-I/O thread pool (`ServerConfig::thread_pool_size`, default
+  1) for file reads and DNS resolution on POSIX. A connection, its engines,
+  `Request`, `Response`, `Body` and `WebSocket` stay on one executor for their
+  whole life. `Request::cancel()` / `cancelled()` are the only cross-thread-safe
+  request operations.
 - **Errors.** Asynchronous operations return `Result<T>` whose first element is
   `std::error_code`. Handler exceptions become 500 (or close the connection if
   the response has started); client failures are values.
@@ -430,7 +434,9 @@ Version `0.9.2`, pre-1.0: the API may still change. Known limitations include:
 - 0-RTT has no replay protection; rejected early requests are not retried.
 - No HTTP/2 or HTTP/3 server push; no UNIX-domain server listener.
 - CookieJar does not ship a public-suffix list (an optional hook is provided).
-- File helpers and static-file serving use synchronous I/O.
+- File helpers, uploads, multipart file parts and static-file serving use
+  corosio's asynchronous file backend; startup-time CA/certificate reads stay
+  synchronous.
 - CMake is not exercised by CI.
 - Outstanding review findings and their fix status are tracked in
   [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md).

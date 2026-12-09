@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <initializer_list>
 #include <iterator>
@@ -39,6 +38,7 @@
 #include "simple_http/core/resolve.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/url_path.h"
+#include "simple_http/file_response.h"
 #include "simple_http/openapi_doc.h"
 #include "simple_http/request.h"
 #include "simple_http/response.h"
@@ -887,9 +887,7 @@ class Router {
             co_return true;
         }
 
-        std::uint64_t first = 0;
-        std::uint64_t last = size == 0 ? 0 : size - 1;
-        int code = status::ok;
+        std::optional<ByteRange> range;
         if (const auto range_header = req.header(field::range); range_header) {
             // RFC 9110 §13.1.5: a mismatched If-Range makes Range ignored. The
             // static ETag is weak, so only a matching date can enable a range.
@@ -900,38 +898,24 @@ class Router {
             }
             if (range_allowed) {
                 bool unsatisfiable = false;
-                auto range = parse_range(*range_header, size, unsatisfiable);
+                range = parse_range(*range_header, size, unsatisfiable);
                 if (unsatisfiable) {
                     res.header(std::string{field::content_range}, "bytes */" + std::to_string(size));
                     res.status(status::range_not_satisfiable);
                     co_await res.send({});
                     co_return true;
                 }
-                if (range) {
-                    first = range->first;
-                    last = range->last;
-                    code = status::partial_content;
-                    res.header(std::string{field::content_range}, "bytes " + std::to_string(first) + "-" +
-                                                                      std::to_string(last) + "/" +
-                                                                      std::to_string(size));
-                }
             }
         }
 
-        std::ifstream input(file_text, std::ios::binary);
-        if (!input) {
+        // async_send_file owns the status, Content-Type, Accept-Ranges and
+        // Content-Range, and streams the body from corosio's file backend.
+        res.remove_header(field::content_type);
+        res.remove_header(field::accept_ranges);
+        const auto send_ec = co_await async_send_file(res, file_text, content_type, range);
+        if (send_ec && !res.started()) {
             co_return false;
         }
-        std::string body((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-        if (code == status::partial_content) {
-            if (first >= body.size()) {
-                body.clear();
-            } else {
-                body = body.substr(static_cast<std::size_t>(first), static_cast<std::size_t>(last - first + 1));
-            }
-        }
-        res.status(code);
-        co_await res.send(std::move(body));
         co_return true;
     }
 

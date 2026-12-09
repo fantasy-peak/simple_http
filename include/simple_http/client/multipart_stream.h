@@ -10,12 +10,10 @@
 //   co_await writer->finish();
 //   auto [rec, response] = co_await writer->stream()->read_all();
 //
-// File I/O is synchronous (std::ifstream), matching file_response.h; a slow
-// filesystem blocks the client executor.
+// File reads go through corosio::stream_file, which runs the blocking preadv()
+// calls on corosio's thread pool instead of the client executor.
 
-#include <array>
 #include <cstddef>
-#include <fstream>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -23,12 +21,21 @@
 #include <utility>
 #include <vector>
 
+#include <boost/capy/ex/this_coro.hpp>
+#include <boost/corosio/file_base.hpp>
+#include <boost/corosio/stream_file.hpp>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include "simple_http/client.h"
 #include "simple_http/client_stream.h"
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/mime.h"
-#include "simple_http/core/types.h"
 #include "simple_http/multipart.h"
 
 namespace simple_http {
@@ -103,25 +110,40 @@ class MultipartStreamWriter {
         }
         // Open before writing the part head: a failed open must not leave a
         // half-written part in the request.
-        std::ifstream in(path, std::ios::binary);
-        if (!in) {
+        corosio::stream_file in{co_await capy::this_coro::executor};
+#if !defined(_WIN32)
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) {
             co_return make_error_code(std::errc::no_such_file_or_directory);
         }
+        struct stat info{};
+        if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
+            ::close(fd);
+            co_return make_error_code(std::errc::no_such_file_or_directory);
+        }
+        if (const auto assign_ec = in.assign(fd)) {
+            ::close(fd);
+            co_return assign_ec;
+        }
+#else
+        if (const auto open_ec = in.open(path, corosio::file_base::read_only)) {
+            co_return open_ec;
+        }
+#endif
         if (auto ec = co_await write_head(name, filename, content_type)) {
             co_return ec;
         }
         std::vector<char> buffer(m_chunk_bytes);
         for (;;) {
-            in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-            const std::streamsize got = in.gcount();
-            if (got > 0) {
-                if (auto ec =
-                        co_await m_stream->write(std::string_view(buffer.data(), static_cast<std::size_t>(got)))) {
-                    co_return ec;
-                }
+            const auto [read_ec, got] = co_await in.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+            if (read_ec) {
+                co_return read_ec;
             }
-            if (got < static_cast<std::streamsize>(buffer.size())) {
-                co_return in.bad() ? make_error_code(std::errc::io_error) : Error{};
+            if (got == 0) {
+                co_return Error{};
+            }
+            if (auto ec = co_await m_stream->write(std::string_view(buffer.data(), got))) {
+                co_return ec;
             }
         }
     }

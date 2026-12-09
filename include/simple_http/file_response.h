@@ -4,16 +4,14 @@
 // field is written, so a missing/unreadable file leaves the Response untouched
 // and the caller can still answer 404/500.
 //
-// File I/O is synchronous (std::ifstream), like the old implementation: a
-// 64 KiB read blocks the connection's executor for its duration. Async file
-// I/O would need an io_uring/IOCP backend; a slow filesystem is the caller's
-// trade-off.
+// File I/O goes through corosio::stream_file. Its POSIX backend dispatches
+// the blocking preadv() calls to corosio's thread pool and resumes the
+// coroutine on the connection executor; the read loop no longer blocks the
+// executor.
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
 #include <limits>
 #include <optional>
 #include <string>
@@ -21,18 +19,22 @@
 #include <system_error>
 #include <utility>
 
+#include <boost/capy/ex/this_coro.hpp>
+#include <boost/corosio/file_base.hpp>
+#include <boost/corosio/stream_file.hpp>
+
 #if !defined(_WIN32)
-#include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#else
+#include <filesystem>
 #endif
 
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/conditional.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/mime.h"
-#include "simple_http/core/types.h"
 #include "simple_http/response.h"
 
 namespace simple_http {
@@ -101,44 +103,42 @@ inline capy::task<Error> async_send_file(Response &response, std::string path, s
                                          std::optional<ByteRange> range = {}) {
     // Regularity and size come from the same descriptor that is read, so a path
     // swapped between open and stat cannot announce a Content-Length that the
-    // stream does not have.
+    // stream does not have. The descriptor is adopted by stream_file so the
+    // reads run on corosio's file backend.
+    corosio::stream_file file{co_await capy::this_coro::executor};
     std::uint64_t total = 0;
 #if !defined(_WIN32)
-    struct FdGuard {
-        int fd{-1};
-        ~FdGuard() {
-            if (fd >= 0) {
-                ::close(fd);
-            }
-        }
-    } guard;
-    // O_NONBLOCK keeps a FIFO from blocking the executor before fstat can
-    // reject it; it is a no-op for regular files.
-    guard.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    if (guard.fd < 0) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
         co_return make_error_code(std::errc::no_such_file_or_directory);
     }
     struct stat info{};
-    if (::fstat(guard.fd, &info) != 0) {
+    if (::fstat(fd, &info) != 0) {
+        ::close(fd);
         co_return make_error_code(std::errc::io_error);
     }
     if (!S_ISREG(info.st_mode) || info.st_size < 0) {
+        ::close(fd);
         co_return make_error_code(std::errc::no_such_file_or_directory);
     }
     total = static_cast<std::uint64_t>(info.st_size);
-#else
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        co_return make_error_code(std::errc::no_such_file_or_directory);
+    if (const auto assign_ec = file.assign(fd)) {
+        ::close(fd);
+        co_return assign_ec;
     }
+#else
     std::error_code fs_ec;
     if (!std::filesystem::is_regular_file(path, fs_ec) || fs_ec) {
         co_return make_error_code(std::errc::no_such_file_or_directory);
     }
-    total = std::filesystem::file_size(path, fs_ec);
-    if (fs_ec) {
-        co_return make_error_code(std::errc::io_error);
+    if (const auto open_ec = file.open(path, corosio::file_base::read_only)) {
+        co_return open_ec;
     }
+    const auto [size_ec, file_size] = file.size();
+    if (size_ec) {
+        co_return size_ec;
+    }
+    total = file_size;
 #endif
 
     std::uint64_t first = 0;
@@ -154,16 +154,11 @@ inline capy::task<Error> async_send_file(Response &response, std::string path, s
         co_return make_error_code(std::errc::value_too_large);
     }
     if (first != 0) {
-#if !defined(_WIN32)
-        if (::lseek(guard.fd, static_cast<off_t>(first), SEEK_SET) < 0) {
-            co_return make_error_code(std::errc::io_error);
+        const auto [seek_ec, position] = file.seek(static_cast<std::int64_t>(first), corosio::file_base::seek_set);
+        (void)position;
+        if (seek_ec) {
+            co_return seek_ec;
         }
-#else
-        file.seekg(static_cast<std::streamoff>(first));
-        if (!file) {
-            co_return make_error_code(std::errc::io_error);
-        }
-#endif
     }
 
     if (content_type.empty()) {
@@ -191,24 +186,14 @@ inline capy::task<Error> async_send_file(Response &response, std::string path, s
     std::array<char, 64 * 1024> buffer{};
     while (remaining != 0) {
         const auto want = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), remaining));
-#if !defined(_WIN32)
-        ssize_t got = ::read(guard.fd, buffer.data(), want);
-        while (got < 0 && errno == EINTR) {
-            got = ::read(guard.fd, buffer.data(), want);
+        const auto [read_ec, count] = co_await file.read_some(capy::mutable_buffer(buffer.data(), want));
+        if (read_ec) {
+            co_return read_ec;
         }
-        if (got <= 0) {
+        if (count == 0) {
             // The file shrank after its size was announced.
             co_return make_error_code(std::errc::io_error);
         }
-        const auto count = static_cast<std::size_t>(got);
-#else
-        file.read(buffer.data(), static_cast<std::streamsize>(want));
-        const std::streamsize got = file.gcount();
-        if (got <= 0) {
-            co_return make_error_code(std::errc::io_error);
-        }
-        const auto count = static_cast<std::size_t>(got);
-#endif
         remaining -= count;
         if (auto ec = co_await response.write(std::string_view(buffer.data(), count))) {
             co_return ec;

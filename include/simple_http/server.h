@@ -28,12 +28,14 @@
 #include <utility>
 
 #include "simple_http/core/async_types.h"
+#include "simple_http/core/io_backend.h"
 #include "simple_http/core/logging.h"
 #include "simple_http/detail/h1_session.h"
 #include "simple_http/detail/h2_session.h"
 #include "simple_http/middleware.h"
 #include "simple_http/router.h"
 #include <boost/capy/ex/run_async.hpp>
+#include <boost/corosio/backend.hpp>
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/endpoint.hpp>
 #include <boost/corosio/family.hpp>
@@ -107,9 +109,14 @@ struct ServerConfig {
     H1Limits h1_limits{};
     H2Limits h2_limits{};
     bool tcp_no_delay = true;
-    bool h2c = false;                // sniff the HTTP/2 preface on plaintext connections
-    bool h2_only = false;            // plaintext: require the HTTP/2 preface, never fall back to h1
-    unsigned worker_threads = 1;     // one io_context + acceptor per worker (SO_REUSEPORT)
+    bool h2c = false;                        // sniff the HTTP/2 preface on plaintext connections
+    bool h2_only = false;                    // plaintext: require the HTTP/2 preface, never fall back to h1
+    unsigned worker_threads = 1;             // one io_context + acceptor per worker (SO_REUSEPORT)
+    IoBackend io_backend = IoBackend::Epoll; // epoll or io_uring worker contexts
+    // Blocking-I/O pool per worker context (files and DNS on POSIX). 1 keeps a
+    // single background thread per worker; ignored by backends with native
+    // asynchronous file I/O.
+    unsigned thread_pool_size = 1;
     std::size_t max_connections = 0; // 0 = unlimited
     std::chrono::milliseconds shutdown_grace{5000};
     std::optional<TlsConfig> tls;
@@ -303,9 +310,15 @@ class Server {
             m_runtime.draining.store(false, std::memory_order_relaxed);
             m_runtime.stop = std::stop_source{};
             m_router.set_request_counter(&m_runtime.active_requests);
+            corosio::io_context_options worker_options;
+            worker_options.thread_pool_size = std::max(1U, m_config.thread_pool_size);
             const unsigned count = std::max(1U, m_config.worker_threads);
             for (unsigned index = 0; index < count; ++index) {
-                auto worker = std::make_unique<Worker>();
+                auto worker = make_worker(m_config.io_backend, worker_options);
+                if (!worker) {
+                    cleanup_workers();
+                    return make_error_code(std::errc::operation_not_supported);
+                }
                 if (worker->context.stopped()) {
                     worker->context.restart();
                 }
@@ -560,13 +573,44 @@ class Server {
         return false;
     }
 
+    // Hint only: one thread runs each context. 2 keeps the scheduler's
+    // cross-thread dispatch path enabled so stop() can cancel idle sessions
+    // from the owning thread; it does not create a second run thread.
+    static constexpr unsigned kWorkerConcurrencyHint = 2;
+
     struct Worker {
-        // 2 enables cross-thread cancellation (the worker still runs one
-        // thread); stop() cancels idle sessions from the owning thread.
-        corosio::io_context context{2};
+        explicit Worker(const corosio::io_context_options &options) : context(options, kWorkerConcurrencyHint) {}
+#if defined(BOOST_COROSIO_HAS_EPOLL) && BOOST_COROSIO_HAS_EPOLL
+        Worker(corosio::epoll_t, const corosio::io_context_options &options)
+            : context(corosio::epoll, options, kWorkerConcurrencyHint) {}
+#endif
+#if defined(BOOST_COROSIO_HAS_URING) && BOOST_COROSIO_HAS_URING
+        Worker(corosio::uring_t, const corosio::io_context_options &options)
+            : context(corosio::uring, options, kWorkerConcurrencyHint) {}
+#endif
+
+        corosio::io_context context;
         std::vector<std::optional<corosio::tcp_acceptor>> acceptors;
         std::thread thread;
     };
+
+    static std::unique_ptr<Worker> make_worker(IoBackend backend, const corosio::io_context_options &options) {
+        switch (backend) {
+        case IoBackend::Epoll:
+#if defined(BOOST_COROSIO_HAS_EPOLL) && BOOST_COROSIO_HAS_EPOLL
+            return std::make_unique<Worker>(corosio::epoll, options);
+#else
+            break;
+#endif
+        case IoBackend::Uring:
+#if defined(BOOST_COROSIO_HAS_URING) && BOOST_COROSIO_HAS_URING
+            return std::make_unique<Worker>(corosio::uring, options);
+#else
+            break;
+#endif
+        }
+        return nullptr;
+    }
 
     void cleanup_workers() noexcept {
         for (auto &worker : m_workers) {
