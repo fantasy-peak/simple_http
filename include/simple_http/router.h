@@ -331,6 +331,14 @@ class Router {
     capy::task<void> dispatch(Request &req, Response &res) {
         const CounterGuard guard{m_request_counter};
         req.clear_path_params();
+        // RFC 9110 §9.3.7: asterisk-form OPTIONS addresses the server itself,
+        // not a resource. Answer before routing and middleware, as Go's
+        // serverHandler does, so `OPTIONS *` never turns into a 404.
+        if (req.method() == Method::Options && req.path() == "*") {
+            res.status(status::ok);
+            co_await res.send({});
+            co_return;
+        }
         co_await run_chain(0, req, res);
         if (!res.started()) {
             res.status(status::internal_server_error);

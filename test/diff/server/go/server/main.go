@@ -39,6 +39,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 	"github.com/quic-go/quic-go/http3"
@@ -881,6 +882,14 @@ func makeHandler(state *serverState, staticRoot string) http.Handler {
 			if err != nil {
 				return
 			}
+			// RFC 6455 §8.1: a text message must be valid UTF-8; close 1007
+			// instead of echoing the invalid payload. gorilla does not check.
+			if kind == websocket.TextMessage && !utf8.Valid(data) {
+				_ = conn.WriteControl(websocket.CloseMessage,
+					websocket.FormatCloseMessage(websocket.CloseInvalidFramePayloadData, ""),
+					time.Now().Add(time.Second))
+				return
+			}
 			if err := conn.WriteMessage(kind, data); err != nil {
 				return
 			}
@@ -897,6 +906,14 @@ func makeHandler(state *serverState, staticRoot string) http.Handler {
 	})
 	mux.Handle("/", staticHandler(staticRoot))
 	limited := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// ServeMux answers asterisk-form with 400 + Connection: close, which is
+		// an invalid HTTP/3 response (Connection is connection-specific there).
+		// The h1/h2 servers intercept OPTIONS * before the mux; HTTP/3 does not.
+		if r.Method == http.MethodOptions && r.RequestURI == "*" {
+			// 200 with Content-Length: 0 matches what Go's h1/h2 servers return.
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		if r.ContentLength > 1<<20 {
 			writeText(w, http.StatusRequestEntityTooLarge, "request body too large")
 			return

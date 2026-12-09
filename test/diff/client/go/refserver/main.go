@@ -824,6 +824,48 @@ func main() {
 			}
 		}
 	})
+	// Server-side fragmentation: two text frames, FIN only on the second.
+	mux.HandleFunc("/ws/fragmented", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		raw := conn.UnderlyingConn()
+		if _, err := raw.Write([]byte{0x01, 0x03, 'h', 'e', 'l'}); err != nil {
+			return
+		}
+		if _, err := raw.Write([]byte{0x80, 0x02, 'l', 'o'}); err != nil {
+			return
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+	// The client must answer the server's ping with a pong.
+	mux.HandleFunc("/ws/ping", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		conn.SetPongHandler(func(string) error {
+			_ = conn.WriteMessage(websocket.TextMessage, []byte("pong-ok"))
+			return nil
+		})
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if err := conn.WriteControl(websocket.PingMessage, []byte("hi"), time.Now().Add(time.Second)); err != nil {
+			return
+		}
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = io.WriteString(w, "root")

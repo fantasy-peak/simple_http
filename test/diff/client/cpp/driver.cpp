@@ -1275,6 +1275,26 @@ capy::task<> run_ws_group(corosio::io_context &ioc) {
         }
         emit(std::move(obs));
     }
+
+    const auto read_only_case = [&](std::string_view case_id, std::string url) -> capy::task<> {
+        Observation obs;
+        obs.case_id = std::string(case_id);
+        auto [open_ec, ws_ptr] = co_await client.open_websocket(std::move(url));
+        if (open_ec || !ws_ptr) {
+            obs.error = classify(open_ec ? open_ec : std::make_error_code(std::errc::connection_reset));
+        } else {
+            auto [read_ec, message] = co_await ws_ptr->read();
+            if (read_ec || !message) {
+                obs.error = classify(read_ec ? read_ec : std::make_error_code(std::errc::connection_reset));
+            } else {
+                set_body(obs, message->data);
+            }
+        }
+        emit(std::move(obs));
+        co_return;
+    };
+    co_await read_only_case("ws.fragmented", "ws://127.0.0.1:7810/ws/fragmented");
+    co_await read_only_case("ws.ping_pong", "ws://127.0.0.1:7810/ws/ping");
 }
 
 // ---------------------------------------------------------------------------

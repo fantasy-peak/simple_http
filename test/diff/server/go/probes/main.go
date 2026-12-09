@@ -619,6 +619,171 @@ func runWSOrigin(target, base string) {
 	}
 }
 
+type rawWSConn struct {
+	conn   net.Conn
+	reader *bufio.Reader
+}
+
+func rawWSDial(root string) (*rawWSConn, error) {
+	host := strings.TrimPrefix(root, "ws://")
+	conn, err := net.DialTimeout("tcp", host, 3*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	key := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+	request := fmt.Sprintf("GET /ws/echo HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\n"+
+		"Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", host, key)
+	if _, err := io.WriteString(conn, request); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		_ = conn.Close()
+		return nil, fmt.Errorf("handshake status %d", resp.StatusCode)
+	}
+	return &rawWSConn{conn: conn, reader: reader}, nil
+}
+
+func (c *rawWSConn) sendFrame(fin bool, opcode byte, payload []byte, masked bool) error {
+	frame := make([]byte, 0, len(payload)+14)
+	first := opcode
+	if fin {
+		first |= 0x80
+	}
+	frame = append(frame, first)
+	maskBit := byte(0)
+	if masked {
+		maskBit = 0x80
+	}
+	switch n := len(payload); {
+	case n < 126:
+		frame = append(frame, maskBit|byte(n))
+	case n <= 0xffff:
+		frame = append(frame, maskBit|126, byte(n>>8), byte(n))
+	default:
+		frame = append(frame, maskBit|127)
+		for shift := 56; shift >= 0; shift -= 8 {
+			frame = append(frame, byte(uint64(n)>>uint(shift)))
+		}
+	}
+	if masked {
+		key := [4]byte{0x11, 0x22, 0x33, 0x44}
+		frame = append(frame, key[:]...)
+		for i, b := range payload {
+			frame = append(frame, b^key[i%4])
+		}
+	} else {
+		frame = append(frame, payload...)
+	}
+	_, err := c.conn.Write(frame)
+	return err
+}
+
+func (c *rawWSConn) readFrame() (bool, byte, []byte, error) {
+	head := make([]byte, 2)
+	if _, err := io.ReadFull(c.reader, head); err != nil {
+		return false, 0, nil, err
+	}
+	fin := head[0]&0x80 != 0
+	opcode := head[0] & 0x0f
+	masked := head[1]&0x80 != 0
+	length := uint64(head[1] & 0x7f)
+	switch length {
+	case 126:
+		ext := make([]byte, 2)
+		if _, err := io.ReadFull(c.reader, ext); err != nil {
+			return false, 0, nil, err
+		}
+		length = uint64(ext[0])<<8 | uint64(ext[1])
+	case 127:
+		ext := make([]byte, 8)
+		if _, err := io.ReadFull(c.reader, ext); err != nil {
+			return false, 0, nil, err
+		}
+		length = uint64(ext[0])<<56 | uint64(ext[1])<<48 | uint64(ext[2])<<40 | uint64(ext[3])<<32 |
+			uint64(ext[4])<<24 | uint64(ext[5])<<16 | uint64(ext[6])<<8 | uint64(ext[7])
+	}
+	var key [4]byte
+	if masked {
+		if _, err := io.ReadFull(c.reader, key[:]); err != nil {
+			return false, 0, nil, err
+		}
+	}
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(c.reader, payload); err != nil {
+		return false, 0, nil, err
+	}
+	if masked {
+		for i := range payload {
+			payload[i] ^= key[i%4]
+		}
+	}
+	return fin, opcode, payload, nil
+}
+
+func (c *rawWSConn) readCloseCode() (int, error) {
+	for {
+		_, opcode, payload, err := c.readFrame()
+		if err != nil {
+			return 0, err
+		}
+		if opcode == 0x8 {
+			if len(payload) < 2 {
+				return 0, errors.New("close frame without code")
+			}
+			return int(payload[0])<<8 | int(payload[1]), nil
+		}
+	}
+}
+
+func rawWSFragmented(root string) (string, error) {
+	c, err := rawWSDial(root)
+	if err != nil {
+		return "", err
+	}
+	defer c.conn.Close()
+	if err := c.sendFrame(false, 0x1, []byte("hel"), true); err != nil {
+		return "", err
+	}
+	if err := c.sendFrame(true, 0x0, []byte("lo"), true); err != nil {
+		return "", err
+	}
+	var out []byte
+	for {
+		fin, opcode, payload, err := c.readFrame()
+		if err != nil {
+			return "", err
+		}
+		if opcode == 0x8 {
+			return "", errors.New("close before echo")
+		}
+		if opcode == 0x1 || opcode == 0x0 {
+			out = append(out, payload...)
+		}
+		if fin && (opcode == 0x1 || opcode == 0x0) {
+			return string(out), nil
+		}
+	}
+}
+
+func rawWSCloseCode(root string, fin bool, opcode byte, payload []byte, masked bool) (int, error) {
+	c, err := rawWSDial(root)
+	if err != nil {
+		return 0, err
+	}
+	defer c.conn.Close()
+	if err := c.sendFrame(fin, opcode, payload, masked); err != nil {
+		return 0, err
+	}
+	return c.readCloseCode()
+}
+
 func runWS(target, base string) {
 	root := strings.Replace(base, "http://", "ws://", 1)
 	dialer := websocket.Dialer{HandshakeTimeout: 3 * time.Second}
@@ -649,6 +814,77 @@ func runWS(target, base string) {
 			_, data, err := conn.ReadMessage()
 			wsObservation("ws.large", target, string(data), nil, err)
 		}
+	}
+
+	// Ping/pong and close use separate connections so a control frame cannot
+	// disturb the echo exchange above.
+	{
+		pc, _, err := dialer.Dial(root+"/ws/echo", nil)
+		if err != nil {
+			wsObservation("ws.ping_pong", target, "", nil, err)
+		} else {
+			pong := make(chan struct{})
+			pc.SetPongHandler(func(string) error {
+				select {
+				case <-pong:
+				default:
+					close(pong)
+				}
+				return nil
+			})
+			if err := pc.WriteControl(websocket.PingMessage, []byte("hi"), time.Now().Add(time.Second)); err != nil {
+				wsObservation("ws.ping_pong", target, "", nil, err)
+			} else {
+				_ = pc.SetReadDeadline(time.Now().Add(2 * time.Second))
+				go func() { _, _, _ = pc.ReadMessage() }()
+				select {
+				case <-pong:
+					wsObservation("ws.ping_pong", target, "pong", nil, nil)
+				case <-time.After(2 * time.Second):
+					wsObservation("ws.ping_pong", target, "", nil, errors.New("pong timeout"))
+				}
+			}
+			_ = pc.Close()
+		}
+	}
+	{
+		cc, _, err := dialer.Dial(root+"/ws/echo", nil)
+		if err != nil {
+			wsObservation("ws.close", target, "", nil, err)
+		} else {
+			msg := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "bye")
+			if err := cc.WriteControl(websocket.CloseMessage, msg, time.Now().Add(time.Second)); err != nil {
+				wsObservation("ws.close", target, "", nil, err)
+			} else {
+				_, _, readErr := cc.ReadMessage()
+				var closeErr *websocket.CloseError
+				if errors.As(readErr, &closeErr) && closeErr.Code == websocket.CloseNormalClosure {
+					wsObservation("ws.close", target, "1000", nil, nil)
+				} else {
+					wsObservation("ws.close", target, "", nil, fmt.Errorf("close: %v", readErr))
+				}
+			}
+			_ = cc.Close()
+		}
+	}
+
+	// Raw frames cover the cases gorilla's writer does not expose: explicit
+	// fragmentation, an unmasked client frame, and invalid UTF-8 in a text
+	// message.
+	if body, err := rawWSFragmented(root); err != nil {
+		wsObservation("ws.fragmented", target, "", nil, err)
+	} else {
+		wsObservation("ws.fragmented", target, body, nil, nil)
+	}
+	if code, err := rawWSCloseCode(root, true, 0x1, []byte("hi"), false); err != nil {
+		wsObservation("ws.unmasked", target, "", nil, err)
+	} else {
+		wsObservation("ws.unmasked", target, fmt.Sprint(code), nil, nil)
+	}
+	if code, err := rawWSCloseCode(root, true, 0x1, []byte{0xff}, true); err != nil {
+		wsObservation("ws.invalid_utf8", target, "", nil, err)
+	} else {
+		wsObservation("ws.invalid_utf8", target, fmt.Sprint(code), nil, nil)
 	}
 
 	// Middleware-style auth runs before the upgrade on both servers.
@@ -705,10 +941,11 @@ type rawCase struct {
 	// arrives. Post-handler body draining decides this.
 	Reuse bool
 	// CompareConn records whether the first response said `Connection: close`.
-	// Skipped for chunked bodies that exceed the drain tolerance: C++ decides
-	// after the head is on the wire, so it closes without the header, while Go
-	// (which drains before writing the head) can still add it.
+	// Both servers drain a chunked body before the one-shot response head, so
+	// the over-tolerance case can compare the header too.
 	CompareConn bool
+	// ExpectContinue reads the interim 100 response before the final one.
+	ExpectContinue bool
 }
 
 // maxPostHandlerReadBytes in Go net/http: the server drains at most this many
@@ -728,6 +965,20 @@ func rawCases() []rawCase {
 	chunkHead := "POST /plain HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
 	return []rawCase{
 		{ID: "raw.get_plain", Request: "GET /plain HTTP/1.1\r\nHost: x\r\n\r\n"},
+		{ID: "raw.options_asterisk", Request: "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n"},
+		{ID: "raw.absolute_form", Request: "GET http://x/plain HTTP/1.1\r\nHost: x\r\n\r\n"},
+		{ID: "raw.connection_close", Request: "GET /plain HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+			CompareConn: true},
+		{ID: "raw.expect_continue_ok",
+			Request: "POST /expect-ok HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 6\r\n\r\n",
+			Body:    []byte("hello!"), ExpectContinue: true},
+		{ID: "raw.expect_continue_reject",
+			Request: "POST /expect-reject HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n",
+			Body:    []byte("body"), ExpectContinue: true},
+		{ID: "raw.connect_authority", Request: "CONNECT x:443 HTTP/1.1\r\nHost: x\r\n\r\n"},
+		{ID: "raw.request_trailers",
+			Request: "POST /trailer-echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" +
+				"4\r\nbody\r\n0\r\nX-Check: yes\r\n\r\n"},
 		{ID: "raw.h1_0", Request: "GET /plain HTTP/1.0\r\n\r\n"},
 		{ID: "raw.cl_te", Request: "POST /plain HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"},
 		{ID: "raw.duplicate_cl", Request: "POST /plain HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nbody"},
@@ -751,7 +1002,7 @@ func rawCases() []rawCase {
 		// Chunked bodies have no declared size: exactly the tolerance reuses the
 		// connection, one byte more closes it.
 		{ID: "raw.drain_chunked_at", Request: chunkHead + atChunk, Reuse: true, CompareConn: true},
-		{ID: "raw.drain_chunked_over", Request: chunkHead + overChunk, Reuse: true},
+		{ID: "raw.drain_chunked_over", Request: chunkHead + overChunk, Reuse: true, CompareConn: true},
 	}
 }
 
@@ -774,6 +1025,10 @@ func rawObservation(target, caseID, base string, c rawCase) observation {
 	}
 	reader := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(reader, nil)
+	for c.ExpectContinue && err == nil && resp.StatusCode >= 100 && resp.StatusCode < 200 {
+		// 100 Continue has no body; the final response follows on the same read.
+		resp, err = http.ReadResponse(reader, nil)
+	}
 	if err != nil {
 		reason := "other"
 		obs.Error = &reason
@@ -787,7 +1042,8 @@ func rawObservation(target, caseID, base string, c rawCase) observation {
 	}
 	if c.CompareConn {
 		note := "keep-alive"
-		if strings.EqualFold(resp.Header.Get("Connection"), "close") {
+		// ReadResponse removes the Connection field and reports it as resp.Close.
+		if resp.Close || strings.EqualFold(resp.Header.Get("Connection"), "close") {
 			note = "close"
 		}
 		obs.Notes["connection"] = note

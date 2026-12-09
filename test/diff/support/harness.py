@@ -234,15 +234,43 @@ def compare_case(case: dict[str, Any], cpp: dict[str, Any],
     expect = case.get("expect") or {}
     diffs: list[tuple[str, Any, Any]] = []
 
-    # An error observation carries no status/body; comparing a missing field
-    # against an empty one would be noise. The error class is the behavior.
+    expected_status = expect.get("status")
+    status_in = expect.get("status_in")
+    mode = case.get("mode", "compare")
+
+    def check_fields() -> None:
+        for key, wanted in (expect.get("fields") or {}).items():
+            actual = go if mode == "go-only" else cpp
+            value = actual.get(key)
+            if value != wanted:
+                diffs.append((key, value, wanted))
+
+    # An error observation carries no body and often no status, but a failed
+    # WebSocket handshake still has one (401/403). Compare what is present: the
+    # old early return here hid 401-vs-403 differences whenever both clients
+    # reported the same coarse error class.
     if cpp.get("error") or go.get("error"):
         if cpp.get("error") != go.get("error"):
             diffs.append(("error", cpp.get("error"), go.get("error")))
+        cpp_status, go_status = cpp.get("status"), go.get("status")
+        if expected_status is not None:
+            if cpp_status is not None and cpp_status != expected_status:
+                diffs.append(("status", cpp_status, expected_status))
+            if go_status is not None and go_status != expected_status:
+                diffs.append(("status", expected_status, go_status))
+        elif cpp_status is not None and go_status is not None and cpp_status != go_status:
+            diffs.append(("status", cpp_status, go_status))
+        check_fields()
         return diffs
 
-    status_in = expect.get("status_in")
-    if status_in:
+    # `status` is a literal oracle from the case file; `status_in` accepts a set.
+    # Without either, the two observations must merely agree with each other.
+    if expected_status is not None:
+        if cpp.get("status") != expected_status:
+            diffs.append(("status", cpp.get("status"), expected_status))
+        if go.get("status") != expected_status:
+            diffs.append(("status", expected_status, go.get("status")))
+    elif status_in:
         if cpp.get("status") not in status_in:
             diffs.append(("status", cpp.get("status"), status_in))
         if go.get("status") not in status_in:
@@ -273,13 +301,9 @@ def compare_case(case: dict[str, Any], cpp: dict[str, Any],
         if apply_scrub(cpp_notes.get(key), scrub) != apply_scrub(go_notes.get(key), scrub):
             diffs.append((f"notes.{key}", cpp_notes.get(key), go_notes.get(key)))
 
-    # `expect` is a direct assertion, used by assert / *-only modes. It checks
-    # one side against a literal rather than comparing the two.
-    for key, wanted in (expect.get("fields") or {}).items():
-        actual = cpp if case.get("mode", "compare") != "go-only" else go
-        value = actual.get(key)
-        if value != wanted:
-            diffs.append((key, value, wanted))
+    # `expect.fields` is a direct assertion, used by assert / *-only modes. It
+    # checks one side against a literal rather than comparing the two.
+    check_fields()
     return diffs
 
 

@@ -210,7 +210,8 @@ server.router()
 ```
 
 - `{name}` 匹配一个非空段；末尾 `{*rest}` 捕获剩余路径。GET 同时服务 HEAD。
-  已知路径但方法不符返回 405 + `Allow`；`OPTIONS` 自动应答。
+  已知路径但方法不符返回 405 + `Allow`；`OPTIONS` 自动应答，`OPTIONS *`
+  作用于整个服务器并返回 200。
 - 路由级中间件：`route(method, pattern, {middleware...}, handler)`。
   `group(prefix, middleware, registrar)` 嵌套前缀。
 - 内置中间件：`access_log`、`request_id`、`recovery`、`timeout`、

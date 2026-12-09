@@ -9,3 +9,8 @@ httpx==0.28.1
 jsonschema>=4.23
 brotli==1.2.1
 gcovr>=8.0
+# The h3raw differential probe and the h3 e2e tests speak HTTP/3 through
+# aioquic. Newer releases tighten header validation (1.9 rejects the invalid
+# Connection field a Go reference server used to emit), so pin it like the
+# other checkers.
+aioquic==1.9.3

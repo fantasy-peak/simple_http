@@ -282,7 +282,8 @@ router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
   `static_files` / `fallback` / `host` / `group` / `use`。
 - `use()` 按注册顺序嵌套；`Next` 调用剩余链。
 - `{name}` 匹配非空段，末尾 `{*rest}` 捕获剩余路径；GET 隐含 HEAD；
-  方法不符返回 405 + `Allow`，`OPTIONS` 自动 204。
+  方法不符返回 405 + `Allow`，`OPTIONS` 自动 204；`OPTIONS *` 作用于整个
+  服务器，在路由和中间件之前直接返回 200。
 - 内置中间件（`simple_http::middleware`）：`access_log`、`request_id`、
   `recovery`、`timeout`、`basic_auth`、`real_ip`、`clean_path`、
   `strip_prefix`、`redirect_slashes`、`secure_headers`、`cors`
@@ -486,6 +487,8 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   close-delimited。HTTP/1.0 带 trailer 时保留 Content-Length 并丢弃 trailer。
 - `Expect: 100-continue` 惰性发、最多一次。
 - handler 返回后 drain 未读 body 以复用连接，上限 256 KiB（与 Go 一致）。
+  一次性响应在写头前 drain 未读的 chunked body；超过上限时响应头直接带
+  `Connection: close`。流式响应仍在 handler 返回后决定。
 - h1 的响应字节与 WebSocket 101 共用一个写协程串行化。
 - 响应头序列化会丢弃非法 name/value 与 hop-by-hop 字段。
 
@@ -757,7 +760,8 @@ clang-tidy、CMake 构建。
 4. h2 响应 trailers 在 body 排空后发送；早响应归还流控 credit。
 5. h1 framing 严格（CL/TE/重复 CL/HTTP/1.0）；空 chunk 是 no-op；
    未完成的流式响应不复用连接。
-6. h1 handler 不读 body 时 drain 上限 256 KiB；决定 close 时不得复用。
+6. h1 handler 不读 body 时 drain 上限 256 KiB；决定 close 时不得复用，
+   且一次性响应的头必须带 `Connection: close`。
 7. WebSocket：h2 入站 DATA 的有界队列、Close 顺序、64 位长度最高位、
    部分帧只交付一次、压缩帧解压前不做 UTF-8 校验、空消息不压缩、
    mask key 来自 CSPRNG。

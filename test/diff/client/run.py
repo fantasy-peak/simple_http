@@ -42,8 +42,18 @@ DEFAULT_EXPECT = {"body_mode": "exact", "compare_version": True, "compare_framin
 
 # Overrides for cases driven by hand in the probes (body/ws need streaming
 # writes, so they have no JSON file). Keyed by case id, merged over both the
-# defaults and any JSON-defined expect block.
-CASE_OPTIONS: dict[str, dict] = {}
+# defaults and any JSON-defined expect block. Without these, a shared client
+# regression (both sides stop compressing, both accept a bad 101) still compares
+# equal and passes.
+CASE_OPTIONS: dict[str, dict] = {
+    "ws.text": {"fields": {"body": "hello"}},
+    "ws.binary": {"fields": {"body": "AAH//g==", "body_encoding": "base64"}},
+    "ws.large": {"fields": {"body": "x" * (64 * 1024)}},
+    "ws.compressed": {"fields": {"body": "compressed:1024"}},
+    "ws.bad_upgrade": {"fields": {"error": "protocol_error"}},
+    "ws.fragmented": {"fields": {"body": "hello"}},
+    "ws.ping_pong": {"fields": {"body": "pong-ok"}},
+}
 
 
 def cache_dir(explicit: str | None) -> Path:

@@ -38,6 +38,7 @@ class Client(QuicConnectionProtocol):
         super().__init__(*args, **kwargs)
         self.http = H3Connection(self._quic)
         self.response = False
+        self.status = None
         self.reset = False
         self.closed = False
 
@@ -52,7 +53,15 @@ class Client(QuicConnectionProtocol):
         elif isinstance(event, ConnectionTerminated):
             self.closed = True
         for ev in self.http.handle_event(event):
-            if isinstance(ev, (HeadersReceived, DataReceived)):
+            if isinstance(ev, HeadersReceived):
+                self.response = True
+                for key, value in ev.headers:
+                    if key == b":status":
+                        try:
+                            self.status = int(value)
+                        except ValueError:
+                            pass
+            elif isinstance(ev, DataReceived):
                 self.response = True
 
 
@@ -73,14 +82,14 @@ async def probe(host, port, headers, timeout=2.0):
                     await asyncio.sleep(0.1)
                     break
             if client.response:
-                return "response"
+                return "response", client.status
             if client.reset:
-                return "stream_reset"
+                return "stream_reset", None
             if client.closed:
-                return "connection_closed"
-            return "timeout"
+                return "connection_closed", None
+            return "timeout", None
     except Exception:  # noqa: BLE001 - a refused/broken connection is an outcome
-        return "connection_closed"
+        return "connection_closed", None
 
 
 def request(method=b"GET", path=b"/echo", authority=b"127.0.0.1", extra=()):
@@ -111,9 +120,10 @@ async def main():
     go_host, go_port = args.go.rsplit(":", 1)
 
     for case_id, headers in CASES.items():
-        cpp = await probe(cpp_host, int(cpp_port), headers)
-        go = await probe(go_host, int(go_port), headers)
-        print(json.dumps({"case": case_id, "cpp": cpp, "go": go}), flush=True)
+        cpp, cpp_status = await probe(cpp_host, int(cpp_port), headers)
+        go, go_status = await probe(go_host, int(go_port), headers)
+        print(json.dumps({"case": case_id, "cpp": cpp, "go": go,
+                          "cpp_status": cpp_status, "go_status": go_status}), flush=True)
 
 
 if __name__ == "__main__":

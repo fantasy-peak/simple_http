@@ -110,9 +110,14 @@ Go 探针按 group 构建：`routing`、`body`、`semantics`、`middleware`、`f
 - header 名小写；多值保留数组；`allow`/`vary`/`cache-control` 拆成集合后排序。
 - 默认忽略 `date`、`server`、`content-length`、`transfer-encoding`、`connection`、
   `etag`、`last-modified`、`set-cookie` 等传输/随机字段。
+- status：`expect.status` 是字面 oracle，两侧都必须匹配；`status_in` 接受
+  集合；两者都没有时只比较两侧是否一致。
 - body：`exact` / `json`（解析后比较，支持 `parse_json_strings`）/ `none`。
 - `scrub` 正则用于把服务端端口等夹具差异替换成占位符。
-- 错误只比较语义类别（`timeout` / `connect` / `body_too_large` / ...），不比较平台错误串。
+- 错误只比较语义类别（`timeout` / `connect` / `body_too_large` / ...），不比较
+  平台错误串；失败观测里仍存在的握手状态码（例如 WS 的 401/403）继续比较。
+- `expect.fields` 是对单侧（默认 C++，`go-only` 时为 Go）的字面断言，适合给
+  手写 case 补正向 oracle。
 - 不比较耗时、进程号、Date。
 
 ## 已知差异

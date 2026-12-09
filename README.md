@@ -218,7 +218,8 @@ server.router()
 
 - `{name}` matches one non-empty segment; a trailing `{*rest}` captures the
   remainder. GET also serves HEAD. A known path with the wrong method answers
-  405 with `Allow`; `OPTIONS` is answered automatically.
+  405 with `Allow`; `OPTIONS` is answered automatically, and `OPTIONS *`
+  addresses the whole server with a 200 response.
 - Route-level middleware: `route(method, pattern, {middleware...}, handler)`.
   `group(prefix, middleware, registrar)` nests a prefix.
 - Built-in middleware: `access_log`, `request_id`, `recovery`, `timeout`,

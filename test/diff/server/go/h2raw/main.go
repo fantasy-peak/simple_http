@@ -845,28 +845,8 @@ func checkOptionsAsterisk(addr string) error {
 	if err := c.writeFrame(frameHeaders, flagEndHeaders|flagEndStream, 1, encodeFields(fields)); err != nil {
 		return err
 	}
-	for {
-		typ, flags, id, payload, err := c.readFrame()
-		if err != nil {
-			return err
-		}
-		switch typ {
-		case frameSettings:
-			if flags&flagAck == 0 {
-				_ = c.writeFrame(frameSettings, flagAck, 0, nil)
-			}
-		case framePing:
-			c.ackPing(payload)
-		case frameRSTStream:
-			if id == 1 {
-				return fmt.Errorf("stream reset; asterisk-form must be accepted")
-			}
-		case frameGoAway:
-			return fmt.Errorf("GOAWAY; asterisk-form must be accepted")
-		case frameHeaders:
-			return nil
-		}
-	}
+	// Asterisk-form addresses the server; both servers answer 200 (not a 404).
+	return expectStatusNoProtocolRST(c, 1, "200")
 }
 
 func checkRapidReset(addr string) error {

@@ -77,13 +77,26 @@ CASE_OPTIONS: dict[str, dict] = {
     # Both report "invalid authorization scheme"; the JSON body is identical.
     "framework.jwt_bad_scheme": {"body_mode": "json"},
     # WebSocket origin gate: the 403 bodies are framework-specific; the
-    # handshake status is the contract under test.
-    "ws.origin_allowed": {"body_mode": "none"},
-    "ws.origin_denied": {"body_mode": "none", "ignore_headers": ["content-type"]},
-    "ws.origin_missing": {"body_mode": "none", "ignore_headers": ["content-type"]},
+    # handshake status is the contract under test. The failed handshakes carry
+    # an error observation, so pin the status explicitly rather than letting the
+    # coarse "other" error class hide a 401/403 mix-up.
+    "ws.origin_allowed": {"body_mode": "none", "status": 101},
+    "ws.origin_denied": {"body_mode": "none", "status": 403, "ignore_headers": ["content-type"]},
+    "ws.origin_missing": {"body_mode": "none", "status": 403, "ignore_headers": ["content-type"]},
     # The auth gate runs before the upgrade; the denial bodies differ.
-    "ws.middleware_denied": {"body_mode": "none", "ignore_headers": ["content-type"]},
-    "ws.middleware_allowed": {"body_mode": "exact"},
+    "ws.middleware_denied": {"body_mode": "none", "status": 401, "ignore_headers": ["content-type"]},
+    "ws.middleware_allowed": {"body_mode": "exact", "status": 101, "fields": {"body": "hello"}},
+    # Hand-driven echo cases have no JSON expect block.
+    "ws.text": {"fields": {"body": "hello"}},
+    "ws.binary": {"fields": {"body": "AAH//g==", "body_encoding": "base64"}},
+    "ws.large": {"fields": {"body": "x" * (64 * 1024)}},
+    "ws.ping_pong": {"fields": {"body": "pong"}},
+    "ws.close": {"fields": {"body": "1000"}},
+    "ws.fragmented": {"fields": {"body": "hello"}},
+    "ws.unmasked": {"fields": {"body": "1002"}},
+    "ws.invalid_utf8": {"fields": {"body": "1007"}},
+    # The trailer-echo handler's body is the observable, not the raw status.
+    "raw.request_trailers": {"body_mode": "exact"},
     "static.index": {"body_mode": "exact"},
     "static.file": {"body_mode": "exact"},
     "static.spa": {"body_mode": "exact"},
@@ -244,7 +257,12 @@ def run_h3raw(probe: Path, report_dir: Path, registry: dict, h3_ok: bool) -> int
 
     for row in harness.load_jsonl(output):
         cpp, go = row.get("cpp"), row.get("go")
-        report.record(row["case"], [] if cpp == go else [("outcome", cpp, go)])
+        diffs = [] if cpp == go else [("outcome", cpp, go)]
+        # When both stacks produced a response, its status is observable too.
+        cpp_status, go_status = row.get("cpp_status"), row.get("go_status")
+        if cpp_status is not None and go_status is not None and cpp_status != go_status:
+            diffs.append(("status", cpp_status, go_status))
+        report.record(row["case"], diffs)
     return report.summary(report_dir / "h3raw")
 
 
@@ -277,7 +295,7 @@ def compare_group(group: str, probe: Path, report_dir: Path, registry: dict,
             continue
         option = CASE_OPTIONS.get(case_id, {})
         if case_id.startswith("raw."):
-            option = {"body_mode": "none"}
+            option = {"body_mode": "none", **option}
         definition = {"id": case_id, "expect": {**DEFAULT_EXPECT, **option}}
         report.record(case_id, harness.compare_case(definition, cpp_obs, go_obs))
 

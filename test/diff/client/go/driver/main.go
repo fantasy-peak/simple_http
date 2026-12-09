@@ -1038,6 +1038,21 @@ func runWSGroup() error {
 			}
 		}
 	}
+
+	// Server-driven fragmentation and ping/pong.
+	for _, tc := range []struct{ name, path string }{
+		{"ws.fragmented", "/ws/fragmented"},
+		{"ws.ping_pong", "/ws/ping"},
+	} {
+		conn, _, err := websocket.DefaultDialer.Dial("ws://127.0.0.1:7810"+tc.path, nil)
+		if err != nil {
+			wsObservation(tc.name, "", nil, err)
+			continue
+		}
+		_, data, readErr := conn.ReadMessage()
+		_ = conn.Close()
+		wsObservation(tc.name, string(data), nil, readErr)
+	}
 	return nil
 }
 

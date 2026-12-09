@@ -59,7 +59,7 @@ jobs:
         run: |
           python3 -m venv test/.venv
           test/.venv/bin/pip install --disable-pip-version-check \
-            -r test/requirements.txt aioquic
+            -r test/requirements.txt
 
       - uses: xmake-io/github-action-setup-xmake@v1
         with:

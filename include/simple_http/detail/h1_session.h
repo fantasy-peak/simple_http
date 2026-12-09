@@ -83,10 +83,10 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
   public:
     H1Sink(Stream &stream, Version version, bool head_request, bool keep_alive,
            std::function<bool()> body_keep_alive = {}, std::stop_token cancelled = {}, std::string alt_svc = {},
-           std::chrono::milliseconds write_timeout = {}) noexcept
+           std::chrono::milliseconds write_timeout = {}, std::function<capy::task<bool>()> pre_drain = {}) noexcept
         : m_stream(stream), m_version(version), m_head_request(head_request), m_keep_alive(keep_alive),
           m_body_keep_alive(std::move(body_keep_alive)), m_cancelled(std::move(cancelled)),
-          m_alt_svc(std::move(alt_svc)), m_write_timeout(write_timeout) {}
+          m_alt_svc(std::move(alt_svc)), m_write_timeout(write_timeout), m_pre_drain(std::move(pre_drain)) {}
 
     capy::task<Error> send_head(int status_code, Headers headers, std::optional<std::size_t> content_length,
                                 bool bodyless, const Headers &trailers) override {
@@ -104,6 +104,13 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
                                          bool bodyless, const Headers &trailers, std::string body) override {
         if (m_cancelled.stop_requested()) {
             co_return make_error_code(std::errc::operation_canceled);
+        }
+        // A chunked request body has no declared length: drain it before the
+        // head goes out so `Connection: close` can be sent when it exceeds the
+        // post-handler tolerance (Go's maxPostHandlerReadBytes). Streaming
+        // responses use send_head() directly and keep the old timing.
+        if (m_keep_alive && m_pre_drain) {
+            m_keep_alive = co_await m_pre_drain();
         }
         if (!content_length.has_value()) {
             if (auto ec = co_await send_head(status_code, std::move(headers), content_length, bodyless, trailers)) {
@@ -363,6 +370,7 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
     std::stop_token m_cancelled;
     std::string m_alt_svc;
     std::chrono::milliseconds m_write_timeout;
+    std::function<capy::task<bool>()> m_pre_drain;
     UpgradeCapability *m_upgrade = nullptr;
     bool m_bodyless = false;
     bool m_chunked = false;
@@ -862,6 +870,34 @@ template <ByteStream Stream> capy::task<Error> drain(H1BodyPump<Stream> &pump, s
     }
 }
 
+// One-shot responses drain an unread chunked body before the head so the head
+// can advertise `Connection: close` when the body exceeds the tolerance. The
+// pump outlives this callable (both live in the same session iteration).
+template <ByteStream Stream> class H1PreDrain {
+  public:
+    H1PreDrain(H1BodyPump<Stream> &pump, std::size_t limit, bool expect_continue) noexcept
+        : m_pump(pump), m_limit(limit), m_expect_continue(expect_continue) {}
+
+    capy::task<bool> operator()() const {
+        if (m_pump.done()) {
+            co_return true;
+        }
+        if (m_expect_continue && !m_pump.continue_sent()) {
+            // The client is waiting for 100 Continue and will not send the body.
+            co_return false;
+        }
+        if (const auto ec = co_await drain(m_pump, m_limit)) {
+            co_return false;
+        }
+        co_return true;
+    }
+
+  private:
+    H1BodyPump<Stream> &m_pump;
+    const std::size_t m_limit;
+    const bool m_expect_continue;
+};
+
 template <ByteStream Stream> capy::task<void> finish_stream(Stream &stream) {
     if constexpr (requires { stream.shutdown(corosio::shutdown_both); }) {
         (void)stream.shutdown(corosio::shutdown_both);
@@ -1178,6 +1214,13 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                 cancel_state->stream->cancel();
             }
         });
+        // Chunked bodies have no declared length, so the one-shot response path
+        // drains them before writing the head. This lets the head carry
+        // `Connection: close` when the body exceeds the tolerance, matching Go.
+        std::function<capy::task<bool>()> pre_drain;
+        if (mode == BodyMode::chunked) {
+            pre_drain = detail::H1PreDrain<Stream>{pump, limits.drain_limit_bytes, expect_continue};
+        }
         H1Sink<Stream> sink(
             stream, version, head_request, keep_alive,
             [&pump, limit = limits.drain_limit_bytes, expect_continue] {
@@ -1186,7 +1229,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                 }
                 return pump.body_allows_keep_alive(limit);
             },
-            request.stop_token(), limits.alt_svc, limits.write_timeout);
+            request.stop_token(), limits.alt_svc, limits.write_timeout, std::move(pre_drain));
         H1UpgradeCapability<Stream> upgrade_capability(stream, input, limits);
         sink.set_upgrade_capability(&upgrade_capability);
         Response response(sink, head_request);

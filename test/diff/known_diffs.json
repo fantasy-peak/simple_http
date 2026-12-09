@@ -5,14 +5,14 @@
         "body"
       ],
       "verdict": "acceptable",
-      "reason": "Go's net/http sets Referer on a followed redirect; simple_http does not. RFC 9110 §10.1.4 makes the field optional, and omitting it is the privacy-preserving choice."
+      "reason": "Go's net/http sets Referer on a followed redirect; simple_http does not emit it at all. RFC 9110 §10.1.3 permits a user agent to truncate or omit the field and forbids it on HTTPS-to-HTTP redirects, so omitting is legal, but it is a deliberate privacy choice rather than RFC-equivalent behaviour: a same-origin redirect normally carries a Referer."
     },
     "policy.redirect_cross_origin": {
       "fields": [
         "body"
       ],
       "verdict": "acceptable",
-      "reason": "Go's http.Client decides whether to forward Authorization/Cookie on a redirect by hostname only, ignoring the port; simple_http compares the full origin (scheme+host+port) per RFC 9110 §4.3.1 and strips them across a port change. The library is stricter and matches the origin boundary."
+      "reason": "Go's http.Client decides whether to forward Authorization/Cookie on a redirect by hostname only, ignoring the port; simple_http compares the full origin (scheme+host+port) as defined by RFC 9110 §4.3.1 and strips them when the port changes. The library is stricter; this can break same-host cross-port redirects that rely on Go's looser rule."
     },
     "h3.status_204": {
       "fields": [
@@ -28,14 +28,14 @@
         "status"
       ],
       "verdict": "acceptable",
-      "reason": "Go net/http accepts a request carrying both Content-Length and Transfer-Encoding (TE wins); simple_http rejects the double framing with 400 per RFC 9112 §6.3 and as a request-smuggling defense."
+      "reason": "Go net/http accepts a request carrying both Content-Length and Transfer-Encoding (TE wins); simple_http rejects the double framing with 400 as a request-smuggling defense. RFC 9112 §6.3 says such a message ought to be handled as an error, and §6.1 explicitly allows a server to reject it (or to process it using TE alone)."
     },
     "raw.duplicate_cl": {
       "fields": [
         "status"
       ],
       "verdict": "acceptable",
-      "reason": "Go net/http collapses/accepts duplicate identical Content-Length values; simple_http rejects duplicate Content-Length with 400 per RFC 9112 §6.3 (ambiguous framing / smuggling vector)."
+      "reason": "Go net/http collapses/accepts duplicate identical Content-Length values; simple_http rejects duplicate Content-Length with 400 as an ambiguous-framing / smuggling vector. RFC 9110 §8.6 permits a recipient to reject a repeated identical value outright, and RFC 9112 §6.3 item 5 requires 400 when the value cannot be reconciled."
     },
     "raw.obs_fold": {
       "fields": [
@@ -49,42 +49,42 @@
         "body"
       ],
       "verdict": "acceptable",
-      "reason": "C++ HTTP/3 request trailers are not exposed to handlers (documented limitation: only h1/h2 expose Request::trailers()); Go's quic-go server forwards them to r.Trailer, so /trailer-echo answers yes there and missing here. The case pins the limitation rather than hiding it."
+      "reason": "C++ HTTP/3 request trailers are not exposed to handlers (documented capability gap: only h1/h2 expose Request::trailers()); the fields are still validated and the request is served, but /trailer-echo answers yes under quic-go and missing here. The case pins the limitation rather than hiding it."
     },
     "h3raw.method_not_token": {
       "fields": ["outcome"],
       "verdict": "acceptable",
-      "reason": "nghttp3 rejects a non-token :method inside nghttp3_conn_read_stream2 with a connection-level NGHTTP3_ERR_MALFORMED_HTTP_HEADER, so C++ closes the QUIC connection; quic-go resets only the stream. RFC 9114 §4.1.2 asks for an H3_MESSAGE_ERROR stream error, so Go's granularity is closer to the RFC, but the decision is made by nghttp3, not by this library."
+      "reason": "nghttp3 rejects a non-token :method inside nghttp3_conn_read_stream2 with NGHTTP3_ERR_MALFORMED_HTTP_HEADER; its API contract says any negative return is a connection error and the connection must be closed, while quic-go resets only the stream. RFC 9114 §4.1.2 requires an H3_MESSAGE_ERROR stream error, so Go's scope is the compliant one. aioquic's server accepts this request outright, so the behaviour is stack-defined and the connection close is forced by nghttp3, not chosen by this library."
     },
     "h3raw.method_empty": {
       "fields": ["outcome"],
       "verdict": "acceptable",
-      "reason": "Same nghttp3 connection-level MALFORMED_HTTP_HEADER path as h3raw.method_not_token: an empty :method is not a token (RFC 9110 §9), nghttp3 closes the connection, quic-go resets the stream."
+      "reason": "Same nghttp3 connection-level MALFORMED_HTTP_HEADER path as h3raw.method_not_token: an empty :method is not a token (RFC 9110 §9.1), nghttp3 forces a connection close while quic-go resets the stream and aioquic's server accepts it. RFC 9114 §4.1.2 mandates the stream error, so this is an upstream limitation, not an equivalent choice."
     },
     "h3raw.path_space": {
       "fields": ["outcome"],
       "verdict": "acceptable",
-      "reason": "nghttp3 treats a raw SP in :path as MALFORMED_HTTP_HEADER and closes the connection; quic-go accepts the request and the Go reference server answers 404. RFC 9113 §8.3.1 defines :path as the URI path/query, whose grammar excludes SP, so rejecting is RFC-aligned even though nghttp3 escalates to a connection error."
+      "reason": "nghttp3 treats a raw SP in :path as MALFORMED_HTTP_HEADER and closes the connection; quic-go and aioquic's server both accept the request (the Go reference server answers 404). RFC 9113 §8.3.1 defines :path as the URI path/query, whose grammar excludes SP, so rejecting is correct, but RFC 9114 §4.1.2 requires the stream error quic-go sends; nghttp3's connection-level escalation is the limitation."
     },
     "h3raw.path_backslash": {
       "fields": ["outcome"],
       "verdict": "acceptable",
-      "reason": "simple_http rejects DEL/backslash in :path as malformed (RFC 3986 path grammar excludes a raw backslash) and resets the stream; quic-go accepts it and answers 404. The C++ side is the stricter, RFC-aligned behaviour."
+      "reason": "simple_http rejects SP/DEL/backslash in :path as malformed (RFC 3986 path grammar excludes a raw backslash) and resets the stream; quic-go and aioquic's server accept it. This check runs in the library (nghttp3 accepts the backslash), so the C++ side is the stricter, RFC-aligned behaviour."
     },
     "h3raw.authority_space": {
       "fields": ["outcome"],
       "verdict": "acceptable",
-      "reason": "nghttp3 closes the connection for SP in :authority; quic-go accepts it. The authority production (RFC 3986 §3.2) excludes SP, so the C++ rejection is correct, only its granularity is nghttp3's."
+      "reason": "nghttp3 closes the connection for SP in :authority; quic-go and aioquic's server accept it. The authority production (RFC 3986 §3.2) excludes SP, so rejecting is correct, but RFC 9114 §4.1.2 requires a stream error; the connection-level close is nghttp3's limitation."
     },
     "h3raw.header_uppercase": {
       "fields": ["outcome"],
       "verdict": "acceptable",
-      "reason": "Both reject an uppercase field name, as RFC 9113 §8.2.1 and RFC 9114 §4.2 require, but nghttp3 surfaces it as a connection error while quic-go resets the stream. The difference is nghttp3's error classification."
+      "reason": "All three reject an uppercase field name, as RFC 9114 §4.1.2 and §4.2 require, but nghttp3 and aioquic's server surface it as a connection error while quic-go resets the stream. RFC 9114 mandates the stream error; the scope difference is nghttp3's error classification, not a library choice."
     },
     "h3raw.header_separator": {
       "fields": ["outcome"],
       "verdict": "acceptable",
-      "reason": "nghttp3 drops a regular field whose name is not a token (e.g. `x(y`) and lets the request through, so C++ answers 200; quic-go treats it as malformed and resets the stream. RFC 9110 §5.1 defines field-name = token and RFC 9114 §4.1.2 treats an invalid field as malformed, so Go is closer to the RFC; nghttp3 does not hand the field to the application, which is why the library's own token check cannot fire."
+      "reason": "nghttp3 silently removes a regular field whose name is not a token (e.g. `x(y`) and lets the request through, so C++ answers 200; quic-go treats it as malformed and resets the stream, while aioquic's server also serves the request. RFC 9110 §5.1 defines field-name = token and RFC 9114 §4.1.2 treats an invalid field name as malformed, so C++ accepting the request is a residual compliance gap shared with aioquic, not an RFC-valid choice: nghttp3 does not hand the field to the application, so the library's own token check cannot fire. Upstream limitation."
     }
   }
 }
