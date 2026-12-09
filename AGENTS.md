@@ -99,14 +99,16 @@ include/
     no_glaze.h                         无 glaze 聚合头（server + client + 路由/中间件）
     proto.h                         core + proto 聚合头
     body.h  request.h  response.h  websocket.h
-    router.h  middleware.h  extract.h  validation.h
+    router.h  extract.h  validation.h
     client_errors.h  client_stream.h
     websocket_upgrade.h  websocket_reverse_proxy.h  websocket_reverse_proxy_target.h
-    session.h  csrf.h  jwt.h  jwks.h  jwks_fetch.h
-    rate_limit.h  file_response.h  upload.h
+    jwks.h  jwks_fetch.h  file_response.h  upload.h
     multipart.h  multipart_stream.h  params.h  json.h  error_body.h
     openapi.h  openapi_doc.h  http_reverse_proxy.h  sse.h  sse_writer.h
     app_state.h  core/async_types.h
+    middleware.h                    非 glaze 中间件聚合头 + maybe_not_modified
+    middleware/                     每个中间件一个头（access_log/request_id/session/…）
+    middleware/detail/              共享 helper（path/chain/context）
     client/                         multipart_stream（客户端流式上传）
     core/                           协议无关基础设施（limits/url_*/logging/压缩）
     detail/                         内部实现（会话、h3 客户端、sink、字节队列）
@@ -138,6 +140,12 @@ test/
 - `core/async_types.h` 只提供 capy/corosio 别名、`Task`、`Error`、`Result`、`ByteStream`，
   不转出 corosio 伞形头；用到 `corosio::*` 的头必须显式包含具体的
   `boost/corosio/...`。
+- 中间件在 `middleware/` 下按依赖簇独立成头。`middleware.h` 聚合全部非 glaze
+  中间件；glaze 门控的 JWT 单独放在 `middleware/jwt.h`，所以 `no_glaze.h` 包含
+  `middleware.h` 也不会拉入 glaze。`server.h` 只为 `Server::cors()` 依赖
+  `middleware/cors.h`，不再间接拉入 zlib/brotli 与其他中间件。
+- `proto.h` 不包含 `core/glaze_support.h`：该头会拉 `<glaze/glaze.hpp>`，而
+  proto 的值类型不需要它。需要 `SIMPLE_HTTP_HAS_GLAZE` 时显式包含。
 - `detail/` 是内部实现，公共头可以包含，用户代码不应直接包含。
 
 ---

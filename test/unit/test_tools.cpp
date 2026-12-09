@@ -17,13 +17,13 @@
 #include <variant>
 #include <vector>
 
-#include <simple_http/access_log.h>
 #include <simple_http/core/async_types.h>
 #include <simple_http/core/http_status.h>
 #include <simple_http/core/logging.h>
 #include <simple_http/core/types.h>
 #include <simple_http/core/url_encoding.h>
 #include <simple_http/middleware.h>
+#include <simple_http/middleware/access_log.h>
 #include <simple_http/params.h>
 #include <simple_http/request.h>
 #include <simple_http/response.h>

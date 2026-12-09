@@ -1,0 +1,62 @@
+#pragma once
+
+#include <functional>
+#include <optional>
+
+#include "simple_http/core/accept_encoding.h"
+#include "simple_http/core/compression.h"
+#include "simple_http/core/content_encoding.h"
+#include "simple_http/detail/compressing_sink.h"
+#include "simple_http/middleware/detail/path.h"
+#include "simple_http/request.h"
+#include "simple_http/response.h"
+#include "simple_http/router.h"
+
+namespace simple_http {
+namespace middleware {
+
+// Compresses the response when the client's Accept-Encoding negotiates a codec
+// this build produces. The decorator is installed on the Response for the
+// duration of the chain, so streaming responses compress too.
+inline Middleware compression(CompressionConfig config = {}, std::function<bool(const Request &)> skip = {}) {
+    config.enabled = true;
+    return [config = std::move(config), skip = std::move(skip)](Request &req, Response &res,
+                                                                Next next) -> capy::task<void> {
+        bool covered = !detail::path_is_excluded(config.excluded_paths, req.path());
+        if (covered && skip && skip(req)) {
+            covered = false;
+        }
+        if (!covered) {
+            co_await next();
+            co_return;
+        }
+
+        const auto accept = req.header(field::accept_encoding);
+        const AcceptEncoding ae = accept ? parse_accept_encoding(*accept) : AcceptEncoding{};
+        auto encoding = accept ? negotiate_encoding(ae, config) : std::nullopt;
+        if (!encoding) {
+            if (accept && identity_q(ae) == 0.0) {
+                res.status(status::not_acceptable).content_type("text/plain");
+                co_await res.send("not acceptable");
+                co_return;
+            }
+            co_await next();
+            co_return;
+        }
+        if (req.method() == Method::Head || res.sink().head_request()) {
+            co_await next();
+            co_return;
+        }
+
+        CompressingSink sink{res.sink(), config, std::move(*encoding)};
+        res.set_sink(sink);
+        struct Restore {
+            Response &res;
+            ~Restore() { res.reset_sink(); }
+        } restore{res};
+        co_await next();
+    };
+}
+
+} // namespace middleware
+} // namespace simple_http

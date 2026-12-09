@@ -11,7 +11,7 @@
 #include <simple_http/core/async_types.h>
 #include <simple_http/core/http_field.h>
 #include <simple_http/core/http_status.h>
-#include <simple_http/rate_limit.h>
+#include <simple_http/middleware/rate_limit.h>
 #include <simple_http/request.h>
 #include <simple_http/response.h>
 #include <simple_http/router.h>

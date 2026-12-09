@@ -6,7 +6,7 @@
 // JWKS key selection.
 
 #include <simple_http/jwks.h>
-#include <simple_http/jwt.h>
+#include <simple_http/middleware/jwt.h>
 
 #include <openssl/bn.h>
 #include <openssl/core_names.h>

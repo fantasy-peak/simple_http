@@ -32,7 +32,7 @@
 #include "simple_http/core/logging.h"
 #include "simple_http/detail/h1_session.h"
 #include "simple_http/detail/h2_session.h"
-#include "simple_http/middleware.h"
+#include "simple_http/middleware/cors.h" // Server::cors()
 #include "simple_http/router.h"
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/corosio/backend.hpp>

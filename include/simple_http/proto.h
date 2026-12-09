@@ -1,6 +1,9 @@
 #pragma once
 
 // core + proto aggregate: the version-agnostic HTTP model and its helpers.
+// It does not pull core/glaze_support.h: that header includes <glaze/glaze.hpp>,
+// and no protocol value type here needs it. Include it explicitly for the
+// SIMPLE_HTTP_HAS_GLAZE feature gate.
 
 #include "simple_http/core/accept_encoding.h"
 #include "simple_http/core/base64.h"
@@ -8,7 +11,6 @@
 #include "simple_http/core/conditional.h"
 #include "simple_http/core/content_encoding.h"
 #include "simple_http/core/format.h"
-#include "simple_http/core/glaze_support.h"
 #include "simple_http/core/http_date.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_method.h"

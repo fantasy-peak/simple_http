@@ -11,10 +11,10 @@
 // Include the middleware headers and the HTTP/1 server slice directly rather
 // than the umbrella: the umbrella also pulls in the in-progress HTTP/2 tree,
 // which is unrelated here (same rationale as next/test/middleware_test.cpp).
-#include <simple_http/csrf.h>
 #include <simple_http/detail/h1_session.h>
-#include <simple_http/rate_limit.h>
-#include <simple_http/session.h>
+#include <simple_http/middleware/csrf.h>
+#include <simple_http/middleware/rate_limit.h>
+#include <simple_http/middleware/session.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>

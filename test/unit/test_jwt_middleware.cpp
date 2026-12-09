@@ -26,7 +26,7 @@
 #include <simple_http/core/http_date.h>
 #include <simple_http/core/http_field.h>
 #include <simple_http/core/http_status.h>
-#include <simple_http/jwt.h>
+#include <simple_http/middleware/jwt.h>
 #include <simple_http/request.h>
 #include <simple_http/response.h>
 #include <simple_http/router.h>

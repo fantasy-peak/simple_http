@@ -17,7 +17,7 @@
 
 #include <simple_http/client.h>
 #include <simple_http/middleware.h>
-#include <simple_http/rate_limit.h>
+#include <simple_http/middleware/rate_limit.h>
 #include <simple_http/server.h>
 
 #include "../support/ws_test_support.h"

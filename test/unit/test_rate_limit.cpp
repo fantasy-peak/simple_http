@@ -8,7 +8,7 @@
 #include <string>
 #include <thread>
 
-#include <simple_http/rate_limit.h>
+#include <simple_http/middleware/rate_limit.h>
 
 using namespace simple_http;
 

@@ -34,14 +34,14 @@
 #include <simple_http/jwks_fetch.h>
 
 #include "coro_test_support.h"
-#include <simple_http/jwt.h>
 #include <simple_http/middleware.h>
+#include <simple_http/middleware/jwt.h>
+#include <simple_http/middleware/session.h>
 #include <simple_http/multipart.h>
 #include <simple_http/multipart_stream.h>
 #include <simple_http/request.h>
 #include <simple_http/response.h>
 #include <simple_http/router.h>
-#include <simple_http/session.h>
 #include <simple_http/upload.h>
 
 #include "review_test_support.h"
