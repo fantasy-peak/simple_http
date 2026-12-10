@@ -310,6 +310,26 @@ TEST_CASE("client: h2 max_body_bytes 0 means unlimited", "[review][client][h2]")
     CHECK(response.body == "hello");
 }
 
+TEST_CASE("client: an h2 body framing error keeps the parsed head", "[review][client][h2]") {
+    ScriptedStream stream;
+    stream.in = h2_frame(4, 0, 0, {});
+    std::string head;
+    h2::hpack_append_literal(head, ":status", "200");
+    h2::hpack_append_literal(head, "content-length", "5");
+    stream.in += h2_frame(1, 0x4, 1, head); // 200, END_HEADERS
+    stream.in += h2_frame(0, 0x1, 1, "hi"); // DATA, END_STREAM — shorter than CL
+
+    ClientConfig config;
+    detail::H2FrameReader<ScriptedStream> reader(stream, {});
+    auto result = run_result(detail::read_h2_stream1(stream, reader, config.max_header_bytes, config.max_body_bytes));
+    auto [ec, response] = std::move(result);
+    // Go's http2 transport hands back resp together with the body error; the
+    // head must survive so callers can report the status.
+    CHECK(ec == std::errc::connection_reset);
+    CHECK(response.status == 200);
+    CHECK(response.body == "hi");
+}
+
 TEST_CASE("client: h2 response header accumulation is bounded", "[review][client][h2]") {
     ScriptedStream stream;
     stream.in = h2_frame(4, 0, 0, {});

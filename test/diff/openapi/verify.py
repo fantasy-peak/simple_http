@@ -235,10 +235,12 @@ def check_document(reporter: Reporter, document: dict) -> None:
         "CreatePetReq": ["name"],
         "CreateOrderReq": ["pet_id"],
     }.items():
+        # OAS does not assign meaning to the order of `required`.
+        actual = (schemas.get(name) or {}).get("required")
         reporter.check(
-            (schemas.get(name) or {}).get("required") == required_fields,
+            isinstance(actual, list) and set(actual) == set(required_fields),
             f"{name} required fields are explicit",
-            f"got {(schemas.get(name) or {}).get('required')}",
+            f"got {actual}",
         )
     reporter.check(
         "format" in ((schemas.get("Pet") or {}).get("properties", {}).get("id") or {}),

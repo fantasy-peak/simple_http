@@ -1,19 +1,5 @@
 {
   "client": {
-    "policy.redirect_referer": {
-      "fields": [
-        "body"
-      ],
-      "verdict": "acceptable",
-      "reason": "Go's net/http sets Referer on a followed redirect; simple_http does not emit it at all. RFC 9110 §10.1.3 permits a user agent to truncate or omit the field and forbids it on HTTPS-to-HTTP redirects, so omitting is legal, but it is a deliberate privacy choice rather than RFC-equivalent behaviour: a same-origin redirect normally carries a Referer."
-    },
-    "policy.redirect_cross_origin": {
-      "fields": [
-        "body"
-      ],
-      "verdict": "acceptable",
-      "reason": "Go's http.Client decides whether to forward Authorization/Cookie on a redirect by hostname only, ignoring the port; simple_http compares the full origin (scheme+host+port) as defined by RFC 9110 §4.3.1 and strips them when the port changes. The library is stricter; this can break same-host cross-port redirects that rely on Go's looser rule."
-    },
     "h3.status_204": {
       "fields": [
         "framing"
@@ -23,6 +9,28 @@
     }
   },
   "server": {
+    "raw.connect_authority": {
+      "fields": [
+        "status"
+      ],
+      "verdict": "acceptable",
+      "reason": "CONNECT carries an authority-form target (x:443), not an origin-form path; simple_http routes by origin-form path, so nothing matches and the request gets net/http's implicit 404. Go leaves URL.Path empty, and ServeMux matches its `GET /{path...}` file-server pattern on path alone, so the method mismatch yields 405 + Allow: GET, HEAD. The fixture serves no CONNECT route; matching Go would require mapping the empty CONNECT path to '/' and letting the static mount report 405 for non-GET methods, which net/http's method patterns do but a mount-based API does not."
+    },
+    "h3raw.options_asterisk": {
+      "fields": [
+        "outcome"
+      ],
+      "verdict": "acceptable",
+      "reason": "RFC 9110 §9.3.7 gives asterisk-form OPTIONS a server-wide meaning; simple_http answers it before routing. Go's net/http intercepts it in the h1/h2 server, but quic-go's HTTP/3 handler does not, so the Go reference closes the connection. The C++ behavior is the RFC-aligned one."
+    },
+    "ws.invalid_utf8": {
+      "fields": [
+        "body",
+        "error"
+      ],
+      "verdict": "acceptable",
+      "reason": "RFC 6455 §8.1 requires a text message to be valid UTF-8 and the endpoint to fail the connection with 1007; simple_http does. gorilla/websocket (the Go reference) does not validate text payloads and echoes the invalid bytes, so the probe sees no close frame and times out. The C++ behavior is the RFC-aligned one."
+    },
     "raw.cl_te": {
       "fields": [
         "status"
@@ -83,7 +91,7 @@
     },
     "h3raw.header_separator": {
       "fields": ["outcome"],
-      "verdict": "acceptable",
+      "verdict": "tracked",
       "reason": "nghttp3 silently removes a regular field whose name is not a token (e.g. `x(y`) and lets the request through, so C++ answers 200; quic-go treats it as malformed and resets the stream, while aioquic's server also serves the request. RFC 9110 §5.1 defines field-name = token and RFC 9114 §4.1.2 treats an invalid field name as malformed, so C++ accepting the request is a residual compliance gap shared with aioquic, not an RFC-valid choice: nghttp3 does not hand the field to the application, so the library's own token check cannot fire. Upstream limitation."
     }
   }

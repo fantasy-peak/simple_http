@@ -336,6 +336,8 @@ void test_session() {
     check(set_cookie && lower(*set_cookie).find("path=/") != std::string::npos &&
               lower(*set_cookie).find("httponly") != std::string::npos,
           "session: cookie attributes");
+    // The middleware commits before the response head goes out, so the entry
+    // is already visible when the client can see the response.
     check(store->size() == 1, "session: store holds one entry");
 
     const std::string request =

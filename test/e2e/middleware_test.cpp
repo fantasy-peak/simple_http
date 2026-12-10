@@ -359,8 +359,8 @@ int main() {
             check(header_value(response.headers, "access-control-allow-credentials") ==
                       std::optional<std::string>{"true"},
                   "cors: preflight allow-credentials");
-            check(header_value(response.headers, "access-control-allow-methods") ==
-                      std::optional<std::string>{"GET, POST"},
+            // rs/cors echoes the requested method, not the configured list.
+            check(header_value(response.headers, "access-control-allow-methods") == std::optional<std::string>{"POST"},
                   "cors: preflight allow-methods");
             check(header_value(response.headers, "access-control-allow-headers") ==
                       std::optional<std::string>{"x-token"},
@@ -381,7 +381,7 @@ int main() {
                       std::optional<std::string>{"https://app.example"},
                   "cors: simple request mirrors allowed origin");
             check(header_value(response.headers, "access-control-expose-headers") ==
-                      std::optional<std::string>{"x-result"},
+                      std::optional<std::string>{"X-Result"},
                   "cors: simple request exposes headers");
             const auto simple_vary = header_value(response.headers, "vary");
             check(simple_vary.has_value() && lower(*simple_vary).find("origin") != std::string::npos,

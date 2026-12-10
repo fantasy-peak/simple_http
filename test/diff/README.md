@@ -82,12 +82,12 @@ C++ 与 Go 驱动读同一份 `cases/*.json`：
 `diff_server_cpp` 监听 `7820`（嗅探）、`7821`（h2c）、`7822`（TLS）、`7823`（tcp+udp h3）、
 `7824`（纯 h1，raw 用例）；Go 参考服务端监听 `7830`–`7833`。两者注册同一套可观测行为：
 
-- 路由：精确 / `{param}` / `{*rest}` / 正则 / host / fallback / 405+Allow / 自动 OPTIONS / HEAD
+- 路由：精确 / `{param}` / `{*rest}` / 正则 / host / fallback / 405+Allow / HEAD
 - 请求：JSON / form / multipart / chunked / trailers / 100-continue / 1 MiB body cap
 - 语义：状态、header、framing、keep-alive、重定向、gzip、响应 trailers、h1/h2/h3
 - 中间件：CORS、security headers、Basic Auth、request-id、限流
 - 框架层：State、extractor、validation、Session、CSRF、JWT、Host
-- 静态文件：ETag/304、Range/206、SPA fallback、预压缩 `.gz`/`.br`
+- 静态文件：`http.FileServer` 标准行为（Last-Modified/304、Range/206）；SPA fallback 与预压缩 `.gz`/`.br` 由单测覆盖
 - 原始 HTTP/1.x：CL+TE、重复 CL、obs-fold、431、HTTP/1.0
 - 请求解压：gzip / deflate 415 / 畸形 400 / 超限 413
 - WebSocket

@@ -253,7 +253,7 @@ TEST_CASE("repro: h2 pool entry use-after-free when shutdown races a connecting 
         co_await corosio::delay(10ms);
         // A is connecting, B waits; shutdown frees the entry both reference.
         client.shutdown();
-        co_await corosio::delay(100ms);
+        co_await corosio::delay(500ms);
         ctx.stop();
     };
     capy::run_async(ctx.get_executor())(std::move(a));

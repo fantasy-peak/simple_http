@@ -383,12 +383,18 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
     auto sessions = make_session_store();
     auto session_mw = http::middleware::session(
         sessions, http::SessionConfig{.cookie_name = "sid", .same_site = "Lax", .secure = false, .http_only = true});
-    auto csrf_mw = http::middleware::csrf(http::CsrfConfig{
-        .cookie_name = "csrf", .header_name = "x-csrf-token", .secure = false, .exempt_paths = {"/csrf/exempt"}});
+    auto csrf_mw = http::middleware::csrf(http::CsrfConfig{.cookie_name = "csrf",
+                                                           .header_name = "x-csrf-token",
+                                                           .secure = false,
+                                                           .exempt_paths = {"/csrf/exempt"},
+                                                           .trusted_origins = {"trusted.example"}});
     auto jwt_mw = http::middleware::jwt(
         http::JwtConfig{.algorithms = {"HS256"}, .secret = "secret", .issuer = "iss", .audience = "aud"});
-    auto cors_mw = http::middleware::cors(
-        http::middleware::CorsConfig{.allow_origins = {"https://*.example.com"}, .allow_credentials = true});
+    // Same policy as the Go reference's rs/cors Options.
+    auto cors_mw = http::middleware::cors(http::middleware::CorsConfig{.allow_origins = {"https://*.example.com"},
+                                                                       .allow_credentials = true,
+                                                                       .allow_methods = {"GET", "POST"},
+                                                                       .allow_headers = {"x-test"}});
     auto secure_mw = http::middleware::secure_headers(http::middleware::SecureHeadersConfig{
         .content_security_policy = "default-src 'self'", .hsts_max_age = std::chrono::seconds{60}});
     auto basic_mw = http::middleware::basic_auth("user", "pass");
@@ -709,9 +715,6 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
     if (!options->static_root.empty()) {
         router.static_files("/", options->static_root);
     }
-    router.fallback([](http::Request &, http::Response &res) -> http::Task {
-        co_await send_text(res, http::status::not_found, "not found");
-    });
 }
 
 struct Listener {

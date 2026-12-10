@@ -39,6 +39,7 @@
 #include <boost/capy/cond.hpp>
 #include <boost/capy/io/any_stream.hpp>
 #include <boost/capy/io/write.hpp>
+#include <boost/corosio/delay.hpp>
 #include <boost/corosio/endpoint.hpp>
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/shutdown_type.hpp>
@@ -829,6 +830,9 @@ inline Result<BodyMode> request_mode(const ParsedHead &head, const H1Limits &lim
             parsed = parsed * 10 + digit;
         }
         if (limits.max_body_bytes != 0 && parsed > limits.max_body_bytes) {
+            // Report the declared length so the caller can decide whether it
+            // is cheap to drain before closing (Go's body.Close early-close).
+            length = parsed;
             return {make_error_code(std::errc::message_size), BodyMode::none};
         }
         length = parsed;
@@ -890,12 +894,63 @@ template <ByteStream Stream> class H1PreDrain {
     bool m_expect_continue;
 };
 
-template <ByteStream Stream> capy::task<void> finish_stream(Stream &stream) {
-    if constexpr (requires { stream.shutdown(corosio::shutdown_both); }) {
-        (void)stream.shutdown(corosio::shutdown_both);
+// Best-effort drain of a declared request body before closing, bounded by the
+// same 256 KiB tolerance as Go's body.Close early-close. Only called when the
+// declared remainder is at most drain_limit_bytes. Returns true when the whole
+// body was consumed (the close can then be an ordinary FIN); false means the
+// caller should fall back to a lingering close.
+template <ByteStream Stream>
+capy::task<bool> drain_declared(Stream &stream, std::string &input, std::uint64_t remaining,
+                                std::chrono::milliseconds budget) {
+    if (remaining <= input.size()) {
+        input.erase(0, static_cast<std::size_t>(remaining));
+        co_return true;
+    }
+    remaining -= input.size();
+    input.clear();
+    const auto deadline = std::chrono::steady_clock::now() + budget;
+    std::array<char, body_read_buffer_size> buffer{};
+    while (remaining > 0) {
+        const auto left =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (left.count() <= 0) {
+            co_return false;
+        }
+        const std::size_t want = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, buffer.size()));
+        auto [ec, n] = co_await h1_read_some(stream, capy::mutable_buffer(buffer.data(), want), left);
+        if (ec || n == 0) {
+            co_return false;
+        }
+        remaining -= n;
+    }
+    co_return true;
+}
+
+enum class CloseMode { normal, lingering };
+
+// Go's closeWriteAndWait: half-close the send side (FIN for TCP, close_notify
+// for TLS), optionally wait rst_avoidance_delay, then close. The wait gives
+// the peer time to read the already-flushed response before the final close can
+// turn the exchange into an RST.
+template <ByteStream Stream>
+capy::task<void> finish_stream(Stream &stream, CloseMode mode, std::chrono::milliseconds delay) {
+    if constexpr (requires { stream.shutdown(corosio::shutdown_send); }) {
+        if (mode == CloseMode::lingering) {
+            // Go's CloseWrite: send FIN but keep receiving, so the peer's
+            // in-flight body is accepted while it reads the response.
+            (void)stream.shutdown(corosio::shutdown_send);
+            if (delay.count() > 0) {
+                co_await corosio::delay(delay);
+            }
+        } else {
+            (void)stream.shutdown(corosio::shutdown_both);
+        }
         stream.close();
     } else {
         (void)co_await stream.shutdown();
+        if (mode == CloseMode::lingering && delay.count() > 0) {
+            co_await corosio::delay(delay);
+        }
     }
 }
 
@@ -1091,7 +1146,9 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                          bool secure = false, std::optional<H2cUpgradeConfig> h2c = std::nullopt,
                          corosio::io_context *context = nullptr) {
     std::string input = std::move(initial);
+    bool lingering_close = false;
     for (;;) {
+        lingering_close = false;
         Result<ParsedHead> head_result;
         if (limits.read_header_timeout.count() > 0) {
             head_result =
@@ -1109,6 +1166,9 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                 const int code =
                     head_ec == std::errc::message_size ? status::request_header_fields_too_large : status::bad_request;
                 co_await detail::send_plain(stream, code, "bad request\n");
+                // The peer may still be writing head bytes; give it time to
+                // read the error before the final close (Go errTooLarge).
+                lingering_close = true;
             }
             break;
         }
@@ -1129,10 +1189,12 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         const std::size_t hosts = head.headers.count("host");
         if (hosts > 1 || (version == Version::Http11 && hosts == 0)) {
             co_await detail::send_plain(stream, status::bad_request, "bad host\n");
+            lingering_close = head.headers.contains("content-length") || head.headers.contains("transfer-encoding");
             break;
         }
         if (const auto host = head.headers.get("host"); host.has_value() && !detail::valid_host_bytes(*host)) {
             co_await detail::send_plain(stream, status::bad_request, "bad host\n");
+            lingering_close = head.headers.contains("content-length") || head.headers.contains("transfer-encoding");
             break;
         }
 
@@ -1143,6 +1205,24 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                              : mode_ec == std::errc::not_supported ? status::not_implemented
                                                                    : status::bad_request;
             co_await detail::send_plain(stream, code, "bad request\n");
+            bool expects_continue = false;
+            if (version == Version::Http11) {
+                head.headers.for_each("expect", [&expects_continue](std::string_view value) {
+                    expects_continue = expects_continue || value_has_token(value, "100-continue");
+                });
+            }
+            const bool body_may_follow =
+                head.headers.contains("content-length") || head.headers.contains("transfer-encoding");
+            lingering_close = body_may_follow;
+            if (expects_continue) {
+                // The peer is waiting for 100 and will not send the body.
+                lingering_close = false;
+            } else if (mode_ec == std::errc::message_size && body_length <= limits.drain_limit_bytes) {
+                // Go body.Close early-close: a small declared body is drained
+                // so the peer's write completes and the close is a plain FIN.
+                lingering_close =
+                    !co_await detail::drain_declared(stream, input, body_length, limits.rst_avoidance_delay);
+            }
             break;
         }
 
@@ -1273,15 +1353,24 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             sink.close_after();
         }
 
-        if (sink.keep_alive() && !pump.done()) {
-            if (expect_continue && !pump.continue_sent()) {
-                // The client is waiting for 100 and will not send the body.
-                sink.close_after();
-            } else {
-                const auto drain_ec = co_await detail::drain(pump, limits.drain_limit_bytes);
-                if (drain_ec) {
+        // Only a request that actually declared a body can leave bytes in
+        // flight; a bodyless request must not pay the RST-avoidance delay.
+        if (!no_request_body && !pump.done()) {
+            if (sink.keep_alive()) {
+                if (expect_continue && !pump.continue_sent()) {
+                    // The client is waiting for 100 and will not send the body.
                     sink.close_after();
+                } else {
+                    const auto drain_ec = co_await detail::drain(pump, limits.drain_limit_bytes);
+                    if (drain_ec) {
+                        sink.close_after();
+                        lingering_close = true;
+                    }
                 }
+            } else {
+                // The response closes the connection while request bytes may
+                // still be in flight: mirror Go's closeWriteAndWait.
+                lingering_close = true;
             }
         }
         pump.compact();
@@ -1291,7 +1380,8 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         }
     }
 
-    co_await detail::finish_stream(stream);
+    co_await detail::finish_stream(stream, lingering_close ? detail::CloseMode::lingering : detail::CloseMode::normal,
+                                   limits.rst_avoidance_delay);
 }
 
 } // namespace simple_http::h1

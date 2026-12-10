@@ -27,6 +27,7 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -37,6 +38,7 @@
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/types.h"         // constant_time_equal
+#include "simple_http/core/url_parse.h"     // parse_url
 #include "simple_http/middleware/session.h" // random_token / detail::format_cookie
 #include "simple_http/request.h"
 #include "simple_http/response.h"
@@ -64,7 +66,73 @@ struct CsrfConfig {
     bool secure{true};
     // Exact paths, or prefixes ending in '/', that skip the check (webhooks).
     std::vector<std::string> exempt_paths;
+    // Additional accepted Origin/Referer hosts (host[:port]), like gorilla's
+    // TrustedOrigins. Same-origin requests always pass.
+    std::vector<std::string> trusted_origins;
 };
+
+namespace detail {
+
+[[nodiscard]] inline bool is_trusted_origin(std::string_view authority,
+                                            const std::vector<std::string> &trusted) noexcept {
+    for (const auto &entry : trusted) {
+        if (iequals_ci(entry, authority)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// gorilla/csrf's defense in depth for unsafe methods: an Origin, when present,
+// must be same-origin (or trusted); without an Origin a TLS request must carry
+// a Referer from the same host. Plaintext requests opt out of the Referer rule,
+// as gorilla's PlaintextHTTPRequest does. Returns nullopt on success, otherwise
+// gorilla's failure reason.
+[[nodiscard]] inline std::optional<std::string_view> csrf_origin_failure(const Request &req,
+                                                                         const std::vector<std::string> &trusted) {
+    const auto host = req.header(field::host);
+    const std::string_view request_host = host ? *host : std::string_view{};
+    const std::string_view request_scheme = req.secure() ? "https" : "http";
+
+    if (const auto origin = req.header(field::origin); origin && !origin->empty()) {
+        const auto parsed = parse_url(*origin);
+        if (!parsed) {
+            return std::string_view{"origin invalid"};
+        }
+        if (!(parsed->scheme == request_scheme && iequals_ci(parsed->authority, request_host)) &&
+            !is_trusted_origin(parsed->authority, trusted)) {
+            return std::string_view{"origin invalid"};
+        }
+        return std::nullopt;
+    }
+
+    if (!req.secure()) {
+        return std::nullopt;
+    }
+    const auto referer = req.header(field::referer);
+    if (!referer || referer->empty()) {
+        return std::string_view{"referer not supplied"};
+    }
+    const auto parsed = parse_url(*referer);
+    if (!parsed) {
+        // A relative reference has no host to compare (Go's url.Parse leaves
+        // Scheme/Host empty); only a malformed absolute URL is invalid.
+        if (referer->find("://") == std::string_view::npos) {
+            return std::nullopt;
+        }
+        return std::string_view{"referer invalid"};
+    }
+    if (parsed->scheme == "http") {
+        return std::string_view{"referer invalid"};
+    }
+    if (!parsed->authority.empty() && !iequals_ci(parsed->authority, request_host) &&
+        !is_trusted_origin(parsed->authority, trusted)) {
+        return std::string_view{"referer invalid"};
+    }
+    return std::nullopt;
+}
+
+} // namespace detail
 
 namespace middleware {
 
@@ -105,16 +173,36 @@ inline Middleware csrf(CsrfConfig config = {}) {
         }
 
         if (!safe && !exempt) {
+            // Defense in depth before the token check, matching gorilla/csrf.
+            if (const auto reason = simple_http::detail::csrf_origin_failure(req, config.trusted_origins); reason) {
+                res.status(status::forbidden);
+                res.content_type("text/plain; charset=utf-8");
+                res.header("x-content-type-options", "nosniff");
+                std::string body{"Forbidden - "};
+                body.append(*reason);
+                body.push_back('\n');
+                co_await res.send(std::move(body));
+                co_return;
+            }
             const auto state = req.get_request_state<CsrfToken>();
             const auto supplied = req.header(config.header_name);
             if (!state || !supplied || !constant_time_equal(state->value, *supplied)) {
+                // Same rejection shape as gorilla/csrf's default ErrorHandler.
+                const bool missing = !supplied || supplied->empty();
                 res.status(status::forbidden);
                 res.content_type("text/plain; charset=utf-8");
-                co_await res.send("CSRF token invalid");
+                res.header("x-content-type-options", "nosniff");
+                co_await res.send(missing ? "Forbidden - CSRF token not found in request\n"
+                                          : "Forbidden - CSRF token invalid\n");
                 co_return;
             }
         }
 
+        // The response depends on the CSRF cookie, so shared caches must key on
+        // it (gorilla/csrf adds the same hint after validation succeeds).
+        if (!exempt) {
+            res.header(std::string{field::vary}, "Cookie");
+        }
         co_await next();
     };
 }

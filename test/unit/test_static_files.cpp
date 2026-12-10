@@ -237,7 +237,7 @@ TEST_CASE("static: a file replaced by a symlink is refused at serve time", "[sta
 TEST_CASE("static: symlink and FIFO cases are POSIX-only", "[static]") { SUCCEED(); }
 #endif
 
-TEST_CASE("static: a GET carries the cache headers and validators", "[static]") {
+TEST_CASE("static: a GET carries Go's static headers", "[static]") {
     TempRoot root;
     root.write("app.js", "console.log('app');");
     root.write("index.html", "root index");
@@ -248,15 +248,13 @@ TEST_CASE("static: a GET carries the cache headers and validators", "[static]") 
     auto writer = dispatch(router, "/app.js");
     CHECK(writer->last_status == status::ok);
     CHECK(writer->last_body == "console.log('app');");
-    CHECK(writer->has_header("etag"));
+    // Go-aligned default: Last-Modified only, no ETag or Cache-Control.
+    CHECK_FALSE(writer->has_header("etag"));
+    CHECK_FALSE(writer->has_header("cache-control"));
     CHECK(writer->has_header("last-modified"));
-    CHECK(writer->has_header("vary"));
+    CHECK_FALSE(writer->has_header("vary")); // identity, no encoded sibling selected
     CHECK(writer->header("accept-ranges") == "bytes");
     CHECK(writer->header("content-type") == "text/javascript; charset=utf-8");
-    CHECK(writer->header("cache-control") == "max-age=86400, public");
-
-    // The index is revalidated, never cached blindly.
-    CHECK(dispatch(router, "/index.html")->header("cache-control") == "no-cache");
 }
 
 TEST_CASE("static: HEAD carries a GET's length and no body", "[static]") {
@@ -294,36 +292,94 @@ TEST_CASE("static: conditional requests answer 304", "[static]") {
     Router router;
     router.static_files("/", root.path);
 
-    auto first = dispatch(router, "/app.js");
-    REQUIRE(first->last_status == status::ok);
-    const std::string etag = first->header("etag");
-    REQUIRE_FALSE(etag.empty());
-
-    {
-        auto writer = dispatch(router, "/app.js", Method::Get, {{"if-none-match", etag}});
-        CHECK(writer->last_status == status::not_modified);
-        CHECK(writer->sent_bodyless);
-        // RFC 9110 §15.4.5: a 304 carries no content-length.
-        CHECK_FALSE(writer->has_header("content-length"));
-    }
-    {
-        auto writer = dispatch(router, "/app.js", Method::Get, {{"if-none-match", "\"something-else\""}});
-        CHECK(writer->last_status == status::ok);
-        CHECK_FALSE(writer->last_body.empty());
-    }
     {
         auto writer = dispatch(router, "/app.js", Method::Get,
                                {{"if-modified-since", http_date(static_cast<std::int64_t>(std::time(nullptr)) + 60)}});
         CHECK(writer->last_status == status::not_modified);
+        CHECK(writer->sent_bodyless);
+        // RFC 9110 §15.4.5: a 304 carries no content-length.
+        CHECK_FALSE(writer->has_header("content-length"));
+        // Go keeps Last-Modified on a 304 when no ETag is present.
+        CHECK(writer->has_header("last-modified"));
     }
     {
-        // If-None-Match wins over If-Modified-Since when both are present and
-        // the etag does not match (RFC 9110 §13.2.2).
+        auto writer = dispatch(router, "/app.js", Method::Get,
+                               {{"if-modified-since", http_date(static_cast<std::int64_t>(std::time(nullptr)) - 60)}});
+        CHECK(writer->last_status == status::ok);
+        CHECK_FALSE(writer->last_body.empty());
+    }
+    {
+        // RFC 9110 §13.1.2: "*" matches any current representation.
+        auto writer = dispatch(router, "/app.js", Method::Get, {{"if-none-match", "*"}});
+        CHECK(writer->last_status == status::not_modified);
+        CHECK(writer->sent_bodyless);
+        CHECK(writer->has_header("last-modified"));
+    }
+    {
+        // RFC 9110 §13.1.3: If-Modified-Since MUST be ignored whenever an
+        // If-None-Match is present, so a non-matching INM wins over a future IMS.
         auto writer = dispatch(router, "/app.js", Method::Get,
                                {{"if-none-match", "\"nope\""},
                                 {"if-modified-since", http_date(static_cast<std::int64_t>(std::time(nullptr)) + 60)}});
         CHECK(writer->last_status == status::ok);
+        CHECK_FALSE(writer->last_body.empty());
     }
+}
+
+TEST_CASE("static: If-Range matches an HTTP-date only exactly", "[static]") {
+    TempRoot root;
+    root.write("app.js", "console.log('app');"); // 19 bytes
+
+    Router router;
+    router.static_files("/", root.path);
+
+    auto first = dispatch(router, "/app.js");
+    REQUIRE(first->last_status == status::ok);
+    const std::string last_modified = first->header("last-modified");
+    REQUIRE_FALSE(last_modified.empty());
+
+    {
+        // Exact Last-Modified: the range is honored.
+        auto writer = dispatch(router, "/app.js", Method::Get, {{"range", "bytes=0-6"}, {"if-range", last_modified}});
+        CHECK(writer->last_status == status::partial_content);
+        CHECK(writer->last_body == "console");
+    }
+    {
+        // RFC 9110 §13.1.5: a later date is not a match, so Range is ignored.
+        auto writer = dispatch(
+            router, "/app.js", Method::Get,
+            {{"range", "bytes=0-6"}, {"if-range", http_date(static_cast<std::int64_t>(std::time(nullptr)) + 3600)}});
+        CHECK(writer->last_status == status::ok);
+        CHECK(writer->last_body == "console.log('app');");
+    }
+}
+
+TEST_CASE("static: If-Match and If-Unmodified-Since are preconditions", "[static]") {
+    TempRoot root;
+    root.write("app.js", "console.log('app');");
+
+    Router router;
+    router.static_files("/", root.path);
+
+    // No ETag is generated, so only "*" can satisfy If-Match.
+    CHECK(dispatch(router, "/app.js", Method::Get, {{"if-match", "*"}})->last_status == status::ok);
+    CHECK(dispatch(router, "/app.js", Method::Get, {{"if-match", "\"x\""}})->last_status ==
+          status::precondition_failed);
+
+    auto first = dispatch(router, "/app.js");
+    REQUIRE(first->has_header("last-modified"));
+    const std::string last_modified = first->header("last-modified");
+    CHECK(dispatch(router, "/app.js", Method::Get, {{"if-unmodified-since", last_modified}})->last_status ==
+          status::ok);
+    CHECK(dispatch(router, "/app.js", Method::Get,
+                   {{"if-unmodified-since", http_date(static_cast<std::int64_t>(std::time(nullptr)) - 3600)}})
+              ->last_status == status::precondition_failed);
+
+    // If-Match takes precedence; a satisfied If-Match skips If-Unmodified-Since.
+    CHECK(dispatch(router, "/app.js", Method::Get,
+                   {{"if-match", "*"},
+                    {"if-unmodified-since", http_date(static_cast<std::int64_t>(std::time(nullptr)) - 3600)}})
+              ->last_status == status::ok);
 }
 
 TEST_CASE("static: a range is a 206 over the identity representation", "[static]") {
@@ -375,18 +431,19 @@ TEST_CASE("static: a malformed path is answered here, not served", "[static]") {
     }
 }
 
-TEST_CASE("static: a method other than GET/HEAD is not served", "[static]") {
+TEST_CASE("static: a method other than GET/HEAD is a 405 over the mount", "[static]") {
     TempRoot root;
     root.write("index.html", "root index");
 
     Router router;
     router.static_files("/", root.path);
 
-    // POST never receives the index. The old stage answered 405 for an existing
-    // path; the new stage declines every non-GET/HEAD request before lookup, so
-    // the router renders 404.
+    // net/http mounts its file server with a method pattern, so the mount also
+    // matches GET/HEAD and any other method is a 405 with them in Allow.
     auto writer = dispatch(router, "/index.html", Method::Post);
-    CHECK(writer->last_status == status::not_found);
+    CHECK(writer->last_status == status::method_not_allowed);
+    CHECK(writer->header(field::allow) == "GET, HEAD");
+    CHECK(writer->last_body == "Method Not Allowed\n");
     CHECK(writer->last_body.find("root index") == std::string::npos);
 }
 
@@ -404,6 +461,7 @@ TEST_CASE("static: pre-compressed siblings are negotiated, never re-compressed",
         CHECK(writer->last_status == status::ok);
         REQUIRE(writer->has_header("content-encoding"));
         CHECK(writer->header("content-encoding") == "br");
+        CHECK(writer->has_header("vary"));
         CHECK(writer->last_body == "BROTLI:console.log('app');");
         CHECK(writer->header("content-length") == std::to_string(std::string{"BROTLI:console.log('app');"}.size()));
     }
@@ -453,8 +511,8 @@ TEST_CASE("static: no response ever carries a header twice", "[static]") {
         check_once(writer, "206");
     }
     {
-        auto first = dispatch(router, "/app.js");
-        auto writer = dispatch(router, "/app.js", Method::Get, {{"if-none-match", first->header("etag")}});
+        auto writer = dispatch(router, "/app.js", Method::Get,
+                               {{"if-modified-since", http_date(static_cast<std::int64_t>(std::time(nullptr)) + 60)}});
         REQUIRE(writer->last_status == status::not_modified);
         check_once(writer, "304");
     }
@@ -485,15 +543,15 @@ TEST_CASE("static: SPA fallback answers an extensionless miss with the index", "
     auto writer = dispatch(router, "/spa/deep/link");
     CHECK(writer->last_status == status::ok);
     CHECK(writer->last_body == "<html>root index</html>");
-    CHECK(writer->header("cache-control") == "no-cache");
+    CHECK_FALSE(writer->has_header("cache-control"));
 
     // A missing script 404s rather than returning HTML under a .js URL.
     CHECK(dispatch(router, "/missing.js")->last_status == status::not_found);
     // A path with no dot is a client-side route.
     CHECK(dispatch(router, "/user/123")->last_status == status::ok);
 
-    // The fallback is not used for a non-GET method.
-    CHECK(dispatch(router, "/spa/deep/link", Method::Post)->last_status == status::not_found);
+    // The fallback is not used for a non-GET method: the mount answers 405.
+    CHECK(dispatch(router, "/spa/deep/link", Method::Post)->last_status == status::method_not_allowed);
 }
 
 TEST_CASE("static: a SPA fallback with Range reports the range length", "[static]") {

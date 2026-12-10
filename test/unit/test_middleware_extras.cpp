@@ -288,7 +288,7 @@ TEST_CASE("compress: brotli and q-values choose the coding", "[middleware][compr
 TEST_CASE("compress: HEAD, no-transform, encoded and untyped bodies pass through", "[middleware][compress]") {
     const std::string text = big_text();
 
-    SECTION("HEAD has no body to compress") {
+    SECTION("HEAD reports the encoding GET would use") {
         Router router;
         router.use(middleware::compression(policy()));
         router.get("/t", [&text](Request &, Response &res) -> Task {
@@ -297,7 +297,8 @@ TEST_CASE("compress: HEAD, no-transform, encoded and untyped bodies pass through
         });
         auto writer = dispatch(router, make_request("/t", {{"accept-encoding", "gzip"}}, Method::Head), true);
         CHECK(writer->sent_bodyless);
-        CHECK_FALSE(writer->has_header(field::content_encoding));
+        CHECK(writer->header(field::content_encoding) == "gzip");
+        CHECK(writer->has_header(field::content_length));
         CHECK(writer->body.empty());
     }
     SECTION("Cache-Control: no-transform") {
@@ -605,5 +606,119 @@ TEST_CASE("conditionals: If-Modified-Since and non-GET skip", "[middleware][cond
         auto writer = run_conditional(make_request("/doc", {{"if-none-match", etag}}, Method::Post), etag);
         CHECK(writer->last_status == status::ok);
         CHECK(writer->body == "body");
+    }
+}
+
+TEST_CASE("middleware: etag generates a strong content validator", "[middleware][etag]") {
+    Router router;
+    router.use(middleware::etag());
+    router.get("/x", [](Request &, Response &res) -> Task {
+        res.status(status::ok);
+        co_await res.send("hello");
+    });
+
+    auto first = dispatch(router, make_request("/x"));
+    REQUIRE(first->last_status == status::ok);
+    REQUIRE(first->has_header("etag"));
+    const std::string etag = first->header("etag");
+    CHECK(etag.starts_with("\""));
+    CHECK_FALSE(etag.starts_with("W/"));
+
+    auto second = dispatch(router, make_request("/x", {{"if-none-match", etag}}));
+    CHECK(second->last_status == status::not_modified);
+    CHECK(second->body.empty());
+}
+
+TEST_CASE("middleware: etag honours weak mode and an existing validator", "[middleware][etag]") {
+    {
+        Router router;
+        router.use(middleware::etag({.weak = true}));
+        router.get("/x", [](Request &, Response &res) -> Task {
+            res.status(status::ok);
+            co_await res.send("hello");
+        });
+        auto writer = dispatch(router, make_request("/x"));
+        REQUIRE(writer->has_header("etag"));
+        CHECK(writer->header("etag").starts_with("W/"));
+    }
+    {
+        Router router;
+        router.use(middleware::etag());
+        router.get("/x", [](Request &, Response &res) -> Task {
+            res.header("etag", "\"custom\"");
+            res.status(status::ok);
+            co_await res.send("hello");
+        });
+        auto writer = dispatch(router, make_request("/x"));
+        CHECK(writer->header("etag") == "\"custom\"");
+    }
+}
+
+TEST_CASE("middleware: etag gives HEAD the validator GET would", "[middleware][etag]") {
+    Router router;
+    router.use(middleware::etag());
+    router.get("/x", [](Request &, Response &res) -> Task {
+        res.status(status::ok);
+        co_await res.send("hello");
+    });
+
+    auto get = dispatch(router, make_request("/x"));
+    REQUIRE(get->has_header("etag"));
+    const std::string etag = get->header("etag");
+
+    auto head = dispatch(router, make_request("/x", {}, Method::Head), true);
+    CHECK(head->sent_bodyless);
+    CHECK(head->body.empty());
+    CHECK(head->header("etag") == etag);
+}
+
+TEST_CASE("middleware: etag 304 drops representation metadata", "[middleware][etag]") {
+    Router router;
+    router.use(middleware::etag());
+    router.get("/x", [](Request &, Response &res) -> Task {
+        res.header("content-encoding", "gzip");
+        res.header("last-modified", "Thu, 01 Jan 1970 00:00:00 GMT");
+        res.status(status::ok);
+        co_await res.send("hello");
+    });
+
+    auto first = dispatch(router, make_request("/x"));
+    REQUIRE(first->has_header("etag"));
+
+    auto second = dispatch(router, make_request("/x", {{"if-none-match", first->header("etag")}}));
+    CHECK(second->last_status == status::not_modified);
+    CHECK(second->body.empty());
+    CHECK(second->header("etag") == first->header("etag"));
+    // Go's writeNotModified drops these (Last-Modified only when an ETag exists).
+    CHECK_FALSE(second->has_header("content-type"));
+    CHECK_FALSE(second->has_header("content-length"));
+    CHECK_FALSE(second->has_header("content-encoding"));
+    CHECK_FALSE(second->has_header("last-modified"));
+}
+
+TEST_CASE("middleware: etag leaves streamed and oversized responses alone", "[middleware][etag]") {
+    {
+        Router router;
+        router.use(middleware::etag());
+        router.get("/stream", [](Request &, Response &res) -> Task {
+            res.status(status::ok);
+            co_await res.begin();
+            co_await res.write("a");
+            co_await res.finish("b");
+        });
+        auto writer = dispatch(router, make_request("/stream"));
+        CHECK_FALSE(writer->has_header("etag"));
+        CHECK(writer->body == "ab");
+    }
+    {
+        Router router;
+        router.use(middleware::etag({.max_bytes = 2}));
+        router.get("/x", [](Request &, Response &res) -> Task {
+            res.status(status::ok);
+            co_await res.send("hello");
+        });
+        auto writer = dispatch(router, make_request("/x"));
+        CHECK_FALSE(writer->has_header("etag"));
+        CHECK(writer->body == "hello");
     }
 }

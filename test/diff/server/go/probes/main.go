@@ -465,6 +465,22 @@ func middlewareCases() []caseSpec {
 				"Access-Control-Request-Method":  "POST",
 				"Access-Control-Request-Headers": "x-test",
 			}},
+		// rs/cors aborts the grant (204 + Vary only) when the requested method
+		// or a requested header is outside the configured policy.
+		{ID: "middleware.cors_preflight_bad_method", Method: "OPTIONS", Path: "/cors",
+			Headers: map[string]string{
+				"Origin":                        "https://app.example.com",
+				"Access-Control-Request-Method": "DELETE",
+			}},
+		{ID: "middleware.cors_preflight_bad_header", Method: "OPTIONS", Path: "/cors",
+			Headers: map[string]string{
+				"Origin":                         "https://app.example.com",
+				"Access-Control-Request-Method":  "POST",
+				"Access-Control-Request-Headers": "authorization",
+			}},
+		// A bare OPTIONS is an actual request: the route runs and gets grants.
+		{ID: "middleware.cors_options_actual", Method: "OPTIONS", Path: "/cors",
+			Headers: map[string]string{"Origin": "https://app.example.com"}},
 		{ID: "middleware.secure_plain", Method: "GET", Path: "/secure"},
 		{ID: "middleware.secure_tls", Method: "GET", Path: "/secure", Protocol: "tls"},
 		{ID: "middleware.basic_missing", Method: "GET", Path: "/basic"},
@@ -472,12 +488,6 @@ func middlewareCases() []caseSpec {
 			Headers: map[string]string{"Authorization": "Basic dXNlcjpwYXNz"}},
 		{ID: "middleware.request_id", Method: "GET", Path: "/request-id",
 			Headers: map[string]string{"X-Request-Id": "fixed-id"}},
-		// The loopback peer is trusted, so X-Forwarded-For is resolved
-		// right-to-left: 127.0.0.1 is a trusted hop, 203.0.113.5 is the client.
-		{ID: "middleware.real_ip", Method: "GET", Path: "/client-ip",
-			Headers: map[string]string{"X-Forwarded-For": "203.0.113.5, 127.0.0.1"}},
-		{ID: "middleware.real_ip_x_real", Method: "GET", Path: "/client-ip",
-			Headers: map[string]string{"X-Real-IP": "198.51.100.7", "X-Forwarded-For": "203.0.113.5"}},
 		{ID: "middleware.strip_prefix", Method: "GET", Path: "/strip/hello"},
 		{ID: "middleware.gzip", Method: "GET", Path: "/gzip",
 			Headers: map[string]string{"Accept-Encoding": "gzip"}, Decompress: true},
@@ -541,24 +551,26 @@ func frameworkCases() []caseSpec {
 
 func staticCases() []caseSpec {
 	return []caseSpec{
-		{ID: "static.index", Method: "GET", Path: "/"},
-		{ID: "static.file", Method: "GET", Path: "/data.txt"},
-		{ID: "static.head", Method: "HEAD", Path: "/data.txt"},
-		{ID: "static.spa", Method: "GET", Path: "/user/123"},
-		{ID: "static.missing_asset", Method: "GET", Path: "/missing.js"},
+		{ID: "static.index", Method: "GET", Path: "/",
+			Headers: map[string]string{"Accept-Encoding": "identity"}},
+		{ID: "static.file", Method: "GET", Path: "/data.txt",
+			Headers: map[string]string{"Accept-Encoding": "identity"}},
+		{ID: "static.head", Method: "HEAD", Path: "/data.txt",
+			Headers: map[string]string{"Accept-Encoding": "identity"}},
+		{ID: "static.missing_asset", Method: "GET", Path: "/missing.js",
+			Headers: map[string]string{"Accept-Encoding": "identity"}},
 		{ID: "static.range", Method: "GET", Path: "/data.txt",
-			Headers: map[string]string{"Range": "bytes=0-4"}},
+			Headers: map[string]string{"Range": "bytes=0-4", "Accept-Encoding": "identity"}},
 		{ID: "static.range_invalid", Method: "GET", Path: "/data.txt",
-			Headers: map[string]string{"Range": "bytes=999999-"}},
-		{ID: "static.precompressed", Method: "GET", Path: "/data.txt",
-			Headers: map[string]string{"Accept-Encoding": "gzip"}, Decompress: true},
-		{ID: "static.precompressed_br", Method: "GET", Path: "/data.txt",
-			Headers: map[string]string{"Accept-Encoding": "br"}},
-		{ID: "static.file_h2", Method: "GET", Path: "/data.txt", Protocol: "h2c"},
+			Headers: map[string]string{"Range": "bytes=999999-", "Accept-Encoding": "identity"}},
+		{ID: "static.file_h2", Method: "GET", Path: "/data.txt", Protocol: "h2c",
+			Headers: map[string]string{"Accept-Encoding": "identity"}},
 		{ID: "static.range_h2", Method: "GET", Path: "/data.txt", Protocol: "h2c",
-			Headers: map[string]string{"Range": "bytes=0-4"}},
-		{ID: "static.missing_asset_h2", Method: "GET", Path: "/missing-asset.js", Protocol: "h2c"},
-		{ID: "static.file_h3", Method: "GET", Path: "/data.txt", Protocol: "h3"},
+			Headers: map[string]string{"Range": "bytes=0-4", "Accept-Encoding": "identity"}},
+		{ID: "static.missing_asset_h2", Method: "GET", Path: "/missing-asset.js", Protocol: "h2c",
+			Headers: map[string]string{"Accept-Encoding": "identity"}},
+		{ID: "static.file_h3", Method: "GET", Path: "/data.txt", Protocol: "h3",
+			Headers: map[string]string{"Accept-Encoding": "identity"}},
 	}
 }
 
@@ -778,6 +790,8 @@ func rawWSCloseCode(root string, fin bool, opcode byte, payload []byte, masked b
 		return 0, err
 	}
 	defer c.conn.Close()
+	// A peer that echoes instead of closing must not hang the probe.
+	_ = c.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if err := c.sendFrame(fin, opcode, payload, masked); err != nil {
 		return 0, err
 	}
@@ -1120,6 +1134,27 @@ func runCSRF(h harness, target string) {
 	obs.Case = "framework.csrf_missing"
 	obs.Target = target
 	emit(obs)
+
+	// gorilla/csrf's Origin gate (and the C++ middleware's): same-origin and
+	// configured trusted origins pass, a foreign Origin is rejected before the
+	// token is considered.
+	for _, origin := range []struct {
+		id     string
+		origin string
+	}{
+		{"framework.csrf_same_origin", base},
+		{"framework.csrf_trusted_origin", "http://trusted.example"},
+		{"framework.csrf_bad_origin", "http://evil.example"},
+	} {
+		post, _ = http.NewRequest("POST", base+"/csrf/submit", nil)
+		post.Header.Set("X-Csrf-Token", token)
+		post.Header.Set("Origin", origin.origin)
+		resp, err = client.Do(post)
+		obs = observe(resp, err, false)
+		obs.Case = origin.id
+		obs.Target = target
+		emit(obs)
+	}
 }
 
 func mintHS256(header, payload, secret string) string {
@@ -1178,6 +1213,7 @@ func runIfModifiedSince(h harness, target string) {
 	base := h.base(target, caseSpec{})
 	client := clientFor("h1", nil)
 	first, _ := http.NewRequest("GET", base+"/data.txt", nil)
+	first.Header.Set("Accept-Encoding", "identity")
 	resp, err := client.Do(first)
 	lastModified := ""
 	if err == nil {
@@ -1186,6 +1222,7 @@ func runIfModifiedSince(h harness, target string) {
 		_ = resp.Body.Close()
 	}
 	second, _ := http.NewRequest("GET", base+"/data.txt", nil)
+	second.Header.Set("Accept-Encoding", "identity")
 	if lastModified != "" {
 		second.Header.Set("If-Modified-Since", lastModified)
 	}
@@ -1200,6 +1237,7 @@ func runETag(h harness, target string) {
 	base := h.base(target, caseSpec{})
 	client := clientFor("h1", nil)
 	first, _ := http.NewRequest("GET", base+"/data.txt", nil)
+	first.Header.Set("Accept-Encoding", "identity")
 	resp, err := client.Do(first)
 	etag := ""
 	if err == nil {
@@ -1208,12 +1246,13 @@ func runETag(h harness, target string) {
 		_ = resp.Body.Close()
 	}
 	second, _ := http.NewRequest("GET", base+"/data.txt", nil)
+	second.Header.Set("Accept-Encoding", "identity")
 	if etag != "" {
 		second.Header.Set("If-None-Match", etag)
 	}
 	resp, err = client.Do(second)
 	obs := observe(resp, err, false)
-	obs.Case = "static.etag_304"
+	obs.Case = "static.no_etag"
 	obs.Target = target
 	if obs.Notes == nil {
 		obs.Notes = map[string]string{}

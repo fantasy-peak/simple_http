@@ -149,6 +149,15 @@ int main() {
 必须在该线程上调用。关闭池化连接时，请在 context 仍在运行时调用
 `client.shutdown()`。
 
+响应头已解析、但 body 读取失败（超限、帧错误、提前 EOF、解压失败）时，
+`send()` 同时返回 `ec` 和该响应：`status`/`headers` 有效，`body` 可能不完整，
+与 Go 的 `resp` + `Body.Read` 错误组合一致。`status == 0` 表示响应头尚未到达；
+重定向策略错误仍不返回响应。
+
+重定向与 Go 一致：`Referer` 取自跳转前的 URL（HTTPS→HTTP 仅抑制自动推导值，
+显式设置的值逐跳保留）；`Authorization`/`Cookie` 以初始请求主机为基准，在目标
+主机相同或为其子域时保留，不比较 scheme 与端口。
+
 ### WebSocket
 
 ```cpp
@@ -212,7 +221,7 @@ server.router()
 ```
 
 - `{name}` 匹配一个非空段；末尾 `{*rest}` 捕获剩余路径。GET 同时服务 HEAD。
-  已知路径但方法不符返回 405 + `Allow`；`OPTIONS` 自动应答，`OPTIONS *`
+  已知路径但方法不符（包括 `OPTIONS`）返回 405 + `Allow`；`OPTIONS *`
   作用于整个服务器并返回 200。
 - 路由级中间件：`route(method, pattern, {middleware...}, handler)`。
   `group(prefix, middleware, registrar)` 嵌套前缀。
@@ -223,6 +232,8 @@ server.router()
   `require_scope`、`require_role`。
 - 条件请求不是中间件：handler 调用
   `maybe_not_modified(req, res, etag, last_modified)`，返回 true 时跳过 body。
+- `csrf` 对非安全方法另做 gorilla 式 Origin/Referer 校验（`trusted_origins`）；
+  `jwt` 按 RFC 6750 发 challenge；`session` 在响应头发出前落库。
 
 ### 提取与校验
 

@@ -385,15 +385,35 @@ func classifyError(err error, bodyTooLarge bool) string {
 	if errors.As(err, &netError) && netError.Timeout() {
 		return "timeout"
 	}
-	// Mirror the C++ classifier as far as net/http exposes the cause. Keeping
-	// the slugs aligned is what makes an error-path differential meaningful;
-	// anything unmapped stays "other" on both sides.
+	// Shared vocabulary for the differential; derive it from Go's typed errors
+	// first and fall back to text only for net/http errors with no type.
+	var goAway http2.GoAwayError
+	if errors.As(err, &goAway) {
+		return "goaway"
+	}
+	var streamErr http2.StreamError
+	if errors.As(err, &streamErr) {
+		if streamErr.Code == http2.ErrCodeRefusedStream {
+			return "stream_refused"
+		}
+		return "stream_reset"
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		if strings.Contains(strings.ToLower(err.Error()), "proxyconnect") {
+			return "proxy_error"
+		}
+		return "connect"
+	}
+
 	text := strings.ToLower(err.Error())
 	switch {
 	case errors.Is(err, io.ErrUnexpectedEOF):
 		return "connection_reset"
 	case strings.Contains(text, "more than declared content-length"):
 		return "protocol_error"
+	case strings.Contains(text, "proxyconnect") || strings.Contains(text, "proxy authentication"):
+		return "proxy_error"
 	case strings.Contains(text, "connection refused") || strings.Contains(text, "connect:"):
 		return "connect"
 	case strings.Contains(text, "unsupported protocol scheme"):
@@ -416,8 +436,6 @@ func classifyError(err error, bodyTooLarge bool) string {
 		return "stream_refused"
 	case strings.Contains(text, "rst_stream") || strings.Contains(text, "stream error"):
 		return "stream_reset"
-	case strings.Contains(text, "proxyconnect") || strings.Contains(text, "proxy authentication"):
-		return "proxy_error"
 	}
 	return "other"
 }
@@ -637,11 +655,14 @@ func runBodyGroup() error {
 		for index := range payload {
 			payload[index] = byte('a' + index%26)
 		}
-		request, _ := http.NewRequest(http.MethodPut, base+"/echo", bytes.NewReader(payload))
-		// Force chunked framing: the C++ probe streams the file and cannot know
-		// its length up front. The /echo response includes the request headers,
-		// so matching framing is part of matching behavior.
-		request.ContentLength = -1
+		// A pipe has no known length, so net/http streams it chunked just like a
+		// real file upload; no ContentLength override is needed.
+		reader, writer := io.Pipe()
+		go func() {
+			_, _ = writer.Write(payload)
+			_ = writer.Close()
+		}()
+		request, _ := http.NewRequest(http.MethodPut, base+"/echo", reader)
 		request.Header.Set("User-Agent", "diff-probe")
 		resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(request)
 		obs := observeResponse(resp, err, 0)
@@ -1014,7 +1035,10 @@ func runWSGroup() error {
 	// A 101 without Upgrade/Connection must fail the handshake.
 	{
 		if _, _, err := websocket.DefaultDialer.Dial("ws://127.0.0.1:7820/ws/bad-101", nil); err != nil {
-			reason := "protocol_error"
+			reason := "connect_error"
+			if errors.Is(err, websocket.ErrBadHandshake) {
+				reason = "bad_upgrade"
+			}
 			emit(observation{Case: "ws.bad_upgrade", Target: "go", Error: &reason})
 		} else {
 			wsObservation("ws.bad_upgrade", "connected", nil, nil)
