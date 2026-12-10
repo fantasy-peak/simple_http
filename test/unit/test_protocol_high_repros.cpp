@@ -175,14 +175,8 @@ TEST_CASE("repro H-01: empty HTTP/2 DATA frames are not delivered as body chunks
     limits.idle_timeout = std::chrono::milliseconds{0};
 
     corosio::io_context context{1};
-    auto watchdog = [&context]() -> capy::task<> {
-        co_await corosio::delay(std::chrono::milliseconds{1000});
-        context.stop();
-        co_return;
-    };
-    capy::run_async(context.get_executor())(h2::session(std::move(stream), router, limits, "peer", context));
-    capy::run_async(context.get_executor())(watchdog());
-    context.run();
+    run_session_watched(context, std::chrono::milliseconds{1000},
+                        h2::session(std::move(stream), router, limits, "peer", context));
 
     CHECK(done.load());
     CHECK(empty_chunks == 0);
@@ -231,14 +225,8 @@ TEST_CASE("repro H-03: HTTP/2 decodes HEADERS for an already ended stream", "[re
 
     corosio::io_context context{1};
     const auto out = stream.out;
-    auto watchdog = [&context]() -> capy::task<> {
-        co_await corosio::delay(std::chrono::milliseconds{800});
-        context.stop();
-        co_return;
-    };
-    capy::run_async(context.get_executor())(h2::session(std::move(stream), router, limits, "peer", context));
-    capy::run_async(context.get_executor())(watchdog());
-    context.run();
+    run_session_watched(context, std::chrono::milliseconds{800},
+                        h2::session(std::move(stream), router, limits, "peer", context));
 
     CHECK(y_handled.load());
     CHECK(has_headers_on(*out, 3));

@@ -80,8 +80,6 @@ class HpackDecoder {
     // malformed (truncated integer/string, bad index, ...). This is distinct
     // from header_list_too_large(): crossing the list cap is not a compression
     // error, but a malformed block that also crossed it is.
-    bool compression_error() const { return m_compression_error; }
-
     // Dynamic-table entry cap, a belt-and-braces bound on top of the RFC byte
     // accounting (an entry can never be smaller than 32 bytes, so a legitimate
     // table cannot exceed the size limit / 32 entries).

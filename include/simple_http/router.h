@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "simple_http/app_state.h"
+#include "simple_http/core/accept_encoding.h"
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/conditional.h"
 #include "simple_http/core/http_date.h"
@@ -221,7 +222,6 @@ class Router {
 
         RegexRoute route;
         route.methods.assign(methods.begin(), methods.end());
-        route.pattern = full;
         try {
             route.regex = std::regex(full);
         } catch (const std::regex_error &error) {
@@ -319,7 +319,14 @@ class Router {
         if (!key.has_value()) {
             return *this;
         }
-        m_static = StaticMount{std::move(*key), std::move(root), max_bytes};
+        StaticMount mount{std::move(*key), std::move(root), {}, {}, false, max_bytes};
+        std::error_code ec;
+        mount.canonical_root = std::filesystem::weakly_canonical(mount.root, ec);
+        if (!ec) {
+            mount.root_text = mount.canonical_root.string();
+            mount.canonical_ready = true;
+        }
+        m_static = std::move(mount);
         return *this;
     }
 
@@ -366,7 +373,6 @@ class Router {
 
     struct RegexRoute {
         std::vector<Method> methods;
-        std::string pattern;
         std::regex regex;
         Handler handler;
         std::vector<Middleware> middleware;
@@ -416,7 +422,7 @@ class Router {
     }
 
     static void split_pattern(const std::string &pattern, Pattern &route) {
-        split(pattern, route.segments);
+        split_owned(pattern, route.segments);
         for (const auto &segment : route.segments) {
             if (segment.size() >= 2 && segment.front() == '{' && segment.back() == '}') {
                 route.names.push_back(segment.substr(1, segment.size() - 2));
@@ -427,7 +433,9 @@ class Router {
         }
     }
 
-    static void split(std::string_view path, std::vector<std::string> &out) {
+    // Segments are views into `path`, so a request costs one vector allocation
+    // instead of one per segment.
+    static void split(std::string_view path, std::vector<std::string_view> &out) {
         out.clear();
         if (path == "/") {
             return;
@@ -446,6 +454,25 @@ class Router {
         }
     }
 
+    // Registration-time variant that owns the segments.
+    static void split_owned(std::string_view path, std::vector<std::string> &out) {
+        std::vector<std::string_view> parts;
+        split(path, parts);
+        out.assign(parts.begin(), parts.end());
+    }
+
+    static bool segments_equal(const std::vector<std::string> &pattern, const std::vector<std::string_view> &parts) {
+        if (pattern.size() != parts.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < pattern.size(); ++i) {
+            if (std::string_view{pattern[i]} != parts[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static bool method_matches(Method route, Method request) {
         return route == request || (request == Method::Head && route == Method::Get);
     }
@@ -457,7 +484,7 @@ class Router {
 
     const Route *find_route(std::string_view path, Method method,
                             std::vector<std::pair<std::string, std::string>> &params) const {
-        std::vector<std::string> parts;
+        std::vector<std::string_view> parts;
         split(path, parts);
         if (const Route *route = find_in(m_exact, parts, method, params); route != nullptr) {
             return route;
@@ -465,8 +492,8 @@ class Router {
         return find_in(m_templated, parts, method, params);
     }
 
-    static const Route *find_in(const std::vector<Route> &routes, const std::vector<std::string> &parts, Method method,
-                                std::vector<std::pair<std::string, std::string>> &params) {
+    static const Route *find_in(const std::vector<Route> &routes, const std::vector<std::string_view> &parts,
+                                Method method, std::vector<std::pair<std::string, std::string>> &params) {
         // An explicit method always wins over the GET fallback used for HEAD.
         for (const auto &route : routes) {
             if (route.method == method && match_route(route, parts, params)) {
@@ -484,7 +511,7 @@ class Router {
         return nullptr;
     }
 
-    static bool match_route(const Pattern &route, const std::vector<std::string> &parts,
+    static bool match_route(const Pattern &route, const std::vector<std::string_view> &parts,
                             std::vector<std::pair<std::string, std::string>> &params) {
         params.clear();
         const std::size_t count = route.segments.size();
@@ -506,7 +533,7 @@ class Router {
                 return true;
             }
             if (name.empty()) {
-                if (route.segments[i] != parts[i]) {
+                if (std::string_view{route.segments[i]} != parts[i]) {
                     return false;
                 }
             } else {
@@ -522,7 +549,7 @@ class Router {
     }
 
     bool serves_route(Method method, std::string_view path) const {
-        std::vector<std::string> parts;
+        std::vector<std::string_view> parts;
         std::vector<std::pair<std::string, std::string>> params;
         split(path, parts);
         for (const auto &route : m_exact) {
@@ -543,33 +570,13 @@ class Router {
         return false;
     }
 
-    bool path_matches(std::string_view path) const {
-        std::vector<std::string> parts;
-        std::vector<std::pair<std::string, std::string>> params;
-        split(path, parts);
-        for (const auto &route : m_exact) {
-            if (route.segments == parts) {
-                return true;
-            }
-        }
-        for (const auto &route : m_templated) {
-            if (match_route(route, parts, params)) {
-                return true;
-            }
-        }
-        for (const auto &route : m_regex) {
-            if (std::regex_match(path.begin(), path.end(), route.regex)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    std::string allowed(std::string_view path) const {
-        std::vector<std::string> parts;
+    // Returns the Allow value, or nullopt when no route matches this path.
+    std::optional<std::string> allowed(std::string_view path) const {
+        std::vector<std::string_view> parts;
         std::vector<std::pair<std::string, std::string>> params;
         std::vector<Method> methods;
         split(path, parts);
+        bool matched = false;
         auto add_method = [&methods](Method method) {
             for (const Method existing : methods) {
                 if (existing == method) {
@@ -579,21 +586,27 @@ class Router {
             methods.push_back(method);
         };
         for (const auto &route : m_exact) {
-            if (route.segments == parts) {
+            if (segments_equal(route.segments, parts)) {
+                matched = true;
                 add_method(route.method);
             }
         }
         for (const auto &route : m_templated) {
             if (match_route(route, parts, params)) {
+                matched = true;
                 add_method(route.method);
             }
         }
         for (const auto &route : m_regex) {
             if (std::regex_match(path.begin(), path.end(), route.regex)) {
+                matched = true;
                 for (const Method method : route.methods) {
                     add_method(method);
                 }
             }
+        }
+        if (!matched) {
+            return std::nullopt;
         }
 
         std::string out;
@@ -690,9 +703,8 @@ class Router {
                 co_return;
             }
         }
-        if (path_matches(req.path())) {
-            const std::string allow = allowed(req.path());
-            res.header("allow", allow);
+        if (const auto allow = allowed(req.path())) {
+            res.header("allow", *allow);
             if (req.method() == Method::Options) {
                 res.status(status::no_content);
                 co_await res.send({});
@@ -770,29 +782,39 @@ class Router {
         if (relative.empty() || relative == "/") {
             relative = "/index.html";
         }
-        std::error_code ec;
-        const auto root = std::filesystem::weakly_canonical(m_static->root, ec);
-        if (ec) {
-            co_return false;
+        // The canonical root is computed at registration; fall back only when
+        // it could not be resolved then.
+        std::filesystem::path fallback_root;
+        std::string fallback_root_text;
+        const std::filesystem::path *root = &m_static->canonical_root;
+        const std::string *root_text = &m_static->root_text;
+        if (!m_static->canonical_ready) {
+            std::error_code root_ec;
+            fallback_root = std::filesystem::weakly_canonical(m_static->root, root_ec);
+            if (root_ec) {
+                co_return false;
+            }
+            fallback_root_text = fallback_root.string();
+            root = &fallback_root;
+            root_text = &fallback_root_text;
         }
         std::string_view relative_key = relative;
         if (!relative_key.empty() && relative_key.front() == '/') {
             relative_key.remove_prefix(1);
         }
-        auto file = std::filesystem::weakly_canonical(root / relative_key, ec);
+        std::error_code ec;
+        auto file = std::filesystem::weakly_canonical(*root / relative_key, ec);
         if (ec) {
             co_return false;
         }
-        const auto root_text = root.string();
         auto file_text = file.string();
         // A bare string prefix lets a symlink escape into a sibling whose path
-        // merely starts with the root's text ("/srv/www" vs "/srv/www2"). Require
-        // a path-component boundary (or an already-separated root).
-        const auto is_under_root = [&root_text](const std::string &text) {
+        // merely starts with the root's text ("/srv/www" vs "/srv/www2").
+        const auto is_under_root = [root_text](const std::string &text) {
             const auto separator = std::filesystem::path::preferred_separator;
-            return text == root_text ||
-                   (text.size() > root_text.size() && text.compare(0, root_text.size(), root_text) == 0 &&
-                    ((!root_text.empty() && root_text.back() == separator) || text[root_text.size()] == separator));
+            return text == *root_text ||
+                   (text.size() > root_text->size() && text.compare(0, root_text->size(), *root_text) == 0 &&
+                    ((!root_text->empty() && root_text->back() == separator) || text[root_text->size()] == separator));
         };
         if (!is_under_root(file_text)) {
             co_return false;
@@ -806,7 +828,7 @@ class Router {
             if (base.string().find('.') != std::string::npos) {
                 co_return false;
             }
-            file = std::filesystem::weakly_canonical(root / "index.html", ec);
+            file = std::filesystem::weakly_canonical(*root / "index.html", ec);
             if (ec) {
                 co_return false;
             }
@@ -842,11 +864,20 @@ class Router {
                 }
                 return false;
             };
-            if (value_has_token(*accept, "br")) {
+            const AcceptEncoding ae = parse_accept_encoding(*accept);
+            const double br_q = coding_q(ae.br, ae);
+            const double gzip_q = coding_q(ae.gzip, ae);
+            // Highest q wins; ties go to brotli (negotiate_encoding's rule).
+            if (br_q > 0 && br_q >= gzip_q) {
                 (void)try_sibling(".br", "br");
-            }
-            if (!encoding_chosen && (value_has_token(*accept, "gzip") || value_has_token(*accept, "x-gzip"))) {
+                if (!encoding_chosen && gzip_q > 0) {
+                    (void)try_sibling(".gz", "gzip");
+                }
+            } else if (gzip_q > 0) {
                 (void)try_sibling(".gz", "gzip");
+                if (!encoding_chosen && br_q > 0) {
+                    (void)try_sibling(".br", "br");
+                }
             }
         }
         (void)encoding_chosen;
@@ -959,6 +990,9 @@ class Router {
     struct StaticMount {
         std::string prefix;
         std::filesystem::path root;
+        std::filesystem::path canonical_root;
+        std::string root_text;
+        bool canonical_ready = false;
         std::size_t max_bytes = 64 * 1024 * 1024;
     };
 

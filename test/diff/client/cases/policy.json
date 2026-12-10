@@ -367,6 +367,27 @@
     }
   },
   {
+    "id": "policy.redirect_relative_custom_host",
+    "client": {
+      "version": "h1",
+      "max_redirects": 10
+    },
+    "request": {
+      "method": "GET",
+      "path": "/redirect-relative-colon",
+      "headers": [
+        {
+          "name": "host",
+          "value": "custom.example"
+        }
+      ]
+    },
+    "expect": {
+      "status": 200,
+      "body_mode": "exact"
+    }
+  },
+  {
     "id": "policy.cookie_manual_header",
     "client": {
       "version": "h1",

@@ -110,7 +110,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
     using Stream = H3Stream;
     using StreamPtr = std::shared_ptr<Stream>;
 
-    H3Engine(std::shared_ptr<quic::QuicConnection> connection, EngineLimits limits = {})
+    H3Engine(std::shared_ptr<quic::QuicConnection> connection, H3Limits limits = {})
         : m_conn(std::move(connection)), m_context(m_conn->get_executor()), m_limits(std::move(limits)) {
         const corosio::endpoint peer = m_conn->peer().to_corosio();
         m_peer = peer.address().to_string();
@@ -937,7 +937,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         // Rapid Reset (CVE-2023-44487) bound, as in the h2 engine: cap running
         // handlers and queue the excess; a queue past its own bound is excessive
         // load.
-        const std::size_t handler_limit = m_limits.effective_h3_max_concurrent_streams();
+        const std::size_t handler_limit = m_limits.max_concurrent_streams;
         if (handler_limit != 0 && m_active_handlers >= handler_limit &&
             m_dispatch_queue.size() >= m_limits.effective_max_queued_streams()) {
             SIMPLE_HTTP_ERROR_LOG("h3: dispatch queue full ({} handlers, {} queued); refusing stream {}",
@@ -953,7 +953,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
 
     void pump_dispatch() {
         while (!m_dispatch_queue.empty()) {
-            const std::size_t handler_limit = m_limits.effective_h3_max_concurrent_streams();
+            const std::size_t handler_limit = m_limits.max_concurrent_streams;
             if (handler_limit != 0 && m_active_handlers >= handler_limit)
                 break;
             const std::int64_t stream_id = m_dispatch_queue.front();
@@ -1120,7 +1120,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
 
     std::shared_ptr<quic::QuicConnection> m_conn;
     corosio::io_context &m_context;
-    EngineLimits m_limits;
+    H3Limits m_limits;
     Router *m_router{nullptr};
     std::string m_peer;
     std::function<void()> m_done;

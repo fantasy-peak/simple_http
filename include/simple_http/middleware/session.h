@@ -104,6 +104,17 @@ class SessionStore {
     virtual capy::task<LoadResult> load(std::string_view id) = 0;
     virtual capy::task<Error> save(std::string_view id, SessionData data) = 0;
     virtual capy::task<Error> destroy(std::string_view id) = 0;
+
+    // Refresh expiry without rewriting the payload. Stores with a cheaper
+    // in-place update should override this.
+    virtual capy::task<Error> touch(std::string_view id, std::int64_t expires_unix) {
+        auto [ec, data] = co_await load(id);
+        if (ec || !data.has_value()) {
+            co_return ec;
+        }
+        data->expires_unix = expires_unix;
+        co_return co_await save(id, std::move(*data));
+    }
 };
 
 // In-process store. The mutex is the deliberate exception to the per-connection
@@ -118,7 +129,7 @@ class MemorySessionStore final : public SessionStore {
         std::optional<SessionData> out;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            const auto it = m_sessions.find(std::string{id});
+            const auto it = m_sessions.find(id);
             if (it != m_sessions.end()) {
                 if (it->second.expires_unix != 0 && it->second.expires_unix <= now_unix()) {
                     m_sessions.erase(it);
@@ -134,12 +145,16 @@ class MemorySessionStore final : public SessionStore {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             evict_expired();
-            if (m_max_sessions != 0 && m_sessions.size() >= m_max_sessions) {
-                // Bounded memory: drop the oldest entry we can find. A session
-                // store is not a cache; this is a safety valve, not an LRU.
-                m_sessions.erase(m_sessions.begin());
+            if (const auto it = m_sessions.find(id); it != m_sessions.end()) {
+                it->second = std::move(data);
+            } else {
+                if (m_max_sessions != 0 && m_sessions.size() >= m_max_sessions) {
+                    // Bounded memory: drop any entry. A session store is not a
+                    // cache; this is a safety valve, not an LRU.
+                    m_sessions.erase(m_sessions.begin());
+                }
+                m_sessions.emplace(std::string{id}, std::move(data));
             }
-            m_sessions[std::string{id}] = std::move(data);
         }
         co_return Error{};
     }
@@ -147,7 +162,19 @@ class MemorySessionStore final : public SessionStore {
     capy::task<Error> destroy(std::string_view id) override {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            m_sessions.erase(std::string{id});
+            if (const auto it = m_sessions.find(id); it != m_sessions.end()) {
+                m_sessions.erase(it);
+            }
+        }
+        co_return Error{};
+    }
+
+    capy::task<Error> touch(std::string_view id, std::int64_t expires_unix) override {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (const auto it = m_sessions.find(id); it != m_sessions.end()) {
+                it->second.expires_unix = expires_unix;
+            }
         }
         co_return Error{};
     }
@@ -170,7 +197,7 @@ class MemorySessionStore final : public SessionStore {
     }
 
     mutable std::mutex m_mutex;
-    std::unordered_map<std::string, SessionData> m_sessions;
+    std::unordered_map<std::string, SessionData, StringHash, std::equal_to<>> m_sessions;
     std::size_t m_max_sessions{100000};
 };
 
@@ -375,10 +402,14 @@ inline Middleware session(std::shared_ptr<SessionStore> store, SessionConfig con
 
         co_await next();
 
-        // `rolling` promises that activity extends the session's life. That
-        // means refreshing the server-side expiry, not only the browser cookie,
-        // so a read-only request must still persist the loaded session.
-        if (!current->dirty() && !(config.rolling && loaded_existing)) {
+        const std::int64_t expires = config.max_age.count() > 0 ? now_unix() + config.max_age.count() : 0;
+        if (!current->dirty()) {
+            // `rolling` refreshes only the expiry; do not rewrite the payload.
+            if (config.rolling && loaded_existing) {
+                if (auto ec = co_await store->touch(current->id(), expires)) {
+                    SIMPLE_HTTP_ERROR_LOG("session: touch failed: {}", ec.message());
+                }
+            }
             co_return;
         }
         // A rotated id must not leave the old entry resolvable.
@@ -388,7 +419,7 @@ inline Middleware session(std::shared_ptr<SessionStore> store, SessionConfig con
             }
         }
         SessionData out = current->data();
-        out.expires_unix = config.max_age.count() > 0 ? now_unix() + config.max_age.count() : 0;
+        out.expires_unix = expires;
         if (auto ec = co_await store->save(current->id(), std::move(out))) {
             SIMPLE_HTTP_ERROR_LOG("session: save failed: {}", ec.message());
         }

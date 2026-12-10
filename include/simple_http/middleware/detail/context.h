@@ -10,8 +10,4 @@ struct RequestId {
     std::string value;
 };
 
-struct ClientIp {
-    std::string value;
-};
-
 } // namespace simple_http

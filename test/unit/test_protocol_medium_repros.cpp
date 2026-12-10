@@ -129,12 +129,16 @@ TEST_CASE("repro M-201: DATA on a closed stream returns connection credit", "[re
 
     corosio::io_context context{1};
     const auto out = stream.out;
-    auto watchdog = [&context]() -> capy::task<> {
+    std::stop_source stop;
+    auto watchdog = [&context, &stop]() -> capy::task<> {
         co_await corosio::delay(std::chrono::milliseconds{400});
+        stop.request_stop();
+        co_await corosio::delay(std::chrono::milliseconds{20});
         context.stop();
         co_return;
     };
-    capy::run_async(context.get_executor())(h2::session(std::move(stream), router, limits, "peer", context));
+    capy::run_async(context.get_executor(),
+                    stop.get_token())(h2::session(std::move(stream), router, limits, "peer", context));
     capy::run_async(context.get_executor())(watchdog());
     context.run();
 
@@ -174,14 +178,8 @@ TEST_CASE("repro M-202: RST must not credit unread bytes twice", "[repro][h2][me
 
     corosio::io_context context{1};
     const auto out = stream.out;
-    auto watchdog = [&context]() -> capy::task<> {
-        co_await corosio::delay(std::chrono::milliseconds{400});
-        context.stop();
-        co_return;
-    };
-    capy::run_async(context.get_executor())(h2::session(std::move(stream), router, limits, "peer", context));
-    capy::run_async(context.get_executor())(watchdog());
-    context.run();
+    run_session_watched(context, std::chrono::milliseconds{400},
+                        h2::session(std::move(stream), router, limits, "peer", context));
 
     CHECK(read_done.load());
     // The frame bytes are credited once when the stream is reset, not again
@@ -214,14 +212,8 @@ TEST_CASE("repro M-204a: END_STREAM HEADERS with a nonzero content-length is mal
     limits.idle_timeout = std::chrono::milliseconds{0};
     corosio::io_context context{1};
     const auto out = stream.out;
-    auto watchdog = [&context]() -> capy::task<> {
-        co_await corosio::delay(std::chrono::milliseconds{300});
-        context.stop();
-        co_return;
-    };
-    capy::run_async(context.get_executor())(h2::session(std::move(stream), router, limits, "peer", context));
-    capy::run_async(context.get_executor())(watchdog());
-    context.run();
+    run_session_watched(context, std::chrono::milliseconds{300},
+                        h2::session(std::move(stream), router, limits, "peer", context));
 
     CHECK(handled.load());
     CHECK(body_ec == std::errc::protocol_error);
@@ -255,14 +247,8 @@ TEST_CASE("repro M-204b: trailers END_STREAM with a short body is malformed", "[
     limits.idle_timeout = std::chrono::milliseconds{0};
     corosio::io_context context{1};
     const auto out = stream.out;
-    auto watchdog = [&context]() -> capy::task<> {
-        co_await corosio::delay(std::chrono::milliseconds{300});
-        context.stop();
-        co_return;
-    };
-    capy::run_async(context.get_executor())(h2::session(std::move(stream), router, limits, "peer", context));
-    capy::run_async(context.get_executor())(watchdog());
-    context.run();
+    run_session_watched(context, std::chrono::milliseconds{300},
+                        h2::session(std::move(stream), router, limits, "peer", context));
 
     CHECK(body_ec == std::errc::protocol_error);
     CHECK_FALSE(has_rst(*out, 1, h2::H2_PROTOCOL_ERROR));
@@ -287,14 +273,8 @@ TEST_CASE("repro M-205: a complete response resets the stream with NO_ERROR", "[
     limits.idle_timeout = std::chrono::milliseconds{0};
     corosio::io_context context{1};
     const auto out = stream.out;
-    auto watchdog = [&context]() -> capy::task<> {
-        co_await corosio::delay(std::chrono::milliseconds{300});
-        context.stop();
-        co_return;
-    };
-    capy::run_async(context.get_executor())(h2::session(std::move(stream), router, limits, "peer", context));
-    capy::run_async(context.get_executor())(watchdog());
-    context.run();
+    run_session_watched(context, std::chrono::milliseconds{300},
+                        h2::session(std::move(stream), router, limits, "peer", context));
 
     CHECK(has_rst(*out, 1, 0)); // NO_ERROR
     CHECK_FALSE(has_rst(*out, 1, h2::H2_CANCEL));
@@ -314,14 +294,8 @@ TEST_CASE("M-206a: WU=0 follows Go's stream-error rule", "[repro][h2][medium][go
     limits.idle_timeout = std::chrono::milliseconds{0};
     corosio::io_context context{1};
     const auto out = stream.out;
-    auto watchdog = [&context]() -> capy::task<> {
-        co_await corosio::delay(std::chrono::milliseconds{200});
-        context.stop();
-        co_return;
-    };
-    capy::run_async(context.get_executor())(h2::session(std::move(stream), router, limits, "peer", context));
-    capy::run_async(context.get_executor())(watchdog());
-    context.run();
+    run_session_watched(context, std::chrono::milliseconds{200},
+                        h2::session(std::move(stream), router, limits, "peer", context));
 
     // Go's frame parser turns increment 0 into a stream error before the
     // idle-stream check, so the stream is reset and no GOAWAY is sent.
@@ -350,14 +324,8 @@ TEST_CASE("M-206b: PRIORITY size error matches Go's connection-level handling", 
     limits.idle_timeout = std::chrono::milliseconds{0};
     corosio::io_context context{1};
     const auto out = stream.out;
-    auto watchdog = [&context]() -> capy::task<> {
-        co_await corosio::delay(std::chrono::milliseconds{300});
-        context.stop();
-        co_return;
-    };
-    capy::run_async(context.get_executor())(h2::session(std::move(stream), router, limits, "peer", context));
-    capy::run_async(context.get_executor())(watchdog());
-    context.run();
+    run_session_watched(context, std::chrono::milliseconds{300},
+                        h2::session(std::move(stream), router, limits, "peer", context));
 
     // RFC 9113 §6.3 asks for a stream error, but Go's frame parser returns a
     // connection error and the existing conformance suite pins that behavior.
@@ -441,14 +409,8 @@ TEST_CASE("repro M-206d: trailers without END_STREAM are a stream error", "[repr
     limits.idle_timeout = std::chrono::milliseconds{0};
     corosio::io_context context{1};
     const auto out = stream.out;
-    auto watchdog = [&context]() -> capy::task<> {
-        co_await corosio::delay(std::chrono::milliseconds{300});
-        context.stop();
-        co_return;
-    };
-    capy::run_async(context.get_executor())(h2::session(std::move(stream), router, limits, "peer", context));
-    capy::run_async(context.get_executor())(watchdog());
-    context.run();
+    run_session_watched(context, std::chrono::milliseconds{300},
+                        h2::session(std::move(stream), router, limits, "peer", context));
 
     CHECK(has_rst(*out, 1, h2::H2_PROTOCOL_ERROR));
 }
@@ -484,14 +446,8 @@ TEST_CASE("repro M-207: SETTINGS initial-window change must not overflow a strea
     limits.idle_timeout = std::chrono::milliseconds{0};
     corosio::io_context context{1};
     const auto out = stream.out;
-    auto watchdog = [&context]() -> capy::task<> {
-        co_await corosio::delay(std::chrono::milliseconds{300});
-        context.stop();
-        co_return;
-    };
-    capy::run_async(context.get_executor())(h2::session(std::move(stream), router, limits, "peer", context));
-    capy::run_async(context.get_executor())(watchdog());
-    context.run();
+    run_session_watched(context, std::chrono::milliseconds{300},
+                        h2::session(std::move(stream), router, limits, "peer", context));
 
     CHECK(goaway_code(*out) == h2::H2_FLOW_CONTROL_ERROR);
 }
@@ -796,6 +752,8 @@ TEST_CASE("repro M-503: h2 starts with Go's 100-stream cap", "[repro][client][h2
             }
         }
         session->close();
+        // Let the parked requests observe the close before stopping the loop.
+        co_await corosio::delay(std::chrono::milliseconds{20});
         context.stop();
         co_return;
     };
@@ -858,6 +816,8 @@ TEST_CASE("repro M-507: waiting for the h2 write lock is not a body timeout", "[
         usable = session->usable();
         gate->store(true);
         session->close();
+        // Let the parked requests observe the close before stopping the loop.
+        co_await corosio::delay(std::chrono::milliseconds{20});
         context.stop();
         co_return;
     };
@@ -895,6 +855,8 @@ TEST_CASE("repro M-506: max_header_bytes=0 means no h2 header-list limit", "[rep
         status = response.status;
         fields = response.headers.fields().size();
         session->close();
+        // Let the parked requests observe the close before stopping the loop.
+        co_await corosio::delay(std::chrono::milliseconds{20});
         context.stop();
         co_return;
     };

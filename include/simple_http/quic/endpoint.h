@@ -217,7 +217,6 @@ template <typename ConnectionType> class SharedCidRegistry {
 class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
   public:
     using Connection = QuicConnection;
-    using executor_type = corosio::io_context &;
 
     // What to do with a connection once it exists. The server supplies this; it
     // is where the HTTP/3 engine is built, which is what keeps this file free of
@@ -281,8 +280,6 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
         capy::run_async(m_context.get_executor(), m_stop.get_token())(receive_loop(self));
         capy::run_async(m_context.get_executor(), m_stop.get_token())(send_loop(std::move(self)));
     }
-
-    executor_type get_executor() const { return m_context; }
 
     // Stop listening. Connections are left alone; use shutdown_connections()
     // first to wind them down. In model A this runs on the endpoint's
@@ -854,23 +851,25 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
     }
 
     static capy::task<> send_loop(std::shared_ptr<QuicEndpoint> self) {
+        // Reused across batches to avoid per-batch allocations. The items must
+        // stay alive and unmoved until send() completes: its iovecs point into
+        // them.
+        std::vector<SendItem> inflight;
+        inflight.reserve(kSendBatch);
+        std::vector<UdpSendItem> batch;
+        batch.reserve(kSendBatch);
         for (;;) {
             if (self->m_closed && self->m_send_queue.empty())
                 break;
 
             if (!self->m_send_queue.empty()) {
-                // Move a batch out of the queue. The items must stay alive and
-                // unmoved until send() completes: its iovecs point into them.
-                // deque guarantees references to existing elements survive
-                // push_back, and nothing else pops these while we own them.
-                std::vector<SendItem> inflight;
-                inflight.reserve(kSendBatch);
+                inflight.clear();
                 while (!self->m_send_queue.empty() && inflight.size() < kSendBatch) {
                     inflight.push_back(std::move(self->m_send_queue.front()));
                     self->m_send_queue.pop_front();
                 }
 
-                std::vector<UdpSendItem> batch(inflight.size());
+                batch.resize(inflight.size());
                 for (std::size_t i = 0; i < inflight.size(); ++i) {
                     std::memcpy(&batch[i].address, inflight[i].to.data(), inflight[i].to.size());
                     batch[i].address_length = static_cast<socklen_t>(inflight[i].to.size());

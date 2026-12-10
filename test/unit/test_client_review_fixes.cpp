@@ -627,14 +627,14 @@ TEST_CASE("client: plaintext proxy requests use absolute-form", "[review][client
     Headers headers;
     headers.add("accept", "*/*");
     std::string request;
-    CHECK(detail::build_h1_request(request, Method::Get, "/echo?q=1", "example.com:80", headers, "", true,
+    CHECK(detail::build_h1_request(request, Method::Get, "/echo?q=1", "example.com:80", headers, 0, true,
                                    "http://example.com:80/echo?q=1", "Basic dXNlcjpwYXNz") == Error{});
     CHECK(request.starts_with("GET http://example.com:80/echo?q=1 HTTP/1.1\r\n"));
     CHECK(request.find("\r\nhost: example.com:80\r\n") != std::string::npos);
     CHECK(request.find("\r\nproxy-authorization: Basic dXNlcjpwYXNz\r\n") != std::string::npos);
 
     std::string origin;
-    CHECK(detail::build_h1_request(origin, Method::Get, "/echo", "example.com", headers, "", true) == Error{});
+    CHECK(detail::build_h1_request(origin, Method::Get, "/echo", "example.com", headers, 0, true) == Error{});
     CHECK(origin.starts_with("GET /echo HTTP/1.1\r\n"));
 
     {

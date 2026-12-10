@@ -106,13 +106,6 @@ inline bool value_has_token(std::string_view value, std::string_view token) noex
     }
 }
 
-// Compatibility alias for the pre-consolidation two-argument spelling that
-// content_encoding.h exposed. proto/headers.h keeps the `Headers`-based overload
-// of the same name, so both call shapes resolve.
-inline bool header_has_token(std::string_view value, std::string_view token) noexcept {
-    return value_has_token(value, token);
-}
-
 // Hop-by-hop fields that must not be forwarded (RFC 9110 §7.6.1), plus the
 // h2c upgrade's `http2-settings` (RFC 7540 §3.2.2.2). Field names are expected
 // lowercased, which is how Headers stores them.

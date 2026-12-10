@@ -793,15 +793,28 @@ int main(int argc, char **argv) {
         .certificate_chain_file = cert, .private_key_file = key, .alpn_http2 = false, .mutual = true, .ca_file = ca};
     auto mtls = make_listener(std::move(mtls_cfg), true, base);
 
-    bool ok = !sniff->server.start() && !h2c->server.start() && !h1->server.start() && !tls->server.start() &&
-              !mtls->server.start();
+    bool ok = true;
+    const auto start_listener = [&ok](const char *name, http::Server &server) {
+        if (const auto ec = server.start()) {
+            std::cerr << "diff server cpp: " << name << " failed to start: " << ec.message() << "\n";
+            ok = false;
+        }
+    };
+    start_listener(":7820 sniff", sniff->server);
+    start_listener(":7821 h2c", h2c->server);
+    start_listener(":7824 h1", h1->server);
+    start_listener(":7822 tls", tls->server);
+    start_listener(":7825 mtls", mtls->server);
+    if (!ok) {
+        return 1;
+    }
     sniff->options->proxy_context = &sniff->server.context();
     h2c->options->proxy_context = &h2c->server.context();
     h1->options->proxy_context = &h1->server.context();
     tls->options->proxy_context = &tls->server.context();
     mtls->options->proxy_context = &mtls->server.context();
 
-    std::cout << "diff server cpp: :7820 sniff :7821 h2c :7822 tls :7824 h1 :7825 mtls (ok=" << ok << ")\n";
+    std::cout << "diff server cpp: :7820 sniff :7821 h2c :7822 tls :7824 h1 :7825 mtls\n";
 
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
     http::ServerConfig h3_cfg;
@@ -815,15 +828,13 @@ int main(int argc, char **argv) {
     h3_cfg.quic.tls.private_key_file = key;
     h3_cfg.quic.h3_limits.max_body_bytes = 1024 * 1024;
     auto h3 = make_listener(std::move(h3_cfg), false, base);
-    const bool h3_ok = !h3->server.start();
-    h3->options->proxy_context = &h3->server.context();
-    std::cout << "diff server cpp: :7823 tcp+udp h3 (ok=" << h3_ok << ")\n";
-    ok = ok && h3_ok;
-#endif
-
-    if (!ok) {
+    if (const auto ec = h3->server.start()) {
+        std::cerr << "diff server cpp: :7823 tcp+udp h3 failed to start: " << ec.message() << "\n";
         return 1;
     }
+    h3->options->proxy_context = &h3->server.context();
+    std::cout << "diff server cpp: :7823 tcp+udp h3\n";
+#endif
     std::fflush(stdout);
     std::cout << "READY diff-server-cpp\n";
     std::fflush(stdout);

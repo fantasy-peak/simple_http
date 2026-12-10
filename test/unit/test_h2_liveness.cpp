@@ -226,6 +226,7 @@ TEST_CASE("h2: outbound high-water mark parks a producer", "[h2][flow]") {
     auto session = [&]() -> capy::task<> { co_await h2::session(std::move(stream), router, limits, "peer", context); };
     bool parked = false;
     bool finished = false;
+    std::stop_source stop;
     auto driver = [&]() -> capy::task<> {
         co_await corosio::delay(std::chrono::milliseconds{200});
         parked = !handler_done && out->empty();
@@ -235,10 +236,12 @@ TEST_CASE("h2: outbound high-water mark parks a producer", "[h2][flow]") {
             co_await corosio::delay(std::chrono::milliseconds{10});
         }
         finished = handler_done;
+        stop.request_stop();
+        co_await corosio::delay(std::chrono::milliseconds{20});
         context.stop();
     };
 
-    capy::run_async(context.get_executor())(session());
+    capy::run_async(context.get_executor(), stop.get_token())(session());
     capy::run_async(context.get_executor())(driver());
     context.run();
 

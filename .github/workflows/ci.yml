@@ -84,7 +84,7 @@ jobs:
       # need h2spec/h3spec/Autobahn/h2load-with-HTTP3 and are run manually or
       # in the dedicated external jobs; the rest are self-contained here.
       - name: All self-contained suites
-        run: test/run.sh full --exclude-suites conformance,stress \
+        run: test/run.sh --suites unit,e2e,openapi,client-diff,server-diff,0rtt,concurrency \
           --jobs "$XMAKE_JOBS" --parallel 3
 
       # Deterministic ASan/UBSan mutation smoke, not a coverage-guided

@@ -31,6 +31,7 @@
 #include "simple_http/core/types.h"
 #include "simple_http/core/version.h"
 #include "simple_http/detail/async_queue.h"
+#include "simple_http/detail/stream_util.h"
 #include "simple_http/engine/h2/h2_frame.h"
 #include "simple_http/engine/h2/hpack_decode.h"
 #include "simple_http/engine/h2/hpack_encoder.h"
@@ -71,15 +72,8 @@ struct H2UpgradeRequest {
 namespace detail {
 
 template <ByteStream Stream> capy::task<Result<>> h2_write_all(Stream &stream, std::string_view bytes) {
-    while (!bytes.empty()) {
-        auto [ec, written] = co_await stream.write_some(capy::const_buffer(bytes.data(), bytes.size()));
-        if (ec) {
-            co_return Result<>{ec};
-        }
-        if (written == 0) {
-            co_return Result<>{make_error_code(std::errc::broken_pipe)};
-        }
-        bytes.remove_prefix(written);
+    if (const auto ec = co_await ::simple_http::detail::stream_write_all(stream, bytes)) {
+        co_return Result<>{ec};
     }
     co_return Result<>{};
 }
@@ -196,7 +190,6 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     H2Connection(const H2Connection &) = delete;
     H2Connection &operator=(const H2Connection &) = delete;
 
-    [[nodiscard]] std::uint32_t peer_max_frame_size() const noexcept { return m_peer_max_frame_size; }
     [[nodiscard]] std::uint32_t effective_max_frame_size() const noexcept {
         return std::clamp(m_limits.max_frame_size, h2_default_max_frame_size, h2_max_frame_size_limit);
     }

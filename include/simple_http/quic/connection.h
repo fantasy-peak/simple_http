@@ -318,8 +318,6 @@ class QuicTimer {
         capy::run_async(m_context.get_executor(), m_stop.get_token())(wait_deadline(m_deadline, m_handler));
     }
 
-    void expires_after(duration delay) { expires_at(clock_type::now() + delay); }
-
     void cancel() {
         if (m_armed) {
             m_armed = false;
@@ -427,11 +425,6 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
     // QUIC has no port of its own to report, so the current (possibly
     // migrated) UDP remote stands in.
     [[nodiscard]] Endpoint peer() const { return m_remote; }
-
-    // The native SSL for the request/handler seam. The old tree wrapped it in
-    // SslHandle; this tree has no Asio transport header to define that type,
-    // and the corosio h3 engine consumes the SSL directly.
-    [[nodiscard]] SSL *tls_handle() const { return m_crypto.ssl(); }
 
     // Whether the QUIC handshake completed (ngtcp2's view, which is what its
     // stream limits are keyed to).

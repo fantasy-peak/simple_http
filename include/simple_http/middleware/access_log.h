@@ -47,9 +47,6 @@ inline Middleware access_log() {
         if (const auto id = req.get_request_state<RequestId>()) {
             attrs.emplace_back("request_id", id->value);
         }
-        if (const auto ip = req.get_request_state<ClientIp>()) {
-            attrs.emplace_back("client_ip", ip->value);
-        }
         if (const auto fields = req.get_request_state<LogFields>()) {
             for (const auto &[key, value] : fields->kv) {
                 attrs.emplace_back(key, value);

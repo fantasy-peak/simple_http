@@ -196,7 +196,7 @@ engine（h1 / h2 / h3）
 - h2 响应输出有本地出站高/低水位预算（生产者在高水位等待）、writer
   `write_timeout` 与 compaction；h3 用未 ACK 的 `out_bytes` 反压。
 - WebSocket 的入站数据在 h2 走按帧计数的有界 `ByteQueue`；h1 是 pull 读。
-- 所有入口都有上限：`H1Limits`/`H2Limits`/`EngineLimits` 的 header/body、
+- 所有入口都有上限：`H1Limits`/`H2Limits`/`H3Limits` 的 header/body、
   SSE 行长、multipart part、WebSocket 消息大小。
 
 ### 3.4 生命周期与所有权
@@ -579,10 +579,9 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 | `H2Limits::body_queue_frames` | 16 |
 | `H2Limits::websocket_compression` | false |
 | `H2Limits::websocket_max_message_bytes` | 16 MiB（0 使用默认值） |
-| `EngineLimits::idle_timeout` | 120 s（h3） |
-| `EngineLimits::h2_max_concurrent_streams` | 200 |
-| `EngineLimits::h2_max_frame_size` | 16384 |
-| `EngineLimits::h2_initial_window` | 65535 |
+| `H3Limits::max_header_bytes` | 64 KiB |
+| `H3Limits::max_body_bytes` | 64 MiB |
+| `H3Limits::max_concurrent_streams` | 200 |
 
 ---
 
@@ -733,10 +732,11 @@ test/fuzz/run.sh --libfuzzer --time 60
 ### 7.5 CI
 
 `.github/workflows/ci.yml`：`xmake f -y -m release`，然后
-`test/run.sh full --exclude-suites conformance,stress`，再跑
-`test/fuzz/run.sh`（默认 20k 次/目标的 ASan/UBSan 确定性变异 smoke，不是
-libFuzzer campaign）。CI 不跑外部 conformance/stress、sanitizer 套件、
-coverage、libFuzzer、format check、clang-tidy、CMake 构建。
+`test/run.sh --suites unit,e2e,openapi,client-diff,server-diff,0rtt,concurrency
+--jobs "$XMAKE_JOBS" --parallel 3`，再跑 `test/fuzz/run.sh`（默认 20k 次/目标的
+ASan/UBSan 确定性变异 smoke，不是 libFuzzer campaign）。CI 不跑外部
+conformance/stress、sanitizer 套件、coverage、libFuzzer、format check、
+clang-tidy、CMake 构建。
 
 ---
 
