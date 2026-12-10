@@ -3,7 +3,7 @@
 面向参与本工程的 AI / 协作者的工程说明。内容以当前源码、构建脚本和测试为准。
 头文件注释、README 或本文与代码冲突时以代码为准，并顺手修正文档。
 
-- 最后核对：2026-12-08
+- 最后核对：2026-12-11
 - 版本：`0.9.2`（`include/simple_http/core/version.h`）
 
 ---
@@ -117,7 +117,7 @@ include/
     quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（宏门控）
 test/
   support/ws_test_support.h         测试用 router.ws 兼容包装
-  unit/                             Catch2 单测（512 个 TEST_CASE）
+  unit/                             Catch2 单测（530 个 TEST_CASE）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/…）
   fixtures/conformance_server.cpp   外部合规/压力夹具
@@ -296,13 +296,28 @@ router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
   `static_files` / `fallback` / `host` / `group` / `use`。
 - `use()` 按注册顺序嵌套；`Next` 调用剩余链。
 - `{name}` 匹配非空段，末尾 `{*rest}` 捕获剩余路径；GET 隐含 HEAD；
-  方法不符返回 405 + `Allow`，`OPTIONS` 自动 204；`OPTIONS *` 作用于整个
-  服务器，在路由和中间件之前直接返回 200。
+  方法不符（含 `OPTIONS`）返回 405 + `Allow`（与 net/http 一致，不自动
+  应答 OPTIONS）；`OPTIONS *` 作用于整个服务器，在路由和中间件之前直接返回 200。
 - 内置中间件（`simple_http::middleware`）：`access_log`、`request_id`、
   `recovery`、`timeout`、`basic_auth`、`real_ip`、`clean_path`、
   `strip_prefix`、`redirect_slashes`、`secure_headers`、`cors`
   （或 `server.cors(cfg)`）、`compression`、`request_decompression`、`rate_limit`、
-  `session`、`csrf`、`jwt`、`require_scope`、`require_role`。
+  `session`、`csrf`、`etag`、`jwt`、`require_scope`、`require_role`。
+- `middleware::cors` 语义对齐 rs/cors：默认 `allow_methods={GET,POST,HEAD}`、
+  `allow_headers={accept,content-type,x-requested-with}`；preflight 对 Origin、
+  method、headers 全有或全无校验，回显请求的 method/headers；`allow_origin_fn`
+  替代 `allow_origins`；`expose_headers` 规范化大小写；`max_age<0` 发 `0`；
+  支持 `options_passthrough`/`options_success_status`/`allow_private_network`。
+  唯一保留的偏差：空 allowlist 或含 `*` 的 allowlist 与 credentials 同时使用
+  时一律 fail-closed（rs/cors 会发 `*` + credentials，浏览器不允许；镜像任意
+  Origin 则会放开所有站点的凭据请求）。
+- `middleware::csrf`：double-submit，另做 gorilla/csrf 式 Origin/Referer 校验
+  （`trusted_origins`）；明文请求跳过 Referer 要求；仍只读 header、不读表单。
+- `middleware::jwt`：按 RFC 6750 发 challenge——缺凭据/错误 scheme 只发
+  `Bearer`，无效 token 发 `error="invalid_token"`，权限不足 403 +
+  `error="insufficient_scope"`。
+- `middleware::session`：在响应头发出前落库，客户端看到响应时即可读到会话；
+  流式响应开始后再改会话只能尽力保存。
 - WS 升级是普通路由 + `WebSocketUpgrade`：h1 方法为 `Get`，h2 extended
   CONNECT 为 `Connect`，两者都置 `req.is_websocket()`。路由应显式注册
   `{Method::Get, Method::Connect}`；普通 GET 由 handler 自行回 426。
@@ -435,7 +450,9 @@ auto [st_ec, stream] = co_await client.open_stream(url, StreamOptions{});
 - `RequestBuilder`：`header`、`content_type`、`basic_auth`、`bearer_auth`、
   `body`、`max_body_bytes`、`timeout`、`version`、`allow_zero_rtt`、`send`。
 - `send()` 返回 `Result<ClientResponse>`；自动跟随重定向、Cookie、状态码重试、
-  自动解压（默认只 gzip）。没有 `.json(...)`。
+  自动解压（默认只 gzip）。没有 `.json(...)`。响应头已解析、body 读取失败时
+  `ec` 与 `ClientResponse` 同时返回（`status`/`headers` 有效，`body` 可能不完整，
+  与 Go 的 `resp` + `Body.Read` 错误一致）；`status == 0` 表示头未到达。
 - `ClientResponse`：`status`、`version`、`headers`、`body`、`uncompressed`、
   `used_zero_rtt`、`ok()`、`header()`。
 - 流式入口：`open_stream` → `ClientStream`（`write` / `finish` /
@@ -445,10 +462,16 @@ auto [st_ec, stream] = co_await client.open_stream(url, StreamOptions{});
   剥离 `content-encoding`/`content-length`；调用方自己设置 `Accept-Encoding`
   时按原始字节返回。
 - 取消：请求绑定调用方的 `std::stop_token`；被中止的连接不复用。
+- 重定向：`Referer` 按 net/http `refererForURL`（显式值逐跳保留，https→http 只抑制
+  自动推导值）；
+  `Authorization`/`Cookie`/`Proxy-Authorization` 按 Go 的 host/子域规则转发
+  （忽略 scheme 与端口）；301/302/303 的非 GET/HEAD 转 GET 并清除 body 头。
 - 代理：`ProxyConfig{kind=Http|Socks5,...}` + `no_proxy`（CIDR、IP、
   `*.domain`/`.domain`、`host:port`）。明文 HTTP（含 SSE/stream）经 HTTP 代理
   走 absolute-form；TLS、h2、WS 走 CONNECT。
 - `Client::shutdown()` 关闭池化连接与 h2 会话；调用时 context 应仍在运行。
+- h1 池化连接：请求体写失败时给常驻 reader 100ms 让已到达的响应（如早拒
+  413）先完成，再报 `broken_pipe`（对齐 Go `persistConn` 的 response/write 竞争）。
 
 ### 4.7 OpenAPI / 数据 / 其他
 
@@ -469,14 +492,17 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 - 一个 descriptor 挂多个 method 时 operationId 自动加 `_<method>` 后缀；
   `Method::Connect`（WebSocket 升级）不是合法的 OAS path-item key，不写入文档。
 - JSON 辅助：`json.h` 的 `async_read_json_body` / `async_write_json`；错误体：
-  `error_body.h` 的 `JsonError` / `ProblemDetails`。
+  `error_body.h` 的 `JsonError` / `ProblemDetails`。`JsonError::details` 按 JSON
+  字符串转义；已序列化的数组/对象放 `details_json`，原样输出（校验错误用它）。
 - multipart：
   - 服务端整块：`MultipartForm` 解析（`multipart.h`）；
   - 服务端增量：`MultipartStreamParser` / `read_multipart_stream`；
   - 客户端流式上传：`client/multipart_stream.h` 的 `MultipartStreamWriter`。
 - 上传：`upload.h` 的 `async_read_body_to_file`（corosio 异步文件写入）。
 - 静态文件：`router.static_files(prefix, root, max_bytes)`；按块异步流式发送；支持
-  `index.html` SPA 回退与 `.br` / `.gz` 预压缩兄弟文件。
+  `index.html` SPA 回退与 `.br` / `.gz` 预压缩兄弟文件。静态挂载也参与 405
+  判定：非 GET/HEAD 命中挂载前缀时返回 405 + `Allow: GET, HEAD`（与 net/http
+  的方法模式一致），GET/HEAD 仍落到静态阶段。
 - 反代：HTTP 用 `make_http_reverse_proxy(HttpReverseProxyTarget{...})`（缓冲式，
   响应 cap 64 MiB）；WebSocket 用
   `make_websocket_reverse_proxy(WebSocketReverseProxyTarget{...})`，走字节透明
@@ -503,6 +529,10 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 - handler 返回后 drain 未读 body 以复用连接，上限 256 KiB（与 Go 一致）。
   一次性响应在写头前 drain 未读的 chunked body；超过上限时响应头直接带
   `Connection: close`。流式响应仍在 handler 返回后决定。
+- 响应已发出但请求体未读完（早拒 413/400/431、handler 未读 body）时按 Go
+  `body.Close`/`closeWriteAndWait` 处理：声明剩余 ≤ `drain_limit_bytes` 先 drain；
+  否则 `shutdown_send` half-close 后等待 `rst_avoidance_delay`（默认 500ms）
+  再 close，避免 RST 丢弃响应。body 已读完的 `Connection: close` 不等待。
 - h1 的响应字节与 WebSocket 101 共用一个写协程串行化。
 - 响应头序列化会丢弃非法 name/value 与 hop-by-hop 字段。
 
@@ -568,6 +598,7 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 | `H1Limits::max_header_bytes` | 64 KiB（431） |
 | `H1Limits::max_body_bytes` | 64 MiB（413）；0 = 不限 |
 | `H1Limits::drain_limit_bytes` | 256 KiB |
+| `H1Limits::rst_avoidance_delay` | 500 ms（未读 body 时 half-close 后的等待） |
 | `H1Limits::websocket_max_message_bytes` | 16 MiB |
 | `H2Limits::idle_timeout` | 120 s（仅无 open stream 时；≤ 0 禁用） |
 | `H2Limits::write_timeout` | 30 s（≤ 0 禁用） |
@@ -652,7 +683,7 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（512 个 `TEST_CASE`，59,507 断言） |
+| `unit` | fast | Catch2 单测（530 个 `TEST_CASE`，59,585 断言） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |
@@ -680,6 +711,10 @@ test/run.sh unit '[h2]'
 - **server-diff**（`test/diff/server/`）：Go 探针分别打 C++ 与 Go 参考服务端。
   组：`routing`、`body`、`semantics`、`middleware`、`framework`、`static`、
   `ws`、`raw`、`h2raw`、`h3raw`。h3raw 用 aioquic 发畸形 h3 字段。
+  Go 参考端直接用 `net/http.ServeMux` 的方法+通配符模式与 `http.FileServer`，
+  不手写路由/405/Allow；中间件用 `rs/cors`、`unrolled/secure`、
+  `gorilla/sessions`、`gorilla/csrf`、`golang-jwt/jwt`、`x/time/rate`。
+  路由的 405/Allow 与 net/http 一致；错误体正文不逐字节比较，只比较状态与标准头。
 - **0rtt**（`test/diff/0rtt/`）：C++/quic-go 双向互打，覆盖双方开关 0-RTT、
   拒绝与丢包回退。
 - 未登记的差异失败；合法差异登记在 `test/diff/known_diffs.json` 并写 RFC 依据。
@@ -815,6 +850,9 @@ clang-tidy、CMake 构建。
 - 明文 HTTP（含 SSE/stream）经 HTTP 代理走 absolute-form；TLS、h2、WS 走
   CONNECT。
 - CORS 不覆盖 WebSocket 升级；Host 路由只作用于 HTTP dispatch。
+- 客户端 `open_stream` / `open_sse` 仅 HTTP/1.1（明文或 TLS ALPN
+  `http/1.1`），`StreamOptions` 没有版本选择；只有 `send()` 支持 h1/h2/h3。
+  客户端 WebSocket 同样仅 h1（h2 RFC 8441 客户端未实现）。
 - JWT 只验证 HS256/RS256/ES256，`aud` 单字符串，无自动 JWKS 刷新。
 - 请求解压默认关闭；只支持单个 gzip/br coding。客户端自动解压默认只 gzip。
 - 文件 helper、上传和 streaming multipart 通过 `corosio::stream_file` 异步读写

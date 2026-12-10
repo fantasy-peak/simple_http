@@ -159,11 +159,13 @@ TEST_CASE("cors: a plain OPTIONS is not a preflight", "[cors]") {
     add_origin(req); // Origin, but no Access-Control-Request-Method
     auto writer = dispatch(router, req);
 
-    CHECK(writer->last_status == status::ok); // the route ran
+    // rs/cors only treats OPTIONS + Access-Control-Request-Method as a
+    // preflight; a bare OPTIONS is an ordinary cross-origin request.
+    CHECK(writer->last_status == status::ok);
     CHECK(ran);
     CHECK_FALSE(writer->sent_bodyless);
-    // It is still an ordinary cross-origin request, so the headers are added.
     CHECK(writer->header(field::access_control_allow_origin) == "*");
+    CHECK(writer->header(field::vary) == "Origin");
 }
 
 // --- the Origin gate --------------------------------------------------------
@@ -178,7 +180,8 @@ TEST_CASE("cors: no Origin means no CORS headers", "[cors]") {
 
     CHECK(ran);
     CHECK_FALSE(writer->has_header(field::access_control_allow_origin));
-    CHECK_FALSE(writer->has_header(field::vary));
+    // rs/cors always varies on Origin, even when no grant is emitted.
+    CHECK(writer->header(field::vary) == "Origin");
 }
 
 TEST_CASE("cors: an empty Origin is ignored", "[cors]") {
@@ -208,8 +211,8 @@ TEST_CASE("cors: an actual request gets the headers and the route still runs", "
     CHECK(writer->last_body == "real");
     CHECK(ran);
     CHECK(writer->header(field::access_control_allow_origin) == "*");
-    // "*" makes the reply origin-independent, so Vary would only fragment caches.
-    CHECK_FALSE(writer->has_header(field::vary));
+    // rs/cors always varies on Origin, even for "*".
+    CHECK(writer->header(field::vary) == "Origin");
     CHECK_FALSE(writer->has_header(field::access_control_allow_credentials));
 }
 
@@ -275,7 +278,7 @@ TEST_CASE("cors: an unlisted origin gets no headers but the route still runs", "
     CHECK(ran);
     CHECK(writer->last_status == status::ok);
     CHECK_FALSE(writer->has_header(field::access_control_allow_origin));
-    CHECK_FALSE(writer->has_header(field::vary));
+    CHECK(writer->header(field::vary) == "Origin");
 }
 
 TEST_CASE("cors: a disallowed-origin preflight is 204 without headers", "[cors]") {
@@ -313,7 +316,7 @@ TEST_CASE("cors: credentials with an empty allowlist fails closed", "[cors]") {
     CHECK_FALSE(writer->has_header(field::access_control_allow_credentials));
 }
 
-TEST_CASE("cors: an explicit * entry with credentials still mirrors", "[cors]") {
+TEST_CASE("cors: a * entry with credentials fails closed", "[cors]") {
     TestRouter router;
     router.cors(CorsConfig{.allow_origins = {"*"}, .allow_credentials = true});
 
@@ -321,20 +324,66 @@ TEST_CASE("cors: an explicit * entry with credentials still mirrors", "[cors]") 
     add_origin(req, "https://example.com");
     auto writer = dispatch(router, req);
 
-    CHECK(writer->header(field::access_control_allow_origin) == "https://example.com");
+    // Mirroring any origin next to credentials would grant every site
+    // credentialed access; rs/cors' "*" is rejected by browsers instead.
+    CHECK_FALSE(writer->has_header(field::access_control_allow_origin));
+    CHECK_FALSE(writer->has_header(field::access_control_allow_credentials));
+
+    // A preflight gets Vary only, with no grant headers, like the empty-list case.
+    auto preflight = make_request("/api");
+    make_preflight(preflight);
+    auto blocked = dispatch(router, preflight);
+    CHECK(blocked->last_status == status::no_content);
+    CHECK_FALSE(blocked->has_header(field::access_control_allow_origin));
+    CHECK_FALSE(blocked->has_header(field::access_control_allow_methods));
+}
+
+TEST_CASE("cors: an actual extension method matches the configured list", "[cors]") {
+    TestRouter router;
+    router.cors(CorsConfig{.allow_origins = {"https://app.example"}, .allow_methods = {"PURGE"}});
+    bool ran = false;
+    router.router.add(Method::Unknown, "/api", flag_handler(ran));
+
+    auto req = make_request("/api", Method::Unknown);
+    req->set_method_token("PURGE");
+    add_origin(req);
+    auto writer = dispatch(router, req);
+
+    // Compared on the raw token; to_string(Method::Unknown) would be empty.
+    CHECK(ran);
+    CHECK(writer->header(field::access_control_allow_origin) == "https://app.example");
+}
+
+TEST_CASE("cors: options_success_status 0 defaults to 204", "[cors]") {
+    TestRouter router;
+    router.cors(CorsConfig{.options_success_status = 0});
+
+    auto req = make_request("/api");
+    make_preflight(req);
+    CHECK(dispatch(router, req)->last_status == status::no_content);
 }
 
 // --- what the preflight advertises ------------------------------------------
 
-TEST_CASE("cors: allow_methods is sent verbatim when configured", "[cors]") {
+TEST_CASE("cors: a method outside allow_methods aborts the grant", "[cors]") {
     TestRouter router;
     router.cors(CorsConfig{.allow_methods = {"GET", "POST"}});
 
-    auto req = make_request("/api");
-    make_preflight(req, "DELETE"); // ignored: the configured list wins
-    auto writer = dispatch(router, req);
-
-    CHECK(writer->header(field::access_control_allow_methods) == "GET, POST");
+    {
+        auto req = make_request("/api");
+        make_preflight(req, "DELETE"); // not configured: the whole grant is withheld
+        auto writer = dispatch(router, req);
+        CHECK(writer->last_status == status::no_content);
+        CHECK_FALSE(writer->has_header(field::access_control_allow_origin));
+        CHECK_FALSE(writer->has_header(field::access_control_allow_methods));
+    }
+    {
+        auto req = make_request("/api");
+        make_preflight(req, "POST");
+        auto writer = dispatch(router, req);
+        // rs/cors echoes the requested method, never the configured list.
+        CHECK(writer->header(field::access_control_allow_methods) == "POST");
+    }
 }
 
 TEST_CASE("cors: the echoed request-method is validated", "[cors]") {
@@ -362,35 +411,50 @@ TEST_CASE("cors: the echoed request-method is validated", "[cors]") {
     }
 }
 
-TEST_CASE("cors: an unconfigured allow_headers echoes the request's list", "[cors]") {
+TEST_CASE("cors: default allow_headers accepts the Fetch-safelisted names", "[cors]") {
     TestRouter router;
     router.cors(CorsConfig{});
 
-    auto req = make_request("/api");
-    make_preflight(req);
-    req->headers().add_lower("access-control-request-headers", "x-a, x-b");
-    auto writer = dispatch(router, req);
-
-    CHECK(writer->header(field::access_control_allow_headers) == "x-a, x-b");
+    {
+        auto req = make_request("/api");
+        make_preflight(req);
+        req->headers().add_lower("access-control-request-headers", "accept, content-type");
+        auto writer = dispatch(router, req);
+        // rs/cors echoes the request's names, not its configured defaults.
+        CHECK(writer->header(field::access_control_allow_headers) == "accept, content-type");
+        CHECK(writer->header(field::access_control_allow_origin) == "*");
+    }
+    {
+        auto req = make_request("/api");
+        make_preflight(req);
+        req->headers().add_lower("access-control-request-headers", "x-a, x-b");
+        auto writer = dispatch(router, req);
+        // An unlisted name fails the whole preflight, not just its echo.
+        CHECK_FALSE(writer->has_header(field::access_control_allow_headers));
+        CHECK_FALSE(writer->has_header(field::access_control_allow_origin));
+        CHECK(writer->last_status == status::no_content);
+    }
 }
 
-TEST_CASE("cors: the echoed request-headers are bounded", "[cors]") {
+TEST_CASE("cors: an any-header echo is bounded", "[cors]") {
     const std::string huge(4096, 'a');
 
     {
         TestRouter router;
-        router.cors(CorsConfig{});
+        router.cors(CorsConfig{.allow_headers = {"*"}});
         auto req = make_request("/api");
         make_preflight(req);
         req->headers().add_lower("access-control-request-headers", huge);
         auto writer = dispatch(router, req);
-        // Omitting it fails the preflight, the same as an unlisted name would.
-        CHECK_FALSE(writer->has_header(field::access_control_allow_headers));
+        // The grant stands; only the over-cap echo is dropped, so the browser
+        // rejects the preflight it could not otherwise bound.
         CHECK(writer->last_status == status::no_content);
+        CHECK(writer->header(field::access_control_allow_origin) == "*");
+        CHECK_FALSE(writer->has_header(field::access_control_allow_headers));
     }
     {
         TestRouter router;
-        router.cors(CorsConfig{.max_echoed_request_headers = 8192});
+        router.cors(CorsConfig{.allow_headers = {"*"}, .max_echoed_request_headers = 8192});
         auto req = make_request("/api");
         make_preflight(req);
         req->headers().add_lower("access-control-request-headers", huge);
@@ -427,7 +491,7 @@ TEST_CASE("cors: expose_headers appears on an actual response only", "[cors]") {
         auto req = make_request("/api");
         add_origin(req);
         auto writer = dispatch(router, req);
-        CHECK(writer->header(field::access_control_expose_headers) == "x-total, x-request-id");
+        CHECK(writer->header(field::access_control_expose_headers) == "X-Total, X-Request-Id");
     }
     {
         auto req = make_request("/api");
@@ -460,6 +524,52 @@ TEST_CASE("cors: max_age is sent only on a preflight, and only when set", "[cors
         add_origin(req);
         CHECK_FALSE(dispatch(router, req)->has_header(field::access_control_max_age));
     }
+    {
+        // rs/cors: a negative MaxAge forces an explicit "0".
+        TestRouter router;
+        router.cors(CorsConfig{.max_age = std::chrono::seconds{-1}});
+        auto req = make_request("/api");
+        make_preflight(req);
+        CHECK(dispatch(router, req)->header(field::access_control_max_age) == "0");
+    }
+}
+
+TEST_CASE("cors: options_passthrough lets the route answer a preflight", "[cors]") {
+    TestRouter router;
+    router.cors(CorsConfig{.options_passthrough = true});
+    bool ran = false;
+    router.route(any_methods, "/api", flag_handler(ran));
+
+    auto req = make_request("/api");
+    make_preflight(req);
+    auto writer = dispatch(router, req);
+
+    CHECK(ran);
+    CHECK(writer->last_status == status::ok);
+    CHECK(writer->header(field::access_control_allow_origin) == "*");
+    CHECK(writer->header(field::vary).find("Access-Control-Request-Method") != std::string_view::npos);
+}
+
+TEST_CASE("cors: options_success_status sets the preflight status", "[cors]") {
+    TestRouter router;
+    router.cors(CorsConfig{.options_success_status = status::ok});
+
+    auto req = make_request("/api");
+    make_preflight(req);
+    CHECK(dispatch(router, req)->last_status == status::ok);
+}
+
+TEST_CASE("cors: private-network preflights are granted when enabled", "[cors]") {
+    TestRouter router;
+    router.cors(CorsConfig{.allow_private_network = true});
+
+    auto req = make_request("/api");
+    make_preflight(req);
+    req->headers().add_lower("access-control-request-private-network", "true");
+    auto writer = dispatch(router, req);
+
+    CHECK(writer->header(field::access_control_allow_private_network) == "true");
+    CHECK(writer->header(field::vary).find("Access-Control-Request-Private-Network") != std::string_view::npos);
 }
 
 // --- injection mechanics ----------------------------------------------------
@@ -558,7 +668,7 @@ TEST_CASE("cors: a scheme-less wildcard accepts any scheme", "[cors]") {
     }
 }
 
-TEST_CASE("cors: allow_origin_fn is consulted and ORs with the list", "[cors]") {
+TEST_CASE("cors: allow_origin_fn replaces the origin list", "[cors]") {
     TestRouter router;
     router.cors(CorsConfig{
         .allow_origins = {"https://listed.example"},
@@ -577,11 +687,11 @@ TEST_CASE("cors: allow_origin_fn is consulted and ORs with the list", "[cors]") 
     }
     route_ran = false;
     {
-        // A list entry still works without the fn firing.
+        // rs/cors ignores allow_origins when a predicate is set.
         auto req = make_request("/api");
         add_origin(req, "https://listed.example");
         auto writer = dispatch(router, req);
-        CHECK(writer->header(field::access_control_allow_origin) == "https://listed.example");
+        CHECK_FALSE(writer->has_header(field::access_control_allow_origin));
         CHECK(route_ran);
     }
     route_ran = false;

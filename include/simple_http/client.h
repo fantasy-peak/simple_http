@@ -422,13 +422,15 @@ capy::task<Result<ClientResponse>> finish_h1_response(Stream &stream, const h1::
             auto [read_ec, n] =
                 co_await detail::read_some(stream, all, idle_timeout, make_client_error(ClientErrc::body_idle_timeout));
             if (read_ec) {
-                co_return Result<ClientResponse>{read_ec, {}};
+                // Same shape as Go: the head was already parsed, so the caller
+                // keeps the response (status/headers) alongside the body error.
+                co_return Result<ClientResponse>{read_ec, std::move(response)};
             }
             if (n == 0) {
                 break;
             }
             if (max_body_bytes != 0 && all.size() > max_body_bytes) {
-                co_return Result<ClientResponse>{make_error_code(std::errc::message_size), {}};
+                co_return Result<ClientResponse>{make_error_code(std::errc::message_size), std::move(response)};
             }
         }
         response.body = std::move(all);
@@ -438,7 +440,7 @@ capy::task<Result<ClientResponse>> finish_h1_response(Stream &stream, const h1::
     auto [body_ec, decoded] = co_await detail::read_body(stream, std::move(initial), length, is_chunked, max_body_bytes,
                                                          idle_timeout, max_header_bytes);
     if (body_ec) {
-        co_return Result<ClientResponse>{body_ec, {}};
+        co_return Result<ClientResponse>{body_ec, std::move(response)};
     }
     response.body = std::move(decoded);
     co_return Result<ClientResponse>{Error{}, std::move(response)};
@@ -645,13 +647,17 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
             co_return Result<ClientResponse>{ec, {}};
         }
         if (job->error) {
-            co_return Result<ClientResponse>{job->error, {}};
+            co_return Result<ClientResponse>{job->error, std::move(job->response)};
         }
         co_return Result<ClientResponse>{Error{}, std::move(job->response)};
     }
 
   private:
     static constexpr std::chrono::milliseconds kIdlePoll{1000};
+    // When the request write fails, a response may already be in the reader
+    // (an early 413 is the common case). Give it this long to land before
+    // reporting broken_pipe, mirroring Go persistConn's response/write race.
+    static constexpr std::chrono::milliseconds kWriteFailureGrace{100};
 
     struct Job {
         Method method = Method::Get;
@@ -688,6 +694,19 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
         if (m_job) {
             complete_job(ec);
         }
+    }
+
+    // A failed write does not necessarily mean the exchange failed: the peer
+    // may have answered the head before the body write hit the closed socket.
+    // Wait briefly for the resident reader; only complete with broken_pipe if
+    // no response arrived.
+    capy::task<void> fail_write(const std::shared_ptr<Job> &job) {
+        (void)co_await corosio::timeout(job->done.wait(), kWriteFailureGrace);
+        if (m_job == job) {
+            complete_job(make_error_code(std::errc::broken_pipe));
+            finish_loops();
+        }
+        co_return;
     }
 
     void cancel_job(const std::shared_ptr<Job> &job) {
@@ -766,13 +785,11 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
                 // soon as the request hits the wire.
                 m_awaiting_response = true;
                 if (!co_await write_all_counted(*m_stream, request, job->written)) {
-                    complete_job(make_error_code(std::errc::broken_pipe));
-                    finish_loops();
+                    co_await fail_write(job);
                     break;
                 }
                 if (!job->body.empty() && !co_await write_all_counted(*m_stream, job->body, job->written)) {
-                    complete_job(make_error_code(std::errc::broken_pipe));
-                    finish_loops();
+                    co_await fail_write(job);
                     break;
                 }
             }
@@ -1234,7 +1251,7 @@ capy::task<Result<ClientResponse>> read_h2_stream1(Stream &stream, Reader &reade
         case h2::H2FrameType::Continuation: {
             const int rc = response.on_headers(frame, payload);
             if (rc < 0) {
-                co_return Result<ClientResponse>{response.error(), {}};
+                co_return Result<ClientResponse>{response.error(), response.take()};
             }
             if (rc > 0) {
                 co_return Result<ClientResponse>{Error{}, response.take()};
@@ -1247,7 +1264,7 @@ capy::task<Result<ClientResponse>> read_h2_stream1(Stream &stream, Reader &reade
         case h2::H2FrameType::Data: {
             const int rc = response.on_data(frame, payload);
             if (rc < 0) {
-                co_return Result<ClientResponse>{response.error(), {}};
+                co_return Result<ClientResponse>{response.error(), response.take()};
             }
             if (frame.stream_id == 1 && !payload.empty()) {
                 std::string increment;
@@ -1262,11 +1279,11 @@ capy::task<Result<ClientResponse>> read_h2_stream1(Stream &stream, Reader &reade
         }
         case h2::H2FrameType::RstStream:
             if (frame.stream_id == 1) {
-                co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
+                co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), response.take()};
             }
             break;
         case h2::H2FrameType::Goaway:
-            co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
+            co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), response.take()};
         default:
             break;
         }
@@ -1472,7 +1489,7 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
         case h2::H2FrameType::Continuation: {
             const int rc = response.on_headers(frame, payload);
             if (rc < 0) {
-                co_return Result<ClientResponse>{response.error(), {}};
+                co_return Result<ClientResponse>{response.error(), response.take()};
             }
             if (rc > 0) {
                 co_return Result<ClientResponse>{Error{}, response.take()};
@@ -1485,7 +1502,7 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
         case h2::H2FrameType::Data: {
             const int rc = response.on_data(frame, payload);
             if (rc < 0) {
-                co_return Result<ClientResponse>{response.error(), {}};
+                co_return Result<ClientResponse>{response.error(), response.take()};
             }
             if (frame.stream_id == 1 && !payload.empty()) {
                 std::string increment;
@@ -1500,11 +1517,11 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
         }
         case h2::H2FrameType::RstStream:
             if (frame.stream_id == 1) {
-                co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
+                co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), response.take()};
             }
             break;
         case h2::H2FrameType::Goaway:
-            co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
+            co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), response.take()};
         default:
             break;
         }
@@ -2390,7 +2407,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                 // waiter, so re-check it here instead of parking forever.
                 if (state->finished) {
                     if (state->error) {
-                        co_return Result<ClientResponse>{state->error, {}};
+                        co_return Result<ClientResponse>{state->error, std::move(state->response)};
                     }
                     // Go stops uploading on a non-2xx early response and
                     // resets with NO_ERROR; a 2xx early end keeps the upload.
@@ -2530,7 +2547,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             }
         }
         if (state->error) {
-            co_return Result<ClientResponse>{state->error, {}};
+            co_return Result<ClientResponse>{state->error, std::move(state->response)};
         }
         co_return Result<ClientResponse>{Error{}, std::move(state->response)};
     }
@@ -4081,8 +4098,20 @@ class Client {
         return Error{};
     }
 
-    static bool same_origin(const detail::ParsedUrl &a, const detail::ParsedUrl &b) {
-        return a.tls == b.tls && a.port == b.port && iequals_ci(a.host, b.host);
+    // Go's shouldCopyHeaderOnRedirect: sensitive headers follow the
+    // host/subdomain rule, so the scheme and port are not compared. The
+    // CookieJar still applies each cookie's own scope.
+    static bool copies_credentials_to(const detail::ParsedUrl &initial, const detail::ParsedUrl &dest) {
+        if (iequals_ci(initial.host, dest.host)) {
+            return true;
+        }
+        // isDomainOrSubdomain: dest is a subdomain only when it ends in
+        // ".<initial>"; an address with ':' is not a hostname.
+        if (dest.host.size() <= initial.host.size() || dest.host.find(':') != std::string::npos) {
+            return false;
+        }
+        const std::size_t suffix = dest.host.size() - initial.host.size();
+        return dest.host[suffix - 1] == '.' && iequals_ci(dest.host.substr(suffix), initial.host);
     }
 
     capy::task<Result<ClientResponse>> send_impl(Method method, std::string url, Headers headers, std::string body,
@@ -4107,7 +4136,7 @@ class Client {
             }
         }
         // A caller-supplied Cookie header is preserved (Go appends jar cookies
-        // to it) until a cross-origin redirect drops it.
+        // to it) until a redirect to a non-matching host drops it.
         std::string manual_cookie;
         if (m_config.cookies) {
             headers.for_each("cookie", [&manual_cookie](std::string_view value) {
@@ -4118,11 +4147,20 @@ class Client {
             });
         }
         bool copy_manual_cookie = true;
+        // net/http re-derives Referer from the URL of the request that produced
+        // each redirect, unless the caller set one explicitly on the first
+        // request; an automatically-set value must not be mistaken for that.
+        const auto explicit_referer_view = headers.get("referer");
+        const std::string explicit_referer =
+            explicit_referer_view ? std::string{*explicit_referer_view} : std::string{};
         int redirects = 0;
         auto parsed = detail::parse_url(url);
         if (!parsed.has_value()) {
             co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
         }
+        // net/http compares every redirect target with the *initial* request
+        // URL (reqs[0]), not with the previous hop, before latching the strip.
+        const detail::ParsedUrl initial_parsed = *parsed;
         for (;;) {
             if (m_config.cookies) {
                 headers.erase("cookie");
@@ -4142,7 +4180,9 @@ class Client {
             for (int attempt = 0;; ++attempt) {
                 auto [ec, attempt_response] = co_await send_once(*parsed, method, headers, body, options);
                 if (ec) {
-                    co_return Result<ClientResponse>{ec, {}};
+                    // A body-phase failure still carries the parsed head, like
+                    // Go's resp + Body.Read error pair.
+                    co_return Result<ClientResponse>{ec, std::move(attempt_response)};
                 }
                 response = std::move(attempt_response);
                 const bool retry_status = std::find(m_config.retry_statuses.begin(), m_config.retry_statuses.end(),
@@ -4170,7 +4210,7 @@ class Client {
                 const std::size_t decoded_cap =
                     options.max_body_bytes != 0 ? options.max_body_bytes : m_config.max_body_bytes;
                 if (const auto ec = detail::decode_response_body(response, method, decoded_cap)) {
-                    co_return Result<ClientResponse>{ec, {}};
+                    co_return Result<ClientResponse>{ec, std::move(response)};
                 }
             }
             if (m_config.cookies) {
@@ -4202,8 +4242,25 @@ class Client {
             if (!next_parsed.has_value()) {
                 co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
             }
-            if (!same_origin(*parsed, *next_parsed)) {
-                // RFC 9110 §4.3.1: credentials are scoped to the origin.
+            // Match net/http: an auto-derived Referer uses the URL that produced
+            // the redirect (without userinfo) and is suppressed on an https ->
+            // http downgrade; a caller-supplied Referer is copied on every hop,
+            // including the downgrade (copyHeaders runs before refererForURL).
+            const bool secure_downgrade = parsed->scheme == "https" && next_parsed->scheme == "http";
+            std::string referer;
+            if (!explicit_referer.empty()) {
+                referer = explicit_referer;
+            } else if (!secure_downgrade) {
+                referer = parsed->scheme + "://" + parsed->authority + parsed->path_query;
+            }
+            headers.erase("referer");
+            if (!referer.empty()) {
+                headers.add("referer", std::move(referer));
+            }
+            if (!copies_credentials_to(initial_parsed, *next_parsed)) {
+                // Go net/http drops these only when the target is not the
+                // initial host or a subdomain of it; a port or scheme change
+                // keeps them.
                 headers.erase("authorization");
                 headers.erase("cookie");
                 headers.erase("proxy-authorization");
@@ -4259,7 +4316,9 @@ class Client {
                     : (m_config.request_timeout.count() > 0 ? m_config.request_timeout : std::chrono::seconds{30});
             auto [h3_ec, h3_response] =
                 co_await h3::exchange(m_context, url.host, url.port, std::move(request), std::move(h3_config));
-            if (h3_ec) {
+            // Like h1/h2, keep the parsed head when the failure happened after
+            // the response header section.
+            if (h3_ec && h3_response.status == 0) {
                 co_return Result<ClientResponse>{h3_ec, {}};
             }
             ClientResponse response;
@@ -4268,7 +4327,7 @@ class Client {
             response.headers = std::move(h3_response.headers);
             response.body = std::move(h3_response.body);
             response.used_zero_rtt = h3_response.used_zero_rtt;
-            co_return Result<ClientResponse>{Error{}, std::move(response)};
+            co_return Result<ClientResponse>{h3_ec, std::move(response)};
 #else
             // This build has no HTTP/3 client.
             co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};

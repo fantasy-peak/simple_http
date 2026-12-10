@@ -60,6 +60,9 @@ struct ExtractError {
     std::string code;
     std::string message;
     std::string details;
+    // True when `details` is an already-serialized JSON value (the validation
+    // extractor's field-error array); false when it is a plain string.
+    bool details_is_json{false};
 };
 
 namespace detail {
@@ -76,10 +79,18 @@ inline int body_error_status(const Error &ec) {
 
 // Renders an ExtractError as the standard JSON error body.
 inline capy::task<Error> render_http_error(Response &res, const ExtractError &error) {
-    JsonError body{.code = error.code.empty() ? std::string{"error"} : error.code,
-                   .message = error.message.empty() ? std::string{"request failed"} : error.message};
+    JsonError body{
+        .code = error.code.empty() ? std::string{"error"} : error.code,
+        .message = error.message.empty() ? std::string{"request failed"} : error.message,
+        .details = std::nullopt,
+        .details_json = std::nullopt,
+    };
     if (!error.details.empty()) {
-        body.details = error.details;
+        if (error.details_is_json) {
+            body.details_json = error.details;
+        } else {
+            body.details = error.details;
+        }
     }
     co_return co_await async_write_error(res, error.status, std::move(body));
 }
@@ -308,7 +319,7 @@ template <typename E> struct Extractor<Valid<E>> {
         if (!valid) {
             co_return ExtractionResult<value_type>{ExtractError{status::unprocessable_content, "validation_failed",
                                                                 "request validation failed",
-                                                                field_errors_json(valid.error())},
+                                                                field_errors_json(valid.error()), true},
                                                    value_type{}};
         }
         co_return ExtractionResult<value_type>{detail::extract_ok(), std::move(result.value)};

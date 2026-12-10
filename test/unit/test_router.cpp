@@ -195,7 +195,7 @@ TEST_CASE("router: dispatch without a fallback answers 404", "[router]") {
 
     auto writer = dispatch(router, "/missing");
     CHECK(writer->last_status == status::not_found);
-    CHECK((writer->last_body.empty() || writer->last_body == "not found\n"));
+    CHECK(writer->last_body == "404 page not found\n");
 }
 
 TEST_CASE("router: middleware short-circuits and sees the request", "[router]") {
@@ -623,12 +623,12 @@ TEST_CASE("router: methods are part of the route; a mismatch is a 405 with Allow
     {
         auto writer = dispatch(router, "/multi", Method::Get);
         CHECK(writer->last_status == status::method_not_allowed);
-        CHECK(writer->header(field::allow) == "PUT, DELETE, OPTIONS");
+        CHECK(writer->header(field::allow) == "DELETE, PUT");
     }
     {
         auto writer = dispatch(router, "/postonly", Method::Get);
         CHECK(writer->last_status == status::method_not_allowed);
-        CHECK(writer->header(field::allow) == "POST, OPTIONS");
+        CHECK(writer->header(field::allow) == "POST");
     }
     // An extension method token lands on the same 405 path.
     CHECK(dispatch(router, "/postonly", Method::Unknown)->last_status == status::method_not_allowed);
@@ -636,7 +636,7 @@ TEST_CASE("router: methods are part of the route; a mismatch is a 405 with Allow
     CHECK(dispatch(router, "/nothing", Method::Get)->last_status == status::not_found);
 }
 
-TEST_CASE("router: GET implies HEAD, auto-OPTIONS answers Allow", "[router]") {
+TEST_CASE("router: GET implies HEAD, OPTIONS is a 405 like net/http", "[router]") {
     Router router;
     router.route(Method::Get, "/g", body_handler("g"));
 
@@ -645,9 +645,9 @@ TEST_CASE("router: GET implies HEAD, auto-OPTIONS answers Allow", "[router]") {
     CHECK(dispatch(router, "/g", Method::Head)->last_body == "g");
     {
         auto writer = dispatch(router, "/g", Method::Options);
-        CHECK(writer->last_status == status::no_content);
-        CHECK(writer->header(field::allow) == "GET, HEAD, OPTIONS");
-        CHECK(writer->last_body.empty());
+        CHECK(writer->last_status == status::method_not_allowed);
+        CHECK(writer->header(field::allow) == "GET, HEAD");
+        CHECK(writer->last_body == "Method Not Allowed\n");
     }
 }
 
@@ -661,7 +661,7 @@ TEST_CASE("router: methods may come from a runtime container (config file case)"
     {
         auto writer = dispatch(router, "/cfg", Method::Get);
         CHECK(writer->last_status == status::method_not_allowed);
-        CHECK(writer->header(field::allow) == "POST, PUT, OPTIONS");
+        CHECK(writer->header(field::allow) == "POST, PUT");
     }
 }
 
@@ -673,11 +673,11 @@ TEST_CASE("router: regex routes method-check too, and later patterns can resolve
     CHECK(dispatch(router, "/r/x", Method::Get)->last_body == "r-get");
     CHECK(dispatch(router, "/r/x", Method::Post)->last_body == "r-post");
     {
-        // The Allow accumulates across every pattern the path matched. HEAD is
-        // appended after the explicit methods by the new allow builder.
+        // The Allow accumulates across every pattern the path matched, is
+        // sorted like net/http, and HEAD is implied by GET.
         auto writer = dispatch(router, "/r/x", Method::Delete);
         CHECK(writer->last_status == status::method_not_allowed);
-        CHECK(writer->header(field::allow) == "GET, POST, HEAD, OPTIONS");
+        CHECK(writer->header(field::allow) == "GET, HEAD, POST");
     }
 }
 

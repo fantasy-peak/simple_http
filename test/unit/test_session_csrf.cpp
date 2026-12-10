@@ -112,3 +112,57 @@ TEST_CASE("framework: CSRF exempts configured paths", "[framework][csrf]") {
     router.post("/webhook", [](Request &, Response &res) -> Task { co_await res.status(status::ok).send("ok"); });
     CHECK(dispatch(router, make_request("/webhook", Method::Post))->last_body == "ok");
 }
+
+TEST_CASE("framework: CSRF validates Origin/Referer like gorilla", "[framework][csrf]") {
+    Router router;
+    router.use(
+        middleware::csrf(CsrfConfig{.cookie_name = "csrf", .secure = false, .trusted_origins = {"trusted.example"}}));
+    router.get("/token", [](Request &req, Response &res) -> Task {
+        co_await res.status(status::ok).send(std::string{csrf_token(req)});
+    });
+    router.post("/submit", [](Request &, Response &res) -> Task { co_await res.status(status::no_content).send(""); });
+
+    auto token_sink = dispatch(router, make_request("/token", Method::Get, {{"host", "app.example"}}));
+    REQUIRE(token_sink->has_header(field::set_cookie));
+    const std::string token = cookie_value(token_sink->header(field::set_cookie));
+    REQUIRE_FALSE(token.empty());
+
+    const auto post = [&](std::string origin, std::string referer, bool secure = false) {
+        std::vector<std::pair<std::string, std::string>> fields{
+            {"host", "app.example"}, {"cookie", "csrf=" + token}, {"x-csrf-token", token}};
+        if (!origin.empty()) {
+            fields.emplace_back("origin", std::move(origin));
+        }
+        if (!referer.empty()) {
+            fields.emplace_back("referer", std::move(referer));
+        }
+        return dispatch(router,
+                        make_request("/submit", Method::Post, std::move(fields), Body(Body::Reader{}), {}, secure));
+    };
+
+    // Same-origin (plaintext) passes; a foreign Origin is rejected before the
+    // token is even considered.
+    CHECK(post("http://app.example", "")->last_status == status::no_content);
+    {
+        auto sink = post("http://evil.example", "");
+        CHECK(sink->last_status == status::forbidden);
+        CHECK(sink->last_body == "Forbidden - origin invalid\n");
+    }
+    // A configured trusted Origin passes.
+    CHECK(post("http://trusted.example", "")->last_status == status::no_content);
+    // Plaintext without Origin/Referer opts out (gorilla's PlaintextHTTPRequest).
+    CHECK(post("", "")->last_status == status::no_content);
+    // TLS requires a Referer when no Origin is present.
+    {
+        auto sink = post("", "", true);
+        CHECK(sink->last_status == status::forbidden);
+        CHECK(sink->last_body == "Forbidden - referer not supplied\n");
+    }
+    // TLS accepts a same-host Referer and rejects a cleartext one.
+    CHECK(post("", "https://app.example/form", true)->last_status == status::no_content);
+    {
+        auto sink = post("", "http://app.example/form", true);
+        CHECK(sink->last_status == status::forbidden);
+        CHECK(sink->last_body == "Forbidden - referer invalid\n");
+    }
+}

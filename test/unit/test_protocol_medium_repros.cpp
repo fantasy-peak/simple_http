@@ -544,8 +544,10 @@ TEST_CASE("M-102: read_timeout bounds an Expect body the client never sends", "[
         finished.store(true);
         co_return;
     };
+    // Covers the 100 ms read timeout plus the default 500 ms rst-avoidance
+    // delay (the unread body triggers a lingering close).
     auto watchdog = [&context]() -> capy::task<> {
-        co_await corosio::delay(std::chrono::milliseconds{400});
+        co_await corosio::delay(std::chrono::milliseconds{900});
         context.stop();
         co_return;
     };

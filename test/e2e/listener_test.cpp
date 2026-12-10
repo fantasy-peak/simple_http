@@ -6,6 +6,14 @@
 #include <atomic>
 #include <cstdio>
 #include <string>
+#include <string_view>
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 namespace http = simple_http;
 namespace capy = boost::capy;
@@ -50,6 +58,34 @@ capy::task<> run_client(corosio::io_context &ioc, std::uint16_t h1_port, std::ui
     ioc.stop();
     co_return;
 }
+
+#ifndef _WIN32
+// A declared body above the drain tolerance must still yield a readable 413:
+// the server half-closes, waits rst_avoidance_delay, then closes.
+bool early_413_is_readable(std::uint16_t port) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return false;
+    }
+    constexpr std::string_view head = "POST /echo HTTP/1.1\r\nHost: test\r\nContent-Length: 1048576\r\n\r\n";
+    if (::send(fd, head.data(), head.size(), 0) != static_cast<ssize_t>(head.size())) {
+        ::close(fd);
+        return false;
+    }
+    char buffer[256]{};
+    const ssize_t n = ::recv(fd, buffer, sizeof(buffer) - 1, 0);
+    ::close(fd);
+    return n > 0 && std::string_view{buffer, static_cast<std::size_t>(n)}.starts_with("HTTP/1.1 413");
+}
+#endif
 
 } // namespace
 
@@ -109,6 +145,13 @@ int main() {
         capy::run_async(ioc.get_executor())(run_client(ioc, h1_port, h2_port, ok));
         ioc.run();
     }
+#ifndef _WIN32
+    if (!early_413_is_readable(h1_port)) {
+        std::fprintf(stderr, "early 413 was not readable over the lingering close\n");
+        ok = false;
+    }
+#endif
+
     // Each client reuses one connection for both requests, so each listener
     // still sees at least one accept (the h1 pool and h2 session share it).
     if (h1_accepted.load() < 1 || h2_accepted.load() < 1) {

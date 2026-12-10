@@ -125,6 +125,7 @@ inline constexpr int request_timeout = 408;
 inline constexpr int conflict = 409;
 inline constexpr int gone = 410;
 inline constexpr int length_required = 411;
+inline constexpr int precondition_failed = 412;
 inline constexpr int payload_too_large = 413;
 inline constexpr int uri_too_long = 414;
 inline constexpr int unsupported_media_type = 415;

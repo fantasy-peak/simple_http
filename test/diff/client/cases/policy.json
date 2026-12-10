@@ -426,5 +426,41 @@
       "status": 200,
       "body_mode": "exact"
     }
+  },
+  {
+    "id": "policy.redirect_referer_chain",
+    "client": {
+      "version": "h1",
+      "max_redirects": 5
+    },
+    "request": {
+      "method": "GET",
+      "path": "/redirect-chain-referer/1"
+    },
+    "expect": {
+      "status": 200,
+      "body_mode": "exact"
+    }
+  },
+  {
+    "id": "policy.redirect_referer_explicit",
+    "client": {
+      "version": "h1",
+      "max_redirects": 5
+    },
+    "request": {
+      "method": "GET",
+      "path": "/redirect-chain-referer/1",
+      "headers": [
+        {
+          "name": "referer",
+          "value": "https://explicit.example/start"
+        }
+      ]
+    },
+    "expect": {
+      "status": 200,
+      "body_mode": "exact"
+    }
   }
 ]

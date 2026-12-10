@@ -29,7 +29,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,9 +74,9 @@ func readAll(r *http.Request) []byte {
 
 func echo(w http.ResponseWriter, r *http.Request) {
 	body := readAll(r)
-	// Echo application-visible headers only. Hop-by-hop fields and the
-	// redirect Referer are client transport policy, not request semantics; the
-	// redirect cases compare method/body, and a dedicated case pins Referer.
+	// Echo application-visible headers only. Hop-by-hop fields are transport
+	// detail. Referer is hidden here so redirect cases compare method/body, not
+	// transport policy; the /referer* routes pin that behavior.
 	hidden := map[string]bool{
 		"connection": true, "keep-alive": true, "proxy-connection": true,
 		"transfer-encoding": true, "upgrade": true, "te": true, "trailer": true,
@@ -340,8 +339,15 @@ func serveRawWS(conn net.Conn) {
 	if err != nil {
 		return
 	}
+	// RFC 6455 §4.1: the opening handshake must be a GET with the Upgrade and
+	// Connection tokens and version 13.
+	connection := strings.ToLower(request.Header.Get("Connection"))
+	upgrade := strings.ToLower(request.Header.Get("Upgrade"))
 	key := request.Header.Get("Sec-WebSocket-Key")
-	if key == "" {
+	if request.Method != http.MethodGet || !strings.Contains(connection, "upgrade") ||
+		!strings.Contains(upgrade, "websocket") || request.Header.Get("Sec-WebSocket-Version") != "13" ||
+		key == "" {
+		_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return
 	}
 	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
@@ -373,6 +379,11 @@ func serveRawWS(conn net.Conn) {
 	}
 	rsv1 := header[0]&0x40 != 0
 	masked := header[1]&0x80 != 0
+	if !masked {
+		// RFC 6455 §5.1: a client frame must be masked.
+		_, _ = conn.Write([]byte{0x88, 0x02, 0x03, 0xEA}) // close 1002
+		return
+	}
 	length := int64(header[1] & 0x7f)
 	switch length {
 	case 126:
@@ -651,6 +662,20 @@ func main() {
 		w.Header().Set("Location", "/referer")
 		w.WriteHeader(http.StatusFound)
 	})
+	// The value, not just presence: a chain must carry each hop's URL (or the
+	// caller's explicitly-set Referer), which /redirect-to-referer cannot see.
+	mux.HandleFunc("/referer-value", func(w http.ResponseWriter, r *http.Request) {
+		writeText(w, http.StatusOK, r.Header.Get("Referer"))
+	})
+	mux.HandleFunc("/redirect-chain-referer/", func(w http.ResponseWriter, r *http.Request) {
+		left, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/redirect-chain-referer/"))
+		if left <= 0 {
+			w.Header().Set("Location", "/referer-value")
+		} else {
+			w.Header().Set("Location", fmt.Sprintf("/redirect-chain-referer/%d", left-1))
+		}
+		w.WriteHeader(http.StatusFound)
+	})
 	mux.HandleFunc("/cookies/set", func(w http.ResponseWriter, r *http.Request) {
 		http.SetCookie(w, &http.Cookie{Name: "a", Value: "1", Path: "/"})
 		http.SetCookie(w, &http.Cookie{Name: "b", Value: "2", Path: "/deep"})
@@ -661,14 +686,13 @@ func main() {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("/cookies", func(w http.ResponseWriter, r *http.Request) {
-		// Return the jar state as a sorted name=value list. Cookie order on the
-		// wire is not semantic (RFC 6265 §5.4), and C++/Go jars order
-		// differently; the set of cookies is what the differential compares.
+		// Return the cookies in wire order, as net/http parses them. RFC 6265
+		// §5.4 makes order observable (longer paths first), so sorting here
+		// would hide a real jar difference.
 		pairs := []string{}
 		for _, cookie := range r.Cookies() {
 			pairs = append(pairs, cookie.Name+"="+cookie.Value)
 		}
-		sort.Strings(pairs)
 		writeJSON(w, http.StatusOK, map[string][]string{"cookie": pairs})
 	})
 	mux.HandleFunc("/compress/gzip", func(w http.ResponseWriter, r *http.Request) {

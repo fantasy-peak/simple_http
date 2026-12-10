@@ -258,19 +258,24 @@ inline std::optional<std::string> format_cookie(std::string_view name, std::stri
         field_value += "; Path=";
         field_value.append(path);
     }
-    // A negative Max-Age means "delete now" (Go's http.SetCookie); zero means
-    // unspecified (a session cookie).
+    // Match gorilla/sessions' NewCookie and Go's Cookie.String order: Expires
+    // before Max-Age, then HttpOnly/Secure. A negative Max-Age deletes the
+    // cookie and also gets the epoch Expires.
     if (max_age.count() < 0) {
+        field_value += "; Expires=";
+        field_value += http_date(1);
         field_value += "; Max-Age=0";
     } else if (max_age.count() > 0) {
+        field_value += "; Expires=";
+        field_value += http_date(now_unix() + max_age.count());
         field_value += "; Max-Age=";
         field_value += std::to_string(max_age.count());
     }
-    if (secure) {
-        field_value += "; Secure";
-    }
     if (http_only) {
         field_value += "; HttpOnly";
+    }
+    if (secure) {
+        field_value += "; Secure";
     }
     if (!same_site.empty()) {
         field_value += "; SameSite=";
@@ -331,6 +336,7 @@ class Session {
     }
 
     [[nodiscard]] bool dirty() const noexcept { return m_dirty; }
+    void clear_dirty() noexcept { m_dirty = false; }
     [[nodiscard]] const SessionData &data() const noexcept { return m_data; }
 
   private:
@@ -339,6 +345,95 @@ class Session {
     bool m_dirty{false};
     std::function<void(std::string_view)> m_set_cookie;
 };
+
+namespace detail {
+
+// Persists a session at the point the response head is about to go out, not
+// after the response. A client that immediately follows up would otherwise be
+// able to load an entry that has not been written yet (gorilla/sessions saves
+// from inside the handler for the same reason).
+class SessionCommit {
+  public:
+    SessionCommit(std::shared_ptr<SessionStore> store, std::shared_ptr<Session> session, std::string persisted_id,
+                  std::int64_t expires)
+        : m_store(std::move(store)), m_session(std::move(session)), m_persisted_id(std::move(persisted_id)),
+          m_expires(expires) {}
+
+    capy::task<void> commit() {
+        if (!m_session->dirty()) {
+            co_return;
+        }
+        const std::string current{m_session->id()};
+        if (!m_persisted_id.empty() && current != m_persisted_id) {
+            if (auto ec = co_await m_store->destroy(m_persisted_id)) {
+                SIMPLE_HTTP_ERROR_LOG("session: destroy failed: {}", ec.message());
+            }
+        }
+        SessionData out = m_session->data();
+        out.expires_unix = m_expires;
+        if (auto ec = co_await m_store->save(current, std::move(out))) {
+            SIMPLE_HTTP_ERROR_LOG("session: save failed: {}", ec.message());
+        }
+        m_persisted_id = current;
+        m_session->clear_dirty();
+        m_committed = true;
+        co_return;
+    }
+
+    [[nodiscard]] bool committed() const noexcept { return m_committed; }
+
+  private:
+    std::shared_ptr<SessionStore> m_store;
+    std::shared_ptr<Session> m_session;
+    std::string m_persisted_id;
+    std::int64_t m_expires;
+    bool m_committed{false};
+};
+
+// ResponseSink decorator that flushes pending session changes immediately
+// before the head is handed to the engine. The head is the point of no return:
+// everything the handler set before send()/begin() is durable by the time the
+// client can see the response.
+class SessionSink final : public ResponseSink {
+  public:
+    SessionSink(ResponseSink &inner, SessionCommit &commit) : m_inner(inner), m_commit(commit) {}
+
+    capy::task<Error> send_head(int status, Headers headers, std::optional<std::size_t> content_length,
+                                bool bodyless) override {
+        co_return co_await send_head(status, std::move(headers), content_length, bodyless, Headers{});
+    }
+
+    capy::task<Error> send_head(int status, Headers headers, std::optional<std::size_t> content_length, bool bodyless,
+                                const Headers &trailers) override {
+        co_await m_commit.commit();
+        co_return co_await m_inner.send_head(status, std::move(headers), content_length, bodyless, trailers);
+    }
+
+    capy::task<Error> send_head_and_body(int status, Headers headers, std::optional<std::size_t> content_length,
+                                         bool bodyless, const Headers &trailers, std::string body) override {
+        co_await m_commit.commit();
+        co_return co_await m_inner.send_head_and_body(status, std::move(headers), content_length, bodyless, trailers,
+                                                      std::move(body));
+    }
+
+    capy::task<Error> write_body(std::string_view data) override { co_return co_await m_inner.write_body(data); }
+    capy::task<Error> finish_body(std::string_view last) override { co_return co_await m_inner.finish_body(last); }
+    capy::task<Error> finish_body(std::string_view last, Headers trailers) override {
+        co_return co_await m_inner.finish_body(last, std::move(trailers));
+    }
+
+    [[nodiscard]] bool supports_trailers() const noexcept override { return m_inner.supports_trailers(); }
+    [[nodiscard]] bool head_request() const noexcept override { return m_inner.head_request(); }
+    [[nodiscard]] bool keep_alive() const noexcept override { return m_inner.keep_alive(); }
+    void close_after() noexcept override { m_inner.close_after(); }
+    [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_inner.upgrade_capability(); }
+
+  private:
+    ResponseSink &m_inner;
+    SessionCommit &m_commit;
+};
+
+} // namespace detail
 
 // The current request's session, or nullptr when the middleware is not mounted.
 inline Session *session(Request &req) {
@@ -384,7 +479,7 @@ inline Middleware session(std::shared_ptr<SessionStore> store, SessionConfig con
             id = random_token();
         }
         const bool loaded_existing = !fresh;
-        const std::string original_id = id;
+        const std::int64_t expires = config.max_age.count() > 0 ? now_unix() + config.max_age.count() : 0;
 
         auto set_cookie = [&res, &config](std::string_view value) {
             if (auto field_value =
@@ -400,28 +495,28 @@ inline Middleware session(std::shared_ptr<SessionStore> store, SessionConfig con
             set_cookie(current->id());
         }
 
-        co_await next();
-
-        const std::int64_t expires = config.max_age.count() > 0 ? now_unix() + config.max_age.count() : 0;
-        if (!current->dirty()) {
-            // `rolling` refreshes only the expiry; do not rewrite the payload.
-            if (config.rolling && loaded_existing) {
-                if (auto ec = co_await store->touch(current->id(), expires)) {
-                    SIMPLE_HTTP_ERROR_LOG("session: touch failed: {}", ec.message());
-                }
-            }
-            co_return;
+        // Persist when the head is about to go out, not after the response: a
+        // client that immediately follows up must find the entry. A rotated id
+        // destroys the id that was actually stored; a fresh session has none.
+        simple_http::detail::SessionCommit commit{
+            store, current, loaded_existing ? std::string{current->id()} : std::string{}, expires};
+        {
+            simple_http::detail::SessionSink sink{res.sink(), commit};
+            res.set_sink(sink);
+            struct Restore {
+                Response &res;
+                ~Restore() { res.reset_sink(); }
+            } restore{res};
+            co_await next();
         }
-        // A rotated id must not leave the old entry resolvable.
-        if (!original_id.empty() && current->id() != original_id) {
-            if (auto ec = co_await store->destroy(original_id)) {
-                SIMPLE_HTTP_ERROR_LOG("session: destroy failed: {}", ec.message());
+        // Covers a handler that never sent, or changed the session after the
+        // head. A session committed at head time is clean, so this is a no-op.
+        co_await commit.commit();
+        if (!commit.committed() && config.rolling && loaded_existing) {
+            // `rolling` refreshes only the expiry; the payload is unchanged.
+            if (auto ec = co_await store->touch(current->id(), expires)) {
+                SIMPLE_HTTP_ERROR_LOG("session: touch failed: {}", ec.message());
             }
-        }
-        SessionData out = current->data();
-        out.expires_unix = expires;
-        if (auto ec = co_await store->save(current->id(), std::move(out))) {
-            SIMPLE_HTTP_ERROR_LOG("session: save failed: {}", ec.message());
         }
     };
 }

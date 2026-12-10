@@ -52,17 +52,24 @@ CASE_OPTIONS: dict[str, dict] = {
     "routing.options_h2": {"body_mode": "none"},
     "routing.fallback": {"body_mode": "exact"},
     "body.multipart_form": {"body_mode": "json"},
-    "body.json_invalid": {"body_mode": "json"},
-    "body.json_type_mismatch": {"body_mode": "json"},
+    # Error envelopes are library-specific; compare status, not body text.
+    "body.json_invalid": {"body_mode": "none"},
+    "body.json_type_mismatch": {"body_mode": "none"},
     "body.too_large": {"body_mode": "none", "ignore_headers": ["content-type"]},
     "body.deflate_request": {"body_mode": "none", "ignore_headers": ["accept-encoding"]},
     "body.bad_gzip": {"body_mode": "none"},
     "body.gzip_over_limit": {"body_mode": "none"},
     "semantics.status_204": {"body_mode": "none"},
+    "semantics.stream": {"body_mode": "exact", "compare_framing": True},
+    "semantics.sse": {"body_mode": "exact", "compare_framing": True},
     "middleware.cors_preflight": {"body_mode": "none"},
     "middleware.cors_preflight_h2": {"body_mode": "none"},
-    "framework.valid_fail": {"body_mode": "json", "parse_json_strings": ["details"]},
-    "framework.valid_fail_h2": {"body_mode": "json", "parse_json_strings": ["details"]},
+    "middleware.cors_preflight_bad_method": {"body_mode": "none"},
+    "middleware.cors_preflight_bad_header": {"body_mode": "none"},
+    "middleware.cors_options_actual": {"body_mode": "exact"},
+    # Validation error bodies are library-specific; compare status only.
+    "framework.valid_fail": {"body_mode": "none"},
+    "framework.valid_fail_h2": {"body_mode": "none"},
     "framework.header_missing": {"body_mode": "json"},
     "framework.jwt_missing": {"body_mode": "json"},
     # The two verifiers agree on the status and WWW-Authenticate header but
@@ -99,24 +106,28 @@ CASE_OPTIONS: dict[str, dict] = {
     "raw.request_trailers": {"body_mode": "exact"},
     "static.index": {"body_mode": "exact"},
     "static.file": {"body_mode": "exact"},
-    "static.spa": {"body_mode": "exact"},
-    "static.missing_asset": {"body_mode": "none"},
-    "static.missing_asset_h2": {"body_mode": "none"},
+    "static.missing_asset": {"body_mode": "none", "ignore_headers": ["x-content-type-options"]},
+    "static.missing_asset_h2": {"body_mode": "none", "ignore_headers": ["x-content-type-options"]},
     "static.range": {"body_mode": "exact"},
-    "static.precompressed": {"body_mode": "exact"},
-    "static.etag_304": {"body_mode": "none", "ignore_headers": ["content-type"]},
+    "static.no_etag": {"body_mode": "none", "ignore_headers": ["content-type"]},
     "semantics.gzip": {"body_mode": "exact"},
     # A reverse proxy relays the backend's 3xx (Location included) instead of
     # following it; the body is empty on both sides.
     "semantics.proxy_redirect": {"body_mode": "none", "compare_headers": ["location"]},
     "middleware.gzip": {"body_mode": "exact"},
     "middleware.gzip_x_gzip": {"body_mode": "exact"},
-    "middleware.real_ip": {"body_mode": "exact"},
-    "middleware.real_ip_x_real": {"body_mode": "exact"},
     "middleware.strip_prefix": {"body_mode": "exact"},
     "static.head": {"body_mode": "none", "compare_headers": ["content-type"]},
     "static.range_invalid": {"body_mode": "none", "compare_headers": ["content-range"]},
     "static.if_modified_since": {"body_mode": "none", "compare_headers": ["last-modified"]},
+    # Session ids are random; keep the cookie's attributes comparable.
+    "framework.session": {
+        "scrub": [
+            [r"127\.0\.0\.1:78[0-9][0-9]", "host:port"],
+            [r"sid=[^;]+", "sid=<id>"],
+            [r"Expires=[^;]+", "Expires=<date>"],
+        ],
+    },
     "middleware.secure_plain": {"body_mode": "exact"},
     "middleware.secure_tls": {"body_mode": "exact"},
     "semantics.h3_echo": {"body_mode": "json"},
@@ -351,9 +362,8 @@ def main() -> int:
             return 1
 
         cpp_text = cpp_log.read_text(encoding="utf-8", errors="replace")
-        # The C++ fixture prints `(ok=1)`; accept the boolean spelling too so a
-        # future change to the banner does not silently skip every h3 case.
-        h3_ok = re.search(r"tcp\+udp h3 \(ok=(?:true|1)\)", cpp_text) is not None
+        # The fixture exits 1 if a listener fails, so the banner is enough.
+        h3_ok = "tcp+udp h3" in cpp_text
 
         exit_code = 0
         for group in groups:

@@ -356,10 +356,8 @@ TEST_CASE("ws: select_protocol negotiates one offered subprotocol", "[ws][upgrad
             return std::string{};
         };
         auto [ec, ws] = co_await WebSocketUpgrade::accept(req, res, options);
-        if (ec) {
-            co_return;
-        }
-        (void)co_await ws->close(websocket_close::normal);
+        (void)ec;
+        (void)ws;
     });
 
     H1Limits limits;

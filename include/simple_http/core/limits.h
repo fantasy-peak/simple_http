@@ -27,6 +27,12 @@ struct H1Limits {
     std::size_t max_header_bytes = 64 * 1024;
     std::size_t max_body_bytes = 64 * 1024 * 1024;
     std::size_t drain_limit_bytes = 256 * 1024;
+    // Go's rstAvoidanceDelay: when a response is finalized while request bytes
+    // may still be in flight (early 413/400/431, unread body), half-close the
+    // send side and wait this long before the final close, so an RST cannot
+    // discard the response before the peer reads it. Cooperative timer; it
+    // does not block a worker.
+    std::chrono::milliseconds rst_avoidance_delay{500};
     std::size_t websocket_max_message_bytes = 16 * 1024 * 1024;
     // Negotiate permessage-deflate on WebSocket upgrades.
     bool websocket_compression{false};

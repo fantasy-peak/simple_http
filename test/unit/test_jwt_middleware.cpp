@@ -197,17 +197,23 @@ TEST_CASE("framework: JWT verifies HS256, claims and scopes", "[framework][jwt]"
 
     auto missing_sink = dispatch(router, make_request("/me"));
     CHECK(missing_sink->last_status == status::unauthorized);
-    CHECK(missing_sink->header(field::www_authenticate).find("invalid_token") != std::string::npos);
+    // RFC 6750 §3.1: no credentials means no error code in the challenge.
+    CHECK(missing_sink->header(field::www_authenticate) == "Bearer");
+
+    auto bad_key_sink = dispatch(router, bearer_request(hs256_token(header, payload, "wrong")));
+    CHECK(bad_key_sink->last_status == status::unauthorized);
+    CHECK(bad_key_sink->header(field::www_authenticate).find("error=\"invalid_token\"") != std::string::npos);
 
     CHECK(dispatch(router, bearer_request(hs256_token(header, payload, "wrong")))->last_status == status::unauthorized);
     CHECK(
         dispatch(router, bearer_request(hs256_token(header, jwt_payload("alice", "read", now_unix() - 3600), "secret")))
             ->last_status == status::unauthorized);
 
-    CHECK(
+    auto forbidden_sink =
         dispatch(router, bearer_request(hs256_token(header, jwt_payload("alice", "read", now_unix() + 3600), "secret"),
-                                        "/write"))
-            ->last_status == status::forbidden);
+                                        "/write"));
+    CHECK(forbidden_sink->last_status == status::forbidden);
+    CHECK(forbidden_sink->header(field::www_authenticate).find("error=\"insufficient_scope\"") != std::string::npos);
     CHECK(dispatch(router, bearer_request(token, "/write"))->last_status == status::no_content);
 }
 

@@ -8,7 +8,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <filesystem>
 #include <functional>
 #include <initializer_list>
@@ -293,7 +292,7 @@ class Router {
     }
 
     // Origin-form fallback for requests no stage claims. Without one the
-    // router's built-in 404 ("not found\n") is used.
+    // router answers with net/http's implicit 404 ("404 page not found\n").
     Router &fallback(Handler handler) {
         m_fallback = std::move(handler);
         return *this;
@@ -570,8 +569,9 @@ class Router {
         return false;
     }
 
-    // Returns the Allow value, or nullopt when no route matches this path.
-    std::optional<std::string> allowed(std::string_view path) const {
+    // Returns the sorted, unique Allow tokens, or nullopt when no route matches
+    // this path. Sorted like net/http's ServeMux (slices.Sorted).
+    std::optional<std::vector<std::string>> allowed(std::string_view path) const {
         std::vector<std::string_view> parts;
         std::vector<std::pair<std::string, std::string>> params;
         std::vector<Method> methods;
@@ -609,12 +609,11 @@ class Router {
             return std::nullopt;
         }
 
-        std::string out;
-        auto append = [&out](std::string_view token) {
-            if (!out.empty()) {
-                out.append(", ");
+        std::vector<std::string> tokens;
+        auto add = [&tokens](std::string_view name) {
+            if (!name.empty()) {
+                tokens.emplace_back(name);
             }
-            out.append(token);
         };
         auto token = [](Method method) -> std::string_view {
             switch (method) {
@@ -642,23 +641,17 @@ class Router {
         };
         bool has_get = false;
         bool has_head = false;
-        bool has_options = false;
         for (const Method method : methods) {
-            const std::string_view name = token(method);
-            if (!name.empty()) {
-                append(name);
-            }
+            add(token(method));
             has_get = has_get || method == Method::Get;
             has_head = has_head || method == Method::Head;
-            has_options = has_options || method == Method::Options;
         }
         if (has_get && !has_head) {
-            append("HEAD");
+            add("HEAD");
         }
-        if (!has_options) {
-            append("OPTIONS");
-        }
-        return out;
+        std::sort(tokens.begin(), tokens.end());
+        tokens.erase(std::unique(tokens.begin(), tokens.end()), tokens.end());
+        return tokens;
     }
 
     capy::task<void> dispatch_route(Request &req, Response &res) {
@@ -703,16 +696,36 @@ class Router {
                 co_return;
             }
         }
-        if (const auto allow = allowed(req.path())) {
-            res.header("allow", *allow);
-            if (req.method() == Method::Options) {
-                res.status(status::no_content);
-                co_await res.send({});
-            } else {
-                res.status(status::method_not_allowed);
-                res.content_type("text/plain; charset=utf-8");
-                co_await res.send("method not allowed\n");
+        std::optional<std::vector<std::string>> allow = allowed(req.path());
+        const bool static_cover = static_covers(req.path());
+        const bool static_method = req.method() == Method::Get || req.method() == Method::Head;
+        if (static_cover && !static_method) {
+            // net/http's method-pattern file server also matches GET and HEAD,
+            // so a non-GET request over the mount is a 405 with those methods
+            // in Allow, not the implicit 404 the static stage alone would leave.
+            if (!allow) {
+                allow.emplace();
             }
+            allow->emplace_back("GET");
+            allow->emplace_back("HEAD");
+            std::sort(allow->begin(), allow->end());
+            allow->erase(std::unique(allow->begin(), allow->end()), allow->end());
+        }
+        if (allow) {
+            // Like net/http's ServeMux: no automatic OPTIONS handler; an
+            // unmatched method gets 405 + Allow (GET implies HEAD).
+            std::string allow_value;
+            for (const auto &method : *allow) {
+                if (!allow_value.empty()) {
+                    allow_value.append(", ");
+                }
+                allow_value.append(method);
+            }
+            res.header("allow", std::move(allow_value));
+            res.status(status::method_not_allowed);
+            res.content_type("text/plain; charset=utf-8");
+            res.header("x-content-type-options", "nosniff");
+            co_await res.send("Method Not Allowed\n");
             co_return;
         }
         if (co_await serve_static(req, res)) {
@@ -722,8 +735,11 @@ class Router {
             co_await m_fallback(req, res);
             co_return;
         }
+        // net/http's implicit 404 (http.NotFound): same body and headers.
         res.status(status::not_found);
-        co_await res.send("not found\n");
+        res.content_type("text/plain; charset=utf-8");
+        res.header("x-content-type-options", "nosniff");
+        co_await res.send("404 page not found\n");
     }
 
     Router *find_host_router(const Request &req) {
@@ -764,6 +780,18 @@ class Router {
             return iequals_ci(host.substr(host.size() - suffix.size()), suffix);
         }
         return iequals_ci(pattern, host);
+    }
+
+    // Whether the static mount covers this path. Used only for the 405
+    // decision: net/http's method-pattern file server matches the path whether
+    // or not a file exists.
+    [[nodiscard]] bool static_covers(std::string_view path) const {
+        if (!m_static.has_value()) {
+            return false;
+        }
+        PathError error = PathError::None;
+        const auto normalized = decode_and_normalize(path, error);
+        return normalized.has_value() && under_prefix(*normalized, m_static->prefix);
     }
 
     capy::task<bool> serve_static(Request &req, Response &res) {
@@ -839,7 +867,6 @@ class Router {
         }
 
         const std::string content_type{mime::by_extension(file_text)};
-        const bool index = std::filesystem::path(file_text).filename() == "index.html";
 
         // Precompressed siblings are served with the original type.
         auto accept = req.header(field::accept_encoding);
@@ -859,6 +886,8 @@ class Router {
                     file_text = std::move(sibling_text);
                     original = st;
                     res.header(std::string{field::content_encoding}, std::string{coding});
+                    // Only an encoded representation varies by Accept-Encoding.
+                    res.header(std::string{field::vary}, "Accept-Encoding");
                     encoding_chosen = true;
                     return true;
                 }
@@ -887,32 +916,52 @@ class Router {
             co_return false;
         }
 
-        char etag_buf[96];
-        const auto nanos = static_cast<long long>(original.st_mtim.tv_sec) * 1000000000LL + original.st_mtim.tv_nsec;
-        std::snprintf(etag_buf, sizeof(etag_buf), "W/\"%llx-%llx\"", static_cast<unsigned long long>(nanos),
-                      static_cast<unsigned long long>(size));
-        const std::string etag{etag_buf};
         const auto modified = static_cast<std::int64_t>(original.st_mtime);
 
-        res.header(std::string{field::content_type}, content_type);
-        res.header(std::string{field::vary}, "Accept-Encoding");
-        res.header(std::string{field::accept_ranges}, "bytes");
-        res.header(std::string{field::cache_control}, index ? "no-cache" : "max-age=86400, public");
+        // Go's ServeContent sets Last-Modified before evaluating preconditions.
         res.header(std::string{field::last_modified}, http_date(modified));
-        res.header(std::string{field::etag}, etag);
 
+        // RFC 9110 §13.1.1/§13.1.4: If-Match takes precedence, and
+        // If-Unmodified-Since is evaluated only when If-Match is absent. A
+        // failure is 412 before any representation metadata is attached.
+        bool precondition_failed = false;
+        if (const auto if_match = req.header(field::if_match); if_match && !if_match->empty()) {
+            const auto current_etag = res.headers().get(field::etag);
+            precondition_failed = !etag_strong_matches(*if_match, current_etag.value_or(std::string_view{}));
+        } else if (const auto ius = req.header(field::if_unmodified_since); ius && !ius->empty()) {
+            const auto since = parse_http_date(*ius);
+            precondition_failed = since.has_value() && modified > *since;
+        }
+        if (precondition_failed) {
+            res.remove_header(field::content_encoding);
+            res.status(status::precondition_failed);
+            co_await res.send({});
+            co_return true;
+        }
+
+        // RFC 9110 §13.1.2/§13.1.3: If-None-Match is evaluated first, and an
+        // If-Modified-Since MUST be ignored whenever it is present. Static
+        // files get no generated ETag (net/http's ServeContent makes none
+        // either), so beyond "*" only a validator set by an outer middleware
+        // can match.
         bool not_modified = false;
-        if (const auto inm = req.header(field::if_none_match); inm) {
-            not_modified = etag_matches(*inm, etag);
+        // An empty field value is treated as absent, like net/http's
+        // Header.Get; only a non-empty If-None-Match suppresses If-Modified-Since.
+        if (const auto inm = req.header(field::if_none_match); inm && !inm->empty()) {
+            const auto current_etag = res.headers().get(field::etag);
+            not_modified = etag_matches(*inm, current_etag.value_or(std::string_view{}));
         } else if (const auto ims = req.header(field::if_modified_since); ims) {
             const auto since = parse_http_date(*ims);
             not_modified = since.has_value() && modified <= *since;
         }
         if (not_modified) {
-            // Go's writeNotModified drops the representation metadata on a 304;
-            // in particular Last-Modified is omitted when an ETag is present.
-            res.remove_header(field::content_type);
-            res.remove_header(field::last_modified);
+            // Go's writeNotModified: drop representation metadata, and drop
+            // Last-Modified once an ETag is present (here only when an outer
+            // middleware supplied one).
+            res.remove_header(field::content_encoding);
+            if (res.headers().contains(field::etag)) {
+                res.remove_header(field::last_modified);
+            }
             res.status(status::not_modified);
             co_await res.send({});
             co_return true;
@@ -920,12 +969,14 @@ class Router {
 
         std::optional<ByteRange> range;
         if (const auto range_header = req.header(field::range); range_header) {
-            // RFC 9110 §13.1.5: a mismatched If-Range makes Range ignored. The
-            // static ETag is weak, so only a matching date can enable a range.
+            // RFC 9110 §13.1.5: an HTTP-date validator matches only when it
+            // equals Last-Modified exactly (unlike If-Unmodified-Since). An
+            // entity-tag validator cannot match here; a strong ETag would have
+            // to come from an outer middleware.
             bool range_allowed = true;
             if (const auto if_range = req.header(field::if_range); if_range) {
                 const auto date = parse_http_date(*if_range);
-                range_allowed = date.has_value() && modified <= *date;
+                range_allowed = date.has_value() && modified == *date;
             }
             if (range_allowed) {
                 bool unsatisfiable = false;
@@ -941,8 +992,6 @@ class Router {
 
         // async_send_file owns the status, Content-Type, Accept-Ranges and
         // Content-Range, and streams the body from corosio's file backend.
-        res.remove_header(field::content_type);
-        res.remove_header(field::accept_ranges);
         const auto send_ec = co_await async_send_file(res, file_text, content_type, range);
         if (send_ec && !res.started()) {
             co_return false;

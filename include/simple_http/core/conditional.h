@@ -83,6 +83,35 @@ inline bool etag_matches(std::string_view header_value, std::string_view etag) {
     return false;
 }
 
+// Strong comparison (RFC 9110 §8.8.3.2): both tags must be strong (no W/) and
+// byte-identical. `*` matches any existing representation. Used for If-Match,
+// which unlike If-None-Match may not use the weak comparison.
+[[nodiscard]] inline bool etag_strong_matches(std::string_view header_value, std::string_view etag) {
+    std::size_t pos = 0;
+    while (pos <= header_value.size()) {
+        std::size_t comma = pos;
+        bool quoted = false;
+        for (; comma < header_value.size(); ++comma) {
+            if (header_value[comma] == '"')
+                quoted = !quoted;
+            else if (header_value[comma] == ',' && !quoted)
+                break;
+        }
+        if (comma == header_value.size())
+            comma = std::string_view::npos;
+        auto item = header_value.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos);
+        item = trim_ows(item);
+        if (item == "*")
+            return true;
+        if (!item.empty() && item.front() == '"' && !etag.empty() && etag.front() == '"' && item == etag)
+            return true;
+        if (comma == std::string_view::npos)
+            break;
+        pos = comma + 1;
+    }
+    return false;
+}
+
 // An inclusive byte range.
 struct ByteRange {
     std::uint64_t first{0};

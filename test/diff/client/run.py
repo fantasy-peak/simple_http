@@ -50,7 +50,7 @@ CASE_OPTIONS: dict[str, dict] = {
     "ws.binary": {"fields": {"body": "AAH//g==", "body_encoding": "base64"}},
     "ws.large": {"fields": {"body": "x" * (64 * 1024)}},
     "ws.compressed": {"fields": {"body": "compressed:1024"}},
-    "ws.bad_upgrade": {"fields": {"error": "protocol_error"}},
+    "ws.bad_upgrade": {"fields": {"error": "bad_upgrade"}},
     "ws.fragmented": {"fields": {"body": "hello"}},
     "ws.ping_pong": {"fields": {"body": "pong-ok"}},
 }

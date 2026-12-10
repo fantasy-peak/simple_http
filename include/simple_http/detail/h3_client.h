@@ -199,18 +199,20 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     // Completes when the response head+body (or an error) is available.
     capy::task<Result<H3Response>> wait() {
         auto [ec] = co_await m_done_event.wait();
-        if (ec) {
-            co_return Result<H3Response>{ec, H3Response{}};
-        }
-        if (!m_completed) {
-            co_return Result<H3Response>{make_error_code(std::errc::connection_reset), H3Response{}};
-        }
-        if (m_error) {
-            co_return Result<H3Response>{m_error, H3Response{}};
-        }
         // Only an early submission the peer accepted counts; a server that
         // rejects early data never reaches a response.
         m_response.used_zero_rtt = m_sent_early && !m_early_rejected && m_conn != nullptr && m_conn->used_zero_rtt();
+        if (ec) {
+            co_return Result<H3Response>{ec, std::move(m_response)};
+        }
+        if (!m_completed) {
+            co_return Result<H3Response>{make_error_code(std::errc::connection_reset), std::move(m_response)};
+        }
+        if (m_error) {
+            // The head may already be parsed; keep it alongside the error, as
+            // the h1/h2 transports do.
+            co_return Result<H3Response>{m_error, std::move(m_response)};
+        }
         co_return Result<H3Response>{Error{}, std::move(m_response)};
     }
 
@@ -1017,10 +1019,10 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
         co_return Result<H3Response>{make_error_code(std::errc::timed_out), H3Response{}};
     }
     if (wait_ec) {
-        co_return Result<H3Response>{wait_ec, H3Response{}};
+        co_return Result<H3Response>{wait_ec, std::move(response)};
     }
     if (engine_error) {
-        co_return Result<H3Response>{engine_error, H3Response{}};
+        co_return Result<H3Response>{engine_error, std::move(response)};
     }
     co_return Result<H3Response>{Error{}, std::move(response)};
 }

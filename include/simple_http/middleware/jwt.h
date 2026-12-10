@@ -486,11 +486,14 @@ inline Result<JwtClaims> verify_jwt(std::string_view token, const JwtConfig &con
 
 namespace middleware {
 
-// Writes the 401/403 JSON body. The message comes from the fixed library error
+// Writes the 401/403 JSON body and the RFC 6750 challenge. `challenge` is the
+// WWW-Authenticate value: a plain "Bearer" when credentials were absent
+// (RFC 6750 §3.1 says not to include an error code then), otherwise the
+// matching error code. The message comes from the fixed library error
 // category, so it needs no JSON escaping.
-inline capy::task<void> jwt_reject(Response &res, int code, std::string_view message) {
-    if (code == status::unauthorized) {
-        res.header(std::string{field::www_authenticate}, "Bearer error=\"invalid_token\"");
+inline capy::task<void> jwt_reject(Response &res, int code, std::string_view message, std::string_view challenge) {
+    if (!challenge.empty()) {
+        res.header(std::string{field::www_authenticate}, std::string{challenge});
     }
     res.status(code).content_type("application/json");
     std::string body = "{\"code\":\"";
@@ -517,7 +520,7 @@ inline Middleware jwt(JwtConfig config = {}) {
             if (optional) {
                 co_await next();
             } else {
-                co_await jwt_reject(res, status::unauthorized, "missing bearer token");
+                co_await jwt_reject(res, status::unauthorized, "missing bearer token", "Bearer");
             }
             co_return;
         }
@@ -526,7 +529,7 @@ inline Middleware jwt(JwtConfig config = {}) {
         if (!scheme.empty()) {
             const std::string prefix = scheme + " ";
             if (token.size() <= prefix.size() || !iequals_ci(token.substr(0, prefix.size()), prefix)) {
-                co_await jwt_reject(res, status::unauthorized, "invalid authorization scheme");
+                co_await jwt_reject(res, status::unauthorized, "invalid authorization scheme", "Bearer");
                 co_return;
             }
             token.remove_prefix(prefix.size());
@@ -535,7 +538,7 @@ inline Middleware jwt(JwtConfig config = {}) {
         auto result = verifier->verify(token, now_unix());
         auto &[ec, verified] = result;
         if (ec) {
-            co_await jwt_reject(res, status::unauthorized, ec.message());
+            co_await jwt_reject(res, status::unauthorized, ec.message(), "Bearer error=\"invalid_token\"");
             co_return;
         }
         req.set_request_state(std::make_shared<JwtClaims>(std::move(verified)));
@@ -547,11 +550,11 @@ inline Middleware require_scope(std::string scope) {
     return [scope = std::move(scope)](Request &req, Response &res, Next next) -> capy::task<void> {
         const JwtClaims *identity = claims(req);
         if (!identity) {
-            co_await jwt_reject(res, status::unauthorized, "authentication required");
+            co_await jwt_reject(res, status::unauthorized, "authentication required", "Bearer");
             co_return;
         }
         if (!jwt_detail::has_scope(*identity, scope)) {
-            co_await jwt_reject(res, status::forbidden, "insufficient scope");
+            co_await jwt_reject(res, status::forbidden, "insufficient scope", "Bearer error=\"insufficient_scope\"");
             co_return;
         }
         co_await next();
@@ -562,11 +565,11 @@ inline Middleware require_role(std::string role) {
     return [role = std::move(role)](Request &req, Response &res, Next next) -> capy::task<void> {
         const JwtClaims *identity = claims(req);
         if (!identity) {
-            co_await jwt_reject(res, status::unauthorized, "authentication required");
+            co_await jwt_reject(res, status::unauthorized, "authentication required", "Bearer");
             co_return;
         }
         if (!jwt_detail::has_role(*identity, role)) {
-            co_await jwt_reject(res, status::forbidden, "insufficient role");
+            co_await jwt_reject(res, status::forbidden, "insufficient role", "Bearer error=\"insufficient_scope\"");
             co_return;
         }
         co_await next();

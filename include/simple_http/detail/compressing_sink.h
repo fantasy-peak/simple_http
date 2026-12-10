@@ -88,6 +88,43 @@ class CompressingSink final : public ResponseSink {
         co_return Error{};
     }
 
+    // HEAD: the body is never written, but the response head must describe
+    // what GET would send. Run the same compression decision and hand the inner
+    // sink the exact bytes a GET would write (the engine discards them because
+    // the head is bodyless), so Content-Length, Content-Encoding and any
+    // body-derived validator match GET.
+    capy::task<Error> send_head_and_body(int status, Headers headers, std::optional<std::size_t> content_length,
+                                         bool bodyless, const Headers &trailers, std::string body) override {
+        if (!bodyless || !m_inner.head_request() || status != status::ok || !content_length.has_value() ||
+            body.empty()) {
+            co_return co_await ResponseSink::send_head_and_body(status, std::move(headers), content_length, bodyless,
+                                                                trailers, std::move(body));
+        }
+
+        const std::size_t length = *content_length;
+        const bool streamed = m_config.max_buffer_bytes != 0 && length > m_config.max_buffer_bytes;
+        if (!eligible(status, headers) || (streamed ? !m_config.compress_streamed : length < m_config.min_bytes)) {
+            co_return co_await m_inner.send_head_and_body(status, std::move(headers), content_length, true, trailers,
+                                                          std::move(body));
+        }
+        if (auto encoder = make_encoder(m_encoding, m_config)) {
+            std::string packed = encoder->write(body);
+            packed += encoder->finish();
+            if (encoder->ok() && (streamed || packed.size() < body.size())) {
+                decorate(headers);
+                if (streamed) {
+                    headers.erase(field::content_length); // GET's streaming path sends none
+                    co_return co_await m_inner.send_head_and_body(status, std::move(headers), std::nullopt, true,
+                                                                  trailers, std::move(packed));
+                }
+                co_return co_await m_inner.send_head_and_body(status, std::move(headers), packed.size(), true, trailers,
+                                                              std::move(packed));
+            }
+        }
+        co_return co_await m_inner.send_head_and_body(status, std::move(headers), content_length, true, trailers,
+                                                      std::move(body));
+    }
+
     capy::task<Error> write_body(std::string_view data) override {
         switch (m_mode) {
         case Mode::Passthrough:

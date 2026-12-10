@@ -24,6 +24,7 @@
 #include "simple_http/middleware/compression.h"
 #include "simple_http/middleware/cors.h"
 #include "simple_http/middleware/csrf.h"
+#include "simple_http/middleware/etag.h"
 #include "simple_http/middleware/path.h"
 #include "simple_http/middleware/rate_limit.h"
 #include "simple_http/middleware/real_ip.h"
@@ -53,7 +54,7 @@ inline capy::task<bool> maybe_not_modified(Request &req, Response &res, std::str
     }
 
     bool not_modified = false;
-    if (const auto inm = req.header(field::if_none_match)) {
+    if (const auto inm = req.header(field::if_none_match); inm && !inm->empty()) {
         not_modified = etag_matches(*inm, etag);
     } else if (const auto ims = req.header(field::if_modified_since); ims && last_modified_unix > 0) {
         const auto since = parse_http_date(*ims);
@@ -61,6 +62,14 @@ inline capy::task<bool> maybe_not_modified(Request &req, Response &res, std::str
     }
     if (!not_modified) {
         co_return false;
+    }
+    // Go's writeNotModified: a 304 carries no representation metadata, and
+    // Last-Modified is dropped once an ETag is present.
+    res.remove_header(field::content_type);
+    res.remove_header(field::content_length);
+    res.remove_header(field::content_encoding);
+    if (!etag.empty()) {
+        res.remove_header(field::last_modified);
     }
     res.status(status::not_modified);
     co_await res.send({});

@@ -74,10 +74,22 @@ class Server:
         self.name = name
         self.process = subprocess.Popen(command, cwd=str(ROOT), stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, text=True)
-        time.sleep(1.5)
-        if self.process.poll() is not None:
-            output = self.process.stdout.read() if self.process.stdout else ""
-            raise RuntimeError(f"{name} exited early:\n{output}")
+        # Both reference servers print "ready" once their listener is bound;
+        # wait for it instead of guessing with a fixed sleep.
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                output = self.process.stdout.read() if self.process.stdout else ""
+                raise RuntimeError(f"{name} exited early:\n{output}")
+            readable, _, _ = select.select([self.process.stdout], [], [], 0.1)
+            if not readable:
+                continue
+            line = self.process.stdout.readline()
+            if not line:
+                break
+            if "ready" in line.lower():
+                return
+        raise RuntimeError(f"{name} did not become ready")
 
     def stop(self) -> None:
         self.process.terminate()

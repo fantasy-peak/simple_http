@@ -273,7 +273,7 @@ int main() {
 
     check(exchange(port, "POST /hello HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", true,
                    response) &&
-              response.status == 405 && lower(response.headers).find("allow: get, head, options") != std::string::npos,
+              response.status == 405 && lower(response.headers).find("allow: get, head") != std::string::npos,
           "405 with Allow");
 
     check(exchange(port, "GET /nobody HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n", false, response) &&

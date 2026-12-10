@@ -588,7 +588,15 @@ capy::task<Observation> run_case(corosio::io_context &ioc, const TestCase &c) {
     }
     auto [ec, response] = co_await builder.send();
     if (ec) {
+        // net/http hands back resp together with a Body.Read error; a zero
+        // status means the head never arrived, so only a parsed head is
+        // reported.
+        if (response.status != 0) {
+            obs = observe(response);
+        }
         obs.error = classify(ec);
+        obs.case_id = c.id;
+        obs.mode = c.mode;
         co_return obs;
     }
     obs = observe(response);
@@ -690,28 +698,23 @@ capy::task<> run_body_group(corosio::io_context &ioc) {
         http::ClientConfig cfg;
         cfg.default_version = http::HttpVersionPolicy::Http11;
         http::Client client{ioc, cfg};
-        http::StreamOptions options;
-        options.method = http::Method::Post;
-        options.headers.add("content-type", multipart_content_type());
-        options.headers.add("user-agent", "diff-probe");
-        auto [open_ec, stream] = co_await client.open_stream(base + "/multipart", std::move(options));
-        if (open_ec || !stream) {
+        http::MultipartStreamOptions writer_options;
+        writer_options.spec.method = http::Method::Post;
+        writer_options.spec.headers.add("user-agent", "diff-probe");
+        writer_options.boundary = std::string{kBoundary};
+        auto [open_ec, writer] =
+            co_await http::MultipartStreamWriter::open(client, base + "/multipart", std::move(writer_options));
+        if (open_ec || !writer) {
             obs.error = classify(open_ec ? open_ec : std::make_error_code(std::errc::connection_reset));
+        } else if (auto ec = co_await writer->field("title", "hello")) {
+            obs.error = classify(ec);
+        } else if (auto ec = co_await writer->file_data("upload", "notes.txt", "text/plain", "file data")) {
+            obs.error = classify(ec);
+        } else if (auto ec = co_await writer->finish()) {
+            obs.error = classify(ec);
         } else {
-            std::string part = "--";
-            part += kBoundary;
-            part += "\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n";
-            part += "--";
-            part += kBoundary;
-            part += "\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"notes.txt\"\r\n"
-                    "Content-Type: text/plain\r\n\r\nfile data\r\n--";
-            part += kBoundary;
-            part += "--\r\n";
-            if (auto ec = co_await stream->write(part)) {
-                obs.error = classify(ec);
-            } else if (auto ec = co_await stream->finish()) {
-                obs.error = classify(ec);
-            } else if (auto ec = co_await stream->read_head()) {
+            auto *stream = writer->stream();
+            if (auto ec = co_await stream->read_head()) {
                 obs.error = classify(ec);
             } else {
                 obs = observe_head(stream->head());
@@ -1265,7 +1268,9 @@ capy::task<> run_ws_group(corosio::io_context &ioc) {
         Observation obs;
         obs.case_id = "ws.bad_upgrade";
         if (bad_ec || !bad_ptr) {
-            obs.error = "protocol_error";
+            // Distinguish "the server answered a malformed 101" from "we never
+            // reached the server", so a connection failure cannot pass.
+            obs.error = bad_ec == make_error_code(std::errc::protocol_error) ? "bad_upgrade" : "connect_error";
         } else {
             set_body(obs, "connected");
         }

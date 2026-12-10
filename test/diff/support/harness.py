@@ -32,21 +32,24 @@ KNOWN_FILE = HERE.parent / "known_diffs.json"
 
 # Headers that are transport/implementation detail by default. A case that
 # wants to pin one of them names it in `expect.compare_headers`.
+#
+# content-length / transfer-encoding / trailer are omitted because Go's
+# http.Response exposes them as fields (ContentLength, TransferEncoding,
+# Trailer) rather than Header entries; the drivers record framing and trailers
+# separately, so they are still compared. Everything application-visible
+# (etag, last-modified, set-cookie, ...) is compared.
 IGNORED_HEADERS = {
     "date",
     "server",
     "alt-svc",
     "connection",
     "keep-alive",
+    "proxy-connection",
     "transfer-encoding",
     "content-length",
     "trailer",
     "te",
     "upgrade",
-    "proxy-connection",
-    "etag",
-    "last-modified",
-    "set-cookie",
 }
 
 # Headers whose value is a comma-separated set, so order and spacing are not
@@ -258,7 +261,9 @@ def compare_case(case: dict[str, Any], cpp: dict[str, Any],
                 diffs.append(("status", cpp_status, expected_status))
             if go_status is not None and go_status != expected_status:
                 diffs.append(("status", expected_status, go_status))
-        elif cpp_status is not None and go_status is not None and cpp_status != go_status:
+        elif cpp_status != go_status:
+            # Presence is part of the observation: one client exposing a status
+            # while the other does not is a real API difference.
             diffs.append(("status", cpp_status, go_status))
         check_fields()
         return diffs

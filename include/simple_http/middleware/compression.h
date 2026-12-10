@@ -43,11 +43,10 @@ inline Middleware compression(CompressionConfig config = {}, std::function<bool(
             co_await next();
             co_return;
         }
-        if (req.method() == Method::Head || res.sink().head_request()) {
-            co_await next();
-            co_return;
-        }
-
+        // HEAD still goes through the sink: CompressingSink's one-shot path
+        // runs the same representation decision (and hashes the would-be body
+        // for validators) but sends only the head, so HEAD advertises the same
+        // Content-Encoding/Content-Length/ETag as GET.
         CompressingSink sink{res.sink(), config, std::move(*encoding)};
         res.set_sink(sink);
         struct Restore {

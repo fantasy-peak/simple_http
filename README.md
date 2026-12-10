@@ -151,6 +151,18 @@ int main() {
 WebSocket operations must run on that thread. Call `client.shutdown()` while
 the context is still running to close pooled connections.
 
+When the response head was parsed but the body fails (size limit, framing
+error, early EOF, decompression), `send()` returns both `ec` and that
+response: `status`/`headers` are valid and `body` may be partial, mirroring
+Go's `resp` plus `Body.Read` error pair. A `status` of `0` means no head
+arrived; redirect-policy failures still return no response.
+
+Redirect handling mirrors Go: `Referer` is derived from the redirecting URL (an
+auto-derived value is suppressed on an HTTPS-to-HTTP downgrade, while an
+explicitly set one is carried across hops), and `Authorization`/`Cookie` are
+kept while the target host is the initial host or a subdomain of it — scheme
+and port are not compared.
+
 ### WebSocket
 
 ```cpp
@@ -219,9 +231,9 @@ server.router()
 ```
 
 - `{name}` matches one non-empty segment; a trailing `{*rest}` captures the
-  remainder. GET also serves HEAD. A known path with the wrong method answers
-  405 with `Allow`; `OPTIONS` is answered automatically, and `OPTIONS *`
-  addresses the whole server with a 200 response.
+  remainder. GET also serves HEAD. A known path with the wrong method
+  (including `OPTIONS`) answers 405 with `Allow`; `OPTIONS *` addresses the
+  whole server with a 200 response.
 - Route-level middleware: `route(method, pattern, {middleware...}, handler)`.
   `group(prefix, middleware, registrar)` nests a prefix.
 - Built-in middleware: `access_log`, `request_id`, `recovery`, `timeout`,
@@ -232,6 +244,9 @@ server.router()
 - Conditional responses are not a middleware: call
   `maybe_not_modified(req, res, etag, last_modified)` from the handler, which
   sends 304 and returns `true` when the handler should skip the body.
+- `csrf` also performs gorilla-style Origin/Referer checks on unsafe methods
+  (configure `trusted_origins`); `jwt` emits RFC 6750 challenges; `session`
+  commits before the response head is sent.
 
 ### Extraction and validation
 
