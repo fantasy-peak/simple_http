@@ -587,6 +587,13 @@ func main() {
 		w.Header().Set("Location", "http://127.0.0.1:7815/echo")
 		w.WriteHeader(http.StatusFound)
 	})
+	// A relative Location whose query contains "://": Go's redirect logic
+	// treats it as relative (url.Parse(loc).IsAbs() is false) and preserves a
+	// caller-supplied Host. A bare "contains ://" check would drop it.
+	mux.HandleFunc("/redirect-relative-colon", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "/echo?next=https://idp.example/cb")
+		w.WriteHeader(http.StatusFound)
+	})
 	mux.HandleFunc("/redirect-chain/", func(w http.ResponseWriter, r *http.Request) {
 		left, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/redirect-chain/"))
 		if left <= 0 {

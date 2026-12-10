@@ -37,6 +37,7 @@
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/types.h" // StringHash / detail::unordered_find
+#include "simple_http/core/url_parse.h"
 #include "simple_http/request.h"
 #include "simple_http/response.h"
 #include "simple_http/router.h"
@@ -239,16 +240,10 @@ namespace detail {
 // forwarded client back into Request::peer(), so a proxied address throttles
 // together wherever it appears.
 inline std::string request_key(const Request &req) {
-    const std::string_view peer = req.peer_address();
-    if (!peer.empty() && peer.front() == '[') {
-        const auto close = peer.find(']');
-        return close == std::string_view::npos ? std::string{peer} : std::string{peer.substr(1, close - 1)};
-    }
-    const auto colon = peer.rfind(':');
-    if (colon != std::string_view::npos && peer.find(':') == colon) {
-        return std::string{peer.substr(0, colon)};
-    }
-    return std::string{peer};
+    std::string_view host;
+    std::string_view port;
+    simple_http::detail::split_host_port(req.peer_address(), host, port);
+    return std::string{host};
 }
 
 // The one rejection shape both forms share.

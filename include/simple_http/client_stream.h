@@ -25,6 +25,8 @@
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/url_parse.h"
+#include "simple_http/detail/h1_head_read.h"
+#include "simple_http/detail/stream_util.h"
 #include "simple_http/engine/h1/h1_parser.h"
 #include "simple_http/proto/headers.h"
 
@@ -168,24 +170,10 @@ class ClientStream {
             parser.feed(m_raw);
             m_raw.clear();
         }
-        auto state = parser.parse_head();
-        while (state == h1::H1ResponseParser::State::NeedMore) {
-            if (m_max_header_bytes != 0 && parser.buffered() >= m_max_header_bytes) {
-                co_return Result<h1::ParsedResponseHead>{make_error_code(std::errc::message_size), {}};
-            }
-            std::array<char, 8192> buffer{};
-            auto [ec, n] = co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
-            if (ec || n == 0) {
-                co_return Result<h1::ParsedResponseHead>{make_error_code(std::errc::connection_reset), {}};
-            }
-            parser.feed(std::string_view(buffer.data(), n));
-            state = parser.parse_head();
-        }
-        if (m_max_header_bytes != 0 && parser.consumed() > m_max_header_bytes) {
-            co_return Result<h1::ParsedResponseHead>{make_error_code(std::errc::message_size), {}};
-        }
-        if (state == h1::H1ResponseParser::State::Error) {
-            co_return Result<h1::ParsedResponseHead>{make_error_code(std::errc::protocol_error), {}};
+        const detail::H1HeadReadOptions head_options{.max_header_bytes = m_max_header_bytes,
+                                                     .reset_on_read_error = true};
+        if (const auto head_ec = co_await detail::read_h1_response_head(m_stream, parser, head_options)) {
+            co_return Result<h1::ParsedResponseHead>{head_ec, {}};
         }
         h1::ParsedResponseHead head = parser.head();
         m_raw = std::string(parser.remainder());
@@ -579,14 +567,7 @@ class ClientStream {
 namespace detail {
 
 template <ByteStream Stream> capy::task<bool> cs_write_all(Stream &stream, std::string_view bytes) {
-    while (!bytes.empty()) {
-        auto [ec, written] = co_await stream.write_some(capy::const_buffer(bytes.data(), bytes.size()));
-        if (ec || written == 0) {
-            co_return false;
-        }
-        bytes.remove_prefix(written);
-    }
-    co_return true;
+    co_return !static_cast<bool>(co_await stream_write_all(stream, bytes));
 }
 
 template <ByteStream Stream>

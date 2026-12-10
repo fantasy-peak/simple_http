@@ -468,7 +468,8 @@ capy::task<> serve_h1_hold(corosio::tcp_socket peer) {
     if (!co_await read_head(peer, head)) {
         co_return;
     }
-    co_await corosio::delay(5s);
+    // Close before the test stops the loop so the in-flight request unwinds.
+    co_await corosio::delay(700ms);
 }
 
 } // namespace
@@ -682,6 +683,8 @@ TEST_CASE("repro: on_data reuses an iterator across send_rst_stream", "[repro][c
         result = ec;
         co_await corosio::delay(500ms);
         client.shutdown();
+        // Let the in-flight upload unwind before the loop is stopped.
+        co_await corosio::delay(500ms);
         ctx.stop();
     };
     auto server = [&]() -> capy::task<> {

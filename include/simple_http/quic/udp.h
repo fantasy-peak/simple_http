@@ -86,10 +86,13 @@ class QuicUdp {
     // Sends up to `count` datagrams. On EAGAIN it waits for writability once and
     // retries the same batch; the caller keeps unsent items.
     capy::task<Result<std::size_t>> send(const UdpSendItem *items, std::size_t count) {
-        std::vector<mmsghdr> messages(count);
-        std::vector<iovec> iovecs(count);
+        m_send_messages.resize(count);
+        m_send_iovecs.resize(count);
+        auto &messages = m_send_messages;
+        auto &iovecs = m_send_iovecs;
 #if defined(__linux__)
-        std::vector<std::array<char, CMSG_SPACE(sizeof(std::uint16_t))>> control(count);
+        m_send_control.resize(count);
+        auto &control = m_send_control;
 #endif
         for (std::size_t i = 0; i < count; ++i) {
             iovecs[i] = items[i].iov;
@@ -142,6 +145,12 @@ class QuicUdp {
 
   private:
     corosio::udp_socket m_socket;
+    // Reused across batches; send_loop is the only sender on one QuicUdp.
+    std::vector<mmsghdr> m_send_messages;
+    std::vector<iovec> m_send_iovecs;
+#if defined(__linux__)
+    std::vector<std::array<char, CMSG_SPACE(sizeof(std::uint16_t))>> m_send_control;
+#endif
 };
 
 } // namespace simple_http

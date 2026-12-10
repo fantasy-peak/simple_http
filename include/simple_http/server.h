@@ -76,14 +76,14 @@ struct TlsConfig {
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
 // HTTP/3 listener options. The transport knobs (retry, 0-RTT, stream/window
 // limits, versions) are `quic::QuicEndpointConfig`; TLS material is
-// `quic::QuicTlsConfig`; the HTTP-level limits are EngineLimits.
+// `quic::QuicTlsConfig`; the HTTP-level limits are H3Limits.
 struct QuicServerConfig {
     bool enable = false;
     // UDP port to bind. 0 binds an ephemeral port (query it with quic_port()).
     std::uint16_t port = 0;
     quic::QuicEndpointConfig endpoint{};
     quic::QuicTlsConfig tls{};
-    EngineLimits h3_limits{};
+    H3Limits h3_limits{};
     bool alt_svc = true;
     std::uint32_t alt_svc_max_age = 86400;
 };
@@ -794,7 +794,7 @@ class Server {
     std::vector<ListenerRuntime> m_listeners;
     Router m_router;
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
-    EngineLimits m_quic_limits{};
+    H3Limits m_quic_limits{};
     std::shared_ptr<quic::QuicTlsContext> m_quic_tls;
     std::shared_ptr<quic::SharedCidRegistry<quic::QuicConnection>> m_quic_cids;
     std::vector<std::shared_ptr<quic::QuicEndpoint>> m_quic_endpoints;

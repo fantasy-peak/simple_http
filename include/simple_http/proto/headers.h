@@ -23,9 +23,7 @@ class Headers {
 
     Headers() = default;
 
-    // Reserve room for fields without changing the contents. The response
-    // writer uses this so Date/Content-Type/Server do not each grow the vector
-    // (and move every string) on the hot path.
+    // Reserve room for fields without changing the contents.
     void reserve(std::size_t count) { m_fields.reserve(count); }
 
     // Adds a field. The name is lowercased for consistent lookup.

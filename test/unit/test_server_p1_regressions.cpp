@@ -147,14 +147,17 @@ TEST_CASE("server: h2 local reset wakes a parked body reader", "[review][server]
 
     corosio::io_context context{1};
     bool woke_at_deadline = false;
+    std::stop_source stop;
     auto watchdog = [&]() -> capy::task<> {
         co_await corosio::delay(std::chrono::milliseconds{400});
         woke_at_deadline = woke.load();
+        stop.request_stop();
+        co_await corosio::delay(std::chrono::milliseconds{20});
         context.stop();
         co_return;
     };
     auto session_task = h2::session(std::move(stream), router, limits, "peer", context);
-    capy::run_async(context.get_executor())(std::move(session_task));
+    capy::run_async(context.get_executor(), stop.get_token())(std::move(session_task));
     capy::run_async(context.get_executor())(watchdog());
     context.run();
 

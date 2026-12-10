@@ -29,6 +29,7 @@
 #include "simple_http/core/types.h"
 #include "simple_http/core/version.h"
 #include "simple_http/detail/h2_session.h"
+#include "simple_http/detail/stream_util.h"
 #include "simple_http/engine/h1/h1_parser.h"
 #include "simple_http/request.h"
 #include "simple_http/response.h"
@@ -751,17 +752,7 @@ inline bool is_websocket_upgrade(const ParsedHead &head) {
 }
 
 template <ByteStream Stream> capy::task<Error> write_all_raw(Stream &stream, std::string_view bytes) {
-    while (!bytes.empty()) {
-        auto [ec, written] = co_await stream.write_some(capy::const_buffer(bytes.data(), bytes.size()));
-        if (ec) {
-            co_return ec;
-        }
-        if (written == 0) {
-            co_return make_error_code(std::errc::broken_pipe);
-        }
-        bytes.remove_prefix(written);
-    }
-    co_return Error{};
+    co_return co_await ::simple_http::detail::stream_write_all(stream, bytes);
 }
 
 template <ByteStream Stream>

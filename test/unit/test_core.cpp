@@ -113,39 +113,19 @@ TEST_CASE("core/mime and version constants", "[core]") {
 }
 
 TEST_CASE("core/limits: defaults are protocol-legal", "[core]") {
-    EngineLimits limits;
-    CHECK(limits.idle_timeout.count() > 0);
-    CHECK(limits.max_header_bytes >= 8192);
-    CHECK(limits.max_body_bytes >= 1024 * 1024);
-    // RFC 9113 §6.5.2: MAX_FRAME_SIZE lies in [2^14, 2^24-1].
-    CHECK(limits.h2_max_frame_size >= 16384);
-    CHECK(limits.h2_max_frame_size <= 16777215);
-    // RFC 9113 §6.9.2: a window is a 31-bit signed quantity.
-    CHECK(limits.h2_initial_window > 0);
-    CHECK(limits.h2_initial_window <= 0x7FFFFFFF);
-    CHECK(limits.h2_max_concurrent_streams > 0);
-}
+    H3Limits h3;
+    CHECK(h3.max_header_bytes >= 8192);
+    CHECK(h3.max_body_bytes >= 1024 * 1024);
+    CHECK(h3.max_concurrent_streams > 0);
+    CHECK(h3.effective_max_queued_streams() == h3.max_concurrent_streams);
 
-TEST_CASE("core/limits: h2 SETTINGS parameters are range-checked", "[core]") {
-    EngineLimits limits;
-    CHECK(limits.h2_settings_valid());
-
-    limits.h2_max_frame_size = 16383; // below the RFC 9113 §6.5.2 floor
-    CHECK_FALSE(limits.h2_settings_valid());
-    limits.h2_max_frame_size = 16384;
-    CHECK(limits.h2_settings_valid());
-    limits.h2_max_frame_size = 0xFFFFFFu;
-    CHECK(limits.h2_settings_valid());
-    limits.h2_max_frame_size = 0x1000000u; // above the 24-bit ceiling
-    CHECK_FALSE(limits.h2_settings_valid());
-
-    limits.h2_max_frame_size = 16384;
-    limits.h2_initial_window = -1; // INITIAL_WINDOW_SIZE is unsigned
-    CHECK_FALSE(limits.h2_settings_valid());
-    limits.h2_initial_window = 0;
-    CHECK(limits.h2_settings_valid());
-    limits.h2_initial_window = 0x7FFFFFFF;
-    CHECK(limits.h2_settings_valid());
+    // RFC 9113 §6.5.2 / §6.9.2 bounds on the values serialized into SETTINGS.
+    H2Limits h2;
+    CHECK(h2.max_frame_size >= 16384);
+    CHECK(h2.max_frame_size <= 0xFFFFFFu);
+    CHECK(h2.initial_window > 0);
+    CHECK(h2.initial_window <= 0x7FFFFFFF);
+    CHECK(h2.max_concurrent_streams > 0);
 }
 
 TEST_CASE("core/compression: server-sent events are never compressed", "[core]") {

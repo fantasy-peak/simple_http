@@ -175,7 +175,7 @@ TEST_CASE("client: an h2 1xx header block is not latched as final", "[review][cl
 
     ClientConfig config;
     detail::H2FrameReader<ScriptedStream> reader(stream, {});
-    auto result = run_result(detail::read_h2_stream1(stream, reader, config));
+    auto result = run_result(detail::read_h2_stream1(stream, reader, config.max_header_bytes, config.max_body_bytes));
     auto [ec, response] = std::move(result);
     CHECK(ec == Error{});
     CHECK(response.status == 200);
@@ -191,7 +191,7 @@ TEST_CASE("client: h2 response trailers complete the stream", "[review][client][
 
     ClientConfig config;
     detail::H2FrameReader<ScriptedStream> reader(stream, {});
-    auto result = run_result(detail::read_h2_stream1(stream, reader, config));
+    auto result = run_result(detail::read_h2_stream1(stream, reader, config.max_header_bytes, config.max_body_bytes));
     auto [ec, response] = std::move(result);
     CHECK(ec == Error{});
     CHECK(response.status == 200);
@@ -321,7 +321,7 @@ TEST_CASE("client: h2 response header accumulation is bounded", "[review][client
     ClientConfig config;
     config.max_header_bytes = 1024;
     detail::H2FrameReader<ScriptedStream> reader(stream, {});
-    auto result = run_result(detail::read_h2_stream1(stream, reader, config));
+    auto result = run_result(detail::read_h2_stream1(stream, reader, config.max_header_bytes, config.max_body_bytes));
     auto [ec, response] = std::move(result);
     (void)response;
     CHECK(ec == std::errc::message_size);

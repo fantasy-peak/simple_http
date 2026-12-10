@@ -42,7 +42,7 @@ inline constexpr uint16_t H2_SETTINGS_INITIAL_WINDOW_SIZE = 0x4;
 inline constexpr uint16_t H2_SETTINGS_MAX_FRAME_SIZE = 0x5;
 inline constexpr uint16_t H2_SETTINGS_MAX_HEADER_LIST_SIZE = 0x6;
 // RFC 8441: opt-in to extended CONNECT, which is how a WebSocket runs over
-// HTTP/2. Advertised as 1 by default (see EngineLimits::h2_enable_connect_protocol).
+// HTTP/2. Advertised as 1 by default (see H2Limits::enable_connect_protocol).
 inline constexpr uint16_t H2_SETTINGS_ENABLE_CONNECT_PROTOCOL = 0x8;
 
 // Error codes (RFC 7540 §7).
@@ -50,7 +50,6 @@ inline constexpr uint32_t H2_NO_ERROR = 0x0;
 inline constexpr uint32_t H2_PROTOCOL_ERROR = 0x1;
 inline constexpr uint32_t H2_INTERNAL_ERROR = 0x2;
 inline constexpr uint32_t H2_FLOW_CONTROL_ERROR = 0x3;
-inline constexpr uint32_t H2_SETTINGS_TIMEOUT = 0x4;
 inline constexpr uint32_t H2_STREAM_CLOSED = 0x5;
 inline constexpr uint32_t H2_FRAME_SIZE_ERROR = 0x6;
 inline constexpr uint32_t H2_REFUSED_STREAM = 0x7;

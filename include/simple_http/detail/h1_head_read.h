@@ -1,0 +1,78 @@
+#pragma once
+
+// Shared HTTP/1.1 response-head reader used by the one-shot client, the
+// persistent connection, h2c upgrade, WebSocket/SSE handshakes and ClientStream.
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <string_view>
+#include <system_error>
+
+#include <boost/capy/cond.hpp>
+#include <boost/corosio/timeout.hpp>
+
+#include "simple_http/client_errors.h"
+#include "simple_http/core/async_types.h"
+#include "simple_http/engine/h1/h1_parser.h"
+
+namespace simple_http::detail {
+
+struct H1HeadReadOptions {
+    std::size_t max_header_bytes{0};
+    // Bounds the whole head read; 0 disables it.
+    std::chrono::milliseconds head_timeout{0};
+    // Skip 1xx responses and keep reading for the final head.
+    bool skip_informational{false};
+    // Some callers collapse any read failure to connection_reset.
+    bool reset_on_read_error{false};
+};
+
+template <ByteStream Stream>
+capy::task<Error> read_h1_response_head(Stream &stream, h1::H1ResponseParser &parser, H1HeadReadOptions options) {
+    const auto deadline = std::chrono::steady_clock::now() + options.head_timeout;
+    for (;;) {
+        auto state = parser.parse_head();
+        while (state == h1::H1ResponseParser::State::NeedMore) {
+            if (options.max_header_bytes != 0 && parser.buffered() >= options.max_header_bytes) {
+                co_return make_error_code(std::errc::message_size);
+            }
+            std::array<char, 8192> buffer{};
+            std::size_t n = 0;
+            if (options.head_timeout.count() > 0) {
+                auto [ec, got] = co_await corosio::timeout(
+                    stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size())), deadline);
+                if (ec == capy::cond::timeout) {
+                    co_return make_client_error(ClientErrc::response_head_timeout);
+                }
+                if (ec) {
+                    co_return ec;
+                }
+                n = got;
+            } else {
+                auto [ec, got] = co_await stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+                if (ec) {
+                    co_return options.reset_on_read_error ? make_error_code(std::errc::connection_reset) : ec;
+                }
+                n = got;
+            }
+            if (n == 0) {
+                co_return make_error_code(std::errc::connection_reset);
+            }
+            parser.feed(std::string_view(buffer.data(), n));
+            state = parser.parse_head();
+        }
+        if (options.max_header_bytes != 0 && parser.consumed() > options.max_header_bytes) {
+            co_return make_error_code(std::errc::message_size);
+        }
+        if (state == h1::H1ResponseParser::State::Error) {
+            co_return make_error_code(std::errc::protocol_error);
+        }
+        if (!options.skip_informational || parser.head().status >= 200 || parser.head().status == 101) {
+            co_return Error{};
+        }
+        parser.reset_after_head();
+    }
+}
+
+} // namespace simple_http::detail

@@ -232,7 +232,6 @@ class H1Parser {
 
     // Appends freshly-read bytes to the internal buffer.
     void feed(std::string_view bytes) { m_buf.append(bytes); }
-    void feed(const std::byte *data, std::size_t n) { m_buf.append(reinterpret_cast<const char *>(data), n); }
 
     // Attempts to parse a complete request head (up to and including the blank
     // line CRLFCRLF) out of the internal buffer filled by feed(). Idempotent
@@ -553,7 +552,6 @@ class H1ResponseParser {
 
     // Appends freshly-read bytes to the internal buffer.
     void feed(std::string_view bytes) { m_buf.append(bytes); }
-    void feed(const std::byte *data, std::size_t n) { m_buf.append(reinterpret_cast<const char *>(data), n); }
 
     // Attempts to parse a complete head. Idempotent while NeedMore.
     State parse_head() {

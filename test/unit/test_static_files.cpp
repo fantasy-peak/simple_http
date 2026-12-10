@@ -414,6 +414,12 @@ TEST_CASE("static: pre-compressed siblings are negotiated, never re-compressed",
         CHECK(writer->header("content-encoding") == "gzip");
     }
     {
+        // Parameterized qvalues are honoured, and the higher one wins.
+        auto writer = dispatch(router, "/app.js", Method::Get, {{"accept-encoding", "gzip;q=0.2, br;q=0.9"}});
+        REQUIRE(writer->has_header("content-encoding"));
+        CHECK(writer->header("content-encoding") == "br");
+    }
+    {
         // Neither accepted: identity.
         auto writer = dispatch(router, "/app.js", Method::Get, {{"accept-encoding", "identity"}});
         CHECK_FALSE(writer->has_header("content-encoding"));

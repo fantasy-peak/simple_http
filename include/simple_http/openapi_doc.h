@@ -540,10 +540,6 @@ class OpenApiSpec {
         return "query";
     }
 
-    // The default description for a status when the caller gave none: the
-    // library's reason_phrase, reused verbatim. (The document's value is the
-    // schema and the status, not prose — but OAS requires a description line.)
-
     // One OAS Response member: status → { description, content if a schema was
     // declared, headers if any were }.
     static void render_response(JsonOut &j, int status, std::string_view description, std::string_view content_type,

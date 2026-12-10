@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <charconv>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -150,7 +151,7 @@ inline capy::task<void> forward_http_request(Request &req, Response &res, const 
     }
 
     int code = upstream.status;
-    Headers headers = upstream.headers;
+    Headers headers = std::move(upstream.headers);
     if (target.hooks.modify_response) {
         if (const auto hook_ec = target.hooks.modify_response(code, headers, req)) {
             co_await fail(status::bad_gateway, hook_ec, reason_phrase(status::bad_gateway));
@@ -163,7 +164,7 @@ inline capy::task<void> forward_http_request(Request &req, Response &res, const 
     }
 
     const auto outbound_tokens = connection_tokens(headers);
-    std::vector<std::pair<std::string, std::string>> seen;
+    std::set<std::pair<std::string_view, std::string_view>> seen;
     for (const auto &[name, value] : headers.fields()) {
         if (proxy_drops_response_field(name) || drops_by_token(name, outbound_tokens)) {
             continue;
@@ -171,12 +172,8 @@ inline capy::task<void> forward_http_request(Request &req, Response &res, const 
         // Two identical Set-Cookie fields are still two cookies to a browser;
         // deduplicating them would silently drop one. Dedupe only the rest (a
         // duplicated singleton field from upstream is not worth forwarding).
-        if (name != "set-cookie") {
-            const std::pair<std::string, std::string> field{name, value};
-            if (std::find(seen.begin(), seen.end(), field) != seen.end()) {
-                continue;
-            }
-            seen.push_back(field);
+        if (name != "set-cookie" && !seen.emplace(name, value).second) {
+            continue;
         }
         res.header(name, value);
     }

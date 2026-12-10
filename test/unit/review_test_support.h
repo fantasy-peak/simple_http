@@ -15,6 +15,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -203,6 +204,22 @@ template <class T> T run_result(capy::task<T> task) {
 inline void run_void(capy::task<> task) {
     corosio::io_context context{1};
     capy::run_async(context.get_executor())(std::move(task));
+    context.run();
+}
+
+// Runs one server session under a watchdog. Cancellation goes through the
+// task's stop token, so a read parked in ScriptedStream unwinds before the
+// context is stopped (a bare stop would leak the suspended coroutine frame).
+inline void run_session_watched(corosio::io_context &context, std::chrono::milliseconds grace, capy::task<> session) {
+    std::stop_source stop;
+    capy::run_async(context.get_executor(), stop.get_token())(std::move(session));
+    auto watchdog = [&context, &stop, grace]() -> capy::task<> {
+        co_await corosio::delay(grace);
+        stop.request_stop();
+        co_await corosio::delay(std::chrono::milliseconds{20});
+        context.stop();
+    };
+    capy::run_async(context.get_executor())(watchdog());
     context.run();
 }
 

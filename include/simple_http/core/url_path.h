@@ -28,7 +28,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "simple_http/core/types.h" // hex_digit_value
 
@@ -43,7 +42,7 @@ enum class PathError {
     TooLong,   // length/segment-count bound exceeded
 };
 
-// Bounds, deliberately independent of EngineLimits::max_header_bytes: on HTTP/2
+// Bounds, deliberately independent of the engines' max_header_bytes: on HTTP/2
 // the `:path` pseudo-header arrives HPACK-decoded and is not subject to the
 // header-size budget at all, so a limit expressed only in terms of the header
 // block would not bound it.
@@ -76,9 +75,12 @@ inline std::optional<std::string> decode_and_normalize(std::string_view raw, Pat
         return std::nullopt;
     }
 
-    std::vector<std::string> segments;
+    std::string out{"/"};
+    out.reserve(raw.size());
     std::string cur;
     cur.reserve(64);
+    std::size_t segments = 0;
+    bool have_segment = false;
 
     auto push_segment = [&]() -> bool {
         if (cur.empty() || cur == ".") {
@@ -89,11 +91,16 @@ inline std::optional<std::string> decode_and_normalize(std::string_view raw, Pat
             err = PathError::Traversal;
             return false;
         }
-        if (cur.size() > kMaxSegmentBytes || segments.size() >= kMaxSegments) {
+        if (cur.size() > kMaxSegmentBytes || segments >= kMaxSegments) {
             err = PathError::TooLong;
             return false;
         }
-        segments.push_back(cur);
+        if (have_segment) {
+            out.push_back('/');
+        }
+        out += cur;
+        have_segment = true;
+        ++segments;
         cur.clear();
         return true;
     };
@@ -147,13 +154,6 @@ inline std::optional<std::string> decode_and_normalize(std::string_view raw, Pat
     }
     if (!push_segment())
         return std::nullopt;
-
-    std::string out{"/"};
-    for (std::size_t i = 0; i < segments.size(); ++i) {
-        if (i != 0)
-            out.push_back('/');
-        out += segments[i];
-    }
     return out;
 }
 

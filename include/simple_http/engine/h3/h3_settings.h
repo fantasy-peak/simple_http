@@ -39,7 +39,7 @@ struct Settings {
     bool extended_connect{false};
 };
 
-inline Settings make_settings(const EngineLimits &limits) {
+inline Settings make_settings(const H3Limits &limits) {
     Settings settings;
     settings.max_field_section_size = limits.max_header_bytes;
     settings.qpack_max_dtable_capacity = kQpackMaxTableCapacity;

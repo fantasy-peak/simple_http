@@ -49,6 +49,7 @@
 #include "simple_http/core/resolve.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/url_parse.h" // http_port / https_port
+#include "simple_http/detail/stream_util.h"
 #include "simple_http/engine/h1/h1_parser.h"
 #include "simple_http/proto/headers.h"
 #include "simple_http/proto/websocket_frame.h"
@@ -201,17 +202,7 @@ inline std::string build_websocket_tunnel_head(const Request &req, const WebSock
 }
 
 template <ByteStream Stream> capy::task<Error> tunnel_write_all(Stream &stream, std::string_view data) {
-    while (!data.empty()) {
-        auto [ec, n] = co_await stream.write_some(capy::const_buffer(data.data(), data.size()));
-        if (ec) {
-            co_return ec;
-        }
-        if (n == 0) {
-            co_return make_error_code(std::errc::broken_pipe);
-        }
-        data.remove_prefix(n);
-    }
-    co_return Error{};
+    co_return co_await stream_write_all(stream, data);
 }
 
 template <ByteStream Stream>
@@ -229,33 +220,9 @@ struct WebSocketTunnel {
     std::unique_ptr<capy::any_stream> backend;
     int status{0};
     Headers headers;     // parsed response fields (refusal / negotiation)
-    std::string head;    // raw response head, including CRLFCRLF
     std::string body;    // refusal body (status != 101)
     std::string initial; // tunnel bytes the backend sent after a 101 head
 };
-
-// Rebuilds a refusal response head after the body was decoded: the upstream
-// Transfer-Encoding no longer describes the bytes we forward.
-inline std::string build_ws_refusal_head(int status, const Headers &headers, std::size_t body_size) {
-    std::string out = "HTTP/1.1 " + std::to_string(status) + " " + std::string{reason_phrase(status)} + "\r\n";
-    for (const auto &[name, value] : headers) {
-        if (is_hop_by_hop_field(name) || name == "content-length" || name == "transfer-encoding" ||
-            !is_http_token(name) || contains_ctl(name) || contains_ctl(value)) {
-            continue;
-        }
-        out += name;
-        out += ": ";
-        out += value;
-        out += "\r\n";
-    }
-    if (status != status::no_content && status != status::not_modified) {
-        out += "content-length: ";
-        out += std::to_string(body_size);
-        out += "\r\n";
-    }
-    out += "\r\n";
-    return out;
-}
 
 inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &context, const Request &req,
                                                          const WebSocketReverseProxyTarget &target) {
@@ -332,7 +299,6 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
     }
 
     h1::H1ResponseParser parser(true);
-    std::string raw;
     for (;;) {
         const auto state = parser.parse_head();
         if (state == h1::H1ResponseParser::State::Done) {
@@ -352,15 +318,12 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
             out.ec = read_ec ? read_ec : make_error_code(std::errc::connection_reset);
             co_return out;
         }
-        raw.append(buffer.data(), n);
         parser.feed(std::string_view(buffer.data(), n));
     }
 
-    const auto consumed = parser.consumed();
     out.status = parser.head().status;
     out.headers = parser.head().headers;
-    out.head = raw.substr(0, consumed);
-    std::string after = raw.substr(consumed);
+    std::string after{parser.remainder()};
 
     if (out.status == status::switching_protocols) {
         out.initial = std::move(after);
@@ -379,7 +342,6 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
             co_return out;
         }
         out.body = std::move(body);
-        out.head = build_ws_refusal_head(out.status, out.headers, out.body.size());
         co_return out;
     }
     if (!out.headers.contains("content-length")) {
@@ -396,7 +358,6 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
             const std::size_t room = kMaxWebSocketTunnelRefusalBody - out.body.size();
             out.body.append(buffer.data(), std::min(n, room));
         }
-        out.head = build_ws_refusal_head(out.status, out.headers, out.body.size());
         co_return out;
     }
     std::size_t want = 0;
@@ -421,7 +382,6 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
         }
         out.body.append(buffer.data(), n);
     }
-    out.head = build_ws_refusal_head(out.status, out.headers, out.body.size());
     co_return out;
 }
 

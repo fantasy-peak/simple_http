@@ -46,7 +46,6 @@ struct JwkDocument {
         std::string kty;
         std::string kid;
         std::string alg;
-        std::string use;
         std::string n;
         std::string e;
         std::string crv;
@@ -62,7 +61,6 @@ struct JwkDocument {
 struct JwkKey {
     std::string kid;
     std::string alg;
-    std::string kty;
     std::shared_ptr<EVP_PKEY> public_key; // RSA / EC
     std::string secret;                   // oct
 };
@@ -87,7 +85,6 @@ class Jwks {
             JwkKey key;
             key.kid = jwk.kid;
             key.alg = jwk.alg;
-            key.kty = jwk.kty;
             if (jwk.kty == "RSA") {
                 key.public_key = make_rsa(jwk.n, jwk.e);
             } else if (jwk.kty == "EC") {

@@ -29,6 +29,8 @@
 #include <utility>
 #include <vector>
 
+#include "simple_http/core/json_escape.h"
+
 namespace simple_http {
 
 // One field-level validation failure. `field` is the JSON/path parameter name,
@@ -108,38 +110,6 @@ inline void push_if(std::vector<FieldError> &errors, std::optional<FieldError> e
 // Renders field errors as the `details` string of the JSON error body. Kept out
 // of the error type so callers can replace the whole body shape.
 inline std::string field_errors_json(const std::vector<FieldError> &errors) {
-    const auto escape = [](std::string_view text) {
-        std::string out;
-        for (const char c : text) {
-            switch (c) {
-            case '"':
-                out += "\\\"";
-                break;
-            case '\\':
-                out += "\\\\";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            case '\r':
-                out += "\\r";
-                break;
-            case '\t':
-                out += "\\t";
-                break;
-            default:
-                if (static_cast<unsigned char>(c) < 0x20) {
-                    static constexpr char hex[] = "0123456789abcdef";
-                    out += "\\u00";
-                    out.push_back(hex[(static_cast<unsigned char>(c) >> 4) & 0x0F]);
-                    out.push_back(hex[static_cast<unsigned char>(c) & 0x0F]);
-                } else {
-                    out.push_back(c);
-                }
-            }
-        }
-        return out;
-    };
     std::string out = "[";
     bool first = true;
     for (const auto &error : errors) {
@@ -147,8 +117,13 @@ inline std::string field_errors_json(const std::vector<FieldError> &errors) {
             out.push_back(',');
         }
         first = false;
-        out += "{\"field\":\"" + escape(error.field) + "\",\"code\":\"" + escape(error.code) + "\",\"message\":\"" +
-               escape(error.message) + "\"}";
+        out += "{\"field\":\"";
+        detail::json_escape_into(out, error.field);
+        out += "\",\"code\":\"";
+        detail::json_escape_into(out, error.code);
+        out += "\",\"message\":\"";
+        detail::json_escape_into(out, error.message);
+        out += "\"}";
     }
     out.push_back(']');
     return out;

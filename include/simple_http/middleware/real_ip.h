@@ -11,6 +11,7 @@
 
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/types.h"
+#include "simple_http/core/url_parse.h"
 #include "simple_http/request.h"
 #include "simple_http/response.h"
 #include "simple_http/router.h"
@@ -44,24 +45,6 @@ inline bool parse_ip(std::string_view text, IpAddress &out) {
         return true;
     }
     return false;
-}
-
-// Drops a ":port" suffix from a peer string such as "127.0.0.1:54321" or
-// "[::1]:54321". A bare IPv6 literal (two or more colons, no brackets) is left
-// intact.
-inline std::string_view host_part(std::string_view peer) {
-    if (!peer.empty() && peer.front() == '[') {
-        const auto close = peer.find(']');
-        if (close != std::string_view::npos) {
-            return peer.substr(1, close - 1);
-        }
-        return peer;
-    }
-    const auto colon = peer.rfind(':');
-    if (colon != std::string_view::npos && peer.find(':') == colon) {
-        return peer.substr(0, colon);
-    }
-    return peer;
 }
 
 // Whether `host` — the already-parsed form of `ip` — falls inside `entry`. A
@@ -145,7 +128,9 @@ inline bool peer_is_trusted(std::string_view peer, const std::vector<std::string
 // coroutine Request exposes a client identity (there is no state map here).
 inline Middleware real_ip(std::vector<std::string> trusted_proxies = {}) {
     return [trusted = std::move(trusted_proxies)](Request &req, Response &, Next next) -> capy::task<void> {
-        const std::string_view peer = detail::host_part(req.peer_address());
+        std::string_view peer;
+        std::string_view ignored_port;
+        simple_http::detail::split_host_port(req.peer_address(), peer, ignored_port);
         if (detail::peer_is_trusted(peer, trusted)) {
             bool have_real = false;
             if (const auto x_real = req.header("x-real-ip"); x_real && !x_real->empty()) {

@@ -47,9 +47,6 @@ class Endpoint {
 
     // The native length of the stored address, as `socklen_t`.
     [[nodiscard]] std::size_t size() const noexcept { return m_length; }
-    [[nodiscard]] bool empty() const noexcept { return m_length == 0; }
-
-    [[nodiscard]] int family() const noexcept { return m_storage.ss_family; }
 
     [[nodiscard]] std::uint16_t port() const noexcept {
         if (m_storage.ss_family == AF_INET) {

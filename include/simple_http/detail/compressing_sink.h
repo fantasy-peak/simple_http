@@ -200,7 +200,6 @@ class CompressingSink final : public ResponseSink {
     }
 
     void decorate(Headers &headers) const {
-        headers.erase(field::content_encoding);
         headers.add_lower(std::string{field::content_encoding}, m_encoding);
         if (m_config.vary) {
             merge_vary(headers);
