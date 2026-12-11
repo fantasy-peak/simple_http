@@ -405,7 +405,9 @@ server.router().route({Method::Get, Method::Connect}, "/chat",
 
 - `read()` → `Result<std::optional<WebSocketMessage>>`；自动重组分片、Ping→Pong、
   文本增量 UTF-8 校验、Close 处理。同一 `WebSocket` 上并发 `read()` 不受支持。
-- `write_text` / `write_binary` 按值收 payload；`close(code, reason)`。
+- `write_text` / `write_binary` 按值收 payload；`write_binary_view` 借用 payload
+  （调用方保证活到 task 完成），服务端无 mask/无压缩时用 header+payload 的
+  scatter-gather 写，不拷贝 payload；`close(code, reason)`。
 - `WebSocketUpgrade::prepare` 只校验不写 wire（key/version/Origin/`:protocol`）；
   `PreparedUpgrade::accept` 写 101/200 返回 `WebSocket`，`accept_tunnel` 返回
   字节透明的 `TunnelStream`。反代用 `make_websocket_reverse_proxy(target)`（返回普通 `Handler`）。

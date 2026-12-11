@@ -4,11 +4,13 @@
 // parser/encoder from proto/websocket_frame.h; transport is type-erased so the same
 // class serves plaintext and TLS upgrades.
 
+#include <boost/capy/buffers.hpp>
 #include <boost/capy/cond.hpp>
 #include <boost/capy/ex/async_mutex.hpp>
 #include <boost/capy/io/any_stream.hpp>
 #include <boost/corosio/timeout.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -284,6 +286,14 @@ class WebSocket {
         co_return co_await write_message(WebSocketOpcode::Binary, std::move(message));
     }
 
+    // Writes one binary frame without copying the payload. `message` is
+    // borrowed: it must stay valid until the returned task completes. The
+    // server path (no mask) turns this into a single scatter/gather write;
+    // masked client frames and compressed messages still need a copy.
+    capy::task<Error> write_binary_view(std::string_view message) {
+        co_return co_await write_message_view(WebSocketOpcode::Binary, message);
+    }
+
     capy::task<Error> close(std::uint16_t code = websocket_close::normal, std::string_view reason = {}) {
         if (m_close_sent) {
             m_closed = true;
@@ -314,11 +324,12 @@ class WebSocket {
         co_return std::tuple<Error, std::size_t>{ec, n};
     }
 
-    capy::task<std::tuple<Error, std::size_t>> write_some(capy::const_buffer buffer) {
+    template <capy::ConstBufferSequence Buffers>
+    capy::task<std::tuple<Error, std::size_t>> write_some(Buffers buffers) {
         if (m_options.idle_timeout.count() <= 0) {
-            co_return co_await m_stream.write_some(buffer);
+            co_return co_await m_stream.write_some(buffers);
         }
-        auto [ec, n] = co_await corosio::timeout(m_stream.write_some(buffer), m_options.idle_timeout);
+        auto [ec, n] = co_await corosio::timeout(m_stream.write_some(buffers), m_options.idle_timeout);
         if (ec == capy::cond::timeout) {
             co_return std::tuple<Error, std::size_t>{make_error_code(std::errc::timed_out), 0};
         }
@@ -379,6 +390,21 @@ class WebSocket {
         co_return co_await write_frame(opcode, message, rsv1);
     }
 
+    // Borrowing variant of write_message. The caller's bytes must outlive the
+    // returned task; only the compression path allocates.
+    capy::task<Error> write_message_view(WebSocketOpcode opcode, std::string_view message) {
+        if (m_compress_active && m_options.write_compression) {
+            std::string compressed;
+            bool compressed_flag = false;
+            if (!m_deflater->compress(message, compressed, m_options.deflate.server_no_context_takeover,
+                                      compressed_flag)) {
+                co_return make_error_code(std::errc::invalid_argument);
+            }
+            co_return co_await write_frame_view(opcode, compressed, compressed_flag);
+        }
+        co_return co_await write_frame_view(opcode, message, false);
+    }
+
     capy::task<Error> write_frame(WebSocketOpcode opcode, std::string_view payload, bool rsv1 = false) {
         if (m_closed && opcode != WebSocketOpcode::Close) {
             co_return make_error_code(std::errc::not_connected);
@@ -416,6 +442,63 @@ class WebSocket {
                 co_return make_error_code(std::errc::broken_pipe);
             }
             bytes.remove_prefix(written);
+        }
+        co_return Error{};
+    }
+
+    // One frame without owning the payload. Masked client frames still copy
+    // (the wire bytes differ); the server path writes header and payload as one
+    // scatter/gather operation. The caller must keep `payload` alive until the
+    // returned task completes.
+    capy::task<Error> write_frame_view(WebSocketOpcode opcode, std::string_view payload, bool rsv1 = false) {
+        if (m_closed && opcode != WebSocketOpcode::Close) {
+            co_return make_error_code(std::errc::not_connected);
+        }
+        auto [lock_ec, guard] = co_await m_write_mutex.scoped_lock();
+        if (lock_ec) {
+            co_return lock_ec;
+        }
+
+        // 10-byte frame header plus the 4-byte client mask key.
+        std::array<char, 14> header{};
+        std::size_t header_size = websocket_encode_header(header.data(), opcode, payload.size(), rsv1);
+        std::string masked;
+        std::string_view body = payload;
+        if (m_options.mask_frames) {
+            unsigned char key[4]{};
+            if (!websocket_fill_mask_key(key)) {
+                co_return make_error_code(std::errc::io_error);
+            }
+            header[1] = static_cast<char>(static_cast<unsigned char>(header[1]) | 0x80U);
+            std::memcpy(header.data() + header_size, key, sizeof(key));
+            header_size += sizeof(key);
+            masked.assign(payload);
+            websocket_unmask(masked.data(), masked.size(), key);
+            body = masked;
+        }
+        co_return co_await write_frame_buffers(std::string_view(header.data(), header_size), body);
+    }
+
+    // Writes header then payload as one logical frame, resuming after a short
+    // write. The caller holds the write lock, so no other frame can interleave.
+    capy::task<Error> write_frame_buffers(std::string_view header, std::string_view payload) {
+        std::size_t header_sent = 0;
+        std::size_t payload_sent = 0;
+        while (header_sent < header.size() || payload_sent < payload.size()) {
+            const std::array<capy::const_buffer, 2> buffers{
+                capy::const_buffer(header.data() + header_sent, header.size() - header_sent),
+                capy::const_buffer(payload.data() + payload_sent, payload.size() - payload_sent)};
+            auto [ec, written] = co_await write_some(buffers);
+            if (ec) {
+                co_return ec;
+            }
+            if (written == 0) {
+                co_return make_error_code(std::errc::broken_pipe);
+            }
+            const std::size_t header_left = header.size() - header_sent;
+            const std::size_t from_header = std::min(written, header_left);
+            header_sent += from_header;
+            payload_sent += written - from_header;
         }
         co_return Error{};
     }
