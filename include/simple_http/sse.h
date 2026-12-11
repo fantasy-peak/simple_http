@@ -17,7 +17,9 @@
 #include <utility>
 #include <vector>
 
+#include "simple_http/client_stream.h"
 #include "simple_http/core/async_types.h"
+#include "simple_http/core/http_version.h"
 #include "simple_http/proto/headers.h"
 
 namespace simple_http {
@@ -33,6 +35,8 @@ struct SseOptions {
     Headers headers;
     std::string last_event_id;
     bool require_event_stream{true};
+    // See StreamOptions::version.
+    std::optional<HttpVersionPolicy> version{};
 };
 
 class SseParser {
@@ -186,6 +190,17 @@ class SseStream {
         : m_stream(std::move(stream)), m_mode(mode), m_remaining(length), m_status(status),
           m_headers(std::move(headers)), m_raw(std::move(initial)) {}
 
+    // HTTP/2: a dedicated stream whose DATA frames supply the body. The head
+    // must already be read; status/headers come from it.
+    SseStream(std::shared_ptr<detail::StreamingTransport> transport, int status, Headers headers)
+        : m_transport(std::move(transport)), m_mode(Mode::eof), m_status(status), m_headers(std::move(headers)) {}
+
+    ~SseStream() {
+        if (m_transport) {
+            m_transport->close();
+        }
+    }
+
     SseStream(const SseStream &) = delete;
     SseStream &operator=(const SseStream &) = delete;
     SseStream(SseStream &&) = delete;
@@ -233,6 +248,16 @@ class SseStream {
     };
 
     capy::task<Result<BodyChunk>> read_body() {
+        if (m_transport) {
+            auto [ec, result] = co_await m_transport->read_body();
+            if (ec) {
+                co_return Result<BodyChunk>{ec, {}};
+            }
+            if (result.eof) {
+                m_done = true;
+            }
+            co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(result.data), result.eof}};
+        }
         switch (m_mode) {
         case Mode::none:
             m_done = true;
@@ -261,7 +286,7 @@ class SseStream {
             co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(data), m_remaining == 0}};
         }
         std::array<char, 8192> buffer{};
-        auto [ec, n] = co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+        auto [ec, n] = co_await m_stream->read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
         if (ec) {
             co_return Result<BodyChunk>{ec, {}};
         }
@@ -284,7 +309,7 @@ class SseStream {
             co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(data), false}};
         }
         std::array<char, 8192> buffer{};
-        auto [ec, n] = co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+        auto [ec, n] = co_await m_stream->read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
         if (ec) {
             m_done = true;
             co_return Result<BodyChunk>{Error{}, BodyChunk{{}, true}};
@@ -374,7 +399,7 @@ class SseStream {
 
     capy::task<bool> fill_raw() {
         std::array<char, 8192> buffer{};
-        auto [ec, n] = co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+        auto [ec, n] = co_await m_stream->read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
         if (ec || n == 0) {
             co_return false;
         }
@@ -384,7 +409,8 @@ class SseStream {
 
     enum class ChunkPhase { size, data, data_crlf, trailers };
 
-    capy::any_stream m_stream;
+    std::optional<capy::any_stream> m_stream;
+    std::shared_ptr<detail::StreamingTransport> m_transport;
     Mode m_mode;
     std::uint64_t m_remaining = 0;
     std::uint64_t m_chunk_remaining = 0;

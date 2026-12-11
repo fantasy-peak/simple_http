@@ -102,6 +102,30 @@
     "expect": {"status": 200, "body_mode": "exact", "capture_trailers": true}
   },
   {
+    "id": "policy.stream_h2c",
+    "client": {"version": "h2c"},
+    "request": {"method": "GET", "path": "/stream"},
+    "expect": {"status": 200, "body_mode": "exact", "capture_trailers": true}
+  },
+  {
+    "id": "policy.stream_compressed_h2c",
+    "client": {"version": "h2c", "auto_decompress": true},
+    "request": {"method": "GET", "path": "/compress/stream"},
+    "expect": {"status": 200, "body_mode": "exact", "capture_trailers": true}
+  },
+  {
+    "id": "policy.stream_compressed_h2c_raw",
+    "client": {"version": "h2c", "auto_decompress": false},
+    "request": {"method": "GET", "path": "/compress/stream-always"},
+    "expect": {"status": 200, "body_mode": "exact", "capture_trailers": true}
+  },
+  {
+    "id": "policy.stream_compressed_h2",
+    "client": {"version": "h2", "auto_decompress": true},
+    "request": {"method": "GET", "path": "/compress/stream"},
+    "expect": {"status": 200, "body_mode": "exact", "capture_trailers": true}
+  },
+  {
     "id": "policy.early_hints",
     "client": {"version": "h1"},
     "request": {"method": "GET", "path": "/early-hints"},

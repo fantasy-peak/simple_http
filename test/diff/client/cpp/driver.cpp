@@ -511,6 +511,8 @@ capy::task<Observation> run_stream_trailers(corosio::io_context &ioc, const Test
     http::Client client{ioc, make_config(c.client)};
     http::StreamOptions options;
     options.method = method_for(c.request.method);
+    // open_stream selects its protocol from the options, not ClientConfig.
+    options.version = endpoint_for(c.client.version).policy;
     bool has_user_agent = false;
     for (const auto &header : c.request.headers) {
         options.headers.add(header.name, header.value);
@@ -765,6 +767,43 @@ capy::task<> run_body_group(corosio::io_context &ioc) {
             obs = observe(response);
         }
         obs.case_id = "body.h2_large_upload";
+        emit(std::move(obs));
+    }
+
+    // 2c. Large h2c upload through open_stream (dedicated h2 stream).
+    {
+        Observation obs;
+        obs.case_id = "body.streaming_h2_upload";
+        http::ClientConfig cfg;
+        cfg.auto_decompress = false;
+        http::Client client{ioc, cfg};
+        std::string payload(200000, 'a');
+        for (std::size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<char>('a' + (i % 26));
+        }
+        http::StreamOptions options;
+        options.method = http::Method::Post;
+        options.version = http::HttpVersionPolicy::Http2;
+        options.headers.add("user-agent", "diff-probe");
+        auto [open_ec, stream] = co_await client.open_stream("http://127.0.0.1:7812/echo", std::move(options));
+        if (open_ec || !stream) {
+            obs.error = classify(open_ec ? open_ec : std::make_error_code(std::errc::connection_reset));
+        } else if (auto ec = co_await stream->write(payload)) {
+            obs.error = classify(ec);
+        } else if (auto ec = co_await stream->finish()) {
+            obs.error = classify(ec);
+        } else if (auto ec = co_await stream->read_head()) {
+            obs.error = classify(ec);
+        } else {
+            obs = observe_head(stream->head());
+            obs.case_id = "body.streaming_h2_upload";
+            auto [body_ec, body] = co_await stream->read_all();
+            if (body_ec) {
+                obs.error = classify(body_ec);
+            } else {
+                set_body(obs, std::move(body));
+            }
+        }
         emit(std::move(obs));
     }
 

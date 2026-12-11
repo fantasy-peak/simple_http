@@ -53,7 +53,7 @@ token API。
 | WebSocket over HTTP/1.1 | 支持 | 支持 |
 | WebSocket over HTTP/2（RFC 8441） | 支持 | 未实现 |
 | WebSocket over HTTP/3 | 未实现 | 未实现 |
-| SSE | `sse_writer.h` 服务端 helper | `SseStream` |
+| SSE | `sse_writer.h` 服务端 helper | `SseStream`（h1/h2） |
 | HTTP/1.1 连接复用 | 支持（keep-alive；HTTP/1.1 默认） | 支持（默认开，空闲连接池） |
 | HTTP/2 持久多流会话 | 支持（单连接并发多流） | 支持（每 key 一个持久会话） |
 | UNIX domain socket | 未实现 | — |
@@ -458,6 +458,21 @@ auto [st_ec, stream] = co_await client.open_stream(url, StreamOptions{});
 - 流式入口：`open_stream` → `ClientStream`（`write` / `finish` /
   `finish_trailers` / `read_head` / `read` / `read_all` / `trailers`）；
   `open_sse` → `SseStream`（`read` → `SseEvent`）；`open_websocket`。
+- `open_stream` / `open_sse` 支持 HTTP/1.1 与 HTTP/2：`StreamOptions::version` /
+  `SseOptions::version`（`Http11` / `Http2` / `Auto`）。`Auto` 在 TLS 用 ALPN
+  （h2 失败回退 h1），明文在 `enable_http2` 时用 h2 prior knowledge。h2 流式
+  每个请求一条专用连接（不复用多流），请求体按 DATA 帧流控发送，响应
+  head/DATA/trailers 增量读取；`Http3` / `Http2Upgrade` 对流式返回
+  `operation_not_supported`。h2 流式的解压与上限语义和 h1 一致：
+  `ClientConfig::max_body_bytes` 不是流生命周期的累计上限，
+  `StreamOptions::max_body_bytes` 只约束解码后的 body，SSE 不设累计上限。
+  `ClientConfig::request_timeout` 对流式只约束连接与响应头，body 读取无空闲
+  超时。h2 流式与 Go 的 `http2` client 同构：后台读泵持续处理所有帧，
+  `read()` 与 `write()` 可在同一流上并发（仍在同一 context 线程）；响应 DATA
+  进入流控窗口内的队列，WINDOW_UPDATE 在调用方消费时回补，因此缓冲受窗口
+  约束（默认 64 KiB），没有额外的缓冲上限或 `message_size`。RST_STREAM 的
+  `REFUSED_STREAM`/`CANCEL`/`ENHANCE_YOUR_CALM` 分别映射为
+  `connection_refused`/`operation_canceled`/`resource_unavailable_try_again`。
 - `open_stream` 在自动注入 `Accept-Encoding` 时会增量解压 gzip/br 并从响应头
   剥离 `content-encoding`/`content-length`；调用方自己设置 `Accept-Encoding`
   时按原始字节返回。
@@ -850,9 +865,9 @@ clang-tidy、CMake 构建。
 - 明文 HTTP（含 SSE/stream）经 HTTP 代理走 absolute-form；TLS、h2、WS 走
   CONNECT。
 - CORS 不覆盖 WebSocket 升级；Host 路由只作用于 HTTP dispatch。
-- 客户端 `open_stream` / `open_sse` 仅 HTTP/1.1（明文或 TLS ALPN
-  `http/1.1`），`StreamOptions` 没有版本选择；只有 `send()` 支持 h1/h2/h3。
-  客户端 WebSocket 同样仅 h1（h2 RFC 8441 客户端未实现）。
+- 客户端 `open_stream` / `open_sse` 支持 h1/h2；h2 流式是每流专用连接，不做
+  HTTP/2 多路复用（`send()` 仍共享持久会话）；h3 流式未实现，`Http2Upgrade`
+  不适用于流式；客户端 WebSocket 仅 h1（RFC 8441 客户端未实现）。
 - JWT 只验证 HS256/RS256/ES256，`aud` 单字符串，无自动 JWKS 刷新。
 - 请求解压默认关闭；只支持单个 gzip/br coding。客户端自动解压默认只 gzip。
 - 文件 helper、上传和 streaming multipart 通过 `corosio::stream_file` 异步读写

@@ -317,6 +317,11 @@ auto [ec, sse] = co_await client.open_sse("https://example.com/events");
 auto [read_ec, event] = co_await sse->read();
 ```
 
+`open_stream` / `open_sse` default to HTTP/1.1. Set `StreamOptions::version` or
+`SseOptions::version` to `HttpVersionPolicy::Http2` to stream over HTTP/2 (ALPN
+h2 over TLS, prior knowledge on plaintext); each h2 stream uses a dedicated
+connection.
+
 ### HTTP/3
 
 Build with `SIMPLE_HTTP_ENABLE_HTTP3` and ngtcp2/nghttp3 available:

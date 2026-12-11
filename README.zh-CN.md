@@ -303,6 +303,10 @@ auto [ec, sse] = co_await client.open_sse("https://example.com/events");
 auto [read_ec, event] = co_await sse->read();
 ```
 
+`open_stream` / `open_sse` 默认 HTTP/1.1；把 `StreamOptions::version` 或
+`SseOptions::version` 设为 `HttpVersionPolicy::Http2` 即可走 HTTP/2（TLS 用
+ALPN h2，明文用 prior knowledge）；每个 h2 流使用一条专用连接。
+
 ### HTTP/3
 
 以 `SIMPLE_HTTP_ENABLE_HTTP3` 构建，并确保 ngtcp2/nghttp3 可用：
