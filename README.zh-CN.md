@@ -305,7 +305,9 @@ auto [read_ec, event] = co_await sse->read();
 
 `open_stream` / `open_sse` 默认 HTTP/1.1；把 `StreamOptions::version` 或
 `SseOptions::version` 设为 `HttpVersionPolicy::Http2` 即可走 HTTP/2（TLS 用
-ALPN h2，明文用 prior knowledge）；每个 h2 流使用一条专用连接。
+ALPN h2，明文用 prior knowledge）；每个 h2 流使用一条专用连接。h2 流内部有
+独立读泵，因此同一流上的 `read()` 与 `write()` 可以并发（仍在客户端 context
+线程上）。
 
 ### HTTP/3
 

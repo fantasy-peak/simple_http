@@ -175,6 +175,9 @@ TEST_CASE("repro M-202: RST must not credit unread bytes twice", "[repro][h2][me
 
     H2Limits limits;
     limits.idle_timeout = std::chrono::milliseconds{0};
+    // Pin the connection window to the RFC default: the initial raise is
+    // asserted elsewhere, and this case counts only the credit returned on RST.
+    limits.initial_connection_window = h2_default_window;
 
     corosio::io_context context{1};
     const auto out = stream.out;

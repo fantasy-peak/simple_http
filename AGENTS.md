@@ -117,7 +117,7 @@ include/
     quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（宏门控）
 test/
   support/ws_test_support.h         测试用 router.ws 兼容包装
-  unit/                             Catch2 单测（530 个 TEST_CASE）
+  unit/                             Catch2 单测（544 个 TEST_CASE）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/…）
   fixtures/conformance_server.cpp   外部合规/压力夹具
@@ -619,7 +619,8 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 | `H2Limits::write_timeout` | 30 s（≤ 0 禁用） |
 | `H2Limits::max_concurrent_streams` | 200 |
 | `H2Limits::max_frame_size` | 16384 |
-| `H2Limits::initial_window` | 65535 |
+| `H2Limits::initial_window` | 1 MiB（单流接收窗口；RFC 默认 65535） |
+| `H2Limits::initial_connection_window` | 1 MiB（连接级接收窗口，建连时用 WINDOW_UPDATE 扩大；下限 65535） |
 | `H2Limits::max_header_list_size` | 64 KiB |
 | `H2Limits::max_body_bytes` | 64 MiB |
 | `H2Limits::body_queue_frames` | 16 |
@@ -698,7 +699,7 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（530 个 `TEST_CASE`，59,585 断言） |
+| `unit` | fast | Catch2 单测（544 个 `TEST_CASE`，59,640 断言） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |

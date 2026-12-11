@@ -5,6 +5,7 @@
 // one executor thread.
 
 #include <algorithm>
+#include <cassert>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
@@ -597,7 +598,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         stream->target = std::move(request.target);
         stream->headers = std::move(request.headers);
         stream->head_request = stream->method == Method::Head;
-        stream->recv_window = m_limits.initial_window;
+        stream->recv_window = static_cast<std::int64_t>(effective_initial_window());
         stream->send_window = static_cast<std::int64_t>(m_peer_initial_window);
         stream->body = std::make_shared<ByteQueue>(m_limits.body_queue_frames);
         // Weak callbacks: the queue is owned by the stream (and the handler's
@@ -1033,7 +1034,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 
         auto stream = std::make_shared<H2Stream>();
         stream->id = m_header_stream;
-        stream->recv_window = m_limits.initial_window;
+        stream->recv_window = static_cast<std::int64_t>(effective_initial_window());
         stream->send_window = static_cast<std::int64_t>(m_peer_initial_window);
 
         std::string scheme;
@@ -1336,6 +1337,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         // let a peer grow `pending` without bound. Empty frames carry no body.
         if (!data.empty()) {
             stream.recv_unconsumed += data.size();
+            // Invariant: only consumed bytes return credit, so one stream can
+            // never hold more unconsumed body than its receive window.
+            assert(stream.recv_unconsumed <= static_cast<std::uint64_t>(effective_initial_window()));
             stream.received_body += data.size();
             if (!stream.body->try_push(std::string(data))) {
                 stream.pending.emplace_back(data);
@@ -1439,6 +1443,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 
     void on_consumed(std::uint32_t id, std::size_t n) {
         m_recv_window += static_cast<std::int64_t>(n);
+        // Credit is only returned for consumed bytes, so the connection window
+        // never grows past its configured ceiling.
+        assert(m_recv_window <= effective_initial_connection_window());
         const auto it = m_streams.find(id);
         if (it != m_streams.end()) {
             it->second->recv_window += static_cast<std::int64_t>(n);
@@ -1940,6 +1947,27 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 
     static capy::task<void> run_writer(std::shared_ptr<H2Connection> self) { co_await self->write_loop(); }
 
+    // SETTINGS_INITIAL_WINDOW_SIZE must be in [1, 2^31-1]; a bad value falls
+    // back to the RFC default instead of overflowing the 32-bit wire field.
+    [[nodiscard]] std::uint32_t effective_initial_window() const noexcept {
+        if (m_limits.initial_window <= 0 || m_limits.initial_window > static_cast<std::int64_t>(h2_max_window)) {
+            return static_cast<std::uint32_t>(h2_default_window);
+        }
+        return static_cast<std::uint32_t>(m_limits.initial_window);
+    }
+
+    // The connection window starts at the RFC default and can only be raised
+    // (there is no SETTINGS field for it), so smaller values are clamped. This
+    // value bounds the sum of unconsumed bytes across all streams, i.e. the
+    // per-connection receive-buffer ceiling.
+    [[nodiscard]] std::int64_t effective_initial_connection_window() const noexcept {
+        if (m_limits.initial_connection_window < h2_default_window ||
+            m_limits.initial_connection_window > static_cast<std::int64_t>(h2_max_window)) {
+            return h2_default_window;
+        }
+        return m_limits.initial_connection_window;
+    }
+
     capy::task<Error> send_settings() {
         std::string payload;
         auto put = [&payload](std::uint16_t id, std::uint32_t value) {
@@ -1948,12 +1976,23 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             append_u32(payload, value);
         };
         put(H2_SETTINGS_MAX_CONCURRENT_STREAMS, m_limits.max_concurrent_streams);
-        put(H2_SETTINGS_INITIAL_WINDOW_SIZE, static_cast<std::uint32_t>(m_limits.initial_window));
+        put(H2_SETTINGS_INITIAL_WINDOW_SIZE, effective_initial_window());
         put(H2_SETTINGS_MAX_FRAME_SIZE, effective_max_frame_size());
         put(H2_SETTINGS_MAX_HEADER_LIST_SIZE, static_cast<std::uint32_t>(m_limits.max_header_list_size));
         // RFC 8441: advertise that this endpoint accepts extended CONNECT.
         put(H2_SETTINGS_ENABLE_CONNECT_PROTOCOL, m_limits.enable_connect_protocol ? 1U : 0U);
         append_frame(0, H2FrameType::Settings, 0, payload);
+
+        // Raise the connection-level receive window above the RFC default, the
+        // way Go's net/http server does. Flow-control credit is only returned
+        // as the handler consumes body bytes, so this is also the upper bound on
+        // unconsumed data buffered for the whole connection.
+        const std::int64_t connection_window = effective_initial_connection_window();
+        if (connection_window > h2_default_window) {
+            const std::int64_t credit = connection_window - h2_default_window;
+            m_recv_window += credit;
+            send_window_update(0, static_cast<std::size_t>(credit));
+        }
         co_return Error{};
     }
 
