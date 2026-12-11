@@ -41,6 +41,9 @@ struct H1Limits {
 };
 
 inline constexpr std::int64_t h2_default_window = 65535;
+inline constexpr std::int64_t h2_kib = 1024;
+// Go's net/http server defaults its HTTP/2 receive windows to 1 MiB.
+inline constexpr std::int64_t h2_default_receive_window = h2_kib * h2_kib;
 inline constexpr std::uint32_t h2_default_max_frame_size = 16384;
 
 // Per-connection outbound buffering bounds. The HTTP/2 read loop pauses when the
@@ -56,7 +59,18 @@ struct H2Limits {
     std::chrono::milliseconds idle_timeout{120000};
     // Per-write deadline for the outbound writer; <= 0 disables.
     std::chrono::milliseconds write_timeout{30000};
-    std::int64_t initial_window = h2_default_window;
+    // Receive windows (RFC 9113 §6.9). These are credits, not buffers: memory
+    // is only held for bytes the peer actually sent and the handler has not
+    // read. `initial_window` bounds one stream's unconsumed body; it is
+    // advertised in SETTINGS_INITIAL_WINDOW_SIZE and must be in [1, 2^31-1].
+    // Defaults follow Go's net/http server (1 MiB).
+    std::int64_t initial_window = h2_default_receive_window;
+    // Connection-level receive window, raised above the RFC default with a
+    // WINDOW_UPDATE before the first read. It bounds the sum of unconsumed bytes
+    // across every stream on the connection, so this is also the per-connection
+    // memory ceiling for a handler that stops reading. Values below the RFC
+    // default are clamped to it (SETTINGS cannot shrink the connection window).
+    std::int64_t initial_connection_window = h2_default_receive_window;
     std::uint32_t max_frame_size = h2_default_max_frame_size;
     std::uint32_t max_concurrent_streams = 200;
     std::size_t max_header_list_size = 64 * 1024;

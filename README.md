@@ -320,7 +320,8 @@ auto [read_ec, event] = co_await sse->read();
 `open_stream` / `open_sse` default to HTTP/1.1. Set `StreamOptions::version` or
 `SseOptions::version` to `HttpVersionPolicy::Http2` to stream over HTTP/2 (ALPN
 h2 over TLS, prior knowledge on plaintext); each h2 stream uses a dedicated
-connection.
+connection. An h2 stream runs its own read pump, so `read()` and `write()` may
+run concurrently on the same stream (both on the client's context thread).
 
 ### HTTP/3
 
