@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -23,6 +24,7 @@
 #include "simple_http/core/content_encoding.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_method.h"
+#include "simple_http/core/http_version.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/url_parse.h"
 #include "simple_http/detail/h1_head_read.h"
@@ -71,6 +73,7 @@ struct StreamOptions {
     Headers headers;
     // Send `Expect: 100-continue` before the body and wait for the interim
     // response; a final response instead surfaces as expectation_failed.
+    // HTTP/2 streams ignore this: 100-continue is an HTTP/1.1 mechanism.
     bool auto_expect_continue = false;
     // Decode a gzip/br body while reading. Client::open_stream enables this
     // only when it injected Accept-Encoding (Go transport semantics).
@@ -78,16 +81,68 @@ struct StreamOptions {
     // Decoded-body cap; 0 leaves it to read_all()'s limit.
     std::size_t max_body_bytes = 0;
     std::size_t max_header_bytes = 64 * 1024;
+    // Protocol selection. Unset keeps the historical HTTP/1.1 behavior; Auto
+    // negotiates h2 over TLS (when enabled) and falls back to h1; Http2 forces
+    // ALPN h2 over TLS and prior knowledge over plaintext.
+    std::optional<HttpVersionPolicy> version{};
 };
+
+namespace detail {
+
+// Protocol transport behind ClientStream. The HTTP/1.1 implementation is
+// ClientStream itself; Client::open_stream installs an HTTP/2 stream instead
+// so the public streaming API is version-independent. The HTTP/2 transport
+// runs its own read pump, so one read() and one write() may run concurrently
+// (Go's client model); the HTTP/1.1 implementation stays sequential.
+class StreamingTransport {
+  public:
+    StreamingTransport() = default;
+    virtual ~StreamingTransport() = default;
+    StreamingTransport(const StreamingTransport &) = delete;
+    StreamingTransport &operator=(const StreamingTransport &) = delete;
+    StreamingTransport(StreamingTransport &&) = delete;
+    StreamingTransport &operator=(StreamingTransport &&) = delete;
+
+    // Stops any background work and wakes suspended operations. Called by
+    // ClientStream/SseStream destruction; idempotent.
+    virtual void close() noexcept = 0;
+    virtual capy::task<Error> write(std::string_view data) = 0;
+    virtual capy::task<Error> finish() = 0;
+    virtual capy::task<Error> finish_trailers(Headers fields) = 0;
+    virtual capy::task<Error> read_head() = 0;
+    // One wire body chunk; `eof` marks the end of the response body.
+    virtual capy::task<Result<ReadResult>> read_body() = 0;
+    [[nodiscard]] virtual const StreamHead &head() const = 0;
+    [[nodiscard]] virtual const Headers &trailers() const = 0;
+    [[nodiscard]] virtual bool finished() const = 0;
+};
+
+} // namespace detail
 
 class ClientStream {
   public:
     enum class Mode { chunked, length, eof, none };
 
     ClientStream(capy::any_stream stream, Method method, bool request_chunked, bool expect_continue = false,
-                 bool auto_decompress = false, std::size_t max_body_bytes = 0, std::size_t max_header_bytes = 64 * 1024)
+                 bool auto_decompress = false, std::size_t max_body_bytes = 0, std::size_t max_header_bytes = 64 * 1024,
+                 std::chrono::milliseconds head_timeout = {})
         : m_stream(std::move(stream)), m_method(method), m_request_chunked(request_chunked), m_expect(expect_continue),
-          m_auto_decompress(auto_decompress), m_max_body_bytes(max_body_bytes), m_max_header_bytes(max_header_bytes) {}
+          m_auto_decompress(auto_decompress), m_max_body_bytes(max_body_bytes), m_max_header_bytes(max_header_bytes),
+          m_head_timeout(head_timeout) {}
+
+    // The transport-backed stream takes the same decoding/framing settings as
+    // the HTTP/1.1 constructor; Client::open_stream fills them from the
+    // StreamOptions it negotiated.
+    ClientStream(std::shared_ptr<detail::StreamingTransport> transport, Method method, bool auto_decompress = false,
+                 std::size_t max_body_bytes = 0, std::size_t max_header_bytes = 64 * 1024)
+        : m_transport(std::move(transport)), m_method(method), m_auto_decompress(auto_decompress),
+          m_max_body_bytes(max_body_bytes), m_max_header_bytes(max_header_bytes) {}
+
+    ~ClientStream() {
+        if (m_transport) {
+            m_transport->close();
+        }
+    }
 
     ClientStream(const ClientStream &) = delete;
     ClientStream &operator=(const ClientStream &) = delete;
@@ -97,11 +152,16 @@ class ClientStream {
     // Valid after read_head() (or the first read()).
     [[nodiscard]] const StreamHead &head() const noexcept { return m_head; }
     [[nodiscard]] int status() const noexcept { return m_head.status; }
-    [[nodiscard]] bool finished() const noexcept { return m_done; }
+    [[nodiscard]] bool finished() const noexcept { return m_done || (m_transport && m_transport->finished()); }
     // Trailing fields received after the chunked body (valid after EOF).
-    [[nodiscard]] const Headers &trailers() const noexcept { return m_trailers; }
+    [[nodiscard]] const Headers &trailers() const noexcept {
+        return m_transport ? m_transport->trailers() : m_trailers;
+    }
 
     capy::task<Error> write(std::string_view data) {
+        if (m_transport) {
+            co_return co_await m_transport->write(data);
+        }
         if (!m_request_chunked) {
             co_return make_error_code(std::errc::operation_not_permitted);
         }
@@ -123,6 +183,9 @@ class ClientStream {
     }
 
     capy::task<Error> finish() {
+        if (m_transport) {
+            co_return co_await m_transport->finish();
+        }
         if (!m_request_chunked || m_request_finished) {
             co_return Error{};
         }
@@ -138,6 +201,9 @@ class ClientStream {
     // Terminates the chunked request with a trailer section:
     //   0\r\n<name>: <value>\r\n...\r\n
     capy::task<Error> finish_trailers(Headers fields) {
+        if (m_transport) {
+            co_return co_await m_transport->finish_trailers(std::move(fields));
+        }
         if (!m_request_chunked || m_request_finished) {
             co_return Error{};
         }
@@ -170,9 +236,9 @@ class ClientStream {
             parser.feed(m_raw);
             m_raw.clear();
         }
-        const detail::H1HeadReadOptions head_options{.max_header_bytes = m_max_header_bytes,
-                                                     .reset_on_read_error = true};
-        if (const auto head_ec = co_await detail::read_h1_response_head(m_stream, parser, head_options)) {
+        const detail::H1HeadReadOptions head_options{
+            .max_header_bytes = m_max_header_bytes, .head_timeout = m_head_timeout, .reset_on_read_error = true};
+        if (const auto head_ec = co_await detail::read_h1_response_head(*m_stream, parser, head_options)) {
             co_return Result<h1::ParsedResponseHead>{head_ec, {}};
         }
         h1::ParsedResponseHead head = parser.head();
@@ -212,17 +278,22 @@ class ClientStream {
             m_mode = Mode::eof;
         }
         m_head_read = true;
-        if (m_auto_decompress && !no_body) {
-            if (const auto encoding = m_head.headers.get("content-encoding")) {
-                const auto coding = parse_content_coding(*encoding);
-                if (coding == ContentCoding::Gzip || coding == ContentCoding::Brotli) {
-                    m_decoder = make_decoder(coding == ContentCoding::Gzip ? kEncodingGzip : kEncodingBrotli);
-                    if (m_decoder) {
-                        // Mirror Go's Transport: the body is decoded and the
-                        // wire framing fields no longer describe it.
-                        m_head.headers.erase("content-encoding");
-                        m_head.headers.erase("content-length");
-                    }
+        return configure_decoder(no_body);
+    }
+
+    Error configure_decoder(bool no_body) {
+        if (!m_auto_decompress || no_body) {
+            return Error{};
+        }
+        if (const auto encoding = m_head.headers.get("content-encoding")) {
+            const auto coding = parse_content_coding(*encoding);
+            if (coding == ContentCoding::Gzip || coding == ContentCoding::Brotli) {
+                m_decoder = make_decoder(coding == ContentCoding::Gzip ? kEncodingGzip : kEncodingBrotli);
+                if (m_decoder) {
+                    // Mirror Go's Transport: the body is decoded and the wire
+                    // framing fields no longer describe it.
+                    m_head.headers.erase("content-encoding");
+                    m_head.headers.erase("content-length");
                 }
             }
         }
@@ -255,6 +326,14 @@ class ClientStream {
     }
 
     capy::task<Error> read_head() {
+        if (m_transport) {
+            if (auto ec = co_await m_transport->read_head()) {
+                co_return ec;
+            }
+            m_head = m_transport->head();
+            m_head_read = true;
+            co_return configure_decoder(m_method == Method::Head || m_head.status == 204 || m_head.status == 304);
+        }
         if (m_head_read) {
             co_return Error{};
         }
@@ -370,7 +449,7 @@ class ClientStream {
 
     capy::task<Error> write_all(std::string_view bytes) {
         while (!bytes.empty()) {
-            auto [ec, written] = co_await m_stream.write_some(capy::const_buffer(bytes.data(), bytes.size()));
+            auto [ec, written] = co_await m_stream->write_some(capy::const_buffer(bytes.data(), bytes.size()));
             if (ec) {
                 co_return ec;
             }
@@ -383,6 +462,17 @@ class ClientStream {
     }
 
     capy::task<Result<BodyChunk>> read_body() {
+        if (m_transport) {
+            auto [ec, result] = co_await m_transport->read_body();
+            if (ec) {
+                co_return Result<BodyChunk>{ec, {}};
+            }
+            co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(result.data), result.eof}};
+        }
+        co_return co_await read_h1_body();
+    }
+
+    capy::task<Result<BodyChunk>> read_h1_body() {
         switch (m_mode) {
         case Mode::none:
             co_return Result<BodyChunk>{Error{}, BodyChunk{{}, true}};
@@ -409,7 +499,7 @@ class ClientStream {
             co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(data), m_remaining == 0}};
         }
         std::array<char, 8192> buffer{};
-        auto [ec, n] = co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+        auto [ec, n] = co_await m_stream->read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
         if (ec || n == 0) {
             co_return Result<BodyChunk>{make_error_code(std::errc::connection_reset), {}};
         }
@@ -429,7 +519,7 @@ class ClientStream {
             co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(data), false}};
         }
         std::array<char, 8192> buffer{};
-        auto [ec, n] = co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+        auto [ec, n] = co_await m_stream->read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
         if (ec) {
             co_return Result<BodyChunk>{ec, {}};
         }
@@ -531,7 +621,7 @@ class ClientStream {
 
     capy::task<bool> fill_raw() {
         std::array<char, 8192> buffer{};
-        auto [ec, n] = co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+        auto [ec, n] = co_await m_stream->read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
         if (ec || n == 0) {
             co_return false;
         }
@@ -541,7 +631,8 @@ class ClientStream {
 
     enum class Phase { size, data, data_crlf, trailers };
 
-    capy::any_stream m_stream;
+    std::optional<capy::any_stream> m_stream;
+    std::shared_ptr<detail::StreamingTransport> m_transport;
     Method m_method = Method::Get;
     StreamHead m_head;
     Mode m_mode = Mode::none;
@@ -559,6 +650,7 @@ class ClientStream {
     bool m_auto_decompress = false;
     std::size_t m_max_body_bytes = 0;
     std::size_t m_max_header_bytes = 64 * 1024;
+    std::chrono::milliseconds m_head_timeout{0};
     std::size_t m_decoded_bytes = 0;
     std::unique_ptr<ContentDecoder> m_decoder;
     std::string m_raw;
@@ -573,7 +665,7 @@ template <ByteStream Stream> capy::task<bool> cs_write_all(Stream &stream, std::
 template <ByteStream Stream>
 capy::task<Result<std::unique_ptr<ClientStream>>>
 stream_handshake(Stream stream, const ParsedUrl &url, StreamOptions options, std::string_view absolute_target = {},
-                 std::string_view proxy_authorization = {}) {
+                 std::string_view proxy_authorization = {}, std::chrono::milliseconds head_timeout = {}) {
     std::string request;
     request.reserve(256);
     request += to_string(options.method);
@@ -610,9 +702,9 @@ stream_handshake(Stream stream, const ParsedUrl &url, StreamOptions options, std
 
     auto owned = capy::any_stream(std::move(stream));
     co_return Result<std::unique_ptr<ClientStream>>{
-        Error{},
-        std::make_unique<ClientStream>(std::move(owned), options.method, true, options.auto_expect_continue,
-                                       options.auto_decompress, options.max_body_bytes, options.max_header_bytes)};
+        Error{}, std::make_unique<ClientStream>(std::move(owned), options.method, true, options.auto_expect_continue,
+                                                options.auto_decompress, options.max_body_bytes,
+                                                options.max_header_bytes, head_timeout)};
 }
 
 } // namespace detail

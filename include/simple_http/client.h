@@ -26,6 +26,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -45,6 +46,7 @@
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/http_status.h"
+#include "simple_http/core/http_version.h"
 #include "simple_http/core/resolve.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/url_parse.h"
@@ -80,15 +82,6 @@ inline constexpr std::chrono::seconds max_retry_after{60};
 // never sends CRLF cannot grow the read buffer without limit.
 inline constexpr std::size_t max_chunk_line_bytes = 8 * 1024;
 inline constexpr std::uint32_t max_h2_frame_size = 16 * 1024 * 1024;
-
-enum class HttpVersionPolicy {
-    Auto,   // TLS: ALPN (h2 when `enable_http2` is set); plaintext: h2 prior knowledge when `enable_http2` is set, else
-            // HTTP/1.1
-    Http11, // always HTTP/1.1
-    Http2,  // h2 prior knowledge (plaintext) / ALPN h2 (TLS)
-    Http2Upgrade, // plaintext h2c Upgrade, RFC 9113 §3.2
-    Http3,        // explicit HTTP/3 (Linux builds with SIMPLE_HTTP_ENABLE_HTTP3)
-};
 
 enum class ProxyKind { None, Http, Socks5 };
 
@@ -1528,6 +1521,777 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
     }
 }
 
+// HTTP/2 transport for ClientStream: a dedicated connection carrying one
+// stream, shaped like Go's http2 client. A pump task owns the read side (all
+// frames, including the peer's WINDOW_UPDATEs) while write() produces DATA
+// independently, so read() and write() may run concurrently. Response DATA is
+// queued and WINDOW_UPDATE is returned only as the caller consumes it, which
+// bounds buffering by the advertised flow-control window (RFC 9113 §6.9.1).
+class H2StreamTransport final : public StreamingTransport, public std::enable_shared_from_this<H2StreamTransport> {
+  public:
+    H2StreamTransport(std::unique_ptr<capy::any_stream> stream, ParsedUrl url, StreamOptions options,
+                      ClientConfig config, bool end_stream)
+        : m_stream(std::move(stream)), m_url(std::move(url)), m_options(std::move(options)),
+          m_config(std::move(config)), m_end_stream(end_stream), m_reader(*m_stream, {}, {}, {}) {
+        m_decoder.set_max_list_size(m_config.max_header_bytes != 0 ? m_config.max_header_bytes
+                                                                   : std::numeric_limits<std::size_t>::max());
+    }
+
+    ~H2StreamTransport() override { close(); }
+
+    // Sends the client preface, SETTINGS and the request HEADERS, then starts
+    // the read pump on the caller's io_context (all client calls run on that
+    // single context thread). `end_stream` marks a request that has no body
+    // (SSE/GET); otherwise finish() ends it.
+    capy::task<Error> start(corosio::io_context &context) {
+        auto self = shared_from_this();
+        {
+            // No other coroutine can write before the pump exists, so the
+            // preface/HEADERS do not need the write mutex.
+            if (!co_await write_all(*m_stream, h2::kH2ClientPreface) ||
+                !co_await write_frame(*m_stream, h2::H2FrameType::Settings, 0, 0, h2_client_settings())) {
+                co_return make_error_code(std::errc::broken_pipe);
+            }
+            std::string block;
+            h2::hpack_append_literal(block, ":method", to_string(m_options.method));
+            h2::hpack_append_literal(block, ":path", m_url.path_query);
+            h2::hpack_append_literal(block, ":scheme", m_url.tls ? "https" : "http");
+            h2::hpack_append_literal(block, ":authority", m_url.authority);
+            for (const auto &header : m_options.headers.fields()) {
+                if (is_hop_by_hop_field(header.first) || header.first == "host" || header.first == "content-length" ||
+                    header.first == "connection") {
+                    continue;
+                }
+                if (!is_http_token(header.first) || contains_invalid_field_value(header.second)) {
+                    co_return make_error_code(std::errc::invalid_argument);
+                }
+                h2::hpack_append_literal(block, header.first, header.second);
+            }
+            if (!co_await write_header_block(*m_stream, block, kStreamId, m_end_stream)) {
+                co_return make_error_code(std::errc::broken_pipe);
+            }
+            m_request_ended = m_end_stream;
+        }
+
+        capy::run_async(context.get_executor(), m_stop.get_token())(pump(std::move(self)));
+        co_return Error{};
+    }
+
+    // Stops the pump and wakes every waiter. Idempotent; the destructor calls
+    // it so a parked pump never outlives its owner.
+    void close() noexcept override {
+        if (m_closed) {
+            return;
+        }
+        m_closed = true;
+        if (!m_error) {
+            m_error = make_error_code(std::errc::connection_reset);
+        }
+        m_failed = true;
+        m_stop.request_stop();
+        m_ready.set();
+        m_body_ready.set();
+        m_window.set();
+    }
+
+    capy::task<Error> write(std::string_view data) override {
+        if (m_request_ended) {
+            co_return make_error_code(std::errc::operation_not_permitted);
+        }
+        std::size_t offset = 0;
+        while (offset < data.size()) {
+            std::int64_t allowed = 0;
+            for (;;) {
+                if (m_error) {
+                    co_return m_error;
+                }
+                if (m_finished) {
+                    // The peer ended its side before the upload finished.
+                    co_return make_error_code(std::errc::broken_pipe);
+                }
+                allowed =
+                    std::min({m_conn_send_window, m_stream_send_window, static_cast<std::int64_t>(m_peer_max_frame)});
+                if (allowed > 0) {
+                    break;
+                }
+                // Level-triggered: clear, re-check, then wait.
+                m_window.clear();
+                if (m_error) {
+                    co_return m_error;
+                }
+                if (m_finished) {
+                    co_return make_error_code(std::errc::broken_pipe);
+                }
+                allowed =
+                    std::min({m_conn_send_window, m_stream_send_window, static_cast<std::int64_t>(m_peer_max_frame)});
+                if (allowed > 0) {
+                    continue;
+                }
+                auto [ec] = co_await m_window.wait();
+                if (ec) {
+                    co_return ec;
+                }
+            }
+            const std::size_t chunk = std::min<std::size_t>(static_cast<std::size_t>(allowed), data.size() - offset);
+            {
+                if (const auto lock_ec = co_await lock_write()) {
+                    co_return lock_ec;
+                }
+                write_guard guard{m_write};
+                if (!co_await write_frame(*m_stream, h2::H2FrameType::Data, 0, kStreamId, data.substr(offset, chunk))) {
+                    fail(make_error_code(std::errc::broken_pipe));
+                    co_return m_error;
+                }
+            }
+            m_conn_send_window -= static_cast<std::int64_t>(chunk);
+            m_stream_send_window -= static_cast<std::int64_t>(chunk);
+            offset += chunk;
+        }
+        co_return Error{};
+    }
+
+    capy::task<Error> finish() override {
+        if (m_request_ended) {
+            co_return Error{};
+        }
+        {
+            if (const auto lock_ec = co_await lock_write()) {
+                co_return lock_ec;
+            }
+            write_guard guard{m_write};
+            if (!co_await write_frame(*m_stream, h2::H2FrameType::Data, h2::H2_FLAG_END_STREAM, kStreamId, {})) {
+                fail(make_error_code(std::errc::broken_pipe));
+                co_return m_error;
+            }
+        }
+        m_request_ended = true;
+        co_return Error{};
+    }
+
+    capy::task<Error> finish_trailers(Headers fields) override {
+        if (m_request_ended) {
+            co_return Error{};
+        }
+        std::string block;
+        for (const auto &field : fields.fields()) {
+            if (field.first.empty() || field.first.front() == ':' || !is_http_token(field.first) ||
+                contains_invalid_field_value(field.second)) {
+                co_return make_error_code(std::errc::invalid_argument);
+            }
+            h2::hpack_append_literal(block, field.first, field.second);
+        }
+        {
+            if (const auto lock_ec = co_await lock_write()) {
+                co_return lock_ec;
+            }
+            write_guard guard{m_write};
+            if (!co_await write_header_block(*m_stream, block, kStreamId, true)) {
+                fail(make_error_code(std::errc::broken_pipe));
+                co_return m_error;
+            }
+        }
+        m_request_ended = true;
+        co_return Error{};
+    }
+
+    capy::task<Error> read_head() override {
+        const auto timeout = m_config.request_timeout;
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        for (;;) {
+            if (m_error) {
+                co_return m_error;
+            }
+            if (m_head_ready || m_finished) {
+                co_return Error{};
+            }
+            m_ready.clear();
+            if (m_error) {
+                co_return m_error;
+            }
+            if (m_head_ready || m_finished) {
+                continue;
+            }
+            if (timeout.count() > 0) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    timeout_head();
+                    co_return m_error;
+                }
+                auto [ec] = co_await corosio::timeout(m_ready.wait(), deadline - now);
+                if (ec == capy::cond::timeout) {
+                    timeout_head();
+                    co_return m_error;
+                }
+                if (ec) {
+                    co_return ec;
+                }
+            } else {
+                auto [ec] = co_await m_ready.wait();
+                if (ec) {
+                    co_return ec;
+                }
+            }
+        }
+    }
+
+    capy::task<Result<ReadResult>> read_body() override {
+        for (;;) {
+            if (!m_body.empty()) {
+                std::string data = std::move(m_body.front());
+                m_body.pop_front();
+                // Return the flow-control credit as the caller consumes.
+                if (const auto ec = co_await send_window_update(data.size())) {
+                    co_return Result<ReadResult>{ec, {}};
+                }
+                co_return Result<ReadResult>{Error{}, ReadResult::chunk(std::move(data))};
+            }
+            if (m_finished) {
+                co_return Result<ReadResult>{Error{}, ReadResult::end()};
+            }
+            if (m_error) {
+                co_return Result<ReadResult>{m_error, {}};
+            }
+            m_body_ready.clear();
+            if (!m_body.empty() || m_finished || m_error) {
+                continue;
+            }
+            auto [ec] = co_await m_body_ready.wait();
+            if (ec) {
+                co_return Result<ReadResult>{ec, {}};
+            }
+        }
+    }
+
+    [[nodiscard]] const StreamHead &head() const override { return m_head; }
+    [[nodiscard]] const Headers &trailers() const override { return m_trailers; }
+    [[nodiscard]] bool finished() const override { return m_finished; }
+
+  private:
+    static constexpr std::uint32_t kStreamId = 1;
+    static constexpr std::int64_t kDefaultWindow = 65535;
+    static constexpr std::int64_t kMaxWindow = 0x7fffffff;
+
+    struct Frame {
+        h2::H2FrameHeader header;
+        std::string payload;
+    };
+
+    // async_mutex::scoped_lock's tuple guard is not releasing under this
+    // coroutine chain; a plain RAII local around lock()/unlock() is explicit
+    // about the ownership.
+    class write_guard {
+      public:
+        explicit write_guard(capy::async_mutex &mutex) noexcept : m_mutex(mutex) {}
+        ~write_guard() { m_mutex.unlock(); }
+        write_guard(const write_guard &) = delete;
+        write_guard &operator=(const write_guard &) = delete;
+        write_guard(write_guard &&) = delete;
+        write_guard &operator=(write_guard &&) = delete;
+
+      private:
+        capy::async_mutex &m_mutex;
+    };
+
+    capy::task<Error> lock_write() {
+        auto [ec] = co_await m_write.lock();
+        co_return ec;
+    }
+
+    // Application bytes of a DATA frame: strips Pad Length and the padding
+    // (RFC 9113 §6.1). Flow control still counts the whole payload (§6.9.1).
+    static std::optional<std::string_view> data_payload(const Frame &frame) {
+        std::string_view data = frame.payload;
+        if ((frame.header.flags & h2::H2_FLAG_PADDED) != 0) {
+            if (data.empty()) {
+                return std::nullopt;
+            }
+            const std::size_t padding = static_cast<unsigned char>(data.front());
+            data.remove_prefix(1);
+            if (data.size() < padding) {
+                return std::nullopt;
+            }
+            data.remove_suffix(padding);
+        }
+        return data;
+    }
+
+    // RST_STREAM keeps the code's retry semantics instead of collapsing every
+    // reset into connection_reset.
+    static Error rst_stream_error(std::string_view payload) {
+        if (payload.size() != 4) {
+            return make_error_code(std::errc::protocol_error);
+        }
+        switch (h2::read_u32(payload, 0)) {
+        case h2::H2_REFUSED_STREAM:
+            return make_error_code(std::errc::connection_refused);
+        case h2::H2_CANCEL:
+            return make_error_code(std::errc::operation_canceled);
+        case h2::H2_PROTOCOL_ERROR:
+        case h2::H2_FLOW_CONTROL_ERROR:
+        case h2::H2_STREAM_CLOSED:
+        case h2::H2_FRAME_SIZE_ERROR:
+        case h2::H2_COMPRESSION_ERROR:
+            return make_error_code(std::errc::protocol_error);
+        case h2::H2_ENHANCE_YOUR_CALM:
+            return make_error_code(std::errc::resource_unavailable_try_again);
+        default:
+            return make_error_code(std::errc::connection_reset);
+        }
+    }
+
+    void fail(Error ec) {
+        if (!m_error) {
+            m_error = ec ? ec : make_error_code(std::errc::connection_reset);
+        }
+        m_failed = true;
+        m_ready.set();
+        m_body_ready.set();
+        m_window.set();
+    }
+
+    void timeout_head() {
+        fail(make_client_error(ClientErrc::response_head_timeout));
+        close();
+    }
+
+    // The response side is complete: validate Content-Length and wake readers.
+    void end_response() {
+        if (const auto err =
+                h2_body_length_error(m_body_bytes, m_content_length, true, m_options.method, m_head.status)) {
+            fail(*err);
+            return;
+        }
+        m_finished = true;
+        m_ready.set();
+        m_body_ready.set();
+    }
+
+    // Go's readLoop: owns every frame read for this connection.
+    capy::task<> pump(std::shared_ptr<H2StreamTransport> self) {
+        (void)self;
+        for (;;) {
+            if (m_closed || m_finished || m_failed) {
+                co_return;
+            }
+            auto [ec, frame] = co_await next_frame();
+            if (ec) {
+                if (!m_closed && !m_finished) {
+                    fail(ec);
+                }
+                co_return;
+            }
+            auto [ctrl_ec, handled] = co_await handle_control(frame);
+            if (ctrl_ec) {
+                if (!m_closed) {
+                    fail(ctrl_ec);
+                }
+                co_return;
+            }
+            if (handled) {
+                continue;
+            }
+            switch (static_cast<h2::H2FrameType>(frame.header.type)) {
+            case h2::H2FrameType::Headers:
+            case h2::H2FrameType::Continuation:
+                if (const auto err = on_header_frame(frame)) {
+                    fail(err);
+                    co_return;
+                }
+                break;
+            case h2::H2FrameType::Data:
+                if (!co_await on_data_frame(frame)) {
+                    co_return;
+                }
+                break;
+            case h2::H2FrameType::RstStream:
+                fail(rst_stream_error(frame.payload));
+                co_return;
+            case h2::H2FrameType::Goaway:
+                if (frame.header.length < 8) {
+                    fail(make_error_code(std::errc::protocol_error));
+                    co_return;
+                }
+                if ((h2::read_u32(frame.payload, 0) & 0x7fffffffu) < kStreamId) {
+                    fail(make_error_code(std::errc::connection_reset));
+                    co_return;
+                }
+                break; // this stream may finish; no new streams are opened
+            case h2::H2FrameType::PushPromise:
+                fail(make_error_code(std::errc::protocol_error));
+                co_return;
+            default:
+                break;
+            }
+        }
+    }
+
+    capy::task<bool> on_data_frame(const Frame &frame) {
+        if (!m_head_ready) {
+            fail(make_error_code(std::errc::protocol_error));
+            co_return false;
+        }
+        const auto data = data_payload(frame);
+        if (!data.has_value()) {
+            fail(make_error_code(std::errc::protocol_error));
+            co_return false;
+        }
+        // Flow control counts the whole payload, padding included.
+        m_recv_window -= static_cast<std::int64_t>(frame.payload.size());
+        m_conn_recv_window -= static_cast<std::int64_t>(frame.payload.size());
+        if (m_recv_window < 0 || m_conn_recv_window < 0) {
+            fail(make_error_code(std::errc::protocol_error));
+            co_return false;
+        }
+        // Padding is consumed on arrival, like Go's readLoop refund.
+        const std::size_t refund = frame.payload.size() - data->size();
+        if (refund != 0) {
+            if (const auto ec = co_await send_window_update(refund)) {
+                (void)ec;
+                co_return false;
+            }
+        }
+        if (!data->empty()) {
+            if (const auto ec = account_body(data->size())) {
+                fail(ec);
+                co_return false;
+            }
+            m_body.push_back(std::string(*data));
+            m_body_ready.set();
+        }
+        if ((frame.header.flags & h2::H2_FLAG_END_STREAM) != 0) {
+            end_response();
+        }
+        co_return true;
+    }
+
+    capy::task<Result<Frame>> next_frame() {
+        auto [head_ec, head] = co_await m_reader.read_exact(h2::kH2FrameHeaderSize);
+        if (head_ec) {
+            co_return Result<Frame>{head_ec, {}};
+        }
+        h2::H2FrameHeader frame;
+        if (!h2::parse_frame_header(head, frame) || frame.length > max_h2_frame_size) {
+            co_return Result<Frame>{make_error_code(std::errc::protocol_error), {}};
+        }
+        auto [payload_ec, payload] = co_await m_reader.read_exact(frame.length);
+        if (payload_ec) {
+            co_return Result<Frame>{payload_ec, {}};
+        }
+        const auto type = static_cast<h2::H2FrameType>(frame.type);
+        if (m_header_in_progress && type != h2::H2FrameType::Continuation) {
+            co_return Result<Frame>{make_error_code(std::errc::protocol_error), {}};
+        }
+        if ((type == h2::H2FrameType::Ping || type == h2::H2FrameType::Settings) && frame.stream_id != 0) {
+            co_return Result<Frame>{make_error_code(std::errc::protocol_error), {}};
+        }
+        if ((type == h2::H2FrameType::Data || type == h2::H2FrameType::Headers || type == h2::H2FrameType::RstStream ||
+             type == h2::H2FrameType::Priority || type == h2::H2FrameType::PushPromise) &&
+            frame.stream_id == 0) {
+            co_return Result<Frame>{make_error_code(std::errc::protocol_error), {}};
+        }
+        // This connection carries exactly one client stream. Frames for any
+        // other stream (or a continuation without a preceding HEADERS) would be
+        // misread as this stream's response.
+        if (type == h2::H2FrameType::Continuation && !m_header_in_progress) {
+            co_return Result<Frame>{make_error_code(std::errc::protocol_error), {}};
+        }
+        switch (type) {
+        case h2::H2FrameType::Data:
+        case h2::H2FrameType::Headers:
+        case h2::H2FrameType::Continuation:
+        case h2::H2FrameType::RstStream:
+            if (frame.stream_id != kStreamId) {
+                co_return Result<Frame>{make_error_code(std::errc::protocol_error), {}};
+            }
+            break;
+        case h2::H2FrameType::WindowUpdate:
+            if (frame.stream_id != 0 && frame.stream_id != kStreamId) {
+                co_return Result<Frame>{make_error_code(std::errc::protocol_error), {}};
+            }
+            break;
+        default:
+            break;
+        }
+        co_return Result<Frame>{Error{}, Frame{frame, std::move(payload)}};
+    }
+
+    capy::task<bool> send_control(h2::H2FrameType type, std::uint8_t flags, std::string_view payload) {
+        bool ok = false;
+        {
+            if (const auto lock_ec = co_await lock_write()) {
+                co_return false;
+            }
+            write_guard guard{m_write};
+            ok = co_await write_frame(*m_stream, type, flags, 0, payload);
+        }
+        co_return ok;
+    }
+
+    // Returns received-and-consumed credit to the peer (both levels).
+    capy::task<Error> send_window_update(std::size_t size) {
+        if (size == 0) {
+            co_return Error{};
+        }
+        std::string payload;
+        h2::append_u32(payload, static_cast<std::uint32_t>(size));
+        bool ok = false;
+        {
+            if (const auto lock_ec = co_await lock_write()) {
+                co_return lock_ec;
+            }
+            write_guard guard{m_write};
+            ok = co_await write_frame(*m_stream, h2::H2FrameType::WindowUpdate, 0, 0, payload);
+            if (ok) {
+                ok = co_await write_frame(*m_stream, h2::H2FrameType::WindowUpdate, 0, kStreamId, payload);
+            }
+        }
+        if (!ok) {
+            fail(make_error_code(std::errc::broken_pipe));
+            co_return m_error;
+        }
+        m_conn_recv_window += static_cast<std::int64_t>(size);
+        m_recv_window += static_cast<std::int64_t>(size);
+        co_return Error{};
+    }
+
+    // true = the frame was consumed here (SETTINGS/PING/WINDOW_UPDATE/PRIORITY).
+    capy::task<Result<bool>> handle_control(const Frame &frame) {
+        switch (static_cast<h2::H2FrameType>(frame.header.type)) {
+        case h2::H2FrameType::Settings: {
+            if ((frame.header.flags & h2::H2_FLAG_ACK) != 0) {
+                if (frame.header.length != 0) {
+                    co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
+                }
+                co_return Result<bool>{Error{}, true};
+            }
+            if (frame.header.length % 6 != 0) {
+                co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
+            }
+            if (!co_await send_control(h2::H2FrameType::Settings, h2::H2_FLAG_ACK, {})) {
+                co_return Result<bool>{make_error_code(std::errc::broken_pipe), true};
+            }
+            for (std::size_t pos = 0; pos < frame.payload.size(); pos += 6) {
+                const auto id = static_cast<std::uint16_t>((static_cast<unsigned char>(frame.payload[pos]) << 8) |
+                                                           static_cast<unsigned char>(frame.payload[pos + 1]));
+                const std::uint32_t value = h2::read_u32(frame.payload, pos + 2);
+                if (id == h2::H2_SETTINGS_INITIAL_WINDOW_SIZE) {
+                    if (value > kMaxWindow) {
+                        co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
+                    }
+                    m_stream_send_window += static_cast<std::int64_t>(value) - m_peer_initial_window;
+                    m_peer_initial_window = value;
+                    if (m_stream_send_window > kMaxWindow) {
+                        co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
+                    }
+                    m_window.set();
+                } else if (id == h2::H2_SETTINGS_MAX_FRAME_SIZE) {
+                    if (value < 16384 || value > 16777215) {
+                        co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
+                    }
+                    m_peer_max_frame = value;
+                }
+            }
+            co_return Result<bool>{Error{}, true};
+        }
+        case h2::H2FrameType::Ping:
+            if (frame.header.length != 8) {
+                co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
+            }
+            if ((frame.header.flags & h2::H2_FLAG_ACK) == 0) {
+                if (!co_await send_control(h2::H2FrameType::Ping, h2::H2_FLAG_ACK, frame.payload)) {
+                    co_return Result<bool>{make_error_code(std::errc::broken_pipe), true};
+                }
+            }
+            co_return Result<bool>{Error{}, true};
+        case h2::H2FrameType::WindowUpdate: {
+            if (frame.header.length != 4) {
+                co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
+            }
+            const std::uint32_t increment = h2::read_u32(frame.payload, 0) & 0x7fffffffu;
+            if (increment == 0) {
+                co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
+            }
+            if (frame.header.stream_id == 0) {
+                m_conn_send_window += increment;
+                if (m_conn_send_window > kMaxWindow) {
+                    co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
+                }
+            } else if (frame.header.stream_id == kStreamId) {
+                m_stream_send_window += increment;
+                if (m_stream_send_window > kMaxWindow) {
+                    co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
+                }
+            }
+            m_window.set();
+            co_return Result<bool>{Error{}, true};
+        }
+        case h2::H2FrameType::Priority:
+            if (frame.header.length != 5) {
+                co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
+            }
+            co_return Result<bool>{Error{}, true};
+        default:
+            co_return Result<bool>{Error{}, false};
+        }
+    }
+
+    Error on_header_frame(const Frame &frame) {
+        std::string_view block = frame.payload;
+        if (frame.header.type == static_cast<std::uint8_t>(h2::H2FrameType::Headers)) {
+            if ((frame.header.flags & h2::H2_FLAG_PADDED) != 0) {
+                if (block.empty()) {
+                    return make_error_code(std::errc::protocol_error);
+                }
+                const std::size_t padding = static_cast<unsigned char>(block.front());
+                block.remove_prefix(1);
+                if (block.size() < padding) {
+                    return make_error_code(std::errc::protocol_error);
+                }
+                block.remove_suffix(padding);
+            }
+            if ((frame.header.flags & h2::H2_FLAG_PRIORITY) != 0) {
+                if (block.size() < 5) {
+                    return make_error_code(std::errc::protocol_error);
+                }
+                block.remove_prefix(5);
+            }
+        }
+        m_header_block.append(block);
+        if (m_config.max_header_bytes != 0 && m_header_block.size() > m_config.max_header_bytes) {
+            return make_error_code(std::errc::message_size);
+        }
+        if ((frame.header.flags & h2::H2_FLAG_END_HEADERS) == 0) {
+            m_header_in_progress = true;
+            return Error{};
+        }
+        m_header_in_progress = false;
+        std::vector<h2::HpackHeader> fields;
+        if (!m_decoder.decode(m_header_block, fields)) {
+            m_header_block.clear();
+            return make_error_code(std::errc::protocol_error);
+        }
+        m_header_block.clear();
+        if (!m_head_ready) {
+            std::optional<int> status;
+            for (const auto &field : fields) {
+                if (field.name != ":status") {
+                    continue;
+                }
+                // Exactly three decimal digits, 100..999 (Go and the h1 parser
+                // accept codes outside 100..599).
+                if (field.value.size() != 3) {
+                    return make_error_code(std::errc::protocol_error);
+                }
+                status = parse_int(field.value);
+                if (!status.has_value() || *status < 100 || *status > 999) {
+                    return make_error_code(std::errc::protocol_error);
+                }
+            }
+            if (!status.has_value()) {
+                return make_error_code(std::errc::protocol_error);
+            }
+            if (*status == 101) {
+                // 101 is an HTTP/1.1 status; RFC 9113 §8.1 forbids it in h2.
+                return make_error_code(std::errc::protocol_error);
+            }
+            if (*status < 200) {
+                // Informational (Early Hints, ...): discard and keep waiting.
+                return (frame.header.flags & h2::H2_FLAG_END_STREAM) != 0 ? make_error_code(std::errc::protocol_error)
+                                                                          : Error{};
+            }
+            m_head.status = *status;
+            m_head.version = Version::Http2;
+            for (const auto &field : fields) {
+                if (field.name.empty() || field.name.front() == ':') {
+                    continue;
+                }
+                if (!is_http_token(field.name) || contains_invalid_field_value(field.value) ||
+                    std::any_of(field.name.begin(), field.name.end(),
+                                [](unsigned char c) { return c >= 'A' && c <= 'Z'; })) {
+                    return make_error_code(std::errc::protocol_error);
+                }
+                m_head.headers.add(field.name, field.value);
+            }
+            m_head_ready = true;
+            m_ready.set();
+            m_body_allowed = h2_response_has_body(m_options.method, m_head.status);
+            m_content_length = h2_response_content_length(m_head.headers);
+            if ((frame.header.flags & h2::H2_FLAG_END_STREAM) != 0) {
+                end_response();
+            }
+            return Error{};
+        }
+        // Trailing HEADERS must end the stream (RFC 9113 §8.1).
+        if ((frame.header.flags & h2::H2_FLAG_END_STREAM) == 0) {
+            return make_error_code(std::errc::protocol_error);
+        }
+        for (const auto &field : fields) {
+            if (field.name.empty() || field.name.front() == ':' || !is_http_token(field.name) ||
+                contains_invalid_field_value(field.value) ||
+                std::any_of(field.name.begin(), field.name.end(),
+                            [](unsigned char c) { return c >= 'A' && c <= 'Z'; })) {
+                return make_error_code(std::errc::protocol_error);
+            }
+            m_trailer_bytes += field.name.size() + field.value.size();
+            if (m_config.max_header_bytes != 0 && m_trailer_bytes > m_config.max_header_bytes) {
+                return make_error_code(std::errc::message_size);
+            }
+            m_trailers.add(field.name, field.value);
+        }
+        end_response();
+        return Error{};
+    }
+
+    Error account_body(std::size_t size) {
+        if (!m_body_allowed) {
+            return make_error_code(std::errc::protocol_error);
+        }
+        m_body_bytes += size;
+        if (m_content_length.has_value() && m_body_bytes > *m_content_length) {
+            return make_error_code(std::errc::protocol_error);
+        }
+        // No wire cap: a stream is long-lived by design, and StreamOptions::
+        // max_body_bytes bounds the decoded body in ClientStream (as in h1).
+        return Error{};
+    }
+
+    std::unique_ptr<capy::any_stream> m_stream;
+    ParsedUrl m_url;
+    StreamOptions m_options;
+    // By value: the transport owns its connection and can outlive the Client
+    // call frame that opened it, so a reference would dangle.
+    ClientConfig m_config;
+    bool m_end_stream = false;
+    H2FrameReader<capy::any_stream> m_reader;
+    h2::HpackDecoder m_decoder;
+    capy::async_mutex m_write;
+    capy::async_event m_ready;
+    capy::async_event m_body_ready;
+    capy::async_event m_window;
+    std::stop_source m_stop;
+    StreamHead m_head;
+    Headers m_trailers;
+    std::deque<std::string> m_body;
+    std::string m_header_block;
+    bool m_header_in_progress = false;
+    bool m_head_ready = false;
+    bool m_finished = false;
+    bool m_failed = false;
+    bool m_closed = false;
+    Error m_error{};
+    bool m_request_ended = false;
+    std::size_t m_body_bytes = 0;
+    std::size_t m_trailer_bytes = 0;
+    std::optional<std::size_t> m_content_length;
+    bool m_body_allowed = true;
+    std::int64_t m_conn_send_window = kDefaultWindow;
+    std::int64_t m_stream_send_window = kDefaultWindow;
+    std::int64_t m_peer_initial_window = kDefaultWindow;
+    std::int64_t m_conn_recv_window = kDefaultWindow;
+    std::int64_t m_recv_window = kDefaultWindow;
+    std::uint32_t m_peer_max_frame = h2_default_max_frame_payload;
+};
+
 // RFC 9113 §3.2 h2c Upgrade: send the request as HTTP/1.1 with `Upgrade: h2c`
 // and `HTTP2-Settings`, then either read the ordinary HTTP/1.1 answer (the peer
 // ignored Upgrade) or, after 101, continue with the original request as
@@ -2210,7 +2974,8 @@ capy::task<Result<std::unique_ptr<WebSocket>>> websocket_handshake(Stream stream
 template <ByteStream Stream>
 capy::task<Result<std::unique_ptr<SseStream>>>
 sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size_t max_header_bytes = 64 * 1024,
-              std::string_view absolute_target = {}, std::string_view proxy_authorization = {}) {
+              std::string_view absolute_target = {}, std::string_view proxy_authorization = {},
+              std::chrono::milliseconds head_timeout = {}) {
     std::string request;
     request.reserve(256);
     request += "GET ";
@@ -2250,8 +3015,10 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
     }
 
     h1::H1ResponseParser parser;
-    const H1HeadReadOptions head_options{
-        .max_header_bytes = max_header_bytes, .skip_informational = true, .reset_on_read_error = true};
+    const H1HeadReadOptions head_options{.max_header_bytes = max_header_bytes,
+                                         .head_timeout = head_timeout,
+                                         .skip_informational = true,
+                                         .reset_on_read_error = true};
     if (const auto head_ec = co_await read_h1_response_head(stream, parser, head_options)) {
         co_return Result<std::unique_ptr<SseStream>>{head_ec, nullptr};
     }
@@ -3408,6 +4175,62 @@ class Client {
             co_return SseResult{make_error_code(std::errc::invalid_argument), nullptr};
         }
 
+        const HttpVersionPolicy policy = options.version.value_or(HttpVersionPolicy::Http11);
+        if (policy == HttpVersionPolicy::Http3 || policy == HttpVersionPolicy::Http2Upgrade) {
+            co_return SseResult{make_error_code(std::errc::operation_not_supported), nullptr};
+        }
+        const bool auto_policy = policy == HttpVersionPolicy::Auto;
+        const bool want_h2 = policy == HttpVersionPolicy::Http2 || (auto_policy && m_config.enable_http2);
+        if (want_h2) {
+            std::unique_ptr<capy::any_stream> h2_stream;
+            bool alpn_h2 = false;
+            if (const auto ec = co_await connect_stream(*parsed, true, h2_stream, alpn_h2)) {
+                co_return SseResult{ec, nullptr};
+            }
+            if (parsed->tls && !alpn_h2) {
+                if (!auto_policy) {
+                    co_return SseResult{make_error_code(std::errc::protocol_error), nullptr};
+                }
+                co_return co_await detail::sse_handshake(std::move(*h2_stream), *parsed, std::move(options),
+                                                         m_config.max_header_bytes, {}, {}, m_config.request_timeout);
+            }
+            StreamOptions stream_options;
+            stream_options.method = Method::Get;
+            stream_options.headers = std::move(options.headers);
+            // Same precedence as the h1 handshake: SSE owns these fields.
+            stream_options.headers.erase("accept");
+            stream_options.headers.erase("cache-control");
+            stream_options.headers.erase("last-event-id");
+            stream_options.headers.add_lower("accept", "text/event-stream");
+            stream_options.headers.add_lower("cache-control", "no-cache");
+            if (!options.last_event_id.empty()) {
+                if (contains_invalid_field_value(options.last_event_id)) {
+                    co_return SseResult{make_error_code(std::errc::invalid_argument), nullptr};
+                }
+                stream_options.headers.add_lower("last-event-id", options.last_event_id);
+            }
+            stream_options.max_header_bytes = m_config.max_header_bytes;
+            auto transport = std::make_shared<detail::H2StreamTransport>(
+                std::move(h2_stream), *parsed, std::move(stream_options), m_config, /*end_stream=*/true);
+            if (const auto ec = co_await transport->start(m_context)) {
+                co_return SseResult{ec, nullptr};
+            }
+            if (const auto ec = co_await transport->read_head()) {
+                co_return SseResult{ec, nullptr};
+            }
+            const auto &head = transport->head();
+            if (head.status != 200) {
+                co_return SseResult{make_error_code(std::errc::protocol_error), nullptr};
+            }
+            if (options.require_event_stream) {
+                const auto content_type = head.headers.get("content-type");
+                if (!content_type.has_value() || content_type->find("text/event-stream") == std::string_view::npos) {
+                    co_return SseResult{make_error_code(std::errc::protocol_error), nullptr};
+                }
+            }
+            co_return SseResult{Error{}, std::make_unique<SseStream>(std::move(transport), head.status, head.headers)};
+        }
+
         const bool plain_proxy = http_proxy_plaintext(*parsed);
         std::string target;
         std::string authorization;
@@ -3421,7 +4244,8 @@ class Client {
         }
         if (!parsed->tls) {
             co_return co_await detail::sse_handshake(std::move(socket), *parsed, std::move(options),
-                                                     m_config.max_header_bytes, target, authorization);
+                                                     m_config.max_header_bytes, target, authorization,
+                                                     m_config.request_timeout);
         }
 
         if (const auto ec = ensure_tls_context(false)) {
@@ -3433,7 +4257,7 @@ class Client {
             co_return SseResult{handshake_ec, nullptr};
         }
         co_return co_await detail::sse_handshake(std::move(tls), *parsed, std::move(options), m_config.max_header_bytes,
-                                                 target, authorization);
+                                                 target, authorization, m_config.request_timeout);
     }
 
     using StreamResult = Result<std::unique_ptr<ClientStream>>;
@@ -3456,6 +4280,41 @@ class Client {
             }
         }
 
+        const HttpVersionPolicy policy = options.version.value_or(HttpVersionPolicy::Http11);
+        if (policy == HttpVersionPolicy::Http3 || policy == HttpVersionPolicy::Http2Upgrade) {
+            co_return StreamResult{make_error_code(std::errc::operation_not_supported), nullptr};
+        }
+        const bool auto_policy = policy == HttpVersionPolicy::Auto;
+        const bool want_h2 = policy == HttpVersionPolicy::Http2 || (auto_policy && m_config.enable_http2);
+        if (want_h2) {
+            std::unique_ptr<capy::any_stream> h2_stream;
+            bool alpn_h2 = false;
+            if (const auto ec = co_await connect_stream(*parsed, true, h2_stream, alpn_h2)) {
+                co_return StreamResult{ec, nullptr};
+            }
+            if (parsed->tls && !alpn_h2) {
+                if (!auto_policy) {
+                    co_return StreamResult{make_error_code(std::errc::protocol_error), nullptr};
+                }
+                // ALPN chose http/1.1: reuse the connection for the h1 stream.
+                co_return co_await detail::stream_handshake(std::move(*h2_stream), *parsed, std::move(options), {}, {},
+                                                            m_config.request_timeout);
+            }
+            const Method method = options.method;
+            const bool auto_decompress = options.auto_decompress;
+            const std::size_t max_body_bytes = options.max_body_bytes;
+            const std::size_t max_header_bytes = options.max_header_bytes;
+            auto transport =
+                std::make_shared<detail::H2StreamTransport>(std::move(h2_stream), *parsed, std::move(options), m_config,
+                                                            /*end_stream=*/false);
+            if (const auto ec = co_await transport->start(m_context)) {
+                co_return StreamResult{ec, nullptr};
+            }
+            co_return StreamResult{Error{},
+                                   std::make_unique<ClientStream>(std::move(transport), method, auto_decompress,
+                                                                  max_body_bytes, max_header_bytes)};
+        }
+
         const bool plain_proxy = http_proxy_plaintext(*parsed);
         std::string target;
         std::string authorization;
@@ -3469,7 +4328,7 @@ class Client {
         }
         if (!parsed->tls) {
             co_return co_await detail::stream_handshake(std::move(socket), *parsed, std::move(options), target,
-                                                        authorization);
+                                                        authorization, m_config.request_timeout);
         }
 
         if (const auto ec = ensure_tls_context(false)) {
@@ -3480,7 +4339,8 @@ class Client {
         if (auto [handshake_ec] = co_await handshake(tls); handshake_ec) {
             co_return StreamResult{handshake_ec, nullptr};
         }
-        co_return co_await detail::stream_handshake(std::move(tls), *parsed, std::move(options), target, authorization);
+        co_return co_await detail::stream_handshake(std::move(tls), *parsed, std::move(options), target, authorization,
+                                                    m_config.request_timeout);
     }
 
     capy::task<StreamResult> open_stream(std::string url, Method method = Method::Get, Headers headers = {}) {

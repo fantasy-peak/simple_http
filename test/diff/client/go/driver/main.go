@@ -228,8 +228,13 @@ func newClient(spec clientSpec) (*http.Client, string, func(), error) {
 	if err != nil {
 		return nil, "", cleanup, err
 	}
-	if baseConfig, ok := transport.(*http.Transport); ok {
-		baseConfig.DisableCompression = !boolValue(spec.AutoDecompress, true)
+	// x/net/http2.Transport has its own DisableCompression switch; leaving it
+	// unset would make the h2c probe decompress when the C++ client does not.
+	switch typed := transport.(type) {
+	case *http.Transport:
+		typed.DisableCompression = !boolValue(spec.AutoDecompress, true)
+	case *http2.Transport:
+		typed.DisableCompression = !boolValue(spec.AutoDecompress, true)
 	}
 	timeout := time.Duration(spec.RequestTimeoutMS) * time.Millisecond
 	if timeout <= 0 {
@@ -690,6 +695,35 @@ func runBodyGroup() error {
 		resp, err := client.Do(request)
 		obs := observeResponse(resp, err, 0)
 		obs.Case = "body.h2_large_upload"
+		emit(obs)
+	}
+
+	// 2c. Large h2c upload through http2.Transport (unknown-length pipe, so the
+	// body is streamed as DATA rather than buffered up front).
+	{
+		payload := make([]byte, 200000)
+		for index := range payload {
+			payload[index] = byte('a' + index%26)
+		}
+		reader, writer := io.Pipe()
+		go func() {
+			_, _ = writer.Write(payload)
+			_ = writer.Close()
+		}()
+		request, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1:7812/echo", reader)
+		request.Header.Set("User-Agent", "diff-probe")
+		transport := &http2.Transport{
+			AllowHTTP: true,
+			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				var dialer net.Dialer
+				return dialer.DialContext(ctx, network, addr)
+			},
+		}
+		transport.DisableCompression = true
+		client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+		resp, err := client.Do(request)
+		obs := observeResponse(resp, err, 0)
+		obs.Case = "body.streaming_h2_upload"
 		emit(obs)
 	}
 

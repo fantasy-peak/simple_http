@@ -910,3 +910,344 @@ TEST_CASE("client: a relative redirect Location is resolved against the request 
 
     server.stop();
 }
+
+// --- HTTP/2 streaming transport --------------------------------------------
+
+namespace {
+
+struct StreamOutcome {
+    Error ec;
+    int status = 0;
+    std::string body;
+    Headers trailers;
+};
+
+std::string h2_stream_head(int status, std::string_view content_length = {}) {
+    std::string block = h2_status_block(status);
+    if (!content_length.empty()) {
+        h2::hpack_append_literal(block, "content-length", content_length);
+    }
+    return h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Headers), h2::H2_FLAG_END_HEADERS, 1, block);
+}
+
+// Drives detail::H2StreamTransport over an in-memory h2 server: the pump runs
+// on the same io_context, so response frames are consumed independently of the
+// caller. start() needs the executor the pump will be posted to.
+StreamOutcome drive_h2_stream(std::string server_frames, StreamOptions options = {}, ClientConfig config = {}) {
+    const auto url = detail::parse_url("http://example.com/");
+    REQUIRE(url.has_value());
+    corosio::io_context context{1};
+    StreamOutcome out;
+    auto task = [&]() -> capy::task<> {
+        auto transport = std::make_shared<detail::H2StreamTransport>(
+            std::make_unique<capy::any_stream>(ScriptedStream{.in = std::move(server_frames)}), *url,
+            std::move(options), std::move(config), /*end_stream=*/false);
+        if (const auto ec = co_await transport->start(context)) {
+            out.ec = ec;
+            co_return;
+        }
+        if (const auto ec = co_await transport->read_head()) {
+            out.ec = ec;
+            co_return;
+        }
+        out.status = transport->head().status;
+        for (;;) {
+            auto [ec, chunk] = co_await transport->read_body();
+            if (ec) {
+                out.ec = ec;
+                break;
+            }
+            if (chunk.eof) {
+                break;
+            }
+            out.body += chunk.data;
+        }
+        out.trailers = transport->trailers();
+    };
+    auto body = task();
+    capy::run_async(context.get_executor())(std::move(body));
+    context.run();
+    return out;
+}
+
+struct DecodedOutcome {
+    Error ec;
+    std::string body;
+    bool has_encoding = false;
+    bool has_length = false;
+};
+
+DecodedOutcome read_transport_client(std::string frames, bool auto_decompress) {
+    const auto url = detail::parse_url("http://example.com/");
+    REQUIRE(url.has_value());
+    corosio::io_context context{1};
+    DecodedOutcome out;
+    auto task = [&]() -> capy::task<> {
+        auto transport = std::make_shared<detail::H2StreamTransport>(
+            std::make_unique<capy::any_stream>(ScriptedStream{.in = std::move(frames)}), *url, StreamOptions{},
+            ClientConfig{}, /*end_stream=*/false);
+        if (const auto ec = co_await transport->start(context)) {
+            out.ec = ec;
+            co_return;
+        }
+        ClientStream client(std::move(transport), Method::Get, auto_decompress, 0, 64 * 1024);
+        auto [ec, body] = co_await client.read_all();
+        out.ec = ec;
+        out.body = std::move(body);
+        out.has_encoding = client.head().headers.contains("content-encoding");
+        out.has_length = client.head().headers.contains("content-length");
+    };
+    auto body = task();
+    capy::run_async(context.get_executor())(std::move(body));
+    context.run();
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("client: h2 stream strips DATA frame padding", "[review][client][h2][stream]") {
+    std::string frames = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+    frames += h2_stream_head(200);
+    // PADDED: pad length 5, two data bytes, five padding bytes.
+    std::string padded;
+    padded.push_back(5);
+    padded += "hi";
+    padded += std::string(5, '\0');
+    frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Data), h2::H2_FLAG_PADDED | h2::H2_FLAG_END_STREAM, 1,
+                       padded);
+
+    const auto outcome = drive_h2_stream(std::move(frames));
+    CHECK(outcome.ec == Error{});
+    CHECK(outcome.status == 200);
+    CHECK(outcome.body == "hi");
+}
+
+TEST_CASE("client: h2 stream drains a stream promised by GOAWAY", "[review][client][h2][stream]") {
+    std::string frames = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+    frames += h2_stream_head(200);
+    std::string goaway;
+    h2::append_u32(goaway, 1); // last-stream-id: this stream may finish
+    h2::append_u32(goaway, 0); // NO_ERROR
+    frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Goaway), 0, 0, goaway);
+    frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Data), h2::H2_FLAG_END_STREAM, 1, "hi");
+
+    const auto outcome = drive_h2_stream(std::move(frames));
+    CHECK(outcome.ec == Error{});
+    CHECK(outcome.body == "hi");
+}
+
+TEST_CASE("client: h2 stream ignores ClientConfig::max_body_bytes", "[review][client][h2][stream]") {
+    // Streams have no wire cap by default; read_all()/StreamOptions bound them.
+    ClientConfig config;
+    config.max_body_bytes = 4;
+    std::string frames = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+    frames += h2_stream_head(200, "6");
+    frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Data), h2::H2_FLAG_END_STREAM, 1, "abcdef");
+
+    const auto outcome = drive_h2_stream(std::move(frames), StreamOptions{}, config);
+    CHECK(outcome.ec == Error{});
+    CHECK(outcome.body == "abcdef");
+}
+
+TEST_CASE("client: h2 stream rejects a frame for another stream", "[review][client][h2][stream]") {
+    std::string frames = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+    frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Headers),
+                       h2::H2_FLAG_END_HEADERS | h2::H2_FLAG_END_STREAM, 3, h2_status_block(200));
+
+    const auto outcome = drive_h2_stream(std::move(frames));
+    CHECK(outcome.ec == std::errc::protocol_error);
+}
+
+TEST_CASE("client: h2 stream requires END_STREAM on trailers", "[review][client][h2][stream]") {
+    std::string trailer_block;
+    h2::hpack_append_literal(trailer_block, "x-t", "v");
+    std::string frames = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+    frames += h2_stream_head(200);
+    frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Data), 0, 1, "hi");
+    frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Headers), h2::H2_FLAG_END_HEADERS, 1, trailer_block);
+    frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Data), h2::H2_FLAG_END_STREAM, 1, "x");
+
+    const auto outcome = drive_h2_stream(std::move(frames));
+    CHECK(outcome.ec == std::errc::protocol_error);
+}
+
+TEST_CASE("client: h2 stream validates the response status", "[review][client][h2][stream]") {
+    {
+        // 101 has no meaning in HTTP/2 and must not become the final head.
+        std::string frames = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+        frames += h2_stream_head(101);
+        CHECK(drive_h2_stream(std::move(frames)).ec == std::errc::protocol_error);
+    }
+    {
+        std::string frames = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+        frames += h2_stream_head(2000);
+        CHECK(drive_h2_stream(std::move(frames)).ec == std::errc::protocol_error);
+    }
+}
+
+TEST_CASE("client: h2 stream rejects uppercase trailer names", "[review][client][h2][stream]") {
+    std::string trailer_block;
+    h2::hpack_append_literal(trailer_block, "X-T", "v");
+    std::string frames = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+    frames += h2_stream_head(200);
+    frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Data), 0, 1, "hi");
+    frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Headers),
+                       h2::H2_FLAG_END_HEADERS | h2::H2_FLAG_END_STREAM, 1, trailer_block);
+
+    const auto outcome = drive_h2_stream(std::move(frames));
+    CHECK(outcome.ec == std::errc::protocol_error);
+}
+
+TEST_CASE("client: h2 stream rejects malformed control frames", "[review][client][h2][stream]") {
+    {
+        // SETTINGS with the ACK flag must have an empty payload.
+        std::string frames = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), h2::H2_FLAG_ACK, 0, "x");
+        frames += h2_stream_head(200);
+        frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Data), h2::H2_FLAG_END_STREAM, 1, "hi");
+        CHECK(drive_h2_stream(std::move(frames)).ec == std::errc::protocol_error);
+    }
+    {
+        // PRIORITY carries exactly five bytes.
+        std::string frames = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+        frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Priority), 0, 1, "1234");
+        frames += h2_stream_head(200);
+        frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Data), h2::H2_FLAG_END_STREAM, 1, "hi");
+        CHECK(drive_h2_stream(std::move(frames)).ec == std::errc::protocol_error);
+    }
+}
+
+TEST_CASE("client: an h2 stream decodes the encoding the client negotiated",
+          "[review][client][h2][stream][compression]") {
+    const std::string plain = "streamed-body-0123456789";
+    const std::string gzip = compress_all(kEncodingGzip, plain, CompressionConfig{});
+    REQUIRE_FALSE(gzip.empty());
+
+    std::string block = h2_status_block(200);
+    h2::hpack_append_literal(block, "content-encoding", "gzip");
+    h2::hpack_append_literal(block, "content-length", std::to_string(gzip.size()));
+    std::string frames = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+    frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Headers), h2::H2_FLAG_END_HEADERS, 1, block);
+    frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Data), h2::H2_FLAG_END_STREAM, 1, gzip);
+
+    const auto decoded = read_transport_client(frames, /*auto_decompress=*/true);
+    CHECK(decoded.ec == Error{});
+    CHECK(decoded.body == plain);
+    CHECK_FALSE(decoded.has_encoding);
+    CHECK_FALSE(decoded.has_length);
+
+    const auto raw = read_transport_client(frames, /*auto_decompress=*/false);
+    CHECK(raw.ec == Error{});
+    CHECK(raw.body == gzip);
+}
+
+TEST_CASE("client: h2 stream surfaces RST_STREAM error codes", "[review][client][h2][stream]") {
+    const auto rst = [](std::uint32_t code) {
+        std::string frames = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+        std::string payload;
+        h2::append_u32(payload, code);
+        frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::RstStream), 0, 1, payload);
+        return frames;
+    };
+    CHECK(drive_h2_stream(rst(h2::H2_REFUSED_STREAM)).ec == std::errc::connection_refused);
+    CHECK(drive_h2_stream(rst(h2::H2_CANCEL)).ec == std::errc::operation_canceled);
+    CHECK(drive_h2_stream(rst(h2::H2_ENHANCE_YOUR_CALM)).ec == std::errc::resource_unavailable_try_again);
+    CHECK(drive_h2_stream(rst(h2::H2_PROTOCOL_ERROR)).ec == std::errc::protocol_error);
+
+    // A malformed RST_STREAM (not four bytes) is a protocol error.
+    std::string malformed = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+    malformed += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::RstStream), 0, 1, "xy");
+    CHECK(drive_h2_stream(std::move(malformed)).ec == std::errc::protocol_error);
+}
+
+TEST_CASE("client: h2 stream bounds the response head by request_timeout", "[review][client][h2][stream]") {
+    const auto url = detail::parse_url("http://example.com/");
+    REQUIRE(url.has_value());
+    corosio::io_context context{1};
+    ClientConfig config;
+    config.request_timeout = std::chrono::milliseconds{50};
+    Error ec{};
+    auto task = [&]() -> capy::task<> {
+        ScriptedStream scripted;
+        scripted.hold_reads->store(true);
+        auto transport = std::make_shared<detail::H2StreamTransport>(
+            std::make_unique<capy::any_stream>(std::move(scripted)), *url, StreamOptions{}, config,
+            /*end_stream=*/false);
+        if (const auto start_ec = co_await transport->start(context)) {
+            ec = start_ec;
+            co_return;
+        }
+        ec = co_await transport->read_head();
+        transport->close();
+    };
+    auto body = task();
+    capy::run_async(context.get_executor())(std::move(body));
+    context.run();
+    CHECK(is_client_error(ec, ClientErrc::response_head_timeout));
+}
+
+TEST_CASE("client: h2 read and write run concurrently", "[review][client][h2][stream][full-duplex]") {
+    // Server answers 200 and sends 256 bytes but never credits the upload, so
+    // the writer must stay parked while the reader drains the response (Go's
+    // full-duplex model: readLoop + independent write).
+    std::string frames = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+    frames += h2_stream_head(200);
+    for (int i = 0; i < 8; ++i) {
+        frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Data), 0, 1, std::string(32, 'r'));
+    }
+
+    const auto url = detail::parse_url("http://example.com/");
+    REQUIRE(url.has_value());
+    corosio::io_context context{1};
+    struct Outcome {
+        Error write_ec;
+        std::string body;
+        bool write_finished_early = false;
+    };
+    Outcome out;
+    auto task = [&]() -> capy::task<> {
+        ScriptedStream scripted;
+        scripted.in = std::move(frames);
+        scripted.hold_reads->store(true);
+        auto transport = std::make_shared<detail::H2StreamTransport>(
+            std::make_unique<capy::any_stream>(std::move(scripted)), *url, StreamOptions{}, ClientConfig{},
+            /*end_stream=*/false);
+        if (const auto ec = co_await transport->start(context)) {
+            out.write_ec = ec;
+            co_return;
+        }
+        capy::async_event write_started;
+        capy::async_event write_done;
+        auto writer = [&]() -> capy::task<> {
+            write_started.set();
+            out.write_ec = co_await transport->write(std::string(1 << 16, 'x'));
+            write_done.set();
+        };
+        capy::run_async(context.get_executor())(writer());
+        auto [started_ec] = co_await write_started.wait();
+        if (started_ec) {
+            out.write_ec = started_ec;
+            co_return;
+        }
+        if (const auto ec = co_await transport->read_head()) {
+            out.write_ec = ec;
+            co_return;
+        }
+        while (out.body.size() < 256) {
+            auto [ec, chunk] = co_await transport->read_body();
+            if (ec) {
+                break;
+            }
+            out.body += chunk.data;
+        }
+        out.write_finished_early = write_done.is_set();
+        transport->close();
+        (void)co_await write_done.wait();
+    };
+    auto body = task();
+    capy::run_async(context.get_executor())(std::move(body));
+    context.run();
+
+    CHECK(out.body == std::string(256, 'r'));
+    CHECK_FALSE(out.write_finished_early);
+    CHECK(out.write_ec == std::errc::connection_reset);
+}
