@@ -189,7 +189,7 @@ template <ByteStream Stream> capy::task<bool> write_all(Stream &stream, std::str
 // peer rejected. Only these are retried on a fresh connection.
 inline bool is_retryable_transport_error(const std::error_code &ec) noexcept {
     return ec == std::errc::broken_pipe || ec == std::errc::connection_reset || ec == std::errc::connection_aborted ||
-           ec == std::errc::not_connected || ec == capy::cond::eof;
+           ec == std::errc::not_connected || ec == std::errc::connection_refused || ec == capy::cond::eof;
 }
 
 // write_all plus the byte count actually written, including on failure.
@@ -411,15 +411,18 @@ capy::task<Result<ClientResponse>> finish_h1_response(Stream &stream, const h1::
     if (!is_chunked && !response.headers.contains("content-length")) {
         // EOF-delimited.
         std::string all = std::move(initial);
+        if (max_body_bytes != 0 && all.size() > max_body_bytes) {
+            co_return Result<ClientResponse>{make_error_code(std::errc::message_size), std::move(response)};
+        }
         for (;;) {
             auto [read_ec, n] =
                 co_await detail::read_some(stream, all, idle_timeout, make_client_error(ClientErrc::body_idle_timeout));
-            if (read_ec) {
+            if (read_ec && read_ec != capy::cond::eof) {
                 // Same shape as Go: the head was already parsed, so the caller
                 // keeps the response (status/headers) alongside the body error.
                 co_return Result<ClientResponse>{read_ec, std::move(response)};
             }
-            if (n == 0) {
+            if (read_ec == capy::cond::eof || n == 0) {
                 break;
             }
             if (max_body_bytes != 0 && all.size() > max_body_bytes) {
@@ -1521,6 +1524,31 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
     }
 }
 
+// Maps an RST_STREAM error code to the client taxonomy. Shared by the
+// streaming transport and the buffered session so a reset is not always
+// reported as connection_reset.
+inline Error h2_rst_stream_error(std::string_view payload) {
+    if (payload.size() != 4) {
+        return make_error_code(std::errc::protocol_error);
+    }
+    switch (h2::read_u32(payload, 0)) {
+    case h2::H2_REFUSED_STREAM:
+        return make_error_code(std::errc::connection_refused);
+    case h2::H2_CANCEL:
+        return make_error_code(std::errc::operation_canceled);
+    case h2::H2_PROTOCOL_ERROR:
+    case h2::H2_FLOW_CONTROL_ERROR:
+    case h2::H2_STREAM_CLOSED:
+    case h2::H2_FRAME_SIZE_ERROR:
+    case h2::H2_COMPRESSION_ERROR:
+        return make_error_code(std::errc::protocol_error);
+    case h2::H2_ENHANCE_YOUR_CALM:
+        return make_error_code(std::errc::resource_unavailable_try_again);
+    default:
+        return make_error_code(std::errc::connection_reset);
+    }
+}
+
 // HTTP/2 transport for ClientStream: a dedicated connection carrying one
 // stream, shaped like Go's http2 client. A pump task owns the read side (all
 // frames, including the peer's WINDOW_UPDATEs) while write() produces DATA
@@ -1815,29 +1843,7 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
         return data;
     }
 
-    // RST_STREAM keeps the code's retry semantics instead of collapsing every
-    // reset into connection_reset.
-    static Error rst_stream_error(std::string_view payload) {
-        if (payload.size() != 4) {
-            return make_error_code(std::errc::protocol_error);
-        }
-        switch (h2::read_u32(payload, 0)) {
-        case h2::H2_REFUSED_STREAM:
-            return make_error_code(std::errc::connection_refused);
-        case h2::H2_CANCEL:
-            return make_error_code(std::errc::operation_canceled);
-        case h2::H2_PROTOCOL_ERROR:
-        case h2::H2_FLOW_CONTROL_ERROR:
-        case h2::H2_STREAM_CLOSED:
-        case h2::H2_FRAME_SIZE_ERROR:
-        case h2::H2_COMPRESSION_ERROR:
-            return make_error_code(std::errc::protocol_error);
-        case h2::H2_ENHANCE_YOUR_CALM:
-            return make_error_code(std::errc::resource_unavailable_try_again);
-        default:
-            return make_error_code(std::errc::connection_reset);
-        }
-    }
+    static Error rst_stream_error(std::string_view payload) { return h2_rst_stream_error(payload); }
 
     void fail(Error ec) {
         if (!m_error) {
@@ -2928,7 +2934,8 @@ capy::task<Result<std::unique_ptr<WebSocket>>> websocket_handshake(Stream stream
         co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::protocol_error), nullptr};
     }
     const auto accept = parser.head().headers.get("sec-websocket-accept");
-    if (!accept.has_value() || *accept != websocket_accept_key(key)) {
+    const auto expected_accept = websocket_accept_key(key);
+    if (!accept.has_value() || !expected_accept.has_value() || *accept != *expected_accept) {
         co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::protocol_error), nullptr};
     }
     bool connection_upgrade = false;
@@ -2937,7 +2944,7 @@ capy::task<Result<std::unique_ptr<WebSocket>>> websocket_handshake(Stream stream
     });
     bool upgrade_websocket = false;
     parser.head().headers.for_each("upgrade", [&upgrade_websocket](std::string_view value) {
-        upgrade_websocket = upgrade_websocket || iequals_ci(trim_ows(value), "websocket");
+        upgrade_websocket = upgrade_websocket || value_has_token(value, "websocket");
     });
     if (!connection_upgrade || !upgrade_websocket) {
         // RFC 6455 §4.1: a 101 without these tokens is not a WebSocket upgrade.
@@ -3770,7 +3777,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                 state.window.set();
                 state.head_ready.set();
             } else {
-                finish_state(state, make_error_code(std::errc::connection_reset));
+                finish_state(state, h2_rst_stream_error(payload));
             }
         }
         return Error{};
@@ -4213,18 +4220,22 @@ class Client {
             auto transport = std::make_shared<detail::H2StreamTransport>(
                 std::move(h2_stream), *parsed, std::move(stream_options), m_config, /*end_stream=*/true);
             if (const auto ec = co_await transport->start(m_context)) {
+                transport->close();
                 co_return SseResult{ec, nullptr};
             }
             if (const auto ec = co_await transport->read_head()) {
+                transport->close();
                 co_return SseResult{ec, nullptr};
             }
             const auto &head = transport->head();
             if (head.status != 200) {
+                transport->close();
                 co_return SseResult{make_error_code(std::errc::protocol_error), nullptr};
             }
             if (options.require_event_stream) {
                 const auto content_type = head.headers.get("content-type");
                 if (!content_type.has_value() || content_type->find("text/event-stream") == std::string_view::npos) {
+                    transport->close();
                     co_return SseResult{make_error_code(std::errc::protocol_error), nullptr};
                 }
             }

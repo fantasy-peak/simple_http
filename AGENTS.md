@@ -3,7 +3,7 @@
 面向参与本工程的 AI / 协作者的工程说明。内容以当前源码、构建脚本和测试为准。
 头文件注释、README 或本文与代码冲突时以代码为准，并顺手修正文档。
 
-- 最后核对：2026-12-11
+- 最后核对：2026-12-12
 - 版本：`0.9.2`（`include/simple_http/core/version.h`）
 
 ---
@@ -117,7 +117,7 @@ include/
     quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（宏门控）
 test/
   support/ws_test_support.h         测试用 router.ws 兼容包装
-  unit/                             Catch2 单测（544 个 TEST_CASE）
+  unit/                             Catch2 单测（571 个 TEST_CASE）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/…）
   fixtures/conformance_server.cpp   外部合规/压力夹具
@@ -408,6 +408,11 @@ server.router().route({Method::Get, Method::Connect}, "/chat",
 - `write_text` / `write_binary` 按值收 payload；`write_binary_view` 借用 payload
   （调用方保证活到 task 完成），服务端无 mask/无压缩时用 header+payload 的
   scatter-gather 写，不拷贝 payload；`close(code, reason)`。
+- `WebSocketOptions::read_timeout` / `write_timeout`（默认均为 30s，<= 0 禁用）
+  分别独立约束读/写，两者不回退。服务端继承
+  `H1Limits/H2Limits::read_timeout` 与 `write_timeout`。`read(timeout)`、
+  `write_text/write_binary/write_binary_view(..., timeout)` 可在单次调用覆盖
+  （<= 0 为该次禁用）；无参版本使用 options 默认。
 - `WebSocketUpgrade::prepare` 只校验不写 wire（key/version/Origin/`:protocol`）；
   `PreparedUpgrade::accept` 写 101/200 返回 `WebSocket`，`accept_tunnel` 返回
   字节透明的 `TunnelStream`。反代用 `make_websocket_reverse_proxy(target)`（返回普通 `Handler`）。
@@ -558,9 +563,13 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 - 帧层与 HPACK 手写（`engine/h2/`），不依赖 nghttp2。
 - 请求在 END_HEADERS 后 dispatch；每流一个协程。
 - SETTINGS/PING/RST_STREAM/GOAWAY/WINDOW_UPDATE/CONTINUATION/padding；
-  PRIORITY 只作建议；客户端 PUSH_PROMISE 是协议错误。
+  PRIORITY 只作建议（自依赖除外：按 §5.3.1 回 `RST_STREAM(PROTOCOL_ERROR)`，
+  idle 流也回，与 Go `resetStream` 一致）；客户端 PUSH_PROMISE 是协议错误。
 - 请求字段校验按 RFC 9113 §8.2/§8.3；`host` 与 `:authority` 冲突是流错误。
 - 响应 trailers：trailing HEADERS + END_STREAM。
+- 超过 `H2Limits::max_body_bytes`：声明 Content-Length 超限在 header 阶段回
+  413 + END_STREAM，随后 `RST_STREAM(NO_ERROR)`；未声明且响应头未发送时对超限
+  DATA 同样处理；否则 `RST(ENHANCE_YOUR_CALM)`。该拒绝发生在 routing/middleware 之前。
 - Rapid Reset：并发 handler 上限 + 排队上限，溢出 GOAWAY(ENHANCE_YOUR_CALM)。
 - 收到对端 GOAWAY 时只停止新流，drain `last-stream-id` 以内的在途流后再关闭。
 - RFC 8441 extended CONNECT 默认开启；不做 server push。
@@ -575,6 +584,9 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 - 服务端不支持 WebSocket、请求 trailers、100-continue、push；响应 trailers 支持。
 - 0-RTT：服务端默认接受；客户端显式 `get_zero_rtt`/`head_zero_rtt`/`allow_zero_rtt`，
   仅 GET/HEAD；被拒绝返回 `ClientErrc::zero_rtt_rejected`，不自动重试。
+- 客户端在 nghttp3 创建前收到的流数据按 `kMaxPendingStreamBytes` 有界缓存，
+  `ensure_h3` 后按序回放；exchange 已结束时直接归还 stream/connection
+  flow-control credit，不静默丢窗口。
 - 服务端在 header 段完成、派发 handler 前用 `!handshake_completed()` 标记
   `used_zero_rtt()`。
 - QUIC 收发缓冲按 `max_udp_payload_size` 定尺寸；缺
@@ -618,6 +630,7 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 | `H1Limits::rst_avoidance_delay` | 500 ms（未读 body 时 half-close 后的等待） |
 | `H1Limits::websocket_max_message_bytes` | 16 MiB |
 | `H2Limits::idle_timeout` | 120 s（仅无 open stream 时；≤ 0 禁用） |
+| `H2Limits::read_timeout` | 30 s（升级为 WebSocket 的读；≤ 0 禁用） |
 | `H2Limits::write_timeout` | 30 s（≤ 0 禁用） |
 | `H2Limits::max_concurrent_streams` | 200 |
 | `H2Limits::max_frame_size` | 16384 |
@@ -701,7 +714,7 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（544 个 `TEST_CASE`，59,640 断言） |
+| `unit` | fast | Catch2 单测（571 个 `TEST_CASE`，59,760 断言） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |
@@ -825,7 +838,8 @@ clang-tidy、CMake 构建。
 
 1. `Body` 的结束/失败不可丢；队列满时不得丢 `finish`/错误。
 2. h2 某条流暂停时只暂停该流，`END_STREAM` 记 `finish_pending`。
-3. h2 关闭流按 RFC 9113 §5.1 处理；split header block 仍喂 HPACK。
+3. h2 关闭流按 RFC 9113 §5.1 处理；split header block 仍喂 HPACK；
+   PRIORITY 自依赖（含 idle 流）回 `RST_STREAM(PROTOCOL_ERROR)`（h2spec 5.3.1/2）。
 4. h2 响应 trailers 在 body 排空后发送；早响应归还流控 credit。
 5. h1 framing 严格（CL/TE/重复 CL/HTTP/1.0）；空 chunk 是 no-op；
    未完成的流式响应不复用连接。

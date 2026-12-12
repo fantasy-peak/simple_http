@@ -127,8 +127,8 @@ http::capy::task<> client(corosio::io_context &ioc, std::uint16_t port, bool &ok
 
     bool echoed_ok = static_cast<unsigned char>(header[0]) == 0x81 && echoed == payload;
 
-    // With no further traffic the server must enforce its upgrade idle timeout
-    // and close the socket (a Close frame may precede EOF).
+    // With no further traffic the server's WebSocket read timeout must close
+    // the socket (a Close frame may precede EOF).
     bool closed = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
     for (;;) {
@@ -155,7 +155,7 @@ http::capy::task<> client(corosio::io_context &ioc, std::uint16_t port, bool &ok
 
 int main() {
     http::ServerConfig config;
-    config.h1_limits.idle_timeout = std::chrono::milliseconds{300};
+    config.h1_limits.read_timeout = std::chrono::milliseconds{300};
     http::Server server{config};
     http::ws_test::ws(server.router(), "/echo", [](http::Request &, http::WebSocket &ws) -> http::Task {
         for (;;) {

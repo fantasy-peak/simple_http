@@ -142,6 +142,13 @@ class H1Conn {
 
     bool send(std::string_view data) { return send_all(m_fd, data); }
 
+    // Half-close the send side; the peer sees EOF while we keep reading.
+    void shutdown_write() const noexcept {
+        if (m_fd >= 0) {
+            (void)::shutdown(m_fd, SHUT_WR);
+        }
+    }
+
     // Reads one response. `expect_body` false covers HEAD/204/304. Returns
     // false on timeout/EOF before a complete head.
     bool read_response(bool expect_body, H1Response &response) {
@@ -319,7 +326,10 @@ struct H2Frame {
 
 class H2Conn {
   public:
-    explicit H2Conn(std::uint16_t port) : m_fd(connect_to(port, std::chrono::milliseconds{3000})) {}
+    // `timeout` bounds every recv, so a test can assert "no frame arrives"
+    // without waiting the default three seconds.
+    explicit H2Conn(std::uint16_t port, std::chrono::milliseconds timeout = std::chrono::milliseconds{3000})
+        : m_fd(connect_to(port, timeout)) {}
     ~H2Conn() {
         if (m_fd >= 0) {
             ::close(m_fd);

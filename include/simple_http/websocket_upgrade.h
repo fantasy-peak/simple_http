@@ -160,11 +160,14 @@ inline std::optional<WebSocketDeflateConfig> websocket_negotiate_deflate(const R
     if (!enabled) {
         return std::nullopt;
     }
-    const auto offered = req.header("sec-websocket-extensions");
-    if (!offered.has_value()) {
-        return std::nullopt;
-    }
-    return websocket_parse_deflate_offer(*offered);
+    // RFC 7692 §5 allows the extension list to span several header fields.
+    std::optional<WebSocketDeflateConfig> result;
+    req.headers().for_each("sec-websocket-extensions", [&result](std::string_view value) {
+        if (!result.has_value()) {
+            result = websocket_parse_deflate_offer(value);
+        }
+    });
+    return result;
 }
 
 // Response headers a tunnel may relay to the frontend; hop-by-hop and framing

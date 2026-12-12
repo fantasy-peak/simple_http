@@ -332,6 +332,12 @@ class H1Parser {
     }
 
     bool parse_block(std::string_view block) {
+        // RFC 9112 §2.2: ignore at most one empty line before the request line.
+        if (block.starts_with("\r\n")) {
+            block.remove_prefix(2);
+        } else if (block.starts_with('\n')) {
+            block.remove_prefix(1);
+        }
         std::size_t pos = 0;
         // --- request line ---
         std::string_view line = next_line(block, pos);

@@ -218,7 +218,11 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
 
     [[nodiscard]] Error error() const noexcept { return m_error; }
 
+    // Bytes held until ensure_h3() creates nghttp3 (test/observability).
+    [[nodiscard]] std::size_t pending_stream_bytes() const noexcept { return m_pending_stream_bytes; }
+
     void shutdown() noexcept {
+        drop_pending_stream_data();
         if (m_conn) {
             m_conn->close(NGHTTP3_H3_NO_ERROR, "client done");
         }
@@ -282,6 +286,23 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
 
     void on_stream_data(std::uint32_t flags, std::int64_t stream_id, span<const std::uint8_t> data) noexcept override {
         if (h3() == nullptr) {
+            // A completed exchange has nobody to replay into; ngtcp2 already
+            // handed these bytes over, so return the credit and drop them.
+            if (m_completed || m_h3_dead) {
+                credit_stream_data(stream_id, data.size());
+                return;
+            }
+            if (m_pending_stream_bytes + data.size() > quic::kMaxPendingStreamBytes) {
+                SIMPLE_HTTP_ERROR_LOG("h3 client: early stream data exceeds {} bytes", quic::kMaxPendingStreamBytes);
+                fail(make_error_code(std::errc::protocol_error));
+                if (m_conn) {
+                    m_conn->close(NGHTTP3_H3_INTERNAL_ERROR, "early stream data");
+                }
+                return;
+            }
+            m_pending_stream_bytes += data.size();
+            m_pending_stream_data.push_back(PendingStreamData{
+                flags, stream_id, std::string(reinterpret_cast<const char *>(data.data()), data.size())});
             return;
         }
         const bool fin = (flags & quic::kStreamDataFin) != 0;
@@ -660,7 +681,23 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         }
         m_completed = true;
         m_error = ec;
+        drop_pending_stream_data();
         m_done_event.set();
+    }
+
+    void credit_stream_data(std::int64_t stream_id, std::size_t bytes) noexcept {
+        if (m_conn != nullptr && bytes != 0) {
+            m_conn->extend_stream_offset(stream_id, bytes);
+            m_conn->extend_connection_offset(bytes);
+        }
+    }
+
+    void drop_pending_stream_data() noexcept {
+        for (const PendingStreamData &event : m_pending_stream_data) {
+            credit_stream_data(event.stream_id, event.data.size());
+        }
+        m_pending_stream_data.clear();
+        m_pending_stream_bytes = 0;
     }
 
     void maybe_complete() noexcept {
@@ -726,6 +763,22 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
             SIMPLE_HTTP_ERROR_LOG("h3 client: could not open the QPACK streams");
             fail(make_error_code(std::errc::protocol_error));
             return false;
+        }
+        // Replay stream data that arrived before nghttp3 existed. Control and
+        // QPACK streams carry SETTINGS and table state, so dropping them would
+        // desync the connection.
+        if (!m_pending_stream_data.empty()) {
+            std::deque<PendingStreamData> pending = std::move(m_pending_stream_data);
+            m_pending_stream_data.clear();
+            m_pending_stream_bytes = 0;
+            for (const PendingStreamData &event : pending) {
+                on_stream_data(event.flags, event.stream_id,
+                               span<const std::uint8_t>{reinterpret_cast<const std::uint8_t *>(event.data.data()),
+                                                        event.data.size()});
+                if (m_h3_dead || m_completed) {
+                    return false;
+                }
+            }
         }
         return true;
     }
@@ -839,6 +892,15 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     std::size_t m_vec_count{0};
     std::uint64_t m_pending_credit{0};
 
+    // Stream data that arrived before nghttp3 existed; replayed by ensure_h3().
+    struct PendingStreamData {
+        std::uint32_t flags;
+        std::int64_t stream_id;
+        std::string data;
+    };
+    std::deque<PendingStreamData> m_pending_stream_data;
+    std::size_t m_pending_stream_bytes{0};
+
     H3Response m_response;
     Error m_error{};
     bool m_completed{false};
@@ -900,6 +962,18 @@ inline SSL_CTX *make_client_ssl_ctx(const H3ClientConfig &config) {
     return ctx;
 }
 
+// Transport parameters the client advertises for one exchange. Extracted so a
+// test can assert the flow-control direction without a live QUIC peer.
+inline quic::QuicConnectionConfig make_h3_client_quic_config(const H3ClientConfig &config) {
+    quic::QuicConnectionConfig qcfg;
+    qcfg.max_udp_payload_size = config.max_udp_payload_size;
+    qcfg.initial_max_data = 4u << 20;
+    // Responses run on locally initiated bidi streams, so their window is
+    // governed by bidi_local (RFC 9000 §18.2).
+    qcfg.initial_max_stream_data_bidi_local = 1u << 20;
+    return qcfg;
+}
+
 } // namespace detail
 
 // One buffered HTTP/3 exchange to `host:port`.
@@ -937,11 +1011,8 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
         co_return Result<H3Response>{make_errc_code(std::errc::io_error), H3Response{}};
     }
 
-    quic::QuicConnectionConfig qcfg;
-    qcfg.max_udp_payload_size = config.max_udp_payload_size;
     // A client is the receiver: the windows below pace a large response.
-    qcfg.initial_max_data = 4u << 20;
-    qcfg.initial_max_stream_data_bidi_remote = 1u << 20;
+    quic::QuicConnectionConfig qcfg = detail::make_h3_client_quic_config(config);
 
     quic::QuicClientOptions options;
     options.configure_ssl = [sni = host, verify = config.verify_peer](SSL *ssl) -> Error {

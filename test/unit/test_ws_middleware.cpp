@@ -112,6 +112,9 @@ std::string h2_extended_connect_block() {
     h2::hpack_append_literal(block, ":scheme", "http");
     h2::hpack_append_literal(block, ":path", "/chat");
     h2::hpack_append_literal(block, ":authority", "example.com");
+    // RFC 8441 §5 requires both on an extended CONNECT.
+    h2::hpack_append_literal(block, "sec-websocket-version", "13");
+    h2::hpack_append_literal(block, "sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
     return block;
 }
 
