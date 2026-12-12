@@ -40,6 +40,11 @@ struct H1Limits {
     std::string alt_svc;
 };
 
+// Upper bound on waiting for the peer's TLS close_notify during teardown. A
+// peer that keeps the transport open without answering must not pin the
+// connection (or the per-connection accounting) after the session has ended.
+inline constexpr std::chrono::milliseconds tls_shutdown_timeout{500};
+
 inline constexpr std::int64_t h2_default_window = 65535;
 inline constexpr std::int64_t h2_kib = 1024;
 // Go's net/http server defaults its HTTP/2 receive windows to 1 MiB.
@@ -57,6 +62,8 @@ inline constexpr std::size_t h2_outbound_low_water = 512 * 1024;
 struct H2Limits {
     // Idle timeout when no streams are open; <= 0 disables.
     std::chrono::milliseconds idle_timeout{120000};
+    // Read deadline for an upgraded (WebSocket) stream; <= 0 disables.
+    std::chrono::milliseconds read_timeout{30000};
     // Per-write deadline for the outbound writer; <= 0 disables.
     std::chrono::milliseconds write_timeout{30000};
     // Receive windows (RFC 9113 §6.9). These are credits, not buffers: memory

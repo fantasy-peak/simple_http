@@ -747,7 +747,7 @@ inline bool is_websocket_upgrade(const ParsedHead &head) {
         connection_upgrade = connection_upgrade || value_has_token(value, "upgrade");
     });
     head.headers.for_each("upgrade", [&websocket](std::string_view value) {
-        websocket = websocket || iequals_ci(trim_ows(value), "websocket");
+        websocket = websocket || value_has_token(value, "websocket");
     });
     return connection_upgrade && websocket;
 }
@@ -947,7 +947,13 @@ capy::task<void> finish_stream(Stream &stream, CloseMode mode, std::chrono::mill
         }
         stream.close();
     } else {
-        (void)co_await stream.shutdown();
+        // A TLS peer may never answer close_notify; bound the wait when the
+        // shutdown operation supports the timeout combinator.
+        if constexpr (requires { corosio::timeout(stream.shutdown(), tls_shutdown_timeout); }) {
+            (void)co_await corosio::timeout(stream.shutdown(), tls_shutdown_timeout);
+        } else {
+            (void)co_await stream.shutdown();
+        }
         if (mode == CloseMode::lingering && delay.count() > 0) {
             co_await corosio::delay(delay);
         }
@@ -1124,14 +1130,20 @@ template <ByteStream Stream> class H1UpgradeCapability final : public UpgradeCap
             }
         }
 
+        const auto accept = websocket_accept_key(*key);
+        if (!accept.has_value()) {
+            co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(std::errc::protocol_error), nullptr};
+        }
+
         WebSocketOptions ws_options;
         ws_options.max_message_bytes = m_limits.websocket_max_message_bytes;
-        ws_options.idle_timeout = m_limits.idle_timeout;
+        ws_options.read_timeout = m_limits.read_timeout;
+        ws_options.write_timeout = m_limits.write_timeout;
         ws_options.deflate = deflate;
 
         co_return Result<std::unique_ptr<PreparedUpgrade>>{
-            Error{}, std::make_unique<H1PreparedUpgrade<Stream>>(m_stream, m_input, res, std::move(ws_options),
-                                                                 websocket_accept_key(*key), std::move(protocol),
+            Error{}, std::make_unique<H1PreparedUpgrade<Stream>>(m_stream, m_input, res, std::move(ws_options), *accept,
+                                                                 std::move(protocol),
                                                                  websocket_deflate_response_value(deflate))};
     }
 
@@ -1162,7 +1174,8 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         }
         if (head_ec) {
             if (head_ec != std::errc::connection_reset && head_ec != std::errc::operation_canceled &&
-                head_ec != std::errc::timed_out) {
+                head_ec != std::errc::timed_out && head_ec != capy::cond::eof &&
+                head_ec != capy::cond::stream_truncated) {
                 const int code =
                     head_ec == std::errc::message_size ? status::request_header_fields_too_large : status::bad_request;
                 co_await detail::send_plain(stream, code, "bad request\n");

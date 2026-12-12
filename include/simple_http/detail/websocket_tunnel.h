@@ -142,13 +142,15 @@ inline std::string build_websocket_tunnel_head(const Request &req, const WebSock
         out.append("sec-websocket-version: 13\r\n");
     }
 
+    // Fields the tunnel owns; a duplicated Host/Content-Length is a smuggling
+    // vector, so both inbound and configured headers go through this filter.
+    const auto blocked = [](std::string_view name) {
+        return name == "host" || name == "content-length" || name == "expect" || name == "sec-websocket-key" ||
+               name == "sec-websocket-version" || name == "forwarded" || name == "x-forwarded-for" ||
+               name == "x-forwarded-host" || name == "x-forwarded-proto";
+    };
     for (const auto &[name, value] : in) {
-        if (is_hop_by_hop_field(name) || contains_ctl(name) || contains_ctl(value)) {
-            continue;
-        }
-        if (name == "host" || name == "content-length" || name == "expect" || name == "sec-websocket-key" ||
-            name == "sec-websocket-version" || name == "forwarded" || name == "x-forwarded-for" ||
-            name == "x-forwarded-host" || name == "x-forwarded-proto") {
+        if (is_hop_by_hop_field(name) || contains_ctl(name) || contains_ctl(value) || blocked(name)) {
             continue;
         }
         if (std::find(tokens.begin(), tokens.end(), name) != tokens.end()) {
@@ -160,7 +162,8 @@ inline std::string build_websocket_tunnel_head(const Request &req, const WebSock
         out.append("\r\n");
     }
     for (const auto &[name, value] : target.headers) {
-        if (is_hop_by_hop_field(name) || contains_ctl(name) || contains_ctl(value) || !is_http_token(name)) {
+        if (is_hop_by_hop_field(name) || contains_ctl(name) || contains_ctl(value) || !is_http_token(name) ||
+            blocked(name)) {
             continue;
         }
         out.append(name);

@@ -46,6 +46,17 @@ namespace simple_http::review_test {
 // `max_read` forces one frame (or header) per read when a test needs that.
 class ScriptedStream {
   public:
+    ScriptedStream() = default;
+    ScriptedStream(const ScriptedStream &) = delete;
+    ScriptedStream &operator=(const ScriptedStream &) = delete;
+    ScriptedStream(ScriptedStream &&) = default;
+    ScriptedStream &operator=(ScriptedStream &&) = default;
+    ~ScriptedStream() {
+        if (destroyed) {
+            destroyed->store(true);
+        }
+    }
+
     std::string in;
     std::shared_ptr<std::string> out = std::make_shared<std::string>();
     bool eof_is_clean = true;
@@ -75,6 +86,11 @@ class ScriptedStream {
     std::shared_ptr<std::string> feed = std::make_shared<std::string>();
     // Models corosio's stream.cancel(): blocked reads/writes abort.
     std::shared_ptr<std::atomic<bool>> cancel_requested = std::make_shared<std::atomic<bool>>(false);
+    // Set by the destructor; write_impl records whether it observed destruction
+    // before writing (proves the connection owns the stream across cancellation).
+    std::shared_ptr<std::atomic<bool>> destroyed = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<bool>> writer_saw_destroyed = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<bool>> writer_exited = std::make_shared<std::atomic<bool>>(false);
 
     void cancel() noexcept { cancel_requested->store(true); }
 
@@ -162,11 +178,23 @@ class ScriptedStream {
     }
 
     capy::task<std::tuple<std::error_code, std::size_t>> write_impl(std::vector<capy::const_buffer> bufs) {
+        auto destroyed_flag = destroyed; // survives a (buggy) stream destruction
+        struct ExitFlag {
+            std::shared_ptr<std::atomic<bool>> flag;
+            ~ExitFlag() {
+                if (flag) {
+                    flag->store(true);
+                }
+            }
+        } exit_flag{writer_exited};
         while (write_gate && !write_gate->load()) {
             if (cancel_requested->load() || (co_await capy::this_coro::stop_token).stop_requested()) {
                 co_return std::tuple<std::error_code, std::size_t>{make_error_code(std::errc::operation_canceled), 0};
             }
             co_await corosio::delay(std::chrono::milliseconds{1});
+        }
+        if (destroyed_flag->load()) {
+            writer_saw_destroyed->store(true);
         }
         if (cancel_requested->load()) {
             co_return std::tuple<std::error_code, std::size_t>{make_error_code(std::errc::operation_canceled), 0};

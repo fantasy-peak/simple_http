@@ -698,7 +698,10 @@ class Router {
         }
         std::optional<std::vector<std::string>> allow = allowed(req.path());
         const bool static_cover = static_covers(req.path());
-        const bool static_method = req.method() == Method::Get || req.method() == Method::Head;
+        // An extended CONNECT is a tunnel setup, not a request for a mounted
+        // resource; a route miss must stay 404 rather than inherit the static
+        // mount's 405.
+        const bool static_method = req.method() == Method::Get || req.method() == Method::Head || req.is_websocket();
         if (static_cover && !static_method) {
             // net/http's method-pattern file server also matches GET and HEAD,
             // so a non-GET request over the mount is a 405 with those methods

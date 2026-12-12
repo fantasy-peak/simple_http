@@ -151,15 +151,15 @@ inline bool HpackDecoder::decode_integer(std::string_view block, std::size_t &po
             m_error = 40140;
             return false;
         }
+        if (shift > 62) { // a 64-bit value cannot need a tenth continuation byte
+            m_error = 40141;
+            return false;
+        }
         unsigned char b = static_cast<unsigned char>(block[pos++]);
         value += static_cast<uint64_t>(b & 0x7F) << shift;
         shift += 7;
         if ((b & 0x80) == 0)
             break;
-        if (shift > 62) { // guard against overflow / malformed input
-            m_error = 40141;
-            return false;
-        }
     }
     out = value;
     return true;

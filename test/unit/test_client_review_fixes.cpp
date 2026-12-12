@@ -939,9 +939,11 @@ StreamOutcome drive_h2_stream(std::string server_frames, StreamOptions options =
     corosio::io_context context{1};
     StreamOutcome out;
     auto task = [&]() -> capy::task<> {
+        ScriptedStream scripted;
+        scripted.in = std::move(server_frames);
         auto transport = std::make_shared<detail::H2StreamTransport>(
-            std::make_unique<capy::any_stream>(ScriptedStream{.in = std::move(server_frames)}), *url,
-            std::move(options), std::move(config), /*end_stream=*/false);
+            std::make_unique<capy::any_stream>(std::move(scripted)), *url, std::move(options), std::move(config),
+            /*end_stream=*/false);
         if (const auto ec = co_await transport->start(context)) {
             out.ec = ec;
             co_return;
@@ -983,9 +985,11 @@ DecodedOutcome read_transport_client(std::string frames, bool auto_decompress) {
     corosio::io_context context{1};
     DecodedOutcome out;
     auto task = [&]() -> capy::task<> {
+        ScriptedStream scripted;
+        scripted.in = std::move(frames);
         auto transport = std::make_shared<detail::H2StreamTransport>(
-            std::make_unique<capy::any_stream>(ScriptedStream{.in = std::move(frames)}), *url, StreamOptions{},
-            ClientConfig{}, /*end_stream=*/false);
+            std::make_unique<capy::any_stream>(std::move(scripted)), *url, StreamOptions{}, ClientConfig{},
+            /*end_stream=*/false);
         if (const auto ec = co_await transport->start(context)) {
             out.ec = ec;
             co_return;

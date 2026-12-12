@@ -45,6 +45,7 @@
 #include <boost/capy/error.hpp>
 #include <boost/capy/ex/async_event.hpp>
 #include <boost/capy/ex/run_async.hpp>
+#include <boost/capy/ex/this_coro.hpp>
 #include <boost/capy/io/any_stream.hpp>
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
@@ -138,6 +139,7 @@ struct H2Stream {
     bool finish_pending = false;
     bool reset = false;
     bool local_end = false;
+    bool head_sent = false; // response HEADERS has been queued
     bool websocket = false; // RFC 8441 extended CONNECT with :protocol websocket
     bool has_content_length = false;
     std::uint64_t declared_content_length = 0;
@@ -179,9 +181,10 @@ template <ByteStream Stream> class H2Sink;
 
 template <ByteStream Stream> class H2Connection : public std::enable_shared_from_this<H2Connection<Stream>> {
   public:
-    H2Connection(Stream &stream, Router &router, H2Limits limits, std::string peer, corosio::io_context &context,
-                 bool secure = false, std::optional<H2UpgradeRequest> upgrade = std::nullopt)
-        : m_stream(stream), m_router(router), m_limits(limits), m_peer(std::move(peer)), m_context(context),
+    H2Connection(std::shared_ptr<Stream> stream, Router &router, H2Limits limits, std::string peer,
+                 corosio::io_context &context, bool secure = false,
+                 std::optional<H2UpgradeRequest> upgrade = std::nullopt)
+        : m_stream(std::move(stream)), m_router(router), m_limits(limits), m_peer(std::move(peer)), m_context(context),
           m_upgrade(std::move(upgrade)), m_secure(secure) {
         // The decoder's default list cap is independent of the configured one;
         // make SETTINGS_MAX_HEADER_LIST_SIZE the single source of truth.
@@ -211,6 +214,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         if (it == m_streams.end() || it->second->reset) {
             co_return make_error_code(std::errc::operation_canceled);
         }
+        it->second->head_sent = true;
         std::uint8_t flags = H2_FLAG_END_HEADERS;
         if (end_stream) {
             flags |= H2_FLAG_END_STREAM;
@@ -388,7 +392,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             if (timeout.count() > 0) {
                 const auto before = m_last_activity;
                 auto [ec, n] = co_await corosio::timeout(
-                    m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size())), timeout);
+                    m_stream->read_some(capy::mutable_buffer(buffer.data(), buffer.size())), timeout);
                 if (ec == capy::cond::timeout) {
                     // A write landing during this wait means the connection was
                     // not idle; re-arm the read instead of closing.
@@ -409,8 +413,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                     if (!m_streams.empty() && !stalled_on_request_body()) {
                         continue;
                     }
-                    if constexpr (requires { m_stream.cancel(); }) {
-                        m_stream.cancel();
+                    if constexpr (requires { m_stream->cancel(); }) {
+                        m_stream->cancel();
                     }
                     co_return false;
                 }
@@ -421,7 +425,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 m_in.append(buffer.data(), n);
                 continue;
             }
-            auto [ec, n] = co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+            auto [ec, n] = co_await m_stream->read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
             if (ec) {
                 co_return false;
             }
@@ -452,8 +456,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         if (auto ec = co_await send_settings()) {
             co_return;
         }
-        capy::run_async(m_context.get_executor())(run_writer(this->shared_from_this()));
-        capy::run_async(m_context.get_executor())(dispatch_pump(this->shared_from_this()));
+        // The writer and pump must observe the session's cancellation, or a
+        // stopped server leaves them parked on the connection.
+        const std::stop_token token = co_await capy::this_coro::stop_token;
+        capy::run_async(m_context.get_executor(), token)(run_writer(this->shared_from_this()));
+        capy::run_async(m_context.get_executor(), token)(dispatch_pump(this->shared_from_this()));
         if (m_upgrade.has_value()) {
             start_upgrade_stream(std::move(*m_upgrade));
             m_upgrade.reset();
@@ -539,9 +546,12 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         // stopped reading would otherwise hang teardown, so cancel after a
         // short grace.
         auto [drain_ec] = co_await corosio::timeout(m_writer_done.wait(), h2_writer_drain_grace);
-        if (drain_ec == capy::cond::timeout) {
-            if constexpr (requires { m_stream.cancel(); }) {
-                m_stream.cancel();
+        if (drain_ec) {
+            // Timeout or cancellation: abort a pending write so the stop-aware
+            // writer exits. If it has not finished on its next turn, stream
+            // ownership keeps the object valid.
+            if constexpr (requires { m_stream->cancel(); }) {
+                m_stream->cancel();
             }
             (void)co_await m_writer_done.wait();
         }
@@ -652,8 +662,12 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             }
             const std::uint32_t dependency = read_u32(payload, 0) & 0x7FFFFFFFU;
             if (dependency == frame.stream_id) {
-                co_await send_goaway(H2_PROTOCOL_ERROR);
-                co_return false;
+                // RFC 9113 §5.3.1: a stream cannot depend on itself; stream
+                // error. Go's processPriority reports this for every stream,
+                // including idle ones (its resetStream always writes
+                // RST_STREAM), and h2spec requires an observable error here.
+                (void)co_await reset_stream(frame.stream_id, H2_PROTOCOL_ERROR);
+                co_return true;
             }
             co_return true;
         }
@@ -850,6 +864,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             co_await send_goaway(H2_PROTOCOL_ERROR);
             co_return false;
         }
+        // A pending priority error belongs to one header block; a new block
+        // starts clean (a block that is decoded outside finish_* never clears it).
+        m_header_priority_error = false;
         std::string_view block = payload;
         if ((frame.flags & H2_FLAG_PADDED) != 0) {
             if (block.empty()) {
@@ -871,8 +888,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             }
             const std::uint32_t dependency = read_u32(block, 0) & 0x7FFFFFFFU;
             if (dependency == frame.stream_id) {
-                co_await send_goaway(H2_PROTOCOL_ERROR);
-                co_return false;
+                // RFC 9113 §6.3: a stream error. The block is still decoded so
+                // HPACK stays in sync, then the stream is reset.
+                m_header_priority_error = true;
             }
             block.remove_prefix(5);
         }
@@ -967,6 +985,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     }
 
     capy::task<bool> finish_trailers() {
+        const bool priority_error = m_header_priority_error;
+        m_header_priority_error = false;
         std::vector<h2::HpackHeader> trailers;
         const std::uint32_t id = m_header_stream;
         if (!m_decoder.decode(m_header_block, trailers)) {
@@ -986,7 +1006,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         m_header_block.clear();
         m_expect_continuation = false;
         m_header_is_trailer = false;
-        if (malformed) {
+        if (malformed || priority_error) {
             (void)co_await reset_stream(id, H2_PROTOCOL_ERROR);
             co_return true;
         }
@@ -1019,6 +1039,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     }
 
     capy::task<bool> finish_headers() {
+        const bool priority_error = m_header_priority_error;
+        m_header_priority_error = false;
         std::vector<h2::HpackHeader> decoded;
         if (!m_decoder.decode(m_header_block, decoded)) {
             // A syntactically valid block that decodes to too large a list is a
@@ -1030,6 +1052,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             }
             co_await send_goaway(H2_COMPRESSION_ERROR);
             co_return false;
+        }
+
+        if (priority_error) {
+            (void)co_await reset_stream(m_header_stream, H2_PROTOCOL_ERROR);
+            co_return true;
         }
 
         auto stream = std::make_shared<H2Stream>();
@@ -1115,7 +1142,19 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 stream->has_content_length = true;
                 stream->declared_content_length = length;
                 if (m_limits.max_body_bytes != 0 && length > m_limits.max_body_bytes) {
-                    (void)co_await reset_stream(stream->id, H2_ENHANCE_YOUR_CALM);
+                    // RFC 9113 §8.1 / RFC 9110 §15.5.14: answer 413 with
+                    // END_STREAM, then ask the client to stop with NO_ERROR.
+                    std::string block;
+                    hpack_append_status(block, status::payload_too_large);
+                    hpack_append_literal(block, "content-length", "0");
+                    hpack_append_literal(block, "date", http_date_now());
+                    hpack_append_literal(block, "server", std::string{server_product});
+                    if (!m_limits.alt_svc.empty()) {
+                        hpack_append_literal(block, "alt-svc", m_limits.alt_svc);
+                    }
+                    append_headers(stream->id, block,
+                                   static_cast<std::uint8_t>(H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM));
+                    (void)co_await reset_stream(stream->id, H2_NO_ERROR);
                     co_return true;
                 }
             }
@@ -1327,10 +1366,26 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             (void)co_await reset_stream(stream.id, H2_PROTOCOL_ERROR);
             co_return;
         }
-        if (m_limits.max_body_bytes != 0 && (stream.received_body > m_limits.max_body_bytes ||
-                                             data.size() > m_limits.max_body_bytes - stream.received_body)) {
+        // An upgraded stream carries messages, not a request body; the
+        // WebSocket message limit applies instead.
+        if (!stream.websocket && m_limits.max_body_bytes != 0 &&
+            (stream.received_body > m_limits.max_body_bytes ||
+             data.size() > m_limits.max_body_bytes - stream.received_body)) {
             return_dropped(data.size());
-            (void)co_await reset_stream(stream.id, H2_ENHANCE_YOUR_CALM);
+            if (!stream.head_sent && !stream.reset && !stream.local_end) {
+                std::string block;
+                hpack_append_status(block, status::payload_too_large);
+                hpack_append_literal(block, "content-length", "0");
+                hpack_append_literal(block, "date", http_date_now());
+                hpack_append_literal(block, "server", std::string{server_product});
+                if (!m_limits.alt_svc.empty()) {
+                    hpack_append_literal(block, "alt-svc", m_limits.alt_svc);
+                }
+                append_headers(stream.id, block, static_cast<std::uint8_t>(H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM));
+                (void)co_await reset_stream(stream.id, H2_NO_ERROR);
+            } else {
+                (void)co_await reset_stream(stream.id, H2_ENHANCE_YOUR_CALM);
+            }
             co_return;
         }
         // Zero-length DATA costs no flow-control credit, so queuing it would
@@ -1559,6 +1614,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         if (!stream->reset && !response.finished() && !stream->local_end) {
             (void)co_await sink.reset(H2_INTERNAL_ERROR);
         }
+        // RFC 8441: a message-level WebSocket never calls finish(); terminate
+        // the stream so a half-closed peer is not left waiting.
+        if (!stream->reset && stream->websocket && !stream->local_end) {
+            (void)co_await send_response_data(stream->id, {}, true);
+        }
     }
 
     static capy::task<void> dispatch_pump(std::shared_ptr<H2Connection> self) {
@@ -1712,7 +1772,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             auto stream = std::make_shared<WebSocketH2Stream>(m_connection, m_id, m_queue);
             WebSocketOptions options;
             options.max_message_bytes = m_limits.websocket_max_message_bytes;
-            options.idle_timeout = m_limits.idle_timeout;
+            options.read_timeout = m_limits.read_timeout;
+            options.write_timeout = m_limits.write_timeout;
             options.deflate = m_deflate;
             co_return Result<std::unique_ptr<WebSocket>>{
                 Error{}, std::make_unique<WebSocket>(capy::any_stream(SharedWebSocketH2Stream{std::move(stream)}),
@@ -1784,6 +1845,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                                                                      const WebSocketUpgradeOptions &options) override {
             if (!req.is_websocket() || req.method() != Method::Connect) {
                 co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::not_websocket),
+                                                                   nullptr};
+            }
+            const auto version = req.header("sec-websocket-version");
+            if (!version.has_value() || trim_ows(*version) != "13") {
+                co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::unsupported_version),
                                                                    nullptr};
             }
             if (options.check_origin && !options.check_origin(req)) {
@@ -1902,10 +1968,10 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 Error ec{};
                 if (m_limits.write_timeout.count() > 0) {
                     auto [write_ec] =
-                        co_await corosio::timeout(detail::h2_write_all(m_stream, m_writing), m_limits.write_timeout);
+                        co_await corosio::timeout(detail::h2_write_all(*m_stream, m_writing), m_limits.write_timeout);
                     ec = write_ec == capy::cond::timeout ? make_error_code(std::errc::timed_out) : write_ec;
                 } else {
-                    auto [write_ec] = co_await detail::h2_write_all(m_stream, m_writing);
+                    auto [write_ec] = co_await detail::h2_write_all(*m_stream, m_writing);
                     ec = write_ec;
                 }
                 std::string().swap(m_writing);
@@ -1923,8 +1989,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                     m_out_drained.set();
                     m_out_space.set();
                     m_writer_done.set();
-                    if constexpr (requires { m_stream.cancel(); }) {
-                        m_stream.cancel();
+                    if constexpr (requires { m_stream->cancel(); }) {
+                        m_stream->cancel();
                     }
                     co_return;
                 }
@@ -2007,7 +2073,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         append_frame(0, H2FrameType::Goaway, 0, payload);
     }
 
-    Stream &m_stream;
+    std::shared_ptr<Stream> m_stream;
     Router &m_router;
     H2Limits m_limits;
     std::string m_peer;
@@ -2034,6 +2100,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     std::uint8_t m_header_flags = 0;
     bool m_header_is_trailer = false;
     bool m_header_malformed_trailer = false;
+    bool m_header_priority_error = false;
     std::uint32_t m_last_stream_id = 0;
     std::size_t m_active = 0;
     static constexpr std::size_t kWindowUpdateThreshold = 16 * 1024;
@@ -2155,14 +2222,24 @@ template <ByteStream Stream>
 capy::task<void> session(Stream stream, Router &router, H2Limits limits, std::string peer, corosio::io_context &context,
                          std::string initial = {}, bool secure = false,
                          std::optional<H2UpgradeRequest> upgrade = std::nullopt) {
-    auto connection = std::make_shared<H2Connection<Stream>>(stream, router, limits, std::move(peer), context, secure,
+    // The connection owns the stream: the detached writer/pump may outlive this
+    // coroutine frame on cancellation, so a reference would dangle.
+    auto owned = std::make_shared<Stream>(std::move(stream));
+    auto connection = std::make_shared<H2Connection<Stream>>(owned, router, limits, std::move(peer), context, secure,
                                                              std::move(upgrade));
     co_await connection->run(std::move(initial));
-    if constexpr (requires { stream.shutdown(corosio::shutdown_both); }) {
-        (void)stream.shutdown(corosio::shutdown_both);
-        stream.close();
+    if constexpr (requires { owned->shutdown(corosio::shutdown_both); }) {
+        (void)owned->shutdown(corosio::shutdown_both);
+        owned->close();
     } else {
-        (void)co_await stream.shutdown();
+        // A TLS peer may never answer close_notify; bound the wait like h1's
+        // finish_stream does, or the session coroutine (and its connection
+        // accounting) would be pinned by a silent peer.
+        if constexpr (requires { corosio::timeout(owned->shutdown(), tls_shutdown_timeout); }) {
+            (void)co_await corosio::timeout(owned->shutdown(), tls_shutdown_timeout);
+        } else {
+            (void)co_await owned->shutdown();
+        }
     }
 }
 

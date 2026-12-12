@@ -54,14 +54,16 @@ inline bool websocket_fill_mask_key(unsigned char (&key)[4]) noexcept {
     return ::RAND_bytes(key, static_cast<int>(sizeof key)) == 1;
 }
 
-inline std::string websocket_accept_key(std::string_view client_key) {
+inline std::optional<std::string> websocket_accept_key(std::string_view client_key) {
     std::string material;
     material.reserve(client_key.size() + websocket_handshake_guid.size());
     material.append(client_key);
     material.append(websocket_handshake_guid);
 
     unsigned char digest[SHA_DIGEST_LENGTH];
-    SHA1(reinterpret_cast<const unsigned char *>(material.data()), material.size(), digest);
+    if (SHA1(reinterpret_cast<const unsigned char *>(material.data()), material.size(), digest) == nullptr) {
+        return std::nullopt;
+    }
     return base64_encode(std::string_view{reinterpret_cast<const char *>(digest), SHA_DIGEST_LENGTH});
 }
 
