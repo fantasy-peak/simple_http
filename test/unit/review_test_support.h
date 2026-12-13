@@ -79,6 +79,16 @@ class ScriptedStream {
     std::shared_ptr<std::size_t> read_after_out_bytes;
     // When non-null and false, writes park until it becomes true.
     std::shared_ptr<std::atomic<bool>> write_gate;
+    // At most this many bytes are accepted per write_some (capy::write loops);
+    // `write_delay` is awaited before each call so a test can model a slow but
+    // progressing peer whose total transfer outlives one write_byte_timeout.
+    std::size_t max_write = std::numeric_limits<std::size_t>::max();
+    std::chrono::milliseconds write_delay{0};
+    // Counts write_some calls. When write_gate_after_calls is set, calls with
+    // an index >= the value park, isolating one write in a multi-write setup
+    // (e.g. preface/SETTINGS/request HEADERS).
+    std::shared_ptr<std::size_t> write_calls = std::make_shared<std::size_t>(0);
+    std::shared_ptr<std::size_t> write_gate_after_calls;
     // When set, writes fail with connection_reset.
     std::shared_ptr<std::atomic<bool>> write_fail;
     // Bytes appended here are picked up by the next read, so a test can feed a
@@ -187,7 +197,12 @@ class ScriptedStream {
                 }
             }
         } exit_flag{writer_exited};
-        while (write_gate && !write_gate->load()) {
+        const std::size_t call_index = (*write_calls)++;
+        const auto gated = [&] {
+            return (write_gate && !write_gate->load()) ||
+                   (write_gate_after_calls && call_index >= *write_gate_after_calls);
+        };
+        while (gated()) {
             if (cancel_requested->load() || (co_await capy::this_coro::stop_token).stop_requested()) {
                 co_return std::tuple<std::error_code, std::size_t>{make_error_code(std::errc::operation_canceled), 0};
             }
@@ -202,10 +217,24 @@ class ScriptedStream {
         if (write_fail && write_fail->load()) {
             co_return std::tuple<std::error_code, std::size_t>{make_error_code(std::errc::connection_reset), 0};
         }
+        if (write_delay.count() > 0) {
+            co_await corosio::delay(write_delay);
+        }
+        // Real socket writes abort when the interposed stop token fires (this
+        // is what lets corosio::timeout interrupt a parked write).
+        if ((co_await capy::this_coro::stop_token).stop_requested()) {
+            co_return std::tuple<std::error_code, std::size_t>{make_error_code(std::errc::operation_canceled), 0};
+        }
         std::size_t total = 0;
+        std::size_t remaining = max_write;
         for (const auto buf : bufs) {
-            out->append(static_cast<const char *>(buf.data()), buf.size());
-            total += buf.size();
+            const std::size_t n = std::min(buf.size(), remaining);
+            if (n == 0) {
+                break;
+            }
+            out->append(static_cast<const char *>(buf.data()), n);
+            total += n;
+            remaining -= n;
         }
         co_return std::tuple<std::error_code, std::size_t>{std::error_code{}, total};
     }

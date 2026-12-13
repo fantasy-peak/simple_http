@@ -14,6 +14,7 @@
 
 #include "simple_http/client_errors.h"
 #include "simple_http/core/async_types.h"
+#include "simple_http/detail/deadline.h"
 #include "simple_http/engine/h1/h1_parser.h"
 
 namespace simple_http::detail {
@@ -22,6 +23,9 @@ struct H1HeadReadOptions {
     std::size_t max_header_bytes{0};
     // Bounds the whole head read; 0 disables it.
     std::chrono::milliseconds head_timeout{0};
+    // Absolute deadline for a head phase that spans several calls (e.g. 1xx
+    // responses); takes precedence over head_timeout.
+    Deadline absolute_deadline = std::nullopt;
     // Skip 1xx responses and keep reading for the final head.
     bool skip_informational{false};
     // Some callers collapse any read failure to connection_reset.
@@ -30,7 +34,8 @@ struct H1HeadReadOptions {
 
 template <ByteStream Stream>
 capy::task<Error> read_h1_response_head(Stream &stream, h1::H1ResponseParser &parser, H1HeadReadOptions options) {
-    const auto deadline = std::chrono::steady_clock::now() + options.head_timeout;
+    const Deadline deadline =
+        options.absolute_deadline.has_value() ? options.absolute_deadline : deadline_after(options.head_timeout);
     for (;;) {
         auto state = parser.parse_head();
         while (state == h1::H1ResponseParser::State::NeedMore) {
@@ -39,14 +44,14 @@ capy::task<Error> read_h1_response_head(Stream &stream, h1::H1ResponseParser &pa
             }
             std::array<char, 8192> buffer{};
             std::size_t n = 0;
-            if (options.head_timeout.count() > 0) {
+            if (deadline.has_value()) {
                 auto [ec, got] = co_await corosio::timeout(
-                    stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size())), deadline);
+                    stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size())), *deadline);
                 if (ec == capy::cond::timeout) {
                     co_return make_client_error(ClientErrc::response_head_timeout);
                 }
                 if (ec) {
-                    co_return ec;
+                    co_return options.reset_on_read_error ? make_error_code(std::errc::connection_reset) : ec;
                 }
                 n = got;
             } else {

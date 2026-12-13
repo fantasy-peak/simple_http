@@ -1173,9 +1173,12 @@ TEST_CASE("client: h2 stream bounds the response head by request_timeout", "[rev
     auto task = [&]() -> capy::task<> {
         ScriptedStream scripted;
         scripted.hold_reads->store(true);
+        // Go arms ResponseHeaderTimeout after the request body is written, so
+        // this request must end for the head budget to start. The overall
+        // Client.Timeout maps to timed_out, not response_head_timeout.
         auto transport = std::make_shared<detail::H2StreamTransport>(
             std::make_unique<capy::any_stream>(std::move(scripted)), *url, StreamOptions{}, config,
-            /*end_stream=*/false);
+            /*end_stream=*/true);
         if (const auto start_ec = co_await transport->start(context)) {
             ec = start_ec;
             co_return;
@@ -1186,7 +1189,7 @@ TEST_CASE("client: h2 stream bounds the response head by request_timeout", "[rev
     auto body = task();
     capy::run_async(context.get_executor())(std::move(body));
     context.run();
-    CHECK(is_client_error(ec, ClientErrc::response_head_timeout));
+    CHECK(ec == make_error_code(std::errc::timed_out));
 }
 
 TEST_CASE("client: h2 read and write run concurrently", "[review][client][h2][stream][full-duplex]") {

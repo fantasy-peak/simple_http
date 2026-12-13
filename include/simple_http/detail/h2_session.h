@@ -32,6 +32,8 @@
 #include "simple_http/core/types.h"
 #include "simple_http/core/version.h"
 #include "simple_http/detail/async_queue.h"
+#include "simple_http/detail/deadline.h"
+#include "simple_http/detail/deadline_queue.h"
 #include "simple_http/detail/stream_util.h"
 #include "simple_http/engine/h2/h2_frame.h"
 #include "simple_http/engine/h2/hpack_decode.h"
@@ -53,6 +55,11 @@
 #include <boost/corosio/timeout.hpp>
 
 namespace simple_http::h2 {
+
+using simple_http::detail::Deadline;
+using simple_http::detail::deadline_after;
+using simple_http::detail::DeadlineQueue;
+using simple_http::detail::expired;
 
 inline constexpr std::uint32_t h2_max_frame_size_limit = 16777215;
 inline constexpr std::uint32_t h2_max_window = 0x7FFFFFFFU;
@@ -76,6 +83,42 @@ namespace detail {
 template <ByteStream Stream> capy::task<Result<>> h2_write_all(Stream &stream, std::string_view bytes) {
     if (const auto ec = co_await ::simple_http::detail::stream_write_all(stream, bytes)) {
         co_return Result<>{ec};
+    }
+    co_return Result<>{};
+}
+
+// Go's http2.Server.WriteByteTimeout: the deadline restarts whenever bytes are
+// written, so a slow but progressing peer is not cut off. `on_written` is
+// invoked after every successful chunk so the caller can track byte-level
+// progress (the outbound queue may hold several streams' frames at once).
+template <ByteStream Stream, typename OnWritten>
+capy::task<Result<>> h2_write_all_progress(Stream &stream, std::string_view bytes, std::chrono::milliseconds progress,
+                                           OnWritten on_written) {
+    while (!bytes.empty()) {
+        std::size_t n = 0;
+        if (progress.count() > 0) {
+            const auto deadline = deadline_after(progress);
+            auto [ec, written] =
+                co_await corosio::timeout(stream.write_some(capy::const_buffer(bytes.data(), bytes.size())), *deadline);
+            if (ec == capy::cond::timeout) {
+                co_return Result<>{make_error_code(std::errc::timed_out)};
+            }
+            if (ec) {
+                co_return Result<>{ec};
+            }
+            n = written;
+        } else {
+            auto [ec, written] = co_await stream.write_some(capy::const_buffer(bytes.data(), bytes.size()));
+            if (ec) {
+                co_return Result<>{ec};
+            }
+            n = written;
+        }
+        if (n == 0) {
+            co_return Result<>{make_error_code(std::errc::broken_pipe)};
+        }
+        on_written(n);
+        bytes.remove_prefix(n);
     }
     co_return Result<>{};
 }
@@ -152,6 +195,11 @@ struct H2Stream {
     // Body so Request::trailers() sees them once the handler has read the body.
     std::shared_ptr<Headers> trailers = std::make_shared<Headers>();
     std::deque<std::string> pending;
+    // Go http.Server.ReadTimeout / WriteTimeout, applied to this stream.
+    Deadline read_deadline;
+    Deadline write_deadline;
+    bool write_timed_out = false;
+    std::uint64_t write_timer = 0;
 
     void drain_pending() {
         while (!pending.empty() && body->has_space()) {
@@ -323,6 +371,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     }
 
     capy::task<Error> reset_stream(std::uint32_t id, std::uint32_t code) {
+        reset_stream_now(id, code);
+        co_return Error{};
+    }
+
+    void reset_stream_now(std::uint32_t id, std::uint32_t code) {
         const auto it = m_streams.find(id);
         if (it != m_streams.end()) {
             const auto stream = it->second;
@@ -347,15 +400,128 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 if (stream->body) {
                     stream->body->clear();
                 }
+                cancel_stream_deadlines(stream);
                 m_waiting.erase(waiting);
                 m_streams.erase(it);
+                refresh_idle_deadline();
             }
         }
         append_frame(id, H2FrameType::RstStream, 0, encode_u32(code));
         // Wake handlers parked on flow control or the outbound budget.
         m_send_ready.set();
         m_out_space.set();
-        co_return Error{};
+    }
+
+    // Go's http.Server.ReadTimeout/WriteTimeout are per stream. The read
+    // deadline is handed to the body queue; the write deadline resets the
+    // stream even when the handler is between writes.
+    void arm_stream_deadlines(const std::shared_ptr<H2Stream> &stream) {
+        cancel_idle_timer();
+        m_idle_blocked_on_output = false;
+        m_idle_deadline.reset();
+        stream->read_deadline = deadline_after(m_limits.effective_read_timeout());
+        if (stream->body) {
+            stream->body->set_read_deadline(stream->read_deadline);
+        }
+        stream->write_deadline = deadline_after(m_limits.effective_write_timeout());
+        schedule_stream_write_timer(stream);
+    }
+
+    void schedule_stream_write_timer(const std::shared_ptr<H2Stream> &stream) {
+        if (!stream->write_deadline || !m_deadlines) {
+            return;
+        }
+        std::weak_ptr<H2Connection> weak = this->weak_from_this();
+        const auto id = stream->id;
+        stream->write_timer = m_deadlines->schedule(*stream->write_deadline, [weak, id] {
+            if (auto self = weak.lock()) {
+                self->on_stream_write_timeout(id);
+            }
+        });
+    }
+
+    void cancel_stream_deadlines(const std::shared_ptr<H2Stream> &stream) {
+        if (m_deadlines && stream->write_timer != 0) {
+            m_deadlines->cancel(stream->write_timer);
+            stream->write_timer = 0;
+        }
+    }
+
+    // The h2 idle clock runs only while no stream is open and every response
+    // byte has reached the socket; otherwise a slow-but-progressing client
+    // would be cut off while the writer still drains its backlog. Control
+    // frames (PING ACK, SETTINGS) must not count as activity, so a transient
+    // non-empty outbound queue is only remembered when a stream just closed.
+    //
+    // Unlike net/http, corosio cannot change the deadline of a parked read, so
+    // the idle clock is a one-shot DeadlineQueue timer instead of a read
+    // deadline. The steady-state read stays parked; only an actual idle expiry
+    // (or connection teardown) cancels it.
+    void refresh_idle_deadline() {
+        cancel_idle_timer();
+        m_idle_deadline.reset();
+        if (m_closing || m_peer_goaway || !m_streams.empty()) {
+            m_idle_blocked_on_output = false;
+            return;
+        }
+        if (out_buffered() != 0) {
+            // The last response is not on the socket yet; the writer calls
+            // refresh_idle_deadline() again once it drains.
+            m_idle_blocked_on_output = true;
+            return;
+        }
+        m_idle_blocked_on_output = false;
+        start_idle_clock();
+    }
+
+    void cancel_idle_timer() {
+        if (m_deadlines && m_idle_timer != 0) {
+            m_deadlines->cancel(m_idle_timer);
+            m_idle_timer = 0;
+        }
+    }
+
+    void start_idle_clock() {
+        m_idle_deadline = deadline_after(m_limits.effective_idle_timeout());
+        if (!m_idle_deadline || !m_deadlines) {
+            return;
+        }
+        std::weak_ptr<H2Connection> weak = this->weak_from_this();
+        m_idle_timer = m_deadlines->schedule(*m_idle_deadline, [weak] {
+            if (auto self = weak.lock()) {
+                self->on_idle_timeout();
+            }
+        });
+    }
+
+    void on_idle_timeout() {
+        m_idle_timer = 0;
+        if (m_closing || m_peer_goaway || !m_streams.empty() || m_idle_blocked_on_output) {
+            return;
+        }
+        if (!m_idle_deadline || !expired(m_idle_deadline)) {
+            return;
+        }
+        m_closing = true;
+        m_send_ready.set();
+        m_out_drained.set();
+        m_out_space.set();
+        m_out_ready.set(); // wake the writer so it observes closing
+        // Idle only starts with no open stream and an empty outbound queue, so
+        // no response write can be in flight here.
+        if constexpr (requires { m_stream->cancel(); }) {
+            m_stream->cancel();
+        }
+    }
+
+    void on_stream_write_timeout(std::uint32_t id) {
+        const auto it = m_streams.find(id);
+        if (it == m_streams.end() || it->second->reset || it->second->local_end) {
+            return;
+        }
+        it->second->write_timer = 0;
+        it->second->write_timed_out = true;
+        reset_stream_now(id, H2_INTERNAL_ERROR);
     }
 
     // Buffered reads: one syscall can carry a whole burst of frames. Parsing
@@ -381,38 +547,19 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         while (available() < need) {
             // read_some fills only the first n bytes; avoid zeroing 64 KiB.
             std::array<char, 65536> buffer;
-            auto timeout = m_limits.idle_timeout;
-            if (m_closing || m_peer_goaway) {
-                // Poll while draining to notice stream completion.
-                constexpr auto kDrainPoll = std::chrono::milliseconds{1000};
-                if (timeout.count() <= 0 || timeout > kDrainPoll) {
-                    timeout = kDrainPoll;
+            if (m_awaiting_initial_settings && m_first_settings_deadline.has_value()) {
+                // net/http's fixed first-SETTINGS guard is the only bounded
+                // read; it is absolute and independent of streams.
+                if (expired(m_first_settings_deadline)) {
+                    if constexpr (requires { m_stream->cancel(); }) {
+                        m_stream->cancel();
+                    }
+                    co_return false;
                 }
-            }
-            if (timeout.count() > 0) {
-                const auto before = m_last_activity;
-                auto [ec, n] = co_await corosio::timeout(
-                    m_stream->read_some(capy::mutable_buffer(buffer.data(), buffer.size())), timeout);
+                auto [ec, n] =
+                    co_await corosio::timeout(m_stream->read_some(capy::mutable_buffer(buffer.data(), buffer.size())),
+                                              *m_first_settings_deadline);
                 if (ec == capy::cond::timeout) {
-                    // A write landing during this wait means the connection was
-                    // not idle; re-arm the read instead of closing.
-                    if (m_last_activity != before) {
-                        continue;
-                    }
-                    if (m_closing) {
-                        co_return false;
-                    }
-                    if (m_peer_goaway) {
-                        if (m_streams.empty()) {
-                            co_return false;
-                        }
-                        continue;
-                    }
-                    // A completed request with a quiet handler is working, not
-                    // idle. A stream awaiting request-body bytes is stalled.
-                    if (!m_streams.empty() && !stalled_on_request_body()) {
-                        continue;
-                    }
                     if constexpr (requires { m_stream->cancel(); }) {
                         m_stream->cancel();
                     }
@@ -421,15 +568,14 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 if (ec || n == 0) {
                     co_return false;
                 }
-                touch_activity();
                 m_in.append(buffer.data(), n);
                 continue;
             }
+            // Steady state: one unbounded parked read. Idle expiry, teardown,
+            // writer shutdown and the parent stop token are the only sources
+            // that cancel it, so there is no periodic wakeup.
             auto [ec, n] = co_await m_stream->read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
-            if (ec) {
-                co_return false;
-            }
-            if (n == 0) {
+            if (ec || n == 0) {
                 co_return false;
             }
             m_in.append(buffer.data(), n);
@@ -441,6 +587,16 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     // the 24-byte preface (prior knowledge) or, after an h2c Upgrade, the
     // preface plus any frames the client pipelined behind it.
     capy::task<void> run(std::string initial = {}) {
+        // Go's firstSettingsTimeout starts before the preface is read: a peer
+        // that connects and sends nothing must not hold the connection. An
+        // explicitly shorter IdleTimeout also applies, so a server that wants
+        // silent-peer handling to match its idle budget gets it.
+        auto initial_budget = m_limits.effective_first_settings_timeout();
+        if (const auto idle = m_limits.effective_idle_timeout();
+            idle.count() > 0 && (initial_budget.count() == 0 || idle < initial_budget)) {
+            initial_budget = idle;
+        }
+        m_first_settings_deadline = deadline_after(initial_budget);
         if (!initial.empty()) {
             m_in.append(initial);
         }
@@ -459,6 +615,18 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         // The writer and pump must observe the session's cancellation, or a
         // stopped server leaves them parked on the connection.
         const std::stop_token token = co_await capy::this_coro::stop_token;
+        m_deadlines = std::make_shared<DeadlineQueue>(m_context);
+        m_deadlines->start();
+        // DeadlineQueue::run() holds a self-reference, so an abandoned session
+        // frame must still stop it before the queue can be released.
+        struct DeadlineStopGuard {
+            std::shared_ptr<DeadlineQueue> queue;
+            ~DeadlineStopGuard() {
+                if (queue) {
+                    queue->stop();
+                }
+            }
+        } deadline_stop_guard{m_deadlines};
         capy::run_async(m_context.get_executor(), token)(run_writer(this->shared_from_this()));
         capy::run_async(m_context.get_executor(), token)(dispatch_pump(this->shared_from_this()));
         if (m_upgrade.has_value()) {
@@ -500,6 +668,13 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 break;
             }
             const std::string_view payload = in_view(kH2FrameHeaderSize, frame.length);
+            // The first client frame must be SETTINGS (RFC 9113 §3.4). Check it
+            // before the inline PING fast path, which would otherwise ACK a PING
+            // that arrived before SETTINGS.
+            if (m_awaiting_initial_settings && frame.type != static_cast<std::uint8_t>(H2FrameType::Settings)) {
+                co_await send_goaway(H2_PROTOCOL_ERROR);
+                break;
+            }
             if (!m_expect_continuation && frame.type == static_cast<std::uint8_t>(H2FrameType::Ping)) {
                 // Control frames complete without suspending; handling them
                 // inline avoids a coroutine frame per PING.
@@ -555,6 +730,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             }
             (void)co_await m_writer_done.wait();
         }
+        if (m_deadlines) {
+            m_deadlines->stop();
+        }
     }
 
   private:
@@ -563,17 +741,6 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         out.reserve(4);
         append_u32(out, value);
         return out;
-    }
-
-    // A stream still waiting for request-body bytes is a stalled peer.
-    [[nodiscard]] bool stalled_on_request_body() const noexcept {
-        for (const auto &entry : m_streams) {
-            const auto &stream = entry.second;
-            if (!stream->remote_end && !stream->reset) {
-                return true;
-            }
-        }
-        return false;
     }
 
     // Local outbound byte bound; the peer can raise its window to 2^31-1.
@@ -629,12 +796,25 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 
         m_last_stream_id = 1;
         m_streams.emplace(1, stream);
+        arm_stream_deadlines(stream);
         m_active++;
         m_dispatch.push_back(std::move(stream));
         m_dispatch_ready.set();
     }
 
     capy::task<bool> handle_frame(const H2FrameHeader &frame, std::string_view payload) {
+        // Go's readPreface requires the client's first frame to be SETTINGS.
+        if (m_awaiting_initial_settings) {
+            m_awaiting_initial_settings = false;
+            // net/http stops its firstSettingsTimeout once any frame has been
+            // read; the first one must be SETTINGS (checked below).
+            m_first_settings_deadline.reset();
+            if (static_cast<H2FrameType>(frame.type) != H2FrameType::Settings) {
+                co_await send_goaway(H2_PROTOCOL_ERROR);
+                co_return false;
+            }
+            refresh_idle_deadline();
+        }
         if (m_expect_continuation && frame.type != static_cast<std::uint8_t>(H2FrameType::Continuation)) {
             co_await send_goaway(H2_PROTOCOL_ERROR);
             co_return false;
@@ -706,11 +886,13 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 return_unread(it->second);
                 // The credited bytes must not be delivered and credited again.
                 it->second->body->clear();
+                cancel_stream_deadlines(it->second);
                 // RFC 9113 §5.1: a reset stream is closed and frees its
                 // SETTINGS_MAX_CONCURRENT_STREAMS slot immediately. The
                 // handler that was already running keeps its executing slot;
                 // only the wire-table entry goes away.
                 m_streams.erase(it);
+                refresh_idle_deadline();
             }
             // A reset stream that was still waiting for a handler slot never
             // ran; drop it so it cannot hold a queue entry until the connection
@@ -1255,6 +1437,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         }
 
         m_streams.emplace(stream->id, stream);
+        arm_stream_deadlines(stream);
         m_header_block.clear();
         m_expect_continuation = false;
 
@@ -1463,8 +1646,6 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         co_return true;
     }
 
-    void touch_activity() noexcept { m_last_activity = std::chrono::steady_clock::now(); }
-
     // Local cancellation of one stream: surface operation_canceled to the
     // handler's body reads and reset the stream, without touching the
     // connection or the other streams.
@@ -1488,6 +1669,63 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         append_frame(id, H2FrameType::RstStream, 0, encode_u32(H2_CANCEL));
     }
 
+  public:
+    // Go's per-stream WriteTimeout: once the deadline passes, the stream is
+    // reset with INTERNAL_ERROR and later writes fail. Called from the sink so
+    // a handler that starts writing after the timer still sees timed_out.
+    Error check_stream_write_deadline(std::uint32_t id) {
+        const auto it = m_streams.find(id);
+        if (it == m_streams.end()) {
+            return make_error_code(std::errc::operation_canceled);
+        }
+        if (it->second->write_timed_out) {
+            return make_error_code(std::errc::timed_out);
+        }
+        if (it->second->reset) {
+            return make_error_code(std::errc::operation_canceled);
+        }
+        if (expired(it->second->write_deadline)) {
+            it->second->write_timed_out = true;
+            reset_stream_now(id, H2_INTERNAL_ERROR);
+            return make_error_code(std::errc::timed_out);
+        }
+        return Error{};
+    }
+
+    Error set_stream_read_deadline(std::uint32_t id, Deadline deadline) {
+        const auto it = m_streams.find(id);
+        if (it == m_streams.end()) {
+            return make_error_code(std::errc::operation_canceled);
+        }
+        it->second->read_deadline = deadline;
+        if (it->second->body) {
+            it->second->body->set_read_deadline(deadline);
+        }
+        return Error{};
+    }
+
+    [[nodiscard]] Deadline stream_write_deadline(std::uint32_t id) const {
+        const auto it = m_streams.find(id);
+        return it != m_streams.end() ? it->second->write_deadline : Deadline{};
+    }
+
+    Error set_stream_write_deadline(std::uint32_t id, Deadline deadline) {
+        const auto it = m_streams.find(id);
+        if (it == m_streams.end()) {
+            return make_error_code(std::errc::operation_canceled);
+        }
+        cancel_stream_deadlines(it->second);
+        it->second->write_deadline = deadline;
+        if (expired(deadline)) {
+            it->second->write_timed_out = true;
+            reset_stream_now(id, H2_INTERNAL_ERROR);
+            return Error{};
+        }
+        schedule_stream_write_timer(it->second);
+        return Error{};
+    }
+
+  private:
     // Called when a handler frees space in its stream body queue.
     void drain_stream(std::uint32_t id) {
         const auto it = m_streams.find(id);
@@ -1766,14 +2004,27 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             m_done = true;
             m_response.status(status::ok);
             m_response.mark_upgraded();
+            const Deadline handshake_deadline = apply_handshake_deadline();
             if (const auto ec = co_await m_connection.send_response_head(m_id, status_block(nullptr), false)) {
                 co_return Result<std::unique_ptr<WebSocket>>{ec, nullptr};
             }
+            // The head is only queued; bound the wait until the writer actually
+            // puts it on the wire (a peer that stops reading must not hold the
+            // handshake for write_byte_timeout). Wait for this head's bytes,
+            // not the whole connection queue.
+            if (const auto ec = co_await m_connection.wait_out_drained(handshake_deadline, m_connection.out_queued())) {
+                m_connection.abort_upgrade_stream(m_id);
+                co_return Result<std::unique_ptr<WebSocket>>{ec, nullptr};
+            }
+            clear_handshake_deadline();
+            // The frame stream owns its own read/write deadlines; the HTTP
+            // request-level read deadline must not fire during the frame phase.
+            (void)m_connection.set_stream_read_deadline(m_id, std::nullopt);
             auto stream = std::make_shared<WebSocketH2Stream>(m_connection, m_id, m_queue);
             WebSocketOptions options;
             options.max_message_bytes = m_limits.websocket_max_message_bytes;
-            options.read_timeout = m_limits.read_timeout;
-            options.write_timeout = m_limits.write_timeout;
+            options.read_timeout = m_limits.effective_websocket_read_timeout();
+            options.write_timeout = m_limits.effective_websocket_write_timeout();
             options.deflate = m_deflate;
             co_return Result<std::unique_ptr<WebSocket>>{
                 Error{}, std::make_unique<WebSocket>(capy::any_stream(SharedWebSocketH2Stream{std::move(stream)}),
@@ -1789,16 +2040,39 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             m_done = true;
             m_response.status(status::ok);
             m_response.mark_upgraded();
+            const Deadline handshake_deadline = apply_handshake_deadline();
             if (const auto ec =
                     co_await m_connection.send_response_head(m_id, status_block(&response_headers), false)) {
                 co_return Result<std::unique_ptr<TunnelStream>>{ec, nullptr};
             }
+            if (const auto ec = co_await m_connection.wait_out_drained(handshake_deadline, m_connection.out_queued())) {
+                m_connection.abort_upgrade_stream(m_id);
+                co_return Result<std::unique_ptr<TunnelStream>>{ec, nullptr};
+            }
+            clear_handshake_deadline();
+            (void)m_connection.set_stream_read_deadline(m_id, std::nullopt);
             co_return Result<std::unique_ptr<TunnelStream>>{
                 Error{}, std::make_unique<H2TunnelStream>(
                              std::make_shared<WebSocketH2Stream>(m_connection, m_id, m_queue), options.idle_timeout)};
         }
 
       private:
+        // net/http Hijack clears the HTTP deadlines; gorilla then applies a
+        // fresh absolute write deadline for the upgrade response only when
+        // HandshakeTimeout > 0. The per-stream HTTP write deadline never
+        // carries across the switch.
+        Deadline apply_handshake_deadline() {
+            const auto handshake = m_limits.websocket_handshake_timeout;
+            const Deadline deadline = handshake.count() > 0 ? deadline_after(handshake) : Deadline{};
+            (void)m_connection.set_stream_write_deadline(m_id, deadline);
+            return deadline;
+        }
+
+        void clear_handshake_deadline() {
+            // HTTP deadlines do not carry across the protocol switch.
+            (void)m_connection.set_stream_write_deadline(m_id, std::nullopt);
+        }
+
         std::string status_block(const Headers *extra) const {
             std::string block;
             block.reserve(128);
@@ -1890,15 +2164,30 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 
     capy::task<void> finish_stream(std::shared_ptr<H2Stream> stream) {
         const std::uint32_t id = stream->id;
+        cancel_stream_deadlines(stream);
         m_streams.erase(id);
         m_pending_stream_credit.erase(id);
+        refresh_idle_deadline();
         // Last stream drained after a peer GOAWAY; let the writer finish.
         if (!m_closing && m_peer_goaway && m_streams.empty()) {
             m_closing = true;
+            cancel_idle_timer();
             m_send_ready.set();
             m_out_drained.set();
             m_out_space.set();
-            m_out_ready.set();
+            m_out_ready.set(); // writer flushes, then cancels the parked read
+            // A peer that stops reading must not pin teardown until
+            // write_byte_timeout (default 30s).
+            if (m_deadlines) {
+                std::weak_ptr<H2Connection> weak = this->weak_from_this();
+                (void)m_deadlines->schedule(std::chrono::steady_clock::now() + h2_writer_drain_grace, [weak] {
+                    if (auto self = weak.lock(); self && self->m_closing) {
+                        if constexpr (requires { self->m_stream->cancel(); }) {
+                            self->m_stream->cancel();
+                        }
+                    }
+                });
+            }
         }
         if (!m_closing) {
             flush_connection_credit();
@@ -1933,6 +2222,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         serialize_frame_header(m_out, static_cast<std::uint32_t>(payload.size()), static_cast<std::uint8_t>(type),
                                flags, id);
         m_out.append(payload);
+        m_out_queued += kH2FrameHeaderSize + payload.size();
         m_out_ready.set();
     }
 
@@ -1965,22 +2255,25 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         for (;;) {
             if (!m_out.empty()) {
                 m_writing.swap(m_out);
-                Error ec{};
-                if (m_limits.write_timeout.count() > 0) {
-                    auto [write_ec] =
-                        co_await corosio::timeout(detail::h2_write_all(*m_stream, m_writing), m_limits.write_timeout);
-                    ec = write_ec == capy::cond::timeout ? make_error_code(std::errc::timed_out) : write_ec;
-                } else {
-                    auto [write_ec] = co_await detail::h2_write_all(*m_stream, m_writing);
-                    ec = write_ec;
-                }
+                auto [write_ec] = co_await detail::h2_write_all_progress(
+                    *m_stream, m_writing, m_limits.effective_write_byte_timeout(), [this](std::size_t written) {
+                        m_out_written += written;
+                        // Byte-level progress: a waiter whose target is already
+                        // on the wire must not wait for the rest of this batch
+                        // (which may belong to another stream).
+                        m_out_drained.set();
+                    });
+                const Error ec = write_ec;
                 std::string().swap(m_writing);
+                m_out_drained.set();
                 if (out_buffered() <= h2_outbound_low_water) {
-                    m_out_drained.set();
                     m_out_space.set();
                 }
-                if (!ec) {
-                    touch_activity();
+                if (out_buffered() == 0 && m_idle_blocked_on_output) {
+                    // The last response byte is on the socket. Start the idle
+                    // clock now; control-frame writes never set the flag, so a
+                    // PING ACK cannot count as activity.
+                    refresh_idle_deadline();
                 }
                 if (ec) {
                     m_closing = true;
@@ -1998,6 +2291,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             }
             if (m_closing) {
                 m_writer_done.set();
+                // Wake a read parked after the last stream of a peer GOAWAY
+                // drain; the outbound queue is empty, so no write is lost.
+                if constexpr (requires { m_stream->cancel(); }) {
+                    m_stream->cancel();
+                }
                 co_return;
             }
             m_out_ready.clear();
@@ -2010,6 +2308,62 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     }
 
     [[nodiscard]] std::size_t out_buffered() const noexcept { return m_out.size() + m_writing.size(); }
+    [[nodiscard]] std::size_t out_queued() const noexcept { return m_out_queued; }
+
+    // Blocks until every byte queued at `target` (notably a queued upgrade
+    // head) has reached the socket. A byte target, rather than the whole queue
+    // draining, keeps another stream's queued bytes from consuming the
+    // handshake budget. Used by the handshake, whose budget must cover the wire
+    // write, not merely the enqueue.
+    capy::task<Error> wait_out_drained(Deadline deadline, std::size_t target) {
+        for (;;) {
+            if (m_out_written >= target) {
+                co_return Error{};
+            }
+            if (m_closing) {
+                co_return make_error_code(std::errc::operation_canceled);
+            }
+            if (expired(deadline)) {
+                co_return make_error_code(std::errc::timed_out);
+            }
+            m_out_drained.clear();
+            if (m_out_written >= target) {
+                continue;
+            }
+            if (deadline.has_value()) {
+                auto [ec] = co_await corosio::timeout(m_out_drained.wait(), *deadline);
+                if (ec == capy::cond::timeout) {
+                    co_return make_error_code(std::errc::timed_out);
+                }
+                if (ec) {
+                    co_return ec;
+                }
+            } else {
+                auto [ec] = co_await m_out_drained.wait();
+                if (ec) {
+                    co_return ec;
+                }
+            }
+        }
+    }
+
+    // A failed upgrade is a stream error (RFC 9113 §5.4.2): reset only this
+    // stream so other streams and the connection keep running. The already
+    // queued 200 HEADERS may still be written before the RST; the peer must
+    // discard the stream. If the peer is not reading at all, the connection
+    // writer's write_byte_timeout closes the connection instead.
+    void abort_upgrade_stream(std::uint32_t id) {
+        if (m_closing) {
+            return;
+        }
+        const auto it = m_streams.find(id);
+        // The per-stream write timer may have reset it first; never send a
+        // second RST_STREAM for the same stream.
+        if (it == m_streams.end() || it->second->reset || it->second->local_end) {
+            return;
+        }
+        reset_stream_now(id, H2_CANCEL);
+    }
 
     static capy::task<void> run_writer(std::shared_ptr<H2Connection> self) { co_await self->write_loop(); }
 
@@ -2081,12 +2435,24 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     h2::HpackDecoder m_decoder;
     std::string m_out;
     std::string m_writing;
+    // Cumulative bytes queued and written, so a caller can wait for its own
+    // frame to reach the socket without requiring the whole connection queue to
+    // drain (another stream may keep it non-empty).
+    std::size_t m_out_queued = 0;
+    std::size_t m_out_written = 0;
     capy::async_event m_out_ready;
     capy::async_event m_writer_done;
     capy::async_event m_send_ready;
     capy::async_event m_out_drained;
     capy::async_event m_out_space;
     capy::async_event m_idle;
+    std::shared_ptr<DeadlineQueue> m_deadlines;
+    Deadline m_idle_deadline;
+    std::uint64_t m_idle_timer = 0; // DeadlineQueue handle
+    // net/http's fixed firstSettingsTimeout (2s): the first frame must be
+    // SETTINGS, independent of any stream opened by an h2c upgrade.
+    Deadline m_first_settings_deadline;
+    bool m_idle_blocked_on_output = false;
     std::unordered_map<std::uint32_t, std::shared_ptr<H2Stream>> m_streams;
     std::string m_in;
     std::size_t m_in_off = 0;
@@ -2110,11 +2476,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     std::unordered_map<std::uint32_t, std::size_t> m_pending_stream_credit;
     std::uint32_t m_peer_max_frame_size = h2_default_max_frame_size;
     std::uint32_t m_peer_initial_window = static_cast<std::uint32_t>(h2_default_window);
-    std::chrono::steady_clock::time_point m_last_activity = std::chrono::steady_clock::now();
     bool m_secure = false;
     bool m_closing = false;
     bool m_goaway_sent = false;
     bool m_expect_continuation = false;
+    bool m_awaiting_initial_settings = true;
     bool m_peer_goaway = false;
     std::uint32_t m_peer_goaway_last = 0;
 };
@@ -2130,6 +2496,9 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
                                 bool bodyless, const Headers &trailers) override {
         if (m_cancelled.stop_requested()) {
             co_return make_error_code(std::errc::operation_canceled);
+        }
+        if (auto ec = m_connection->check_stream_write_deadline(m_stream->id)) {
+            co_return ec;
         }
         (void)trailers; // h2 trailers follow the body; nothing to announce
         headers.erase("connection");
@@ -2175,6 +2544,9 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
         if (m_cancelled.stop_requested()) {
             co_return make_error_code(std::errc::operation_canceled);
         }
+        if (auto ec = m_connection->check_stream_write_deadline(m_stream->id)) {
+            co_return ec;
+        }
         if (m_finished) {
             co_return Error{};
         }
@@ -2184,6 +2556,9 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
     capy::task<Error> finish_body(std::string_view last, Headers trailers) override {
         if (m_cancelled.stop_requested()) {
             co_return make_error_code(std::errc::operation_canceled);
+        }
+        if (auto ec = m_connection->check_stream_write_deadline(m_stream->id)) {
+            co_return ec;
         }
         if (m_finished) {
             co_return Error{};
@@ -2207,6 +2582,13 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
     [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_upgrade; }
 
     capy::task<Error> reset(std::uint32_t code) { return m_connection->reset_stream(m_stream->id, code); }
+
+    Error set_read_deadline(Deadline deadline) override {
+        return m_connection->set_stream_read_deadline(m_stream->id, deadline);
+    }
+    Error set_write_deadline(Deadline deadline) override {
+        return m_connection->set_stream_write_deadline(m_stream->id, deadline);
+    }
 
   private:
     std::shared_ptr<H2Connection<Stream>> m_connection;

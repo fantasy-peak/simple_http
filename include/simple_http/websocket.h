@@ -51,12 +51,18 @@ struct WebSocketOptions {
     // Compress outbound non-empty messages once deflate is negotiated.
     bool write_compression = true;
     // Read timeout for the next frame; 0 disables. Independent of
-    // write_timeout. Servers inherit H1Limits/H2Limits::read_timeout.
+    // write_timeout. Servers inherit H1Limits/H2Limits::websocket_read_timeout.
     std::chrono::milliseconds read_timeout{30000};
     // Per-write timeout for outbound frames; 0 disables. Independent of
     // read_timeout: a slow reader must not be able to park a write for the
-    // whole read period. Servers inherit H1Limits/H2Limits::write_timeout.
+    // whole read period. Servers inherit
+    // H1Limits/H2Limits::websocket_write_timeout.
     std::chrono::milliseconds write_timeout{30000};
+    // Client only: budget for writing the upgrade request and reading the 101
+    // response, measured after dial/TLS. 45s matches gorilla's
+    // DefaultDialer.HandshakeTimeout; 0 disables. The server side uses
+    // H1Limits/H2Limits::websocket_handshake_timeout instead.
+    std::chrono::milliseconds handshake_timeout{45000};
 };
 
 struct WebSocketMessage {

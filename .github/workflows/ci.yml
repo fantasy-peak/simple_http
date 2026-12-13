@@ -80,12 +80,12 @@ jobs:
       - name: Configure
         run: xmake f -y -m release
 
-      # Every suite except the external conformance/stress lanes. Those two
-      # need h2spec/h3spec/Autobahn/h2load-with-HTTP3 and are run manually or
-      # in the dedicated external jobs; the rest are self-contained here.
-      - name: All self-contained suites
-        run: test/run.sh --suites unit,e2e,openapi,client-diff,server-diff,0rtt,concurrency \
-          --jobs "$XMAKE_JOBS" --parallel 3
+      # Core self-contained suites. openapi/client-diff/server-diff/0rtt/
+      # concurrency are available through test/run.sh but are run manually or
+      # in dedicated jobs; the external conformance/stress lanes need
+      # h2spec/h3spec/Autobahn/h2load-with-HTTP3.
+      - name: Core suites
+        run: test/run.sh --suites unit,e2e --jobs "$XMAKE_JOBS" --parallel 1
 
       # Deterministic ASan/UBSan mutation smoke, not a coverage-guided
       # libFuzzer campaign. The external conformance/stress lanes stay out.

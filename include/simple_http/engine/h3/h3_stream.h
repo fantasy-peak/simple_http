@@ -25,9 +25,12 @@
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/types.h"
 #include "simple_http/detail/async_queue.h"
+#include "simple_http/detail/deadline.h"
 #include "simple_http/proto/headers.h"
 
 namespace simple_http::h3 {
+
+using simple_http::detail::Deadline;
 
 // The largest slice of a response body handed to nghttp3 in one go. nghttp3
 // puts whatever it is given into a DATA frame, so this caps frame size and
@@ -94,6 +97,15 @@ struct H3Stream {
     // Body writes park here while out_bytes is above the high mark; the ack
     // callback sets it once the queue drains below the low mark.
     capy::async_event out_space;
+
+    // net/http per-stream deadlines mapped onto a QUIC stream. The read
+    // deadline closes the body; the write deadline resets only this stream.
+    Deadline read_deadline;
+    Deadline write_deadline;
+    bool write_timed_out{false};
+    std::uint64_t write_timer{0};
+    // Post-EOF no-ACK-progress timer (H3Limits::write_byte_timeout).
+    std::uint64_t ack_timer{0};
 
     [[nodiscard]] std::uint64_t out_end() const noexcept { return out_base + out_bytes; }
 };

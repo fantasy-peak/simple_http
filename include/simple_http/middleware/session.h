@@ -427,6 +427,8 @@ class SessionSink final : public ResponseSink {
     [[nodiscard]] bool keep_alive() const noexcept override { return m_inner.keep_alive(); }
     void close_after() noexcept override { m_inner.close_after(); }
     [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_inner.upgrade_capability(); }
+    Error set_read_deadline(Deadline deadline) override { return m_inner.set_read_deadline(deadline); }
+    Error set_write_deadline(Deadline deadline) override { return m_inner.set_write_deadline(deadline); }
 
   private:
     ResponseSink &m_inner;

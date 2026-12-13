@@ -117,7 +117,7 @@ include/
     quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（宏门控）
 test/
   support/ws_test_support.h         测试用 router.ws 兼容包装
-  unit/                             Catch2 单测（571 个 TEST_CASE）
+  unit/                             Catch2 单测（586 个 TEST_CASE）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/…）
   fixtures/conformance_server.cpp   外部合规/压力夹具
@@ -194,7 +194,7 @@ engine（h1 / h2 / h3）
 - h2 请求体按流停放：某条流队列满只暂停该流；`END_STREAM` 记
   `finish_pending`，排空后再结束 body。
 - h2 响应输出有本地出站高/低水位预算（生产者在高水位等待）、writer
-  `write_timeout` 与 compaction；h3 用未 ACK 的 `out_bytes` 反压。
+  `write_byte_timeout` 与 compaction；h3 用未 ACK 的 `out_bytes` 反压。
 - WebSocket 的入站数据在 h2 走按帧计数的有界 `ByteQueue`；h1 是 pull 读。
 - 所有入口都有上限：`H1Limits`/`H2Limits`/`H3Limits` 的 header/body、
   SSE 行长、multipart part、WebSocket 消息大小。
@@ -381,6 +381,11 @@ res.status(302).header("location", "/new");
 - trailer 需要流式 framing；HTTP/1.0 不支持时保持 Content-Length 并丢弃。
 - HEAD 用 `send_head_only(content_length)`；普通 `send()` 也会按 HEAD 语义
   省略 body。
+- `res.set_read_deadline(...)` / `res.set_write_deadline(...)` /
+  `res.set_deadline(...)` 对应 Go `ResponseController`；参数是
+  `simple_http::Deadline`（`std::optional<steady_clock::time_point>`），
+  `std::nullopt` 清除。h1/h2/h3 sink 都实现；h1 的过去时间会通过 transport
+  `cancel()` 中止已阻塞的读写。
 - SSE 服务端 helper：`sse_writer.h` 的 `async_sse_begin` / `async_sse_event` /
   `async_sse_comment` / `async_sse_finish`。
 
@@ -409,10 +414,19 @@ server.router().route({Method::Get, Method::Connect}, "/chat",
   （调用方保证活到 task 完成），服务端无 mask/无压缩时用 header+payload 的
   scatter-gather 写，不拷贝 payload；`close(code, reason)`。
 - `WebSocketOptions::read_timeout` / `write_timeout`（默认均为 30s，<= 0 禁用）
-  分别独立约束读/写，两者不回退。服务端继承
-  `H1Limits/H2Limits::read_timeout` 与 `write_timeout`。`read(timeout)`、
+  分别独立约束读/写，两者不回退。服务端分别从
+  `H1Limits/H2Limits::websocket_read_timeout` / `websocket_write_timeout`
+  注入；HTTP 的绝对 deadline 不会跨过升级泄漏到 WS。`read(timeout)`、
   `write_text/write_binary/write_binary_view(..., timeout)` 可在单次调用覆盖
   （<= 0 为该次禁用）；无参版本使用 options 默认。
+- 握手超时独立于帧超时。客户端 `WebSocketOptions::handshake_timeout`
+  默认 45s（对齐 gorilla `DefaultDialer`），覆盖写 upgrade 请求 + 读 101，
+  不含 dial/TLS；服务端用 `H1Limits/H2Limits::websocket_handshake_timeout`：
+  正值给升级响应一个**新的**绝对写 deadline（对齐 gorilla
+  `Upgrader.HandshakeTimeout`），0/负值表示无 deadline（net/http `Hijack`
+  会清空 HTTP deadline，gorilla 默认 0 不设 deadline）。101/200 写不受请求
+  `write_timeout` / `write_byte_timeout` 约束。升级成功后清除 HTTP deadline，
+  帧阶段只使用 `websocket_*_timeout`。
 - `WebSocketUpgrade::prepare` 只校验不写 wire（key/version/Origin/`:protocol`）；
   `PreparedUpgrade::accept` 写 101/200 返回 `WebSocket`，`accept_tunnel` 返回
   字节透明的 `TunnelStream`。反代用 `make_websocket_reverse_proxy(target)`（返回普通 `Handler`）。
@@ -446,7 +460,9 @@ auto [st_ec, stream] = co_await client.open_stream(url, StreamOptions{});
   `private_key_file`、`max_redirects`、`enable_http2`、`default_version`、
   `auto_decompress`、`accept_encodings`、`cookies`、`retry_statuses`、
   `max_retries`、`retry_non_idempotent`、`retry_initial_backoff`、
-  `request_timeout`、`connect_timeout`、`tls_handshake_timeout`、
+  `request_timeout`、`response_header_timeout`、`expect_continue_timeout`、
+  `read_idle_timeout`、`ping_timeout`、`write_byte_timeout`、
+  `connect_timeout`、`tls_handshake_timeout`、
   `max_header_bytes`、`max_body_bytes`、`tcp_no_delay`、`tcp_keep_alive`、
   `keep_alive`、`max_idle_connections_per_host`、`max_idle_connections`、
   `max_connections_per_host`、`idle_connection_timeout`、`proxy`、`no_proxy`、
@@ -473,8 +489,13 @@ auto [st_ec, stream] = co_await client.open_stream(url, StreamOptions{});
   `operation_not_supported`。h2 流式的解压与上限语义和 h1 一致：
   `ClientConfig::max_body_bytes` 不是流生命周期的累计上限，
   `StreamOptions::max_body_bytes` 只约束解码后的 body，SSE 不设累计上限。
-  `ClientConfig::request_timeout` 对流式只约束连接与响应头，body 读取无空闲
-  超时。h2 流式与 Go 的 `http2` client 同构：后台读泵持续处理所有帧，
+  `response_header_timeout` 是响应头预算，h1 与 h2 流式都生效（对齐
+  `http.Transport.ResponseHeaderTimeout`）；`ClientConfig::request_timeout`
+  也作为响应头预算的一部分，两者取较小的正值。响应头预算从请求体写完起算，
+  不覆盖 `expect_continue_timeout` 的等待；连接与 TLS 仍由
+  `connect_timeout` / `tls_handshake_timeout` 约束。需要覆盖整个流（含 body）
+  时用 `StreamOptions::request_timeout` / `SseOptions::request_timeout`（0 关闭）。
+  h2 流式与 Go 的 `http2` client 同构：后台读泵持续处理所有帧，
   `read()` 与 `write()` 可在同一流上并发（仍在同一 context 线程）；响应 DATA
   进入流控窗口内的队列，WINDOW_UPDATE 在调用方消费时回补，因此缓冲受窗口
   约束（默认 64 KiB），没有额外的缓冲上限或 `message_size`。RST_STREAM 的
@@ -557,6 +578,16 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   再 close，避免 RST 丢弃响应。body 已读完的 `Connection: close` 不等待。
 - h1 的响应字节与 WebSocket 101 共用一个写协程串行化。
 - 响应头序列化会丢弃非法 name/value 与 hop-by-hop 字段。
+- 超时按 Go 的绝对 deadline 语义：新连接先受 `read_header_timeout`；keep-alive
+  先用 `idle_timeout` 等 `Peek(4)`，4 字节到达后再起算 `read_header_timeout`。
+  `read_timeout` 从请求开始（keep-alive 时为首字节到达）覆盖头+body；
+  `write_timeout` 从头读完起算，不是每次写重置。`write_byte_timeout` 是 handler
+  响应写的独立进度预算（Go 的 h1 没有对应字段，属本库扩展）；错误响应与
+  100-continue 只用绝对的 `write_timeout`（与 net/http 一致）。`idle_timeout` /
+  `read_header_timeout` 为 0 时分别回退 `read_timeout`（与 Go 一致），负值禁用。
+- 升级为 WebSocket 后 HTTP deadline 清除：101 写只受
+  `websocket_handshake_timeout`（>0）约束，帧阶段使用
+  `websocket_read_timeout` / `websocket_write_timeout`。
 
 ### 5.2 HTTP/2
 
@@ -572,9 +603,19 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   DATA 同样处理；否则 `RST(ENHANCE_YOUR_CALM)`。该拒绝发生在 routing/middleware 之前。
 - Rapid Reset：并发 handler 上限 + 排队上限，溢出 GOAWAY(ENHANCE_YOUR_CALM)。
 - 收到对端 GOAWAY 时只停止新流，drain `last-stream-id` 以内的在途流后再关闭。
-- RFC 8441 extended CONNECT 默认开启；不做 server push。
+- RFC 8441 extended CONNECT 默认开启；不做 server push。升级握手失败是流错误
+  （RFC 9113 §5.4.2）：只对该流发 `RST_STREAM`，不关闭连接、不清空其他流的
+  排队输出；若对端完全不读，由连接级 `write_byte_timeout` 收尾。
 - PING 等同步控制帧直接在 read loop 内联处理，并每 256 帧 yield 一次，避免
   可读突发形成无界同步协程链。
+- 超时按 Go 的 per-stream 语义：`read_timeout` 从流创建起算，到点只让 body
+  读返回 `timed_out`，handler 继续运行；`write_timeout` 从流创建起算，到点
+  只对该流发 `RST_STREAM(INTERNAL_ERROR)`。`idle_timeout` 只在没有 open
+  stream 时计时，PING 不算活动，0 回退 H1 的 idle/read；最后一条流关闭时由
+  每连接的 `DeadlineQueue` 启动一次性定时器，稳态读不轮询。连接 writer 使用
+  `write_byte_timeout`（每次写出字节重新计时）。首个 SETTINGS 受
+  `first_settings_timeout`（默认 2s，net/http 固定值）约束；h2c upgrade 已经
+  打开 stream 1 时同样生效，直到收到首帧（必须是 SETTINGS）。
 
 ### 5.3 HTTP/3
 
@@ -608,7 +649,9 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 ### 5.5 TLS / ALPN
 
 - 服务端 TLS 默认最低 1.2（`TlsConfig::min_version`）；1.0/1.1 不允许。
-- 服务端握手默认 10s 超时（`TlsConfig::handshake_timeout`，≤ 0 禁用）。
+- 服务端握手超时：`TlsConfig::handshake_timeout` 为 0 时按 Go 取
+  `H1Limits` 中 `read_header_timeout` / `read_timeout` / `write_timeout`
+  的最小正值；显式正值覆盖，负值禁用。
 - TCP TLS ALPN 由 `TlsConfig::alpn_http2` 决定：开启时 `h2` + `http/1.1`，
   默认只有 `http/1.1`；QUIC 固定 `h3`。
 - mTLS：`TlsConfig::mutual` + `ca_file`。
@@ -620,18 +663,29 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 
 | 项 | 默认 |
 |---|---|
-| `H1Limits::idle_timeout` | 120 s（≤ 0 禁用） |
-| `H1Limits::read_header_timeout` | 10 s |
-| `H1Limits::read_timeout` | 30 s |
-| `H1Limits::write_timeout` | 30 s |
+| `H1Limits::idle_timeout` | 120 s（keep-alive 等首 4 字节；0 回退 `read_timeout`，负值禁用） |
+| `H1Limits::read_header_timeout` | 10 s（0 回退 `read_timeout`，负值禁用） |
+| `H1Limits::read_timeout` | 30 s（请求开始起算的绝对 deadline；≤ 0 禁用） |
+| `H1Limits::write_timeout` | 0（从头读完起算的绝对 deadline；≤ 0 禁用） |
+| `H1Limits::write_byte_timeout` | 30 s（单次写无进展预算；≤ 0 禁用） |
+| `H1Limits::websocket_read_timeout` | 30 s（升级后；≤ 0 禁用） |
+| `H1Limits::websocket_write_timeout` | 30 s（升级后；≤ 0 禁用） |
+| `H1Limits::websocket_handshake_timeout` | 0（无 deadline；正值给 101 写一个新的绝对 deadline；负值禁用） |
 | `H1Limits::max_header_bytes` | 64 KiB（431） |
 | `H1Limits::max_body_bytes` | 64 MiB（413）；0 = 不限 |
 | `H1Limits::drain_limit_bytes` | 256 KiB |
 | `H1Limits::rst_avoidance_delay` | 500 ms（未读 body 时 half-close 后的等待） |
 | `H1Limits::websocket_max_message_bytes` | 16 MiB |
-| `H2Limits::idle_timeout` | 120 s（仅无 open stream 时；≤ 0 禁用） |
-| `H2Limits::read_timeout` | 30 s（升级为 WebSocket 的读；≤ 0 禁用） |
-| `H2Limits::write_timeout` | 30 s（≤ 0 禁用） |
+| `H2Limits::idle_timeout` | 120 s（仅无 open stream 时；PING 不算活动；0 回退 H1 idle/read，负值禁用） |
+| `H2Limits::read_timeout` | 30 s（每流从创建起算；到点 body 读 `timed_out`；≤ 0 禁用） |
+| `H2Limits::write_timeout` | 0（每流从创建起算；到点 `RST_STREAM(INTERNAL_ERROR)`；≤ 0 禁用） |
+| `H2Limits::write_byte_timeout` | 30 s（连接 writer 进度预算；≤ 0 禁用） |
+| `H2Limits::read_idle_timeout` | 0（服务端 PING 健康检查预留；当前未接线） |
+| `H2Limits::ping_timeout` | 15 s（同上，预留） |
+| `H2Limits::first_settings_timeout` | 2 s |
+| `H2Limits::websocket_read_timeout` | 30 s |
+| `H2Limits::websocket_write_timeout` | 30 s |
+| `H2Limits::websocket_handshake_timeout` | 0（无 deadline；正值给升级响应一个新的绝对 deadline；负值禁用） |
 | `H2Limits::max_concurrent_streams` | 200 |
 | `H2Limits::max_frame_size` | 16384 |
 | `H2Limits::initial_window` | 1 MiB（单流接收窗口；RFC 默认 65535） |
@@ -641,6 +695,9 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 | `H2Limits::body_queue_frames` | 16 |
 | `H2Limits::websocket_compression` | false |
 | `H2Limits::websocket_max_message_bytes` | 16 MiB（0 使用默认值） |
+| `H3Limits::read_timeout` | 30 s（每流 body；≤ 0 禁用） |
+| `H3Limits::write_timeout` | 0（每流响应；≤ 0 禁用） |
+| `H3Limits::write_byte_timeout` | 30 s（无 ACK 进展预算；≤ 0 禁用） |
 | `H3Limits::max_header_bytes` | 64 KiB |
 | `H3Limits::max_body_bytes` | 64 MiB |
 | `H3Limits::max_concurrent_streams` | 200 |
@@ -714,7 +771,7 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（571 个 `TEST_CASE`，59,760 断言） |
+| `unit` | fast | Catch2 单测（586 个 `TEST_CASE`） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |
@@ -798,11 +855,12 @@ test/fuzz/run.sh --libfuzzer --time 60
 ### 7.5 CI
 
 `.github/workflows/ci.yml`：`xmake f -y -m release`，然后
-`test/run.sh --suites unit,e2e,openapi,client-diff,server-diff,0rtt,concurrency
---jobs "$XMAKE_JOBS" --parallel 3`，再跑 `test/fuzz/run.sh`（默认 20k 次/目标的
-ASan/UBSan 确定性变异 smoke，不是 libFuzzer campaign）。CI 不跑外部
-conformance/stress、sanitizer 套件、coverage、libFuzzer、format check、
-clang-tidy、CMake 构建。
+`test/run.sh --suites unit,e2e --jobs "$XMAKE_JOBS" --parallel 1`，再跑
+`test/fuzz/run.sh`（默认 20k 次/目标的 ASan/UBSan 确定性变异 smoke，不是
+libFuzzer campaign）。`openapi` / `client-diff` / `server-diff` / `0rtt` /
+`concurrency` 不在 CI 中，需要用 `test/run.sh` 手工运行或放进专用 job。
+CI 不跑外部 conformance/stress、sanitizer 套件、coverage、libFuzzer、
+format check、clang-tidy、CMake 构建。
 
 ---
 
@@ -861,6 +919,11 @@ clang-tidy、CMake 构建。
 14. `{param}` 不匹配空段；GET 隐含 HEAD；405/OPTIONS 的 `Allow` 规则。
 15. `Server` 成员析构顺序：io_context 先于 router/listeners/runtime 销毁。
 16. 客户端 `capy::any_stream` 按值接管流；按指针形式不得越过被指向对象。
+17. 超时是 Go 的绝对 deadline 语义：h1 keep-alive 先 `idle_timeout` 等 4 字节，
+    再 `read_header_timeout`；`read_timeout` 从请求开始覆盖头+body；
+    `write_timeout` 从头读完起算。h2 每流 read/write deadline 互不影响其他流；
+    h2 idle 只在无流时计时且 PING 不算活动。`write_byte_timeout` 是独立的
+    进度预算，不能退化为绝对 deadline。
 
 ---
 
@@ -897,6 +960,22 @@ clang-tidy、CMake 构建。
   `context.stop()` 强制停止。不要在 worker 线程上销毁 `Server`。
 - 启动后修改路由/中间件不受支持，且当前没有运行时拒绝（SRV-02）。
 - CMake 未纳入 CI；h3 需要显式 `SIMPLE_HTTP_ENABLE_HTTP3=ON`。
+- 超时默认值是本库的生产安全值，不是 Go 的默认值（Go 服务端默认全部为 0）。
+  需要逐字段对齐 Go 时使用 `H1Limits::go_defaults()` / `H2Limits::go_defaults()`。
+  注意 Go 的两个固定行为：h2 `idle_timeout == 0` 会继承 listener 的 H1
+  idle/read（`http2.ConfigureServer`，显式关闭用负值）；首个 SETTINGS 始终受
+  net/http 固定的 2s 约束，`go_defaults()` 不会关闭它。
+- h3 没有 Go `net/http` 的直接对应物，`H3Limits` 的 read/write 字段是
+  net/http per-stream 语义的映射，不是逐字段 parity。
+- 客户端 `response_header_timeout` 作用于 h1 与 h2（Go 的透明 h2 transport
+  通过 `http.Transport.ResponseHeaderTimeout` 生效），并约束流式
+  `open_stream` / `open_sse` 的响应头；它从请求体写完起算，不覆盖
+  `expect_continue_timeout` 的等待。流式整请求 timeout 用
+  `StreamOptions::request_timeout` / `SseOptions::request_timeout`：h1 在每次
+  I/O 上执行，h2 transport 用后台 timer 关闭，h3 流式未实现。
+- 超时是协作式的：Model A 单线程 executor 上，一个不 `co_await` 的
+  CPU-bound handler 会推迟 `DeadlineQueue` 的定时回调；h1 的写 deadline 仍在
+  写入口检查，不依赖定时器。
 - 详细的未决审查项与修复状态见 `REVIEW_FINDINGS.md`。
 
 ---

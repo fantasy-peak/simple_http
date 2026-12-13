@@ -13,17 +13,29 @@ namespace simple_http {
 
 // HTTP/1.x connection limits.
 struct H1Limits {
-    // Idle read timeout (Slowloris defense); <= 0 disables.
+    // Go IdleTimeout: keep-alive wait for the next request. On a reused
+    // connection the wait for the first four bytes is bounded by this value;
+    // only after those bytes arrive does read_header_timeout start.
+    // 0 falls back to read_timeout; negative disables.
     std::chrono::milliseconds idle_timeout{120000};
-    // Absolute deadline for reading one request head (Go ReadHeaderTimeout).
-    // <= 0 disables; it caps a byte-per-minute drip that resets idle_timeout.
+    // Go ReadHeaderTimeout: absolute deadline for reading one request head.
+    // On keep-alive it starts when the first four bytes of the next request
+    // have arrived. 0 falls back to read_timeout; negative disables.
     std::chrono::milliseconds read_header_timeout{10000};
-    // Absolute deadline for one request including its body (Go ReadTimeout).
-    // 0 disables; otherwise it also bounds an Expect:100-continue body read.
+    // Go ReadTimeout: absolute deadline for one whole request (head + body),
+    // starting when the request starts. On a reused connection the clock
+    // starts when the first bytes of the request arrive. 0/negative disables.
     std::chrono::milliseconds read_timeout{30000};
-    // Per-write budget for the response (Go-style WriteByteTimeout). A client
-    // that stops reading cannot pin the connection forever; <= 0 disables.
-    std::chrono::milliseconds write_timeout{30000};
+    // Go WriteTimeout: absolute deadline for the response, starting when the
+    // request head has been read. 0/negative disables. The old per-write
+    // budget moved to write_byte_timeout.
+    std::chrono::milliseconds write_timeout{0};
+    // Library extension (Go has no HTTP/1 equivalent): progress budget for
+    // handler-generated response writes; every byte written re-arms it.
+    // Protocol-generated 100-continue and error responses use write_timeout
+    // only, and the WebSocket 101 uses websocket_handshake_timeout, matching
+    // net/http/gorilla. 0/negative disables.
+    std::chrono::milliseconds write_byte_timeout{30000};
     std::size_t max_header_bytes = 64 * 1024;
     std::size_t max_body_bytes = 64 * 1024 * 1024;
     std::size_t drain_limit_bytes = 256 * 1024;
@@ -36,8 +48,75 @@ struct H1Limits {
     std::size_t websocket_max_message_bytes = 16 * 1024 * 1024;
     // Negotiate permessage-deflate on WebSocket upgrades.
     bool websocket_compression{false};
+    // WebSocket frame deadlines after a successful upgrade. HTTP deadlines do
+    // not carry across the protocol switch (Go clears them on hijack).
+    // <= 0 disables the corresponding deadline.
+    std::chrono::milliseconds websocket_read_timeout{30000};
+    std::chrono::milliseconds websocket_write_timeout{30000};
+    // Budget for writing the 101 upgrade response. net/http Hijack clears the
+    // HTTP deadlines; gorilla then applies a fresh absolute write deadline
+    // only when HandshakeTimeout > 0. 0/negative therefore means no deadline.
+    std::chrono::milliseconds websocket_handshake_timeout{0};
     // Rendered Alt-Svc value (RFC 7838); empty disables advertisement.
     std::string alt_svc;
+
+    // Go server.go readTimeout: a zero or negative ReadTimeout disables it.
+    [[nodiscard]] std::chrono::milliseconds effective_read_timeout() const noexcept {
+        return read_timeout.count() > 0 ? read_timeout : std::chrono::milliseconds{0};
+    }
+    // Go server.go readHeaderTimeout: zero falls back to ReadTimeout.
+    [[nodiscard]] std::chrono::milliseconds effective_read_header_timeout() const noexcept {
+        if (read_header_timeout.count() < 0) {
+            return std::chrono::milliseconds{0};
+        }
+        return read_header_timeout.count() > 0 ? read_header_timeout : effective_read_timeout();
+    }
+    // Go server.go idleTimeout: zero falls back to ReadTimeout.
+    [[nodiscard]] std::chrono::milliseconds effective_idle_timeout() const noexcept {
+        if (idle_timeout.count() < 0) {
+            return std::chrono::milliseconds{0};
+        }
+        return idle_timeout.count() > 0 ? idle_timeout : effective_read_timeout();
+    }
+    [[nodiscard]] std::chrono::milliseconds effective_write_timeout() const noexcept {
+        return write_timeout.count() > 0 ? write_timeout : std::chrono::milliseconds{0};
+    }
+    [[nodiscard]] std::chrono::milliseconds effective_write_byte_timeout() const noexcept {
+        return write_byte_timeout.count() > 0 ? write_byte_timeout : std::chrono::milliseconds{0};
+    }
+    [[nodiscard]] std::chrono::milliseconds effective_websocket_read_timeout() const noexcept {
+        return websocket_read_timeout.count() > 0 ? websocket_read_timeout : std::chrono::milliseconds{0};
+    }
+    [[nodiscard]] std::chrono::milliseconds effective_websocket_write_timeout() const noexcept {
+        return websocket_write_timeout.count() > 0 ? websocket_write_timeout : std::chrono::milliseconds{0};
+    }
+    // Go server.go tlsHandshakeTimeout: the minimum positive raw value of
+    // ReadHeaderTimeout, ReadTimeout and WriteTimeout; zero means unlimited.
+    [[nodiscard]] std::chrono::milliseconds effective_tls_handshake_timeout() const noexcept {
+        std::chrono::milliseconds result{0};
+        for (const auto value : {read_header_timeout, read_timeout, write_timeout}) {
+            if (value.count() <= 0) {
+                continue;
+            }
+            if (result.count() == 0 || value < result) {
+                result = value;
+            }
+        }
+        return result;
+    }
+
+    // Exact net/http defaults: every timeout disabled.
+    [[nodiscard]] static H1Limits go_defaults() {
+        H1Limits limits;
+        limits.idle_timeout = std::chrono::milliseconds{0};
+        limits.read_header_timeout = std::chrono::milliseconds{0};
+        limits.read_timeout = std::chrono::milliseconds{0};
+        limits.write_timeout = std::chrono::milliseconds{0};
+        limits.write_byte_timeout = std::chrono::milliseconds{0};
+        limits.websocket_read_timeout = std::chrono::milliseconds{0};
+        limits.websocket_write_timeout = std::chrono::milliseconds{0};
+        return limits;
+    }
 };
 
 // Upper bound on waiting for the peer's TLS close_notify during teardown. A
@@ -47,6 +126,8 @@ inline constexpr std::chrono::milliseconds tls_shutdown_timeout{500};
 
 inline constexpr std::int64_t h2_default_window = 65535;
 inline constexpr std::int64_t h2_kib = 1024;
+// Go's PingTimeout default when a read-idle health check is enabled.
+inline constexpr std::chrono::milliseconds h2_default_ping_timeout{15000};
 // Go's net/http server defaults its HTTP/2 receive windows to 1 MiB.
 inline constexpr std::int64_t h2_default_receive_window = h2_kib * h2_kib;
 inline constexpr std::uint32_t h2_default_max_frame_size = 16384;
@@ -60,12 +141,39 @@ inline constexpr std::size_t h2_outbound_low_water = 512 * 1024;
 
 // HTTP/2 connection limits.
 struct H2Limits {
-    // Idle timeout when no streams are open; <= 0 disables.
-    std::chrono::milliseconds idle_timeout{120000};
-    // Read deadline for an upgraded (WebSocket) stream; <= 0 disables.
+    // Go http.Server.ReadTimeout, applied per stream: absolute deadline for
+    // reading the request body, starting when the stream is created. On expiry
+    // body reads fail with timed_out; the handler keeps running. 0/negative
+    // disables.
     std::chrono::milliseconds read_timeout{30000};
-    // Per-write deadline for the outbound writer; <= 0 disables.
-    std::chrono::milliseconds write_timeout{30000};
+    // Go http.Server.WriteTimeout, applied per stream: absolute deadline for
+    // the response, starting when the stream is created. On expiry the stream
+    // is reset with INTERNAL_ERROR. 0/negative disables.
+    std::chrono::milliseconds write_timeout{0};
+    // Go http2.Server.WriteByteTimeout: connection writer progress timeout.
+    // Every byte written re-arms it. 0/negative disables.
+    std::chrono::milliseconds write_byte_timeout{30000};
+    // Go http2.Server.IdleTimeout: connection idle when no streams are open.
+    // PING frames are not activity. 0 falls back to the listener's H1
+    // idle/read timeout (Go ConfigureServer); negative disables.
+    std::chrono::milliseconds idle_timeout{120000};
+    // Go http2.Server.ReadIdleTimeout/PingTimeout: send a PING after this much
+    // silence and close when no ACK arrives within ping_timeout. 0 disables
+    // the health check; ping_timeout <= 0 uses net/http's fixed 15s default.
+    // Reserved: the server engine does not wire this yet (AGENTS.md §5.5).
+    std::chrono::milliseconds read_idle_timeout{0};
+    std::chrono::milliseconds ping_timeout{h2_default_ping_timeout};
+    // Go http2firstSettingsTimeout: wait for the client's first SETTINGS.
+    // 0 uses the 2s default.
+    std::chrono::milliseconds first_settings_timeout{2000};
+    // WebSocket frame deadlines after a successful RFC 8441 upgrade. HTTP
+    // per-stream deadlines do not carry across the protocol switch.
+    std::chrono::milliseconds websocket_read_timeout{30000};
+    std::chrono::milliseconds websocket_write_timeout{30000};
+    // Budget for writing the extended-CONNECT 200 response. HTTP stream
+    // deadlines are cleared across the switch, so 0/negative means no deadline
+    // and a positive value applies a fresh absolute write deadline.
+    std::chrono::milliseconds websocket_handshake_timeout{0};
     // Receive windows (RFC 9113 §6.9). These are credits, not buffers: memory
     // is only held for bytes the peer actually sent and the handler has not
     // read. `initial_window` bounds one stream's unconsumed body; it is
@@ -92,9 +200,60 @@ struct H2Limits {
     // Rendered Alt-Svc value; see H1Limits::alt_svc.
     std::string alt_svc;
 
+    [[nodiscard]] std::chrono::milliseconds effective_read_timeout() const noexcept {
+        return read_timeout.count() > 0 ? read_timeout : std::chrono::milliseconds{0};
+    }
+    [[nodiscard]] std::chrono::milliseconds effective_write_timeout() const noexcept {
+        return write_timeout.count() > 0 ? write_timeout : std::chrono::milliseconds{0};
+    }
+    [[nodiscard]] std::chrono::milliseconds effective_write_byte_timeout() const noexcept {
+        return write_byte_timeout.count() > 0 ? write_byte_timeout : std::chrono::milliseconds{0};
+    }
+    [[nodiscard]] std::chrono::milliseconds effective_idle_timeout() const noexcept {
+        return idle_timeout.count() > 0 ? idle_timeout : std::chrono::milliseconds{0};
+    }
+    [[nodiscard]] std::chrono::milliseconds effective_websocket_read_timeout() const noexcept {
+        return websocket_read_timeout.count() > 0 ? websocket_read_timeout : std::chrono::milliseconds{0};
+    }
+    [[nodiscard]] std::chrono::milliseconds effective_websocket_write_timeout() const noexcept {
+        return websocket_write_timeout.count() > 0 ? websocket_write_timeout : std::chrono::milliseconds{0};
+    }
+    [[nodiscard]] std::chrono::milliseconds effective_read_idle_timeout() const noexcept {
+        return read_idle_timeout.count() > 0 ? read_idle_timeout : std::chrono::milliseconds{0};
+    }
+    // net/http clamps any value below 1 to the 15s default.
+    [[nodiscard]] std::chrono::milliseconds effective_ping_timeout() const noexcept {
+        return ping_timeout.count() > 0 ? ping_timeout : h2_default_ping_timeout;
+    }
+    [[nodiscard]] std::chrono::milliseconds effective_first_settings_timeout() const noexcept {
+        if (first_settings_timeout.count() < 0) {
+            return std::chrono::milliseconds{0};
+        }
+        return first_settings_timeout.count() > 0 ? first_settings_timeout : std::chrono::milliseconds{2000};
+    }
+
     // Rapid Reset defense (CVE-2023-44487); 0 follows max_concurrent_streams.
     [[nodiscard]] std::size_t effective_max_queued_streams() const noexcept {
         return max_queued_streams != 0 ? max_queued_streams : max_concurrent_streams;
+    }
+
+    // net/http zero values. Note two fixed behaviors that are not "disabled":
+    // h2 IdleTimeout 0 inherits http.Server.IdleTimeout (or ReadTimeout, see
+    // http2.ConfigureServer), and net/http always arms its fixed 2s
+    // first-SETTINGS guard. To disable h2 idle regardless of the h1 listener,
+    // use a negative value.
+    [[nodiscard]] static H2Limits go_defaults() {
+        H2Limits limits;
+        limits.idle_timeout = std::chrono::milliseconds{0};
+        limits.read_timeout = std::chrono::milliseconds{0};
+        limits.write_timeout = std::chrono::milliseconds{0};
+        limits.write_byte_timeout = std::chrono::milliseconds{0};
+        limits.read_idle_timeout = std::chrono::milliseconds{0};
+        limits.first_settings_timeout = std::chrono::milliseconds{0}; // fixed 2s, as net/http
+        limits.ping_timeout = std::chrono::milliseconds{0};           // default 15s, as net/http
+        limits.websocket_read_timeout = std::chrono::milliseconds{0};
+        limits.websocket_write_timeout = std::chrono::milliseconds{0};
+        return limits;
     }
 };
 
@@ -102,10 +261,28 @@ struct H3Limits {
     std::size_t max_header_bytes{64 * 1024};
     std::size_t max_body_bytes{64ull * 1024 * 1024};
 
+    // Per-stream HTTP deadlines. net/http has no HTTP/3 server, so these map
+    // its per-stream semantics onto QUIC streams: read_timeout is absolute for
+    // the request body, write_timeout is absolute for the response, and
+    // write_byte_timeout bounds a stalled outbound queue. 0/negative disables.
+    std::chrono::milliseconds read_timeout{30000};
+    std::chrono::milliseconds write_timeout{0};
+    std::chrono::milliseconds write_byte_timeout{30000};
+
     // Rapid Reset (CVE-2023-44487) defense: concurrent handlers and the
     // dispatch queue waiting for a slot.
     std::uint32_t max_concurrent_streams{200};
     std::size_t max_queued_streams{0};
+
+    [[nodiscard]] std::chrono::milliseconds effective_read_timeout() const noexcept {
+        return read_timeout.count() > 0 ? read_timeout : std::chrono::milliseconds{0};
+    }
+    [[nodiscard]] std::chrono::milliseconds effective_write_timeout() const noexcept {
+        return write_timeout.count() > 0 ? write_timeout : std::chrono::milliseconds{0};
+    }
+    [[nodiscard]] std::chrono::milliseconds effective_write_byte_timeout() const noexcept {
+        return write_byte_timeout.count() > 0 ? write_byte_timeout : std::chrono::milliseconds{0};
+    }
 
     // 0 follows max_concurrent_streams.
     [[nodiscard]] std::size_t effective_max_queued_streams() const noexcept {

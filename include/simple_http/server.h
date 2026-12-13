@@ -68,9 +68,11 @@ struct TlsConfig {
     // after the fields above and before the listener starts. Exists so a
     // consumer can reach tls_context knobs this struct does not model.
     std::function<void(corosio::tls_context &)> setup;
-    // Bound the server-side handshake; <= 0 disables. A peer that connects and
-    // sends nothing must not hold a connection slot forever.
-    std::chrono::milliseconds handshake_timeout{10000};
+    // Explicit TLS handshake override. 0 derives the budget from the
+    // listener's H1Limits (Go's min positive ReadHeaderTimeout/ReadTimeout/
+    // WriteTimeout); negative disables it. A peer that connects and sends
+    // nothing must not hold a connection slot forever.
+    std::chrono::milliseconds handshake_timeout{0};
 };
 
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
@@ -148,8 +150,10 @@ template <ByteStream Stream>
 capy::task<> plain_session(Stream stream, Router &router, const TcpListenerConfig &config, std::string peer,
                            corosio::io_context &context) {
     Result<std::string> head;
-    if (config.h1_limits.idle_timeout.count() > 0) {
-        head = co_await corosio::timeout(h2::detail::h2_read_preface_prefix(stream), config.h1_limits.idle_timeout);
+    // The preface sniff is the first request's header phase, not a keep-alive
+    // idle wait: bound it with ReadHeaderTimeout, as net/http does.
+    if (const auto sniff_timeout = config.h1_limits.effective_read_header_timeout(); sniff_timeout.count() > 0) {
+        head = co_await corosio::timeout(h2::detail::h2_read_preface_prefix(stream), sniff_timeout);
     } else {
         head = co_await h2::detail::h2_read_preface_prefix(stream);
     }
@@ -165,13 +169,25 @@ capy::task<> plain_session(Stream stream, Router &router, const TcpListenerConfi
     }
 }
 
+// A positive value is an explicit override; zero derives Go's minimum positive
+// listener budget; a negative value disables the deadline.
+inline std::chrono::milliseconds effective_handshake_timeout(const TlsConfig &tls, const H1Limits &limits) noexcept {
+    if (tls.handshake_timeout.count() > 0) {
+        return tls.handshake_timeout;
+    }
+    if (tls.handshake_timeout.count() == 0) {
+        return limits.effective_tls_handshake_timeout();
+    }
+    return std::chrono::milliseconds{0};
+}
+
 inline capy::task<> tls_session(corosio::tcp_socket socket, const corosio::tls_context &context, Router &router,
                                 const TcpListenerConfig &config, std::string peer, corosio::io_context &io_context) {
     corosio::openssl_stream tls(std::move(socket), context);
     Error ec{};
-    if (config.tls->handshake_timeout.count() > 0) {
-        auto [handshake_ec] =
-            co_await corosio::timeout(tls.handshake(corosio::tls_role::server), config.tls->handshake_timeout);
+    const auto handshake_timeout = effective_handshake_timeout(*config.tls, config.h1_limits);
+    if (handshake_timeout.count() > 0) {
+        auto [handshake_ec] = co_await corosio::timeout(tls.handshake(corosio::tls_role::server), handshake_timeout);
         ec = handshake_ec;
     } else {
         auto [handshake_ec] = co_await tls.handshake(corosio::tls_role::server);
@@ -676,6 +692,15 @@ class Server {
                                             ? PlaintextProtocols::Http2
                                             : (m_config.h2c ? PlaintextProtocols::Both : PlaintextProtocols::Http1);
             m_listeners.push_back(std::move(listener));
+        }
+        for (auto &listener : m_listeners) {
+            // Go's ConfigureServer: h2 IdleTimeout 0 falls back to the HTTP/1
+            // IdleTimeout, then to ReadTimeout.
+            if (listener.config.h2_limits.idle_timeout.count() == 0) {
+                const auto &h1 = listener.config.h1_limits;
+                listener.config.h2_limits.idle_timeout =
+                    h1.idle_timeout.count() != 0 ? h1.idle_timeout : h1.read_timeout;
+            }
         }
         for (std::size_t i = 0; i < m_listeners.size(); ++i) {
             if (m_listeners[i].config.name.empty()) {

@@ -106,6 +106,36 @@ config.listeners.push_back(simple_http::TcpListenerConfig{
 
 每个 listener 可带自己的 `H1Limits`、`H2Limits`、TLS、ALPN 与 socket 钩子。
 
+#### 超时
+
+服务端 deadline 遵循 Go `net/http` 的绝对时间语义：
+
+```cpp
+simple_http::H1Limits h1;
+h1.idle_timeout = std::chrono::seconds{120};        // keep-alive 等 Peek(4)
+h1.read_header_timeout = std::chrono::seconds{10};  // 仅请求头
+h1.read_timeout = std::chrono::seconds{30};         // 整个请求（头 + body）
+h1.write_timeout = std::chrono::milliseconds{0};    // 响应绝对 deadline（关闭）
+h1.write_byte_timeout = std::chrono::seconds{30};   // 单次写无进展预算
+// idle/header 为 0 时回退 read_timeout；负值禁用。
+
+simple_http::H2Limits h2;
+h2.read_timeout = std::chrono::seconds{30};         // 每流 body 读
+h2.write_timeout = std::chrono::milliseconds{0};    // 每流响应，到点 reset
+h2.write_byte_timeout = std::chrono::seconds{30};   // 连接 writer 进度
+h2.idle_timeout = std::chrono::seconds{120};        // 仅无 open stream 时
+```
+
+`H1Limits::go_defaults()` / `H2Limits::go_defaults()` 对齐 `net/http` 的 0
+默认值。有两个由 `net/http` 固定的行为：h2 `idle_timeout == 0` 会继承
+listener 的 H1 idle/read timeout（显式关闭用负值），首个 SETTINGS 始终受
+2s 约束。WebSocket 升级用 `H1Limits/H2Limits::websocket_handshake_timeout`：
+正值给升级响应一个**新的**绝对 deadline；0/负值表示无 deadline（gorilla
+默认；`net/http` 在 hijack 时清空 HTTP deadline）。帧阶段用
+`websocket_read_timeout` / `websocket_write_timeout`。
+`Response::set_read_deadline()` / `set_write_deadline()` 对应 Go 的
+`ResponseController`；`std::nullopt` 清除 deadline。
+
 #### TLS 与 HTTP/3
 
 ```cpp
@@ -157,6 +187,20 @@ int main() {
 重定向与 Go 一致：`Referer` 取自跳转前的 URL（HTTPS→HTTP 仅抑制自动推导值，
 显式设置的值逐跳保留）；`Authorization`/`Cookie` 以初始请求主机为基准，在目标
 主机相同或为其子域时保留，不比较 scheme 与端口。
+
+客户端超时对齐 Go：`ClientConfig::request_timeout` 是
+`http.Client.Timeout`（整个交换，含 body），`response_header_timeout` 是
+`Transport.ResponseHeaderTimeout`（h1 与透明 h2 都生效，同时约束
+`open_stream` / `open_sse` 的响应头；从请求体写完起算，不覆盖
+`ExpectContinueTimeout` 的等待），`expect_continue_timeout` 是
+`Transport.ExpectContinueTimeout`，`connect_timeout` /
+`tls_handshake_timeout` / `idle_connection_timeout` 分别对应拨号、TLS 与
+空闲连接池预算。持久 HTTP/2 会话另有 `read_idle_timeout` / `ping_timeout`
+（PING 健康检查）与 `write_byte_timeout`（writer 进度）。流式用
+`StreamOptions::request_timeout` / `SseOptions::request_timeout` 覆盖整个流；
+单次覆盖仍可用 `RequestBuilder::timeout(head, idle)`。
+`WebSocketOptions::handshake_timeout` 默认 45s，约束 upgrade 请求 + 101 响应；
+帧阶段使用 `read_timeout` / `write_timeout`。
 
 ### WebSocket
 

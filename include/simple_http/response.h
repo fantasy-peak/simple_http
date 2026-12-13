@@ -3,6 +3,7 @@
 // Coroutine-native response facade. Protocol framing lives in the concrete
 // sink (HTTP/1.x here); the facade only tracks status, headers and state.
 
+#include <chrono>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -11,9 +12,15 @@
 #include <utility>
 
 #include "simple_http/core/async_types.h"
+#include "simple_http/detail/deadline.h"
 #include "simple_http/proto/headers.h"
 
 namespace simple_http {
+
+// Go's ResponseController deadline: nullopt disables the deadline. A past
+// value fails the corresponding operation immediately. One canonical alias,
+// shared with the protocol engines.
+using detail::Deadline;
 
 class UpgradeCapability;
 
@@ -82,6 +89,12 @@ class ResponseSink {
     [[nodiscard]] virtual bool keep_alive() const noexcept = 0;
     virtual void close_after() noexcept = 0;
 
+    // Go's ResponseController.SetReadDeadline/SetWriteDeadline. Returning
+    // operation_not_supported lets a protocol that cannot express the deadline
+    // fail cleanly instead of silently ignoring it.
+    virtual Error set_read_deadline(Deadline) { return make_error_code(std::errc::operation_not_supported); }
+    virtual Error set_write_deadline(Deadline) { return make_error_code(std::errc::operation_not_supported); }
+
     // Non-null when this protocol can switch to a WebSocket or raw tunnel.
     [[nodiscard]] virtual UpgradeCapability *upgrade_capability() noexcept { return nullptr; }
 };
@@ -149,6 +162,18 @@ class Response {
     }
     void set_sink(ResponseSink &sink) noexcept { m_sink_override = &sink; }
     void reset_sink() noexcept { m_sink_override = nullptr; }
+
+    // Go's ResponseController. The deadline belongs to the current request or
+    // stream and can be changed while the handler runs; nullopt clears it.
+    Error set_read_deadline(Deadline deadline) { return sink().set_read_deadline(deadline); }
+    Error set_write_deadline(Deadline deadline) { return sink().set_write_deadline(deadline); }
+    Error set_deadline(Deadline deadline) {
+        // Apply both halves even if one fails: a sink may support only one
+        // direction, and a partial update must not hide the other side.
+        const Error read_ec = set_read_deadline(deadline);
+        const Error write_ec = set_write_deadline(deadline);
+        return read_ec ? read_ec : write_ec;
+    }
 
     capy::task<Error> send(std::string body) {
         if (m_started || m_bad_status || (m_status >= 100 && m_status < 200))

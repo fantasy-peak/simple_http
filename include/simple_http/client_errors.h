@@ -18,6 +18,7 @@ enum class ClientErrc {
     proxy_error,
     bad_url,
     zero_rtt_rejected,
+    websocket_handshake_timeout,
 };
 
 class ClientErrorCategory final : public std::error_category {
@@ -39,6 +40,8 @@ class ClientErrorCategory final : public std::error_category {
             return "bad url";
         case ClientErrc::zero_rtt_rejected:
             return "the server rejected the early data";
+        case ClientErrc::websocket_handshake_timeout:
+            return "websocket handshake timeout";
         }
         return "client error";
     }

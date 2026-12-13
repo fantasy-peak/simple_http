@@ -187,7 +187,7 @@ TEST_CASE("h2: GOAWAY drains streams at or below last-stream-id", "[h2][goaway]"
     });
 
     H2Limits limits;
-    limits.idle_timeout = std::chrono::milliseconds{0}; // rely on the GOAWAY poll
+    limits.idle_timeout = std::chrono::milliseconds{0}; // teardown is writer-driven after GOAWAY
     limits.write_timeout = std::chrono::seconds{2};
 
     corosio::io_context context{1};

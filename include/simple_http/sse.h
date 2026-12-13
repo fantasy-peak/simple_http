@@ -4,22 +4,26 @@
 // native and owns its (type-erased) HTTP/1.1 connection.
 
 #include <boost/capy/io/any_stream.hpp>
+#include <boost/corosio/timeout.hpp>
 
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "simple_http/client_stream.h"
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/http_version.h"
+#include "simple_http/detail/deadline.h"
 #include "simple_http/proto/headers.h"
 
 namespace simple_http {
@@ -35,6 +39,9 @@ struct SseOptions {
     Headers headers;
     std::string last_event_id;
     bool require_event_stream{true};
+    // Whole-stream deadline; 0 disables. A long-lived SSE caller should leave
+    // this at 0, like Go with http.Client.Timeout.
+    std::chrono::milliseconds request_timeout{0};
     // See StreamOptions::version.
     std::optional<HttpVersionPolicy> version{};
 };
@@ -186,9 +193,12 @@ class SseStream {
     enum class Mode { chunked, length, eof, none };
 
     SseStream(capy::any_stream stream, Mode mode, std::uint64_t length, int status, Headers headers,
-              std::string initial)
+              std::string initial, std::chrono::milliseconds request_timeout = {})
         : m_stream(std::move(stream)), m_mode(mode), m_remaining(length), m_status(status),
-          m_headers(std::move(headers)), m_raw(std::move(initial)) {}
+          m_headers(std::move(headers)), m_raw(std::move(initial)),
+          m_request_deadline(request_timeout.count() > 0 ? std::optional<std::chrono::steady_clock::time_point>(
+                                                               std::chrono::steady_clock::now() + request_timeout)
+                                                         : std::nullopt) {}
 
     // HTTP/2: a dedicated stream whose DATA frames supply the body. The head
     // must already be read; status/headers come from it.
@@ -247,6 +257,28 @@ class SseStream {
         bool eof{false};
     };
 
+    [[nodiscard]] bool request_expired() const noexcept {
+        return m_request_deadline.has_value() && *m_request_deadline <= std::chrono::steady_clock::now();
+    }
+
+    // Preserve the first I/O error (notably timed_out) instead of collapsing
+    // every short read into connection_reset/EOF.
+    [[nodiscard]] Error io_error() const { return m_io_error.value_or(make_error_code(std::errc::connection_reset)); }
+
+    capy::task<std::tuple<Error, std::size_t>> read_some(capy::mutable_buffer buffer) {
+        if (request_expired()) {
+            co_return std::tuple<Error, std::size_t>{make_error_code(std::errc::timed_out), 0};
+        }
+        if (!m_request_deadline.has_value()) {
+            co_return co_await m_stream->read_some(buffer);
+        }
+        auto [ec, n] = co_await corosio::timeout(m_stream->read_some(buffer), *m_request_deadline);
+        if (ec == capy::cond::timeout) {
+            co_return std::tuple<Error, std::size_t>{make_error_code(std::errc::timed_out), 0};
+        }
+        co_return std::tuple<Error, std::size_t>{ec, n};
+    }
+
     capy::task<Result<BodyChunk>> read_body() {
         if (m_transport) {
             auto [ec, result] = co_await m_transport->read_body();
@@ -286,7 +318,7 @@ class SseStream {
             co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(data), m_remaining == 0}};
         }
         std::array<char, 8192> buffer{};
-        auto [ec, n] = co_await m_stream->read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+        auto [ec, n] = co_await read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
         if (ec) {
             co_return Result<BodyChunk>{ec, {}};
         }
@@ -309,10 +341,10 @@ class SseStream {
             co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(data), false}};
         }
         std::array<char, 8192> buffer{};
-        auto [ec, n] = co_await m_stream->read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+        auto [ec, n] = co_await read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
         if (ec) {
             m_done = true;
-            co_return Result<BodyChunk>{Error{}, BodyChunk{{}, true}};
+            co_return Result<BodyChunk>{ec, {}};
         }
         if (n == 0) {
             m_done = true;
@@ -327,7 +359,7 @@ class SseStream {
                 const std::size_t line_end = m_raw.find("\r\n");
                 if (line_end == std::string::npos) {
                     if (!co_await fill_raw()) {
-                        co_return Result<BodyChunk>{make_error_code(std::errc::connection_reset), {}};
+                        co_return Result<BodyChunk>{io_error(), {}};
                     }
                     if (m_raw.size() > SseParser::max_framing_line_bytes) {
                         co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
@@ -353,7 +385,7 @@ class SseStream {
                     continue;
                 }
                 if (m_raw.empty() && !co_await fill_raw()) {
-                    co_return Result<BodyChunk>{make_error_code(std::errc::connection_reset), {}};
+                    co_return Result<BodyChunk>{io_error(), {}};
                 }
                 const std::size_t take =
                     static_cast<std::size_t>(std::min<std::uint64_t>(m_chunk_remaining, m_raw.size()));
@@ -365,7 +397,7 @@ class SseStream {
             if (m_chunk_phase == ChunkPhase::data_crlf) {
                 while (m_raw.size() < 2) {
                     if (!co_await fill_raw()) {
-                        co_return Result<BodyChunk>{make_error_code(std::errc::connection_reset), {}};
+                        co_return Result<BodyChunk>{io_error(), {}};
                     }
                 }
                 if (m_raw[0] != '\r' || m_raw[1] != '\n') {
@@ -380,7 +412,7 @@ class SseStream {
                 const std::size_t line_end = m_raw.find("\r\n");
                 if (line_end == std::string::npos) {
                     if (!co_await fill_raw()) {
-                        co_return Result<BodyChunk>{make_error_code(std::errc::connection_reset), {}};
+                        co_return Result<BodyChunk>{io_error(), {}};
                     }
                     if (m_raw.size() > SseParser::max_framing_line_bytes) {
                         co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
@@ -398,9 +430,16 @@ class SseStream {
     }
 
     capy::task<bool> fill_raw() {
+        if (m_io_error) {
+            co_return false;
+        }
         std::array<char, 8192> buffer{};
-        auto [ec, n] = co_await m_stream->read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
-        if (ec || n == 0) {
+        auto [ec, n] = co_await read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+        if (ec) {
+            m_io_error = ec;
+            co_return false;
+        }
+        if (n == 0) {
             co_return false;
         }
         m_raw.append(buffer.data(), n);
@@ -418,6 +457,8 @@ class SseStream {
     int m_status = 0;
     Headers m_headers;
     std::string m_raw;
+    detail::Deadline m_request_deadline;
+    std::optional<Error> m_io_error;
     SseParser m_parser;
     std::deque<SseEvent> m_queue;
     bool m_done = false;

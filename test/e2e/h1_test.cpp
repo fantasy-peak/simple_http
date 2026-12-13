@@ -311,11 +311,12 @@ int main() {
 
     server.stop();
 
-    // Idle timeout: a connection that sends nothing is closed, and it does not
-    // count as an active request.
+    // A fresh connection that sends no request is bounded by
+    // ReadHeaderTimeout (Go); IdleTimeout only applies between requests. It
+    // must not count as an active request.
     {
         coro::ServerConfig idle_config;
-        idle_config.h1_limits.idle_timeout = std::chrono::milliseconds(100);
+        idle_config.h1_limits.read_header_timeout = std::chrono::milliseconds(100);
         coro::Server idle_server(std::move(idle_config));
         if (auto ec = idle_server.start()) {
             std::fprintf(stderr, "idle server start failed: %s\n", ec.message().c_str());

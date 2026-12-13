@@ -6,9 +6,11 @@
 #include "../support/ws_test_support.h"
 
 #include <charconv>
+#include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -64,6 +66,31 @@ void register_routes(http::Router &router) {
         });
     }
 
+    // Responds without reading the request body, so a probe can keep the
+    // request stream open (full duplex) while the response completes.
+    for (const http::Method method : {http::Method::Get, http::Method::Head}) {
+        router.add(method, "/noread", [](http::Request &, http::Response &res) -> http::Task {
+            res.status(http::status::ok);
+            res.content_type("text/plain");
+            co_await res.send("ok");
+        });
+    }
+    router.add(http::Method::Get, "/big", [](http::Request &, http::Response &res) -> http::Task {
+        res.status(http::status::ok);
+        res.content_type("application/octet-stream");
+        co_await res.send(std::string(2u * 1024u * 1024u, 'x'));
+    });
+    router.add(http::Method::Get, "/wait", [](http::Request &req, http::Response &res) -> http::Task {
+        // Complete the response, then stay in the handler parked on the body:
+        // the stream remains open with out_eof set.
+        res.status(http::status::ok);
+        res.content_type("text/plain");
+        co_await res.send("ok");
+        auto [ec, body] = co_await req.body().read();
+        (void)ec;
+        (void)body;
+    });
+
     http::ws_test::ws(router, "/echo", [](http::Request &, http::WebSocket &ws) -> http::Task {
         for (;;) {
             auto [ec, message] = co_await ws.read();
@@ -99,6 +126,7 @@ corosio::endpoint any(std::uint16_t port) { return corosio::endpoint(corosio::ip
 int main() {
     std::signal(SIGINT, request_stop);
     std::signal(SIGTERM, request_stop);
+    http::set_log_sink(http::make_stderr_sink());
 
     http::ServerConfig sniff_cfg;
     sniff_cfg.listen = any(7788);
@@ -136,6 +164,12 @@ int main() {
     dual_cfg.quic.tls.certificate_chain_file = "./test/tls_certificates/server_cert.pem";
     dual_cfg.quic.tls.private_key_file = "./test/tls_certificates/server_key.pem";
     dual_cfg.quic.endpoint.connection.enable_zero_rtt = true;
+    if (const char *timeout = std::getenv("SIMPLE_HTTP_H3_WRITE_TIMEOUT_MS")) {
+        dual_cfg.quic.h3_limits.write_timeout = std::chrono::milliseconds{std::atoi(timeout)};
+    }
+    if (const char *timeout = std::getenv("SIMPLE_HTTP_H3_WRITE_BYTE_TIMEOUT_MS")) {
+        dual_cfg.quic.h3_limits.write_byte_timeout = std::chrono::milliseconds{std::atoi(timeout)};
+    }
     http::Server dual(dual_cfg);
     register_routes(dual.router());
     const bool dual_ok = !dual.start();

@@ -452,7 +452,10 @@ class PairPeer {
                     buffers.emplace_back();
                 }
             }
-            for (std::size_t i = 0; i < fds.size(); ++i) {
+            // A newly accepted fd has no entry in this round's polled array;
+            // only visit the connections that were actually polled.
+            const std::size_t polled_connections = polled.empty() ? 0 : polled.size() - 1;
+            for (std::size_t i = 0; i < fds.size() && i < polled_connections; ++i) {
                 if ((polled[i + 1].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
                     continue;
                 }

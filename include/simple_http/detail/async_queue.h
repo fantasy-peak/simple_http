@@ -5,6 +5,7 @@
 // await pop. `on_space` lets the producer refill from its paused-frame list.
 
 #include <boost/capy/ex/async_event.hpp>
+#include <boost/corosio/timeout.hpp>
 
 #include <cstddef>
 #include <deque>
@@ -15,6 +16,7 @@
 
 #include "simple_http/body.h"
 #include "simple_http/core/async_types.h"
+#include "simple_http/detail/deadline.h"
 
 namespace simple_http {
 
@@ -56,8 +58,22 @@ class ByteQueue {
     void set_on_consumed(std::function<void(std::size_t)> callback) { m_on_consumed = std::move(callback); }
     void set_on_space(std::function<void()> callback) { m_on_space = std::move(callback); }
 
+    // Go's HTTP/2 ReadTimeout: once the absolute deadline passes, the body is
+    // closed and every read fails, even if bytes are buffered. A future
+    // deadline (or nullopt) replaces the previous one and re-enables reads,
+    // matching ResponseController.SetReadDeadline.
+    void set_read_deadline(detail::Deadline deadline) {
+        m_deadline = deadline;
+        m_deadline_expired = detail::expired(deadline);
+        m_ready.set();
+    }
+
     [[nodiscard]] capy::task<Result<ReadResult>> pop() {
         for (;;) {
+            if (m_deadline_expired || detail::expired(m_deadline)) {
+                m_deadline_expired = true;
+                co_return Result<ReadResult>{make_error_code(std::errc::timed_out), {}};
+            }
             if (!m_items.empty()) {
                 std::string data = std::move(m_items.front());
                 m_items.pop_front();
@@ -76,9 +92,24 @@ class ByteQueue {
                 co_return Result<ReadResult>{Error{}, ReadResult::end()};
             }
             m_ready.clear();
-            auto [ec] = co_await m_ready.wait();
-            if (ec) {
-                co_return Result<ReadResult>{ec, {}};
+            if (m_deadline.has_value()) {
+                if (detail::expired(m_deadline)) {
+                    m_deadline_expired = true;
+                    co_return Result<ReadResult>{make_error_code(std::errc::timed_out), {}};
+                }
+                auto [ec] = co_await corosio::timeout(m_ready.wait(), *m_deadline);
+                if (ec == capy::cond::timeout) {
+                    m_deadline_expired = true;
+                    co_return Result<ReadResult>{make_error_code(std::errc::timed_out), {}};
+                }
+                if (ec) {
+                    co_return Result<ReadResult>{ec, {}};
+                }
+            } else {
+                auto [ec] = co_await m_ready.wait();
+                if (ec) {
+                    co_return Result<ReadResult>{ec, {}};
+                }
             }
         }
     }
@@ -88,6 +119,8 @@ class ByteQueue {
     std::size_t m_capacity;
     std::optional<Error> m_error;
     bool m_closed = false;
+    detail::Deadline m_deadline;
+    bool m_deadline_expired = false;
     capy::async_event m_ready;
     std::function<void(std::size_t)> m_on_consumed;
     std::function<void()> m_on_space;

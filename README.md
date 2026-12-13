@@ -108,6 +108,37 @@ config.listeners.push_back(simple_http::TcpListenerConfig{
 Each listener can carry its own `H1Limits`, `H2Limits`, TLS settings, ALPN and
 socket hooks.
 
+#### Timeouts
+
+Server deadlines follow Go `net/http`'s absolute-deadline model:
+
+```cpp
+simple_http::H1Limits h1;
+h1.idle_timeout = std::chrono::seconds{120};        // keep-alive wait for Peek(4)
+h1.read_header_timeout = std::chrono::seconds{10};  // head deadline only
+h1.read_timeout = std::chrono::seconds{30};         // whole request, head + body
+h1.write_timeout = std::chrono::milliseconds{0};    // absolute response deadline (off)
+h1.write_byte_timeout = std::chrono::seconds{30};   // no-progress write budget
+// 0 falls back to read_timeout for idle/header; negative disables.
+
+simple_http::H2Limits h2;
+h2.read_timeout = std::chrono::seconds{30};         // per stream, body reads fail
+h2.write_timeout = std::chrono::milliseconds{0};    // per stream, resets it on expiry
+h2.write_byte_timeout = std::chrono::seconds{30};   // connection writer progress
+h2.idle_timeout = std::chrono::seconds{120};        // only with no open stream
+```
+
+`H1Limits::go_defaults()` / `H2Limits::go_defaults()` match `net/http`'s zero
+values. Two behaviors are fixed by `net/http`: h2 `idle_timeout == 0` inherits
+the listener's H1 idle/read timeout (use a negative value to disable), and the
+first-SETTINGS guard is always 2s. The WebSocket upgrade uses
+`H1Limits/H2Limits::websocket_handshake_timeout`: a positive value applies a
+fresh absolute deadline to the upgrade response, while 0/negative means no
+deadline (gorilla's default; `net/http` clears the HTTP deadlines on hijack).
+`websocket_read_timeout` / `websocket_write_timeout` bound frames.
+`Response::set_read_deadline()` / `set_write_deadline()` mirror Go's
+`ResponseController`; `std::nullopt` clears the deadline.
+
 #### TLS and HTTP/3
 
 ```cpp
@@ -162,6 +193,23 @@ auto-derived value is suppressed on an HTTPS-to-HTTP downgrade, while an
 explicitly set one is carried across hops), and `Authorization`/`Cookie` are
 kept while the target host is the initial host or a subdomain of it — scheme
 and port are not compared.
+
+Client timeouts map to Go: `ClientConfig::request_timeout` is
+`http.Client.Timeout` (the whole exchange, including the body),
+`response_header_timeout` is `Transport.ResponseHeaderTimeout` (HTTP/1 and
+transparent HTTP/2; also bounds the `open_stream` / `open_sse` response head;
+it starts after the request body is written and does not cover the
+`ExpectContinueTimeout` wait), `expect_continue_timeout` is
+`Transport.ExpectContinueTimeout`, and
+`connect_timeout` / `tls_handshake_timeout` / `idle_connection_timeout`
+correspond to the dialer, TLS and idle-pool budgets. Persistent HTTP/2 sessions
+add `read_idle_timeout` / `ping_timeout` (PING health check) and
+`write_byte_timeout` (writer progress). For streaming, `StreamOptions::request_timeout`
+and `SseOptions::request_timeout` bound the whole stream; the per-request
+`RequestBuilder::timeout(head, idle)` remains a finer-grained override.
+`WebSocketOptions::handshake_timeout` defaults to 45s and bounds the upgrade
+request plus the 101 response; frame deadlines are `read_timeout` /
+`write_timeout`.
 
 ### WebSocket
 

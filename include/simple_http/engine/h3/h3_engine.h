@@ -53,6 +53,8 @@
 #include "simple_http/core/types.h"
 #include "simple_http/core/version.h"
 #include "simple_http/detail/async_queue.h"
+#include "simple_http/detail/deadline.h"
+#include "simple_http/detail/deadline_queue.h"
 #include "simple_http/engine/h3/h3_callbacks.h"
 #include "simple_http/engine/h3/h3_settings.h"
 #include "simple_http/engine/h3/h3_stream.h"
@@ -65,8 +67,15 @@
 #include <boost/capy/ex/async_event.hpp>
 #include <boost/corosio/endpoint.hpp>
 #include <boost/corosio/io_context.hpp>
+#include <boost/corosio/timeout.hpp>
 
 namespace simple_http::h3 {
+
+using simple_http::detail::Deadline;
+using simple_http::detail::deadline_after;
+using simple_http::detail::DeadlineQueue;
+using simple_http::detail::expired;
+using simple_http::detail::operation_deadline;
 
 // HTTP/3 error codes, spelled as nghttp3 spells them.
 inline constexpr std::uint64_t kH3InternalError = NGHTTP3_H3_INTERNAL_ERROR;
@@ -97,6 +106,8 @@ class H3Sink final : public ResponseSink {
     [[nodiscard]] bool head_request() const noexcept override { return m_head_request; }
     [[nodiscard]] bool keep_alive() const noexcept override;
     void close_after() noexcept override {}
+    Error set_read_deadline(Deadline deadline) override;
+    Error set_write_deadline(Deadline deadline) override;
 
   private:
     std::weak_ptr<H3Engine> m_engine;
@@ -106,6 +117,8 @@ class H3Sink final : public ResponseSink {
 };
 
 class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Protocol, public H3CallbackSink {
+    friend class H3Sink;
+
   public:
     using Stream = H3Stream;
     using StreamPtr = std::shared_ptr<Stream>;
@@ -114,12 +127,17 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         : m_conn(std::move(connection)), m_context(m_conn->get_executor()), m_limits(std::move(limits)) {
         const corosio::endpoint peer = m_conn->peer().to_corosio();
         m_peer = peer.address().to_string();
+        m_deadlines = std::make_shared<DeadlineQueue>(m_context);
+        m_deadlines->start();
     }
 
     H3Engine(const H3Engine &) = delete;
     H3Engine &operator=(const H3Engine &) = delete;
 
     ~H3Engine() override {
+        if (m_deadlines) {
+            m_deadlines->stop();
+        }
         if (m_h3 != nullptr)
             nghttp3_conn_del(m_h3);
     }
@@ -146,6 +164,8 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
                                       std::optional<std::size_t> content_length, bool bodyless) {
         if (!m_alive || h3() == nullptr)
             co_return make_error_code(std::errc::not_connected);
+        if (auto ec = check_stream_write_deadline(stream_id))
+            co_return ec;
         auto it = m_streams.find(stream_id);
         if (it == m_streams.end() || it->second->out_aborted)
             co_return make_error_code(std::errc::not_connected);
@@ -205,18 +225,37 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         for (;;) {
             if (!m_alive || h3() == nullptr)
                 co_return make_error_code(std::errc::not_connected);
+            if (auto ec = check_stream_write_deadline(stream_id))
+                co_return ec;
             auto it = m_streams.find(stream_id);
             if (it == m_streams.end())
                 co_return make_error_code(std::errc::not_connected);
-            Stream &stream = *it->second;
+            // The wait below can be cancelled by a timeout whose continuation
+            // is posted to the executor; the read loop may erase this stream
+            // before that continuation runs. Own it across the suspension.
+            StreamPtr held = it->second;
+            Stream &stream = *held;
             if (stream.out_aborted)
                 co_return make_error_code(std::errc::operation_canceled);
             if (stream.out_bytes <= kOutHighWatermark)
                 break;
             stream.out_space.clear();
-            auto [ec] = co_await stream.out_space.wait();
-            if (ec)
-                co_return make_error_code(std::errc::operation_canceled);
+            const Deadline deadline =
+                operation_deadline(stream.write_deadline, m_limits.effective_write_byte_timeout());
+            if (!deadline.has_value()) {
+                auto [ec] = co_await stream.out_space.wait();
+                if (ec)
+                    co_return make_error_code(std::errc::operation_canceled);
+            } else {
+                auto [ec] = co_await corosio::timeout(stream.out_space.wait(), *deadline);
+                if (ec == capy::cond::timeout) {
+                    stream.write_timed_out = true;
+                    reset_stream(stream_id, kH3InternalError);
+                    co_return make_error_code(std::errc::timed_out);
+                }
+                if (ec)
+                    co_return make_error_code(std::errc::operation_canceled);
+            }
         }
 
         auto it = m_streams.find(stream_id);
@@ -232,8 +271,14 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
 
         stream.out_bytes += data.size();
         stream.out_q.emplace_back(data);
-        if (last)
+        if (last) {
             stream.out_eof = true;
+            // The response is complete; later write-timeout checks have
+            // nothing left to reset, but unacknowledged bytes still need a
+            // progress bound.
+            cancel_stream_write_timer(stream);
+            arm_ack_progress_timer(stream_id, stream);
+        }
         // nghttp3 stopped asking for this stream when it found nothing ready;
         // enqueueing is what resumes it.
         (void)nghttp3_conn_resume_stream(m_h3, stream_id);
@@ -244,6 +289,9 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
     capy::task<Error> submit_trailers(std::int64_t stream_id, Headers trailers) {
         if (!m_alive || h3() == nullptr) {
             co_return make_error_code(std::errc::not_connected);
+        }
+        if (auto ec = check_stream_write_deadline(stream_id)) {
+            co_return ec;
         }
         auto it = m_streams.find(stream_id);
         if (it == m_streams.end() || it->second->out_aborted) {
@@ -268,6 +316,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
 
         stream.trailers_pending = true;
         stream.out_eof = true;
+        arm_ack_progress_timer(stream_id, stream);
         if (nghttp3_conn_submit_trailers(m_h3, stream_id, nva.data(), nva.size()) != 0) {
             SIMPLE_HTTP_ERROR_LOG("h3: submit_trailers failed (stream={})", stream_id);
             reset_stream(stream_id, kH3InternalError);
@@ -602,6 +651,9 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
             reject_stream(stream_id, stream, kH3MessageError);
             return;
         }
+        // Per-stream deadlines start when the request head is complete, like
+        // Go's HTTP/2 processHeaders path.
+        arm_stream_deadlines(stream_id, stream);
         if (fin) {
             stream.request_complete = true;
             if (stream.body)
@@ -685,6 +737,14 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         }
         if (stream.out_bytes <= kOutLowWatermark)
             stream.out_space.set();
+        if (stream.out_eof) {
+            if (stream.out_bytes == 0) {
+                cancel_ack_progress_timer(stream);
+            } else {
+                // Every ACK is progress; restart the no-progress budget.
+                arm_ack_progress_timer(stream_id, stream);
+            }
+        }
     }
 
     void on_stop_sending(std::int64_t stream_id, std::uint64_t app_error_code) noexcept override {
@@ -994,6 +1054,141 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         m_dispatch_wake.set();
     }
 
+    void arm_stream_deadlines(std::int64_t stream_id, Stream &stream) {
+        stream.read_deadline = deadline_after(m_limits.effective_read_timeout());
+        if (stream.body) {
+            stream.body->set_read_deadline(stream.read_deadline);
+        }
+        stream.write_deadline = deadline_after(m_limits.effective_write_timeout());
+        schedule_stream_write_timer(stream_id, stream);
+    }
+
+    void schedule_stream_write_timer(std::int64_t stream_id, Stream &stream) {
+        if (!stream.write_deadline || !m_deadlines) {
+            return;
+        }
+        std::weak_ptr<H3Engine> weak = weak_from_this();
+        stream.write_timer = m_deadlines->schedule(*stream.write_deadline, [weak, stream_id] {
+            if (auto self = weak.lock()) {
+                self->on_stream_write_timeout(stream_id);
+            }
+        });
+    }
+
+    void cancel_stream_write_timer(Stream &stream) {
+        if (m_deadlines && stream.write_timer != 0) {
+            m_deadlines->cancel(stream.write_timer);
+            stream.write_timer = 0;
+        }
+    }
+
+    // After the response reaches nghttp3, the only remaining progress signal is
+    // peer ACKs. Bound the wait so write_byte_timeout also covers small bodies
+    // that never hit the backpressure watermark.
+    void arm_ack_progress_timer(std::int64_t stream_id, Stream &stream) {
+        if (!m_deadlines || m_limits.effective_write_byte_timeout().count() <= 0) {
+            return;
+        }
+        if (!stream.out_eof || stream.out_bytes == 0) {
+            return;
+        }
+        cancel_ack_progress_timer(stream);
+        const Deadline deadline = deadline_after(m_limits.effective_write_byte_timeout());
+        if (!deadline.has_value()) {
+            return;
+        }
+        std::weak_ptr<H3Engine> weak = weak_from_this();
+        stream.ack_timer = m_deadlines->schedule(*deadline, [weak, stream_id] {
+            if (auto self = weak.lock()) {
+                self->on_ack_progress_timeout(stream_id);
+            }
+        });
+    }
+
+    void cancel_ack_progress_timer(Stream &stream) {
+        if (m_deadlines && stream.ack_timer != 0) {
+            m_deadlines->cancel(stream.ack_timer);
+            stream.ack_timer = 0;
+        }
+    }
+
+    void on_ack_progress_timeout(std::int64_t stream_id) {
+        auto it = m_streams.find(stream_id);
+        if (it == m_streams.end()) {
+            return;
+        }
+        Stream &stream = *it->second;
+        stream.ack_timer = 0;
+        if (stream.reset || !stream.out_eof || stream.out_bytes == 0) {
+            return;
+        }
+        SIMPLE_HTTP_ERROR_LOG("h3: no ACK progress, closing connection (stream={}, unacked={})", stream_id,
+                              stream.out_bytes);
+        stream.write_timed_out = true;
+        // A post-FIN stream reset cannot be expressed on the wire, and a peer
+        // that is not acknowledging data has effectively lost the connection.
+        m_conn->close(kH3InternalError, "no ACK progress");
+    }
+
+    void on_stream_write_timeout(std::int64_t stream_id) {
+        auto it = m_streams.find(stream_id);
+        // out_eof means the response already reached nghttp3; a write timeout
+        // must not reset a completed response or fail the handler's body read.
+        if (it == m_streams.end() || it->second->reset || it->second->end_stream_sent || it->second->out_eof) {
+            return;
+        }
+        it->second->write_timer = 0;
+        it->second->write_timed_out = true;
+        reset_stream(stream_id, kH3InternalError);
+    }
+
+    Error check_stream_write_deadline(std::int64_t stream_id) {
+        auto it = m_streams.find(stream_id);
+        if (it == m_streams.end()) {
+            return make_error_code(std::errc::not_connected);
+        }
+        if (it->second->write_timed_out) {
+            return make_error_code(std::errc::timed_out);
+        }
+        if (it->second->out_aborted) {
+            return make_error_code(std::errc::operation_canceled);
+        }
+        if (expired(it->second->write_deadline)) {
+            it->second->write_timed_out = true;
+            reset_stream(stream_id, kH3InternalError);
+            return make_error_code(std::errc::timed_out);
+        }
+        return Error{};
+    }
+
+    Error set_stream_read_deadline(std::int64_t stream_id, Deadline deadline) {
+        auto it = m_streams.find(stream_id);
+        if (it == m_streams.end()) {
+            return make_error_code(std::errc::not_connected);
+        }
+        it->second->read_deadline = deadline;
+        if (it->second->body) {
+            it->second->body->set_read_deadline(deadline);
+        }
+        return Error{};
+    }
+
+    Error set_stream_write_deadline(std::int64_t stream_id, Deadline deadline) {
+        auto it = m_streams.find(stream_id);
+        if (it == m_streams.end()) {
+            return make_error_code(std::errc::not_connected);
+        }
+        cancel_stream_write_timer(*it->second);
+        it->second->write_deadline = deadline;
+        if (expired(deadline)) {
+            it->second->write_timed_out = true;
+            reset_stream(stream_id, kH3InternalError);
+            return Error{};
+        }
+        schedule_stream_write_timer(stream_id, *it->second);
+        return Error{};
+    }
+
     void reset_stream(std::int64_t stream_id, std::uint64_t app_error_code) {
         auto it = m_streams.find(stream_id);
         if (it == m_streams.end())
@@ -1002,10 +1197,14 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         stream.end_stream_sent = true;
         stream.reset = true;
         stream.out_aborted = true;
-        // A locally generated reset must wake a handler parked in Body::read(),
-        // exactly like cancel_stream() and the peer-initiated paths do.
+        cancel_stream_write_timer(stream);
+        cancel_ack_progress_timer(stream);
+        // A locally generated reset must wake a handler parked in Body::read()
+        // or on outbound backpressure, exactly like cancel_stream() and the
+        // peer-initiated paths do.
         if (stream.body)
             stream.body->fail(make_error_code(std::errc::operation_canceled));
+        stream.out_space.set();
         m_conn->reset_stream(stream_id, app_error_code);
     }
 
@@ -1085,6 +1284,8 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
             return;
         drop_queued(stream_id);
         StreamPtr stream = std::move(it->second);
+        cancel_stream_write_timer(*stream);
+        cancel_ack_progress_timer(*stream);
         m_streams.erase(it);
         release_unread_body(*stream);
         stream->out_aborted = true;
@@ -1121,6 +1322,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
     std::shared_ptr<quic::QuicConnection> m_conn;
     corosio::io_context &m_context;
     H3Limits m_limits;
+    std::shared_ptr<DeadlineQueue> m_deadlines;
     Router *m_router{nullptr};
     std::string m_peer;
     std::function<void()> m_done;
@@ -1193,6 +1395,22 @@ inline capy::task<Error> H3Sink::finish_body(std::string_view last, Headers trai
 inline bool H3Sink::keep_alive() const noexcept {
     auto engine = m_engine.lock();
     return engine && engine->alive();
+}
+
+inline Error H3Sink::set_read_deadline(Deadline deadline) {
+    auto engine = m_engine.lock();
+    if (!engine) {
+        return make_error_code(std::errc::not_connected);
+    }
+    return engine->set_stream_read_deadline(m_stream_id, deadline);
+}
+
+inline Error H3Sink::set_write_deadline(Deadline deadline) {
+    auto engine = m_engine.lock();
+    if (!engine) {
+        return make_error_code(std::errc::not_connected);
+    }
+    return engine->set_stream_write_deadline(m_stream_id, deadline);
 }
 
 // --- handler coroutine -----------------------------------------------------

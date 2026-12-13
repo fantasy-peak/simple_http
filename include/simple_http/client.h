@@ -11,6 +11,7 @@
 #include <boost/capy/ex/async_event.hpp>
 #include <boost/capy/ex/async_mutex.hpp>
 #include <boost/capy/ex/run_async.hpp>
+#include <boost/capy/io/write.hpp>
 #include <boost/corosio/timeout.hpp>
 
 #include <algorithm>
@@ -47,9 +48,11 @@
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/http_version.h"
+#include "simple_http/core/limits.h"
 #include "simple_http/core/resolve.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/url_parse.h"
+#include "simple_http/detail/deadline.h"
 #include "simple_http/detail/h1_head_read.h"
 #include "simple_http/detail/stream_util.h"
 #include "simple_http/engine/h1/h1_parser.h"
@@ -116,6 +119,14 @@ struct ClientConfig {
     std::chrono::milliseconds retry_initial_backoff{0};
     // Whole-request deadline (0 = disabled). Go's http.Client.Timeout.
     std::chrono::milliseconds request_timeout{0};
+    // Go Transport.ResponseHeaderTimeout: after the request body is written,
+    // how long to wait for the response head. Applies to HTTP/1 and
+    // transparent HTTP/2, and does not cover the ExpectContinueTimeout wait.
+    // 0 disables.
+    std::chrono::milliseconds response_header_timeout{0};
+    // Go Transport.ExpectContinueTimeout: wait this long for 100 Continue,
+    // then send the body anyway. 0 sends immediately.
+    std::chrono::milliseconds expect_continue_timeout{1000};
     // Connect budget: resolution, TCP connect and a proxy handshake. Go's
     // default Dialer.Timeout is 30s; 0 disables it.
     std::chrono::milliseconds connect_timeout{30000};
@@ -135,6 +146,15 @@ struct ClientConfig {
     std::size_t max_connections_per_host = 0;
     // Idle timeout (Go IdleConnTimeout = 90s); 0 = never expires.
     std::chrono::milliseconds idle_connection_timeout{90000};
+    // Go h2 Transport.ReadIdleTimeout: after this much silence on a persistent
+    // HTTP/2 connection, send a PING health check. 0 disables.
+    std::chrono::milliseconds read_idle_timeout{0};
+    // Go h2 Transport.PingTimeout: close the session when a health-check PING
+    // is not acknowledged within this budget. 0 uses the 15s default.
+    std::chrono::milliseconds ping_timeout{h2_default_ping_timeout};
+    // Go h2 Transport.WriteByteTimeout: a connection write that makes no
+    // progress for this long fails. Every positive write re-arms it.
+    std::chrono::milliseconds write_byte_timeout{0};
     // Global idle cap with LRU eviction (Go MaxIdleConns = 100; 0 = unlimited).
     std::size_t max_idle_connections = 100;
     // SO_KEEPALIVE on client connections.
@@ -154,6 +174,13 @@ struct ClientConfig {
     // allow_zero_rtt) when a ticket from this Client's cache can be resumed.
     bool h3_enable_zero_rtt = true;
 };
+
+// Head budget for the streaming entry points (open_stream/open_sse): the same
+// ResponseHeaderTimeout as read_h1_response, never longer than the whole-request
+// timeout. 0 when both are disabled.
+inline std::chrono::milliseconds effective_stream_head_timeout(const ClientConfig &config) noexcept {
+    return detail::min_positive(config.response_header_timeout, config.request_timeout);
+}
 
 struct ClientResponse {
     int status = 0;
@@ -498,7 +525,7 @@ inline Error build_h1_request(std::string &request, Method method, std::string_v
 template <ByteStream Stream>
 capy::task<Result<ClientResponse>> read_h1_response(Stream &stream, Method method, const ClientConfig &config,
                                                     const RequestOptions &options, std::string initial = {},
-                                                    bool *reusable = nullptr) {
+                                                    bool *reusable = nullptr, Deadline absolute_head_deadline = {}) {
     if (reusable != nullptr) {
         *reusable = false;
     }
@@ -506,8 +533,12 @@ capy::task<Result<ClientResponse>> read_h1_response(Stream &stream, Method metho
     if (!initial.empty()) {
         parser.feed(initial);
     }
-    const H1HeadReadOptions head_options{
-        .max_header_bytes = config.max_header_bytes, .head_timeout = options.head_timeout, .skip_informational = true};
+    const auto effective_head_timeout =
+        options.head_timeout.count() > 0 ? options.head_timeout : config.response_header_timeout;
+    const H1HeadReadOptions head_options{.max_header_bytes = config.max_header_bytes,
+                                         .head_timeout = effective_head_timeout,
+                                         .absolute_deadline = absolute_head_deadline,
+                                         .skip_informational = true};
     if (const auto head_ec = co_await read_h1_response_head(stream, parser, head_options)) {
         co_return Result<ClientResponse>{head_ec, {}};
     }
@@ -666,6 +697,10 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
         // head budget covers only the wait for this event; the body has its own
         // per-read idle budget.
         capy::async_event response_started;
+        // Absolute ResponseHeaderTimeout for the whole head phase. The writer
+        // arms it while waiting for the first byte; the reader hands it to the
+        // head parser so the budget is not restarted midway.
+        Deadline head_deadline;
         ClientResponse response;
         Error error;
         std::size_t written = 0;
@@ -734,8 +769,9 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
             auto job = m_job;
             job->response_started.set();
             bool reusable = false;
-            auto [response_ec, response] = co_await read_h1_response(*m_stream, job->method, m_config, job->options,
-                                                                     std::string(buffer.data(), n), &reusable);
+            auto [response_ec, response] =
+                co_await read_h1_response(*m_stream, job->method, m_config, job->options, std::string(buffer.data(), n),
+                                          &reusable, job->head_deadline);
             job->response = std::move(response);
             m_awaiting_response = false;
             m_last_used = std::chrono::steady_clock::now();
@@ -792,10 +828,15 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
             job->fully_written = true;
             // The head budget only covers the wait for the first response
             // bytes; `read_h1_response` applies it to the rest of the head and
-            // `idle_timeout` to the body. Waiting on `done` here would make the
-            // head budget bound the whole response body.
-            if (job->options.head_timeout.count() > 0) {
-                auto [ec] = co_await corosio::timeout(job->response_started.wait(), job->options.head_timeout);
+            // `idle_timeout` to the body. The per-request override falls back
+            // to ResponseHeaderTimeout, exactly like `read_h1_response`.
+            const auto head_budget =
+                job->options.head_timeout.count() > 0 ? job->options.head_timeout : m_config.response_header_timeout;
+            // One absolute deadline for both the first-byte wait here and the
+            // rest of the head parsed by the reader.
+            job->head_deadline = detail::deadline_after(head_budget);
+            if (head_budget.count() > 0) {
+                auto [ec] = co_await corosio::timeout(job->response_started.wait(), head_budget);
                 if (ec == capy::cond::timeout) {
                     fail_job(make_client_error(ClientErrc::response_head_timeout));
                     finish_loops();
@@ -876,6 +917,48 @@ capy::task<bool> write_frame(Stream &stream, h2::H2FrameType type, std::uint8_t 
                                flags, id);
     frame.append(payload);
     co_return co_await write_all(stream, frame);
+}
+
+// Write a frame with a progress budget: every positive write re-arms the
+// deadline, matching Go http2.Transport.WriteByteTimeout. A timeout closes the
+// connection because a partially written frame cannot be resynchronised.
+template <ByteStream Stream>
+capy::task<bool> write_all_progress(Stream &stream, std::string_view bytes, std::chrono::milliseconds progress,
+                                    Deadline absolute = {}) {
+    if (progress.count() <= 0 && !absolute.has_value()) {
+        co_return co_await write_all(stream, bytes);
+    }
+    while (!bytes.empty()) {
+        const Deadline deadline = operation_deadline(absolute, progress);
+        if (!deadline.has_value()) {
+            co_return co_await write_all(stream, bytes);
+        }
+        if (expired(deadline)) {
+            co_return false;
+        }
+        auto [ec, n] =
+            co_await corosio::timeout(stream.write_some(capy::const_buffer(bytes.data(), bytes.size())), *deadline);
+        if (ec || n == 0) {
+            co_return false;
+        }
+        bytes.remove_prefix(n);
+    }
+    co_return true;
+}
+
+template <ByteStream Stream>
+capy::task<bool> write_frame_progress(Stream &stream, h2::H2FrameType type, std::uint8_t flags, std::uint32_t id,
+                                      std::string_view payload, std::chrono::milliseconds progress,
+                                      Deadline absolute = {}) {
+    if (progress.count() <= 0 && !absolute.has_value()) {
+        co_return co_await write_frame(stream, type, flags, id, payload);
+    }
+    std::string frame;
+    frame.reserve(h2::kH2FrameHeaderSize + payload.size());
+    h2::serialize_frame_header(frame, static_cast<std::uint32_t>(payload.size()), static_cast<std::uint8_t>(type),
+                               flags, id);
+    frame.append(payload);
+    co_return co_await write_all_progress(stream, frame, progress, absolute);
 }
 
 // SETTINGS_ENABLE_PUSH = 0: this client cannot consume a promised stream.
@@ -1294,7 +1377,8 @@ inline constexpr std::size_t h2_default_max_frame_payload = 16384;
 // the default frame size. END_STREAM belongs to the first frame only, because a
 // CONTINUATION cannot carry it.
 template <ByteStream Stream>
-capy::task<bool> write_header_block(Stream &stream, std::string_view block, std::uint32_t id, bool end_stream) {
+capy::task<bool> write_header_block_progress(Stream &stream, std::string_view block, std::uint32_t id, bool end_stream,
+                                             std::chrono::milliseconds progress, Deadline absolute = {}) {
     std::size_t offset = 0;
     bool first = true;
     do {
@@ -1307,13 +1391,18 @@ capy::task<bool> write_header_block(Stream &stream, std::string_view block, std:
             flags |= h2::H2_FLAG_END_HEADERS;
         }
         const auto type = first ? h2::H2FrameType::Headers : h2::H2FrameType::Continuation;
-        if (!co_await write_frame(stream, type, flags, id, block.substr(offset, chunk))) {
+        if (!co_await write_frame_progress(stream, type, flags, id, block.substr(offset, chunk), progress, absolute)) {
             co_return false;
         }
         first = false;
         offset += chunk;
     } while (offset < block.size());
     co_return true;
+}
+
+template <ByteStream Stream>
+capy::task<bool> write_header_block(Stream &stream, std::string_view block, std::uint32_t id, bool end_stream) {
+    co_return co_await write_header_block_progress(stream, block, id, end_stream, std::chrono::milliseconds{0});
 }
 
 template <ByteStream Stream>
@@ -1567,18 +1656,31 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
 
     ~H2StreamTransport() override { close(); }
 
+    // A partly written frame cannot be resynchronised. If the whole-stream
+    // budget had expired, report that instead of a generic broken pipe.
+    [[nodiscard]] Error write_failure() const noexcept {
+        return m_request_deadline.has_value() && expired(m_request_deadline) ? make_error_code(std::errc::timed_out)
+                                                                             : make_error_code(std::errc::broken_pipe);
+    }
+
     // Sends the client preface, SETTINGS and the request HEADERS, then starts
     // the read pump on the caller's io_context (all client calls run on that
     // single context thread). `end_stream` marks a request that has no body
     // (SSE/GET); otherwise finish() ends it.
     capy::task<Error> start(corosio::io_context &context) {
         auto self = shared_from_this();
+        // The whole-stream budget starts at the first I/O, so it must bound the
+        // request-head writes too, not just the read pump that starts below.
+        m_request_deadline =
+            m_options.request_timeout.count() > 0 ? deadline_after(m_options.request_timeout) : Deadline{};
         {
             // No other coroutine can write before the pump exists, so the
             // preface/HEADERS do not need the write mutex.
-            if (!co_await write_all(*m_stream, h2::kH2ClientPreface) ||
-                !co_await write_frame(*m_stream, h2::H2FrameType::Settings, 0, 0, h2_client_settings())) {
-                co_return make_error_code(std::errc::broken_pipe);
+            if (!co_await write_all_progress(*m_stream, h2::kH2ClientPreface, m_config.write_byte_timeout,
+                                             m_request_deadline) ||
+                !co_await write_frame_progress(*m_stream, h2::H2FrameType::Settings, 0, 0, h2_client_settings(),
+                                               m_config.write_byte_timeout, m_request_deadline)) {
+                co_return write_failure();
             }
             std::string block;
             h2::hpack_append_literal(block, ":method", to_string(m_options.method));
@@ -1595,14 +1697,40 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
                 }
                 h2::hpack_append_literal(block, header.first, header.second);
             }
-            if (!co_await write_header_block(*m_stream, block, kStreamId, m_end_stream)) {
-                co_return make_error_code(std::errc::broken_pipe);
+            if (!co_await write_header_block_progress(*m_stream, block, kStreamId, m_end_stream,
+                                                      m_config.write_byte_timeout, m_request_deadline)) {
+                co_return write_failure();
             }
             m_request_ended = m_end_stream;
+            if (m_request_ended) {
+                arm_head_deadline();
+            }
         }
 
+        // Check the whole-stream budget before starting the read pump: a
+        // pump that owns `self` outlives this frame, so returning an error
+        // afterwards would leave the socket and the pump alive forever.
+        if (m_request_deadline.has_value()) {
+            const auto left = remaining_budget(m_request_deadline);
+            if (left.count() <= 0) {
+                co_return make_error_code(std::errc::timed_out);
+            }
+            capy::run_async(context.get_executor(),
+                            m_deadline_stop.get_token())(deadline_watch(shared_from_this(), left));
+        }
         capy::run_async(context.get_executor(), m_stop.get_token())(pump(std::move(self)));
         co_return Error{};
+    }
+
+    // Whole-stream deadline: close once the budget expires so every parked
+    // read/write observes timed_out. It has its own stop source so a normal
+    // completion cancels the timer without touching the read pump.
+    static capy::task<void> deadline_watch(std::shared_ptr<H2StreamTransport> self, std::chrono::milliseconds budget) {
+        auto [ec] = co_await corosio::delay(budget);
+        if (!ec && !self->m_closed && !self->m_finished) {
+            self->m_error = make_error_code(std::errc::timed_out);
+            self->close();
+        }
     }
 
     // Stops the pump and wakes every waiter. Idempotent; the destructor calls
@@ -1612,6 +1740,7 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
             return;
         }
         m_closed = true;
+        m_deadline_stop.request_stop();
         if (!m_error) {
             m_error = make_error_code(std::errc::connection_reset);
         }
@@ -1666,8 +1795,10 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
                     co_return lock_ec;
                 }
                 write_guard guard{m_write};
-                if (!co_await write_frame(*m_stream, h2::H2FrameType::Data, 0, kStreamId, data.substr(offset, chunk))) {
-                    fail(make_error_code(std::errc::broken_pipe));
+                if (!co_await write_frame_progress(*m_stream, h2::H2FrameType::Data, 0, kStreamId,
+                                                   data.substr(offset, chunk), m_config.write_byte_timeout,
+                                                   m_request_deadline)) {
+                    fail(write_failure());
                     co_return m_error;
                 }
             }
@@ -1687,12 +1818,14 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
                 co_return lock_ec;
             }
             write_guard guard{m_write};
-            if (!co_await write_frame(*m_stream, h2::H2FrameType::Data, h2::H2_FLAG_END_STREAM, kStreamId, {})) {
-                fail(make_error_code(std::errc::broken_pipe));
+            if (!co_await write_frame_progress(*m_stream, h2::H2FrameType::Data, h2::H2_FLAG_END_STREAM, kStreamId, {},
+                                               m_config.write_byte_timeout, m_request_deadline)) {
+                fail(write_failure());
                 co_return m_error;
             }
         }
         m_request_ended = true;
+        arm_head_deadline();
         co_return Error{};
     }
 
@@ -1713,18 +1846,21 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
                 co_return lock_ec;
             }
             write_guard guard{m_write};
-            if (!co_await write_header_block(*m_stream, block, kStreamId, true)) {
-                fail(make_error_code(std::errc::broken_pipe));
+            if (!co_await write_header_block_progress(*m_stream, block, kStreamId, true, m_config.write_byte_timeout,
+                                                      m_request_deadline)) {
+                fail(write_failure());
                 co_return m_error;
             }
         }
         m_request_ended = true;
+        arm_head_deadline();
         co_return Error{};
     }
 
     capy::task<Error> read_head() override {
-        const auto timeout = m_config.request_timeout;
-        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        // net/http arms ResponseHeaderTimeout after the request body is
+        // written; it never covers the upload itself. The whole-stream budget
+        // (StreamOptions::request_timeout) still reaches us through m_error.
         for (;;) {
             if (m_error) {
                 co_return m_error;
@@ -1739,15 +1875,15 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
             if (m_head_ready || m_finished) {
                 continue;
             }
-            if (timeout.count() > 0) {
+            if (m_request_ended && m_head_deadline.has_value()) {
                 const auto now = std::chrono::steady_clock::now();
-                if (now >= deadline) {
-                    timeout_head();
+                if (now >= *m_head_deadline) {
+                    timeout_head(m_head_deadline_is_response_header_timeout);
                     co_return m_error;
                 }
-                auto [ec] = co_await corosio::timeout(m_ready.wait(), deadline - now);
+                auto [ec] = co_await corosio::timeout(m_ready.wait(), *m_head_deadline);
                 if (ec == capy::cond::timeout) {
-                    timeout_head();
+                    timeout_head(m_head_deadline_is_response_header_timeout);
                     co_return m_error;
                 }
                 if (ec) {
@@ -1850,14 +1986,32 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
             m_error = ec ? ec : make_error_code(std::errc::connection_reset);
         }
         m_failed = true;
+        m_deadline_stop.request_stop();
         m_ready.set();
         m_body_ready.set();
         m_window.set();
     }
 
-    void timeout_head() {
-        fail(make_client_error(ClientErrc::response_head_timeout));
+    // net/http maps ResponseHeaderTimeout expiry to its own error; the overall
+    // request budget maps to a plain timeout.
+    void timeout_head(bool response_header_timeout) {
+        fail(response_header_timeout ? make_client_error(ClientErrc::response_head_timeout)
+                                     : make_error_code(std::errc::timed_out));
         close();
+    }
+
+    // Go starts ResponseHeaderTimeout when the request write completes.
+    void arm_head_deadline() {
+        const auto budget = effective_stream_head_timeout(m_config);
+        m_head_deadline = budget.count() > 0 ? detail::deadline_after(budget) : Deadline{};
+        const bool rht_enabled = m_config.response_header_timeout.count() > 0;
+        const bool rht_is_cap =
+            m_config.request_timeout.count() <= 0 || m_config.response_header_timeout <= m_config.request_timeout;
+        m_head_deadline_is_response_header_timeout = rht_enabled && rht_is_cap;
+        // A read_head() parked before finish() took the unbounded branch; wake
+        // it so the freshly armed deadline is observed without waiting for a
+        // frame that may never arrive.
+        m_ready.set();
     }
 
     // The response side is complete: validate Content-Length and wake readers.
@@ -1868,6 +2022,9 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
             return;
         }
         m_finished = true;
+        // Normal completion: the whole-stream budget no longer applies, even
+        // if the caller keeps the stream object alive past the deadline.
+        m_deadline_stop.request_stop();
         m_ready.set();
         m_body_ready.set();
     }
@@ -2275,6 +2432,12 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
     capy::async_event m_body_ready;
     capy::async_event m_window;
     std::stop_source m_stop;
+    std::stop_source m_deadline_stop;
+    Deadline m_request_deadline;
+    // Go's http2 transport arms ResponseHeaderTimeout only after the request
+    // body has been written; the deadline is absolute from that point.
+    Deadline m_head_deadline;
+    bool m_head_deadline_is_response_header_timeout = false;
     StreamHead m_head;
     Headers m_trailers;
     std::deque<std::string> m_body;
@@ -2883,9 +3046,15 @@ capy::task<Error> socks5_tunnel(Stream &stream, const ParsedUrl &url, const Prox
 }
 
 template <ByteStream Stream>
-capy::task<Result<std::unique_ptr<WebSocket>>> websocket_handshake(Stream stream, const ParsedUrl &url,
-                                                                   WebSocketOptions options, Headers headers,
-                                                                   std::size_t max_header_bytes = 64 * 1024) {
+capy::task<Result<std::unique_ptr<WebSocket>>>
+websocket_handshake(Stream stream, const ParsedUrl &url, WebSocketOptions options, Headers headers,
+                    std::size_t max_header_bytes = 64 * 1024, std::chrono::milliseconds handshake_timeout = {}) {
+    // The budget starts after dial/TLS, mirroring gorilla's Dialer.
+    const std::optional<std::chrono::steady_clock::time_point> handshake_deadline =
+        handshake_timeout.count() > 0
+            ? std::optional<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now() + handshake_timeout)
+            : std::nullopt;
+
     std::array<unsigned char, 16> nonce{};
     if (RAND_bytes(nonce.data(), static_cast<int>(nonce.size())) != 1) {
         co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::io_error), nullptr};
@@ -2921,13 +3090,41 @@ capy::task<Result<std::unique_ptr<WebSocket>>> websocket_handshake(Stream stream
         request += "\r\n";
     }
     request += "\r\n";
-    if (!co_await write_all(stream, request)) {
+    if (handshake_deadline.has_value()) {
+        if (std::chrono::steady_clock::now() >= *handshake_deadline) {
+            co_return Result<std::unique_ptr<WebSocket>>{make_client_error(ClientErrc::websocket_handshake_timeout),
+                                                         nullptr};
+        }
+        auto [ec, written] = co_await corosio::timeout(
+            capy::write(stream, capy::const_buffer(request.data(), request.size())), *handshake_deadline);
+        (void)written;
+        if (ec == capy::cond::timeout) {
+            co_return Result<std::unique_ptr<WebSocket>>{make_client_error(ClientErrc::websocket_handshake_timeout),
+                                                         nullptr};
+        }
+        if (ec) {
+            co_return Result<std::unique_ptr<WebSocket>>{ec, nullptr};
+        }
+    } else if (!co_await write_all(stream, request)) {
         co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::broken_pipe), nullptr};
     }
 
+    auto head_timeout = std::chrono::milliseconds{0};
+    if (handshake_deadline.has_value()) {
+        if (std::chrono::steady_clock::now() >= *handshake_deadline) {
+            co_return Result<std::unique_ptr<WebSocket>>{make_client_error(ClientErrc::websocket_handshake_timeout),
+                                                         nullptr};
+        }
+        head_timeout = remaining_budget(handshake_deadline);
+    }
     h1::H1ResponseParser parser;
-    const H1HeadReadOptions head_options{.max_header_bytes = max_header_bytes, .reset_on_read_error = true};
+    const H1HeadReadOptions head_options{
+        .max_header_bytes = max_header_bytes, .head_timeout = head_timeout, .reset_on_read_error = true};
     if (const auto head_ec = co_await read_h1_response_head(stream, parser, head_options)) {
+        if (handshake_deadline.has_value() && head_ec == make_client_error(ClientErrc::response_head_timeout)) {
+            co_return Result<std::unique_ptr<WebSocket>>{make_client_error(ClientErrc::websocket_handshake_timeout),
+                                                         nullptr};
+        }
         co_return Result<std::unique_ptr<WebSocket>>{head_ec, nullptr};
     }
     if (parser.head().status != 101) {
@@ -3017,16 +3214,52 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
         request += "\r\n";
     }
     request += "\r\n";
-    if (!co_await write_all(stream, request)) {
+    // One absolute budget covers the head and body, like http.Client.Timeout.
+    // Start it before the request write so a peer that stops reading cannot
+    // park the handshake (the timer only covers the read side).
+    const auto request_deadline = options.request_timeout.count() > 0
+                                      ? std::optional<std::chrono::steady_clock::time_point>(
+                                            std::chrono::steady_clock::now() + options.request_timeout)
+                                      : std::nullopt;
+    if (request_deadline.has_value()) {
+        if (remaining_budget(request_deadline).count() <= 0) {
+            co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::timed_out), nullptr};
+        }
+        auto [ec, written] = co_await corosio::timeout(
+            capy::write(stream, capy::const_buffer(request.data(), request.size())), *request_deadline);
+        (void)written;
+        if (ec == capy::cond::timeout) {
+            co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::timed_out), nullptr};
+        }
+        if (ec) {
+            co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::broken_pipe), nullptr};
+        }
+    } else if (!co_await write_all(stream, request)) {
         co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::broken_pipe), nullptr};
     }
 
     h1::H1ResponseParser parser;
+    auto effective_head_timeout = head_timeout;
+    bool head_limited_by_request = false;
+    if (request_deadline.has_value()) {
+        const auto left = remaining_budget(request_deadline);
+        if (left.count() <= 0) {
+            co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::timed_out), nullptr};
+        }
+        if (effective_head_timeout.count() <= 0 || left < effective_head_timeout) {
+            effective_head_timeout = left;
+            head_limited_by_request = true;
+        }
+    }
     const H1HeadReadOptions head_options{.max_header_bytes = max_header_bytes,
-                                         .head_timeout = head_timeout,
+                                         .head_timeout = effective_head_timeout,
                                          .skip_informational = true,
                                          .reset_on_read_error = true};
     if (const auto head_ec = co_await read_h1_response_head(stream, parser, head_options)) {
+        // The whole-request budget, not ResponseHeaderTimeout, produced this.
+        if (head_ec == make_client_error(ClientErrc::response_head_timeout) && head_limited_by_request) {
+            co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::timed_out), nullptr};
+        }
         co_return Result<std::unique_ptr<SseStream>>{head_ec, nullptr};
     }
     const auto &head = parser.head();
@@ -3061,9 +3294,19 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
     Headers headers = head.headers;
     std::string initial(parser.remainder());
     auto owned = capy::any_stream(std::move(stream));
+    // Carry the remaining part of the entry-time budget into the body instead
+    // of restarting a fresh request_timeout after the head.
+    auto body_budget = options.request_timeout;
+    if (request_deadline.has_value()) {
+        const auto left = remaining_budget(request_deadline);
+        if (left.count() <= 0) {
+            co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::timed_out), nullptr};
+        }
+        body_budget = left;
+    }
     co_return Result<std::unique_ptr<SseStream>>{Error{}, std::make_unique<SseStream>(std::move(owned), mode, length,
                                                                                       head.status, std::move(headers),
-                                                                                      std::move(initial))};
+                                                                                      std::move(initial), body_budget)};
 }
 
 // Persistent HTTP/2 connection: one socket, many concurrent streams. The read
@@ -3373,9 +3616,10 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             auto [ec, guard] = co_await m_write.scoped_lock();
             lock_ec = ec;
             if (!ec) {
-                ok = co_await write_all(*m_stream, h2::kH2ClientPreface);
+                ok = co_await write_all_progress(*m_stream, h2::kH2ClientPreface, m_config.write_byte_timeout);
                 if (ok) {
-                    ok = co_await write_frame(*m_stream, h2::H2FrameType::Settings, 0, 0, h2_client_settings());
+                    ok = co_await write_frame_progress(*m_stream, h2::H2FrameType::Settings, 0, 0, h2_client_settings(),
+                                                       m_config.write_byte_timeout);
                 }
             }
         }
@@ -3451,14 +3695,54 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         (void)self;
     }
 
-    // Idle/GOAWAY reclamation. Kept out of the read loop so a healthy read is
-    // never cancelled.
+    // Idle/GOAWAY reclamation and the read-idle PING health check. Kept out of
+    // the read loop so a healthy read is never cancelled.
     capy::task<void> timer_loop(std::shared_ptr<H2ClientSession> self) {
+        const auto ping_budget = m_config.ping_timeout.count() > 0 ? m_config.ping_timeout : h2_default_ping_timeout;
         while (!m_closed) {
-            auto [ec] = co_await corosio::delay(kIdlePoll);
+            auto poll = kIdlePoll;
+            if (const auto read_idle = m_config.read_idle_timeout; read_idle.count() > 0 && read_idle < poll) {
+                poll = read_idle;
+            }
+            if (m_ping_sent.has_value() && ping_budget < poll) {
+                poll = ping_budget;
+            }
+            if (poll.count() <= 0) {
+                poll = std::chrono::milliseconds{1};
+            }
+            auto [ec] = co_await corosio::delay(poll);
             if (ec || m_closed) {
                 break;
             }
+
+            const auto now = std::chrono::steady_clock::now();
+            if (m_config.read_idle_timeout.count() > 0) {
+                if (m_ping_sent.has_value()) {
+                    if (now - *m_ping_sent >= ping_budget) {
+                        close();
+                        break;
+                    }
+                } else if (now - m_last_frame_received >= m_config.read_idle_timeout) {
+                    // Unique per ping so a stale or unrelated ACK cannot satisfy
+                    // the health check (Go uses a random 8-byte payload).
+                    std::string payload(8, '\0');
+                    ++m_ping_nonce;
+                    for (int shift = 0; shift < 8; ++shift) {
+                        payload[7 - shift] = static_cast<char>((m_ping_nonce >> (8 * shift)) & 0xFF);
+                    }
+                    // Record the payload before the write: the read loop may
+                    // dispatch the ACK while send_control is still suspended
+                    // (Go arms the ACK match together with the PING write).
+                    m_ping_payload = payload;
+                    m_ping_sent = std::chrono::steady_clock::now();
+                    if (const auto ping_ec = co_await send_control(h2::H2FrameType::Ping, 0, 0, payload)) {
+                        m_ping_sent.reset();
+                        close();
+                        break;
+                    }
+                }
+            }
+
             if (m_streams.empty() && m_active == 0 && (m_goaway || idle_expired(m_config.idle_connection_timeout))) {
                 close();
                 break;
@@ -3469,6 +3753,12 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
 
     capy::task<Error> dispatch(const h2::H2FrameHeader &frame, std::string_view payload) {
         const auto type = static_cast<h2::H2FrameType>(frame.type);
+        m_last_frame_received = std::chrono::steady_clock::now();
+        if (type == h2::H2FrameType::Ping && (frame.flags & h2::H2_FLAG_ACK) != 0) {
+            if (payload == std::string_view(m_ping_payload)) {
+                m_ping_sent.reset();
+            }
+        }
         // Only CONTINUATION may follow a HEADERS frame without END_HEADERS.
         if (m_header_in_progress && type != h2::H2FrameType::Continuation) {
             co_return make_error_code(std::errc::protocol_error);
@@ -3852,7 +4142,8 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             auto [ec, guard] = co_await m_write.scoped_lock();
             lock_ec = ec;
             if (!ec) {
-                written = co_await write_frame(*m_stream, type, flags, id, payload);
+                written =
+                    co_await write_frame_progress(*m_stream, type, flags, id, payload, m_config.write_byte_timeout);
             }
         }
         if (lock_ec) {
@@ -3918,7 +4209,8 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             auto [ec, guard] = co_await m_write.scoped_lock();
             lock_ec = ec;
             if (!ec) {
-                written = co_await write_header_block(*m_stream, block, id, end_stream);
+                written =
+                    co_await write_header_block_progress(*m_stream, block, id, end_stream, m_config.write_byte_timeout);
             }
         }
         if (lock_ec) {
@@ -3992,6 +4284,10 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
     std::uint32_t m_goaway_last = 0;
     Error m_start_error;
     std::chrono::steady_clock::time_point m_last_used{std::chrono::steady_clock::now()};
+    std::chrono::steady_clock::time_point m_last_frame_received{std::chrono::steady_clock::now()};
+    std::optional<std::chrono::steady_clock::time_point> m_ping_sent;
+    std::string m_ping_payload;
+    std::uint64_t m_ping_nonce = 0;
 };
 
 } // namespace detail
@@ -4131,9 +4427,11 @@ class Client {
         if (const auto ec = co_await dial_socket(*parsed, socket)) {
             co_return WebSocketResult{ec, nullptr};
         }
+        const auto handshake_timeout = options.handshake_timeout;
         if (!parsed->tls) {
             co_return co_await detail::websocket_handshake(std::move(socket), *parsed, std::move(options),
-                                                           std::move(headers), m_config.max_header_bytes);
+                                                           std::move(headers), m_config.max_header_bytes,
+                                                           handshake_timeout);
         }
 
         if (const auto ec = ensure_tls_context(false)) {
@@ -4145,7 +4443,7 @@ class Client {
             co_return WebSocketResult{handshake_ec, nullptr};
         }
         co_return co_await detail::websocket_handshake(std::move(tls), *parsed, std::move(options), std::move(headers),
-                                                       m_config.max_header_bytes);
+                                                       m_config.max_header_bytes, handshake_timeout);
     }
 
     capy::task<Result<ClientResponse>> send(Method method, std::string url, Headers headers, std::string body,
@@ -4199,7 +4497,8 @@ class Client {
                     co_return SseResult{make_error_code(std::errc::protocol_error), nullptr};
                 }
                 co_return co_await detail::sse_handshake(std::move(*h2_stream), *parsed, std::move(options),
-                                                         m_config.max_header_bytes, {}, {}, m_config.request_timeout);
+                                                         m_config.max_header_bytes, {}, {},
+                                                         effective_stream_head_timeout(m_config));
             }
             StreamOptions stream_options;
             stream_options.method = Method::Get;
@@ -4217,6 +4516,7 @@ class Client {
                 stream_options.headers.add_lower("last-event-id", options.last_event_id);
             }
             stream_options.max_header_bytes = m_config.max_header_bytes;
+            stream_options.request_timeout = options.request_timeout;
             auto transport = std::make_shared<detail::H2StreamTransport>(
                 std::move(h2_stream), *parsed, std::move(stream_options), m_config, /*end_stream=*/true);
             if (const auto ec = co_await transport->start(m_context)) {
@@ -4256,7 +4556,7 @@ class Client {
         if (!parsed->tls) {
             co_return co_await detail::sse_handshake(std::move(socket), *parsed, std::move(options),
                                                      m_config.max_header_bytes, target, authorization,
-                                                     m_config.request_timeout);
+                                                     effective_stream_head_timeout(m_config));
         }
 
         if (const auto ec = ensure_tls_context(false)) {
@@ -4268,7 +4568,7 @@ class Client {
             co_return SseResult{handshake_ec, nullptr};
         }
         co_return co_await detail::sse_handshake(std::move(tls), *parsed, std::move(options), m_config.max_header_bytes,
-                                                 target, authorization, m_config.request_timeout);
+                                                 target, authorization, effective_stream_head_timeout(m_config));
     }
 
     using StreamResult = Result<std::unique_ptr<ClientStream>>;
@@ -4291,6 +4591,7 @@ class Client {
             }
         }
 
+        options.expect_continue_timeout = m_config.expect_continue_timeout;
         const HttpVersionPolicy policy = options.version.value_or(HttpVersionPolicy::Http11);
         if (policy == HttpVersionPolicy::Http3 || policy == HttpVersionPolicy::Http2Upgrade) {
             co_return StreamResult{make_error_code(std::errc::operation_not_supported), nullptr};
@@ -4309,7 +4610,7 @@ class Client {
                 }
                 // ALPN chose http/1.1: reuse the connection for the h1 stream.
                 co_return co_await detail::stream_handshake(std::move(*h2_stream), *parsed, std::move(options), {}, {},
-                                                            m_config.request_timeout);
+                                                            effective_stream_head_timeout(m_config));
             }
             const Method method = options.method;
             const bool auto_decompress = options.auto_decompress;
@@ -4339,7 +4640,7 @@ class Client {
         }
         if (!parsed->tls) {
             co_return co_await detail::stream_handshake(std::move(socket), *parsed, std::move(options), target,
-                                                        authorization, m_config.request_timeout);
+                                                        authorization, effective_stream_head_timeout(m_config));
         }
 
         if (const auto ec = ensure_tls_context(false)) {
@@ -4351,7 +4652,7 @@ class Client {
             co_return StreamResult{handshake_ec, nullptr};
         }
         co_return co_await detail::stream_handshake(std::move(tls), *parsed, std::move(options), target, authorization,
-                                                    m_config.request_timeout);
+                                                    effective_stream_head_timeout(m_config));
     }
 
     capy::task<StreamResult> open_stream(std::string url, Method method = Method::Get, Headers headers = {}) {
@@ -5155,7 +5456,7 @@ class Client {
     }
 
     capy::task<Result<ClientResponse>> send_once(const detail::ParsedUrl &url, Method method, Headers headers,
-                                                 const std::string &body, const RequestOptions &options) {
+                                                 const std::string &body, RequestOptions options) {
         const auto policy = options.version.value_or(m_config.default_version);
         if (policy == HttpVersionPolicy::Http3) {
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3) && defined(__linux__)
@@ -5207,6 +5508,13 @@ class Client {
         if (policy == HttpVersionPolicy::Http2Upgrade && url.tls) {
             // h2c is a plaintext-only upgrade; TLS negotiates h2 with ALPN.
             co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+        }
+
+        // ResponseHeaderTimeout covers transparent HTTP/2 too, but h3 has its
+        // own whole-exchange budget and must not inherit a header-only one.
+        // The h1 paths fall back to the same value on their own.
+        if (options.head_timeout.count() <= 0) {
+            options.head_timeout = m_config.response_header_timeout;
         }
 
         const bool h2 =
