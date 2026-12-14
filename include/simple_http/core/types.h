@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 // Core protocol-agnostic value types. Only the standard library is required.
 
 #include <cstdint>
@@ -94,10 +96,9 @@ inline bool contains_invalid_field_value(std::string_view s) noexcept {
 }
 
 // RFC 9110 §5.6.2's tchar — the bytes an HTTP token (a method name, a field
-// name) may contain. Spelled out here rather than shared with the HTTP/1
-// parser's `is_tchar`: that one lives in engine/, which handler/ must not
-// include, and a value about to be echoed into a response head is not the place
-// to start skipping the check.
+// name) may contain. The single definition: the HTTP/1 parser and the response
+// serializers all use it, so a peer-supplied token is checked the same way
+// everywhere.
 inline bool is_token_char(unsigned char c) noexcept {
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
         return true;
@@ -136,6 +137,35 @@ inline bool is_http_token(std::string_view s) noexcept {
             return false;
     }
     return true;
+}
+
+// RFC 9113 §8.2.1 / RFC 9114 §4.2: HTTP/2 and HTTP/3 field names must also be
+// lowercase.
+inline bool is_lowercase_http_token(std::string_view s) noexcept {
+    if (!is_http_token(s)) {
+        return false;
+    }
+    for (const char c : s) {
+        if (c >= 'A' && c <= 'Z') {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Appends `value` as lowercase hexadecimal. Shared by the chunked framing and
+// the hex helpers.
+inline void append_hex(std::string &out, std::size_t value) {
+    std::array<char, 2 * sizeof(std::size_t)> digits{};
+    std::size_t count = 0;
+    do {
+        const unsigned digit = static_cast<unsigned>(value & 0x0FU);
+        digits[count++] = static_cast<char>(digit < 10 ? '0' + digit : 'a' + (digit - 10));
+        value >>= 4;
+    } while (value != 0);
+    while (count != 0) {
+        out.push_back(digits[--count]);
+    }
 }
 
 // ASCII case folding and comparison. They live here, in the layer that depends

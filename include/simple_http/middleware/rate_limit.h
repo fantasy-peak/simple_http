@@ -240,10 +240,7 @@ namespace detail {
 // forwarded client back into Request::peer(), so a proxied address throttles
 // together wherever it appears.
 inline std::string request_key(const Request &req) {
-    std::string_view host;
-    std::string_view port;
-    simple_http::detail::split_host_port(req.peer_address(), host, port);
-    return std::string{host};
+    return std::string{simple_http::detail::split_host_port(req.peer_address()).host};
 }
 
 // The one rejection shape both forms share.

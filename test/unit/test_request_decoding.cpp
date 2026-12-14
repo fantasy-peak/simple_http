@@ -140,8 +140,7 @@ TEST_CASE("request decoding: bounded decoder stops at the budget", "[request-dec
     const std::string wire = packed("gzip", text);
     auto decoder = make_decoder("gzip");
     REQUIRE(decoder != nullptr);
-    bool exceeded = false;
-    auto out = decoder->write_bounded(wire, 1024, exceeded);
-    CHECK(exceeded);
-    CHECK(out.size() <= 1024);
+    auto bounded = decoder->write_bounded(wire, 1024);
+    CHECK(bounded.limit_exceeded);
+    CHECK(bounded.data.size() <= 1024);
 }

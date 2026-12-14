@@ -34,7 +34,7 @@ inline capy::task<Result<std::string>> async_fetch_jwks_json(Client &client, std
         co_return Result<std::string>{make_error_code(std::errc::invalid_argument), {}};
     }
     RequestBuilder request = client.get(std::move(url));
-    request.header("accept", "application/json").max_body_bytes(max_bytes);
+    request.header(field::accept, "application/json").max_body_bytes(max_bytes);
     request.timeout(std::chrono::seconds{10}, std::chrono::seconds{30});
     auto [ec, response] = co_await request.send();
     if (ec) {

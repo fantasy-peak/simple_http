@@ -177,7 +177,7 @@ inline Middleware csrf(CsrfConfig config = {}) {
             if (const auto reason = simple_http::detail::csrf_origin_failure(req, config.trusted_origins); reason) {
                 res.status(status::forbidden);
                 res.content_type("text/plain; charset=utf-8");
-                res.header("x-content-type-options", "nosniff");
+                res.header(field::x_content_type_options, "nosniff");
                 std::string body{"Forbidden - "};
                 body.append(*reason);
                 body.push_back('\n');
@@ -191,7 +191,7 @@ inline Middleware csrf(CsrfConfig config = {}) {
                 const bool missing = !supplied || supplied->empty();
                 res.status(status::forbidden);
                 res.content_type("text/plain; charset=utf-8");
-                res.header("x-content-type-options", "nosniff");
+                res.header(field::x_content_type_options, "nosniff");
                 co_await res.send(missing ? "Forbidden - CSRF token not found in request\n"
                                           : "Forbidden - CSRF token invalid\n");
                 co_return;

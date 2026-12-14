@@ -163,7 +163,7 @@ struct JwtConfig {
     // Require an exp claim. Tokens without one would otherwise be valid forever.
     bool require_exp{true};
     // Where the compact JWS arrives, and the scheme to strip.
-    std::string header_name{"authorization"};
+    std::string header_name{field::authorization};
     std::string scheme{"Bearer"};
     // When true, a request without the header passes through anonymously;
     // require_scope/require_role can still reject it later. An invalid token is

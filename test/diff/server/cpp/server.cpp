@@ -336,12 +336,14 @@ http::Task decode_handler(http::Request &req, http::Response &res) {
         co_await send_text(res, http::status::bad_request, "decode error");
         co_return;
     }
-    bool limit_exceeded = false;
-    std::string decoded = decoder->write_bounded(wire, 1 << 20, limit_exceeded);
-    if (!limit_exceeded) {
-        decoded += decoder->finish_bounded((1 << 20) - decoded.size(), limit_exceeded);
+    auto bounded = decoder->write_bounded(wire, 1 << 20);
+    std::string decoded = std::move(bounded.data);
+    if (!bounded.limit_exceeded) {
+        auto tail = decoder->finish_bounded((1 << 20) - decoded.size());
+        decoded += tail.data;
+        bounded.limit_exceeded = tail.limit_exceeded;
     }
-    if (limit_exceeded) {
+    if (bounded.limit_exceeded) {
         co_await send_text(res, http::status::payload_too_large, "decode error");
         co_return;
     }

@@ -61,6 +61,9 @@ jobs:
           test/.venv/bin/pip install --disable-pip-version-check \
             -r test/requirements.txt
 
+      - name: Check header field literals
+        run: python3 test/lint_field_literals.py
+
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: latest

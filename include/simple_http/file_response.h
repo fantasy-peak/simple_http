@@ -44,9 +44,9 @@ namespace detail {
 // Injects a known Content-Length into the sink. Response::begin() always passes
 // nullopt, which makes HTTP/1.1 fall back to chunked framing (and a HEAD
 // response report no length); a file's length is known before the head.
-class FixedLengthSink final : public ResponseSink {
+class FixedLengthSink final : public ForwardingSink {
   public:
-    FixedLengthSink(ResponseSink &inner, std::size_t length) noexcept : m_inner(inner), m_length(length) {}
+    FixedLengthSink(ResponseSink &inner, std::size_t length) noexcept : ForwardingSink(inner), m_length(length) {}
 
     capy::task<Error> send_head(int status, Headers headers, std::optional<std::size_t>, bool bodyless) override {
         co_return co_await m_inner.send_head(status, std::move(headers), m_length, bodyless, Headers{});
@@ -55,23 +55,11 @@ class FixedLengthSink final : public ResponseSink {
                                 const Headers &trailers) override {
         co_return co_await m_inner.send_head(status, std::move(headers), m_length, bodyless, trailers);
     }
-    capy::task<Error> write_body(std::string_view data) override { co_return co_await m_inner.write_body(data); }
     capy::task<Error> finish_body(std::string_view last) override {
         co_return co_await m_inner.finish_body(last, Headers{});
     }
-    capy::task<Error> finish_body(std::string_view last, Headers trailers) override {
-        co_return co_await m_inner.finish_body(last, std::move(trailers));
-    }
-    [[nodiscard]] bool supports_trailers() const noexcept override { return m_inner.supports_trailers(); }
-    [[nodiscard]] bool head_request() const noexcept override { return m_inner.head_request(); }
-    [[nodiscard]] bool keep_alive() const noexcept override { return m_inner.keep_alive(); }
-    void close_after() noexcept override { m_inner.close_after(); }
-    [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_inner.upgrade_capability(); }
-    Error set_read_deadline(Deadline deadline) override { return m_inner.set_read_deadline(deadline); }
-    Error set_write_deadline(Deadline deadline) override { return m_inner.set_write_deadline(deadline); }
 
   private:
-    ResponseSink &m_inner;
     std::size_t m_length;
 };
 

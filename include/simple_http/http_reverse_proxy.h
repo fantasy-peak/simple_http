@@ -28,12 +28,12 @@ inline constexpr std::size_t http_reverse_proxy_max_response_body = 64u * 1024 *
 namespace detail {
 
 inline bool proxy_drops_request_field(std::string_view name) {
-    return is_hop_by_hop_field(name) || name == "forwarded" || name == "x-forwarded-for" ||
-           name == "x-forwarded-host" || name == "x-forwarded-proto" || name == "host";
+    return is_hop_by_hop_field(name) || name == field::forwarded || name == field::x_forwarded_for ||
+           name == field::x_forwarded_host || name == field::x_forwarded_proto || name == field::host;
 }
 
 inline bool proxy_drops_response_field(std::string_view name) {
-    return is_hop_by_hop_field(name) || name == "content-length" || name == "transfer-encoding";
+    return is_hop_by_hop_field(name) || name == field::content_length || name == field::transfer_encoding;
 }
 
 inline bool drops_by_token(std::string_view name, const std::vector<std::string> &tokens) {
@@ -84,28 +84,29 @@ inline capy::task<void> forward_http_request(Request &req, Response &res, const 
     }
     std::string xff;
     if (target.preserve_inbound_forwarding) {
-        if (const auto inbound = req.header("x-forwarded-for"); inbound && !inbound->empty()) {
+        if (const auto inbound = req.header(field::x_forwarded_for); inbound && !inbound->empty()) {
             xff.assign(*inbound);
         }
     }
     xff = xff.empty() ? std::string(req.peer_address()) : xff + ", " + std::string(req.peer_address());
-    out_headers.add_lower("x-forwarded-for", std::move(xff));
-    out_headers.add_lower("x-forwarded-proto", req.secure() ? "https" : "http");
-    if (const auto host = req.header("host")) {
-        out_headers.add_lower("x-forwarded-host", std::string(*host));
+    out_headers.add_lower(field::x_forwarded_for, std::move(xff));
+    out_headers.add_lower(field::x_forwarded_proto, req.secure() ? "https" : "http");
+    if (const auto host = req.header(field::host)) {
+        out_headers.add_lower(field::x_forwarded_host, std::string(*host));
     }
     if (!target.host_header.empty()) {
         if (contains_ctl(target.host_header)) {
             co_await fail(status::bad_request, make_error_code(std::errc::invalid_argument), "bad request");
             co_return;
         }
-        out_headers.add_lower("host", target.host_header);
+        out_headers.add_lower(field::host, target.host_header);
     } else if (target.preserve_host) {
-        if (const auto host = req.header("host")) {
-            out_headers.add_lower("host", std::string(*host));
+        if (const auto host = req.header(field::host)) {
+            out_headers.add_lower(field::host, std::string(*host));
         }
     } else {
-        out_headers.add_lower("host", target.port == 0 ? target.host : target.host + ":" + std::to_string(target.port));
+        out_headers.add_lower(field::host,
+                              target.port == 0 ? target.host : target.host + ":" + std::to_string(target.port));
     }
 
     Request outbound(req.method(), std::string(req.method_token()), Version::Http11, forwarded, std::move(out_headers),
@@ -172,7 +173,7 @@ inline capy::task<void> forward_http_request(Request &req, Response &res, const 
         // Two identical Set-Cookie fields are still two cookies to a browser;
         // deduplicating them would silently drop one. Dedupe only the rest (a
         // duplicated singleton field from upstream is not worth forwarding).
-        if (name != "set-cookie" && !seen.emplace(name, value).second) {
+        if (name != field::set_cookie && !seen.emplace(name, value).second) {
             continue;
         }
         res.header(name, value);
@@ -180,7 +181,7 @@ inline capy::task<void> forward_http_request(Request &req, Response &res, const 
     res.status(code);
     if (req.method() == Method::Head) {
         std::optional<std::size_t> length;
-        if (const auto cl = headers.get("content-length"); cl.has_value()) {
+        if (const auto cl = headers.get(field::content_length); cl.has_value()) {
             std::size_t parsed = 0;
             const auto [ptr, parse_ec] = std::from_chars(cl->data(), cl->data() + cl->size(), parsed);
             if (parse_ec == std::errc{} && ptr == cl->data() + cl->size()) {

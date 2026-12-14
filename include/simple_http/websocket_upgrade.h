@@ -132,7 +132,7 @@ namespace detail {
 
 inline std::vector<std::string> websocket_offered_protocols(const Request &req) {
     std::vector<std::string> protocols;
-    req.headers().for_each("sec-websocket-protocol", [&protocols](std::string_view value) {
+    req.headers().for_each(field::sec_websocket_protocol, [&protocols](std::string_view value) {
         std::size_t pos = 0;
         while (pos <= value.size()) {
             const std::size_t comma = value.find(',', pos);
@@ -162,7 +162,7 @@ inline std::optional<WebSocketDeflateConfig> websocket_negotiate_deflate(const R
     }
     // RFC 7692 §5 allows the extension list to span several header fields.
     std::optional<WebSocketDeflateConfig> result;
-    req.headers().for_each("sec-websocket-extensions", [&result](std::string_view value) {
+    req.headers().for_each(field::sec_websocket_extensions, [&result](std::string_view value) {
         if (!result.has_value()) {
             result = websocket_parse_deflate_offer(value);
         }
@@ -170,12 +170,47 @@ inline std::optional<WebSocketDeflateConfig> websocket_negotiate_deflate(const R
     return result;
 }
 
+// The protocol-independent part of an upgrade: version, Origin, compression
+// and subprotocol negotiation. Engines add their transport-specific checks
+// (the HTTP/1.1 key, the HTTP/2 :protocol pseudo-header).
+struct WebSocketNegotiation {
+    WebSocketDeflateConfig deflate;
+    std::string protocol;
+    Error error;
+};
+
+inline WebSocketNegotiation websocket_negotiate(const Request &req, const WebSocketUpgradeOptions &options,
+                                                bool compression) {
+    WebSocketNegotiation out;
+    const auto version = req.header(field::sec_websocket_version);
+    if (!version.has_value() || trim_ows(*version) != "13") {
+        out.error = make_error_code(WebSocketErrc::unsupported_version);
+        return out;
+    }
+    if (options.check_origin && !options.check_origin(req)) {
+        out.error = make_error_code(WebSocketErrc::origin_denied);
+        return out;
+    }
+    if (const auto negotiated = websocket_negotiate_deflate(req, compression)) {
+        out.deflate = *negotiated;
+    }
+    if (options.select_protocol) {
+        const auto offered = websocket_offered_protocols(req);
+        out.protocol = options.select_protocol(req, offered);
+        if (!websocket_protocol_offered(offered, out.protocol) || !is_http_token(out.protocol)) {
+            out.protocol.clear();
+        }
+    }
+    return out;
+}
+
 // Response headers a tunnel may relay to the frontend; hop-by-hop and framing
 // fields are dropped because the frontend cap writes its own.
 inline bool websocket_tunnel_header_allowed(std::string_view name, std::string_view value) {
-    return !is_hop_by_hop_field(name) && !iequals_ci(name, "content-length") &&
-           !iequals_ci(name, "transfer-encoding") && !iequals_ci(name, "sec-websocket-accept") &&
-           !iequals_ci(name, "date") && !iequals_ci(name, "server") && !contains_ctl(name) && !contains_ctl(value);
+    return !is_hop_by_hop_field(name) && !iequals_ci(name, field::content_length) &&
+           !iequals_ci(name, field::transfer_encoding) && !iequals_ci(name, field::sec_websocket_accept) &&
+           !iequals_ci(name, field::date) && !iequals_ci(name, field::server) && !contains_ctl(name) &&
+           !contains_ctl(value);
 }
 
 } // namespace detail

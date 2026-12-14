@@ -90,6 +90,10 @@ TEST_CASE("h2/frame: big-endian integers and constants", "[h2]") {
     // would mis-frame or silently ignore a peer's setting).
     CHECK(H2_SETTINGS_HEADER_TABLE_SIZE != H2_SETTINGS_ENABLE_PUSH);
     CHECK(H2_SETTINGS_INITIAL_WINDOW_SIZE != H2_SETTINGS_MAX_FRAME_SIZE);
+    // The parser recognizes HEADER_TABLE_SIZE (0x1) and reads its 32-bit value.
+    const auto settings = parse_settings(bytes_of({0x00, 0x01, 0x00, 0x00, 0x10, 0x00}));
+    REQUIRE(settings.has_value());
+    CHECK(settings->header_table_size == 4096u);
     CHECK(H2_NO_ERROR != H2_PROTOCOL_ERROR);
     CHECK(H2_FLOW_CONTROL_ERROR != H2_PROTOCOL_ERROR);
     CHECK(H2_FLAG_END_STREAM == 0x01);
@@ -262,6 +266,34 @@ TEST_CASE("h2/hpack: dynamic table entries resolve by index 62+", "[h2]") {
     REQUIRE(fields.size() == 1);
     CHECK(fields[0].name == "x-one");
     CHECK(fields[0].value == "1");
+}
+
+TEST_CASE("h2/hpack: a large advertised table keeps more than 255 entries", "[h2]") {
+    // The dynamic table is bounded only by the RFC 7541 §4.1 byte budget, as in
+    // Go's hpack (x/net/http2/hpack). With a 64 KiB table, 300 small entries all
+    // fit; a hard 255-entry cap would evict the oldest 45 and break the peer's
+    // references once SETTINGS_HEADER_TABLE_SIZE is configured above 255 * 32.
+    HpackDecoder decoder;
+    decoder.set_max_table_size(65536);
+
+    std::string block;
+    for (int i = 0; i < 300; ++i) {
+        block.push_back('\x40'); // literal with incremental indexing
+        hpack_append_string(block, "x-" + std::to_string(i));
+        hpack_append_string(block, std::to_string(i));
+    }
+    std::vector<HpackHeader> fields;
+    REQUIRE(decoder.decode(block, fields));
+    REQUIRE(fields.size() == 300);
+
+    // The oldest inserted entry is still reachable at 62 + 299.
+    std::string reference;
+    hpack_append_indexed(reference, 62 + 299);
+    std::vector<HpackHeader> oldest;
+    REQUIRE(decoder.decode(reference, oldest));
+    REQUIRE(oldest.size() == 1);
+    CHECK(oldest[0].name == "x-0");
+    CHECK(oldest[0].value == "0");
 }
 
 TEST_CASE("h2/hpack: an entry larger than the table empties it and is not inserted", "[h2]") {

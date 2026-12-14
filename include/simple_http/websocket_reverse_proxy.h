@@ -46,7 +46,7 @@ inline Handler make_websocket_reverse_proxy(WebSocketReverseProxyTarget target) 
             int code = status::bad_request;
             if (upgrade_ec == WebSocketErrc::not_websocket) {
                 code = status::upgrade_required;
-                res.header("upgrade", "websocket");
+                res.header(field::upgrade, "websocket");
             } else if (upgrade_ec == WebSocketErrc::origin_denied) {
                 code = status::forbidden;
             } else if (upgrade_ec == WebSocketErrc::unsupported) {

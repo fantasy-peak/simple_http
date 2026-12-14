@@ -275,9 +275,9 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
         if (m_keep_alive && m_body_keep_alive && !m_body_keep_alive()) {
             m_keep_alive = false;
         }
-        headers.erase("content-length");
-        headers.erase("transfer-encoding");
-        headers.erase("connection");
+        headers.erase(field::content_length);
+        headers.erase(field::transfer_encoding);
+        headers.erase(field::connection);
 
         std::string out;
         out.reserve(160 + headers.size() * 40);
@@ -288,29 +288,29 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
         out += reason_phrase(status_code);
         out += "\r\n";
 
-        if (!headers.contains("date")) {
+        if (!headers.contains(field::date)) {
             const std::string_view date = http_date_now();
             out.append("date: ");
             out.append(date.data(), date.size());
             out.append("\r\n");
         }
-        if (!headers.contains("server")) {
+        if (!headers.contains(field::server)) {
             out.append("server: ");
             out.append(server_product.data(), server_product.size());
             out.append("\r\n");
         }
-        if (!m_alt_svc.empty() && !headers.contains("alt-svc")) {
-            append_header(out, "alt-svc", m_alt_svc);
+        if (!m_alt_svc.empty() && !headers.contains(field::alt_svc)) {
+            append_header(out, field::alt_svc, m_alt_svc);
         }
 
         if (bodyless) {
             if (content_length.has_value()) {
-                append_header(out, "content-length", std::to_string(*content_length));
+                append_header(out, field::content_length, std::to_string(*content_length));
             }
         } else if (content_length.has_value()) {
-            append_header(out, "content-length", std::to_string(*content_length));
+            append_header(out, field::content_length, std::to_string(*content_length));
         } else if (m_version == Version::Http11) {
-            append_header(out, "transfer-encoding", "chunked");
+            append_header(out, field::transfer_encoding, "chunked");
             m_chunked = true;
         } else {
             m_keep_alive = false;
@@ -320,7 +320,7 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
             std::string names;
             for (const auto &[name, value] : trailers.fields()) {
                 (void)value;
-                if (is_forbidden_trailer_field(name) || !valid_header_name(name)) {
+                if (is_forbidden_trailer_field(name) || !is_http_token(name)) {
                     continue;
                 }
                 if (!names.empty()) {
@@ -329,23 +329,23 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
                 names.append(name);
             }
             if (!names.empty()) {
-                append_header(out, "trailer", names);
+                append_header(out, field::trailer, names);
             }
         }
 
         if (!m_keep_alive) {
-            append_header(out, "connection", "close");
+            append_header(out, field::connection, "close");
         } else if (m_version == Version::Http1) {
-            append_header(out, "connection", "keep-alive");
+            append_header(out, field::connection, "keep-alive");
         }
 
         for (const auto &header : headers.fields()) {
-            if (is_hop_by_hop_field(header.first) || header.first == "content-length" ||
-                header.first == "transfer-encoding") {
+            if (is_hop_by_hop_field(header.first) || header.first == field::content_length ||
+                header.first == field::transfer_encoding) {
                 continue;
             }
             // Reject injection attempts rather than emit a split response.
-            if (!valid_header_name(header.first) || !valid_header_value(header.second)) {
+            if (!is_http_token(header.first) || contains_invalid_field_value(header.second)) {
                 continue;
             }
             append_header(out, header.first, header.second);
@@ -394,7 +394,7 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
             }
             std::string end = "0\r\n";
             for (const auto &[name, value] : trailers.fields()) {
-                if (is_forbidden_trailer_field(name) || !valid_header_name(name) || !valid_header_value(value)) {
+                if (is_forbidden_trailer_field(name) || !is_http_token(name) || contains_invalid_field_value(value)) {
                     continue;
                 }
                 append_header(end, name, value);
@@ -416,28 +416,6 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
     [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_upgrade; }
 
   private:
-    static bool valid_header_name(std::string_view name) {
-        if (name.empty()) {
-            return false;
-        }
-        constexpr std::string_view separators = "()<>@,;:\\\"/[]?={}";
-        for (const unsigned char c : name) {
-            if (c <= 0x20 || c >= 0x7f || separators.find(static_cast<char>(c)) != std::string_view::npos) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    static bool valid_header_value(std::string_view value) {
-        for (const unsigned char c : value) {
-            if (c == '\r' || c == '\n' || c == 0) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     static void append_header(std::string &out, std::string_view name, std::string_view value) {
         out.append(name.data(), name.size());
         out.append(": ");
@@ -446,16 +424,7 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
     }
 
     static void append_chunk_size(std::string &out, std::size_t size) {
-        char digits[32];
-        std::size_t count = 0;
-        do {
-            const unsigned digit = static_cast<unsigned>(size & 0x0fU);
-            digits[count++] = static_cast<char>(digit < 10 ? '0' + digit : 'a' + (digit - 10));
-            size >>= 4;
-        } while (size != 0);
-        while (count != 0) {
-            out.push_back(digits[--count]);
-        }
+        append_hex(out, size);
         out.append("\r\n");
     }
 
@@ -971,7 +940,7 @@ inline bool valid_host_bytes(std::string_view value) {
 inline bool request_keep_alive(const ParsedHead &head) {
     bool close = false;
     bool keep = false;
-    head.headers.for_each("connection", [&](std::string_view value) {
+    head.headers.for_each(field::connection, [&](std::string_view value) {
         close = close || value_has_token(value, "close");
         keep = keep || value_has_token(value, "keep-alive");
     });
@@ -991,17 +960,17 @@ inline std::string peer_string(const corosio::tcp_socket &socket) {
 // RFC 9113 §3.2: h2c Upgrade requires HTTP/1.1, `Connection: Upgrade,
 // HTTP2-Settings`, an `Upgrade: h2c` token and the HTTP2-Settings field.
 inline bool is_h2c_upgrade(const ParsedHead &head) {
-    if (head.version != Version::Http11 || !head.headers.contains("http2-settings")) {
+    if (head.version != Version::Http11 || !head.headers.contains(field::http2_settings)) {
         return false;
     }
     bool connection_upgrade = false;
     bool connection_settings = false;
-    head.headers.for_each("connection", [&](std::string_view value) {
+    head.headers.for_each(field::connection, [&](std::string_view value) {
         connection_upgrade = connection_upgrade || value_has_token(value, "upgrade");
         connection_settings = connection_settings || value_has_token(value, "http2-settings");
     });
     bool upgrade_h2c = false;
-    head.headers.for_each("upgrade",
+    head.headers.for_each(field::upgrade,
                           [&](std::string_view value) { upgrade_h2c = upgrade_h2c || value_has_token(value, "h2c"); });
     return connection_upgrade && connection_settings && upgrade_h2c;
 }
@@ -1014,10 +983,10 @@ inline bool is_websocket_upgrade(const ParsedHead &head) {
     }
     bool connection_upgrade = false;
     bool websocket = false;
-    head.headers.for_each("connection", [&connection_upgrade](std::string_view value) {
+    head.headers.for_each(field::connection, [&connection_upgrade](std::string_view value) {
         connection_upgrade = connection_upgrade || value_has_token(value, "upgrade");
     });
-    head.headers.for_each("upgrade", [&websocket](std::string_view value) {
+    head.headers.for_each(field::upgrade, [&websocket](std::string_view value) {
         websocket = websocket || value_has_token(value, "websocket");
     });
     return connection_upgrade && websocket;
@@ -1141,8 +1110,8 @@ capy::task<HeadReadResult> read_head(Stream &stream, std::string &input, const H
 }
 
 inline Result<BodyMode> request_mode(const ParsedHead &head, const H1Limits &limits, std::uint64_t &length) {
-    const bool has_te = head.headers.contains("transfer-encoding");
-    const bool has_cl = head.headers.contains("content-length");
+    const bool has_te = head.headers.contains(field::transfer_encoding);
+    const bool has_cl = head.headers.contains(field::content_length);
     if (has_te && has_cl) {
         return {make_error_code(std::errc::protocol_error), BodyMode::none};
     }
@@ -1152,7 +1121,7 @@ inline Result<BodyMode> request_mode(const ParsedHead &head, const H1Limits &lim
         }
         std::string_view value;
         std::size_t count = 0;
-        head.headers.for_each("transfer-encoding", [&](std::string_view item) {
+        head.headers.for_each(field::transfer_encoding, [&](std::string_view item) {
             ++count;
             value = item;
         });
@@ -1166,10 +1135,10 @@ inline Result<BodyMode> request_mode(const ParsedHead &head, const H1Limits &lim
         return {Error{}, BodyMode::chunked};
     }
     if (has_cl) {
-        if (head.headers.count("content-length") != 1) {
+        if (head.headers.count(field::content_length) != 1) {
             return {make_error_code(std::errc::protocol_error), BodyMode::none};
         }
-        const std::string_view value = trim_ows(*head.headers.get("content-length"));
+        const std::string_view value = trim_ows(*head.headers.get(field::content_length));
         if (value.empty()) {
             return {make_error_code(std::errc::protocol_error), BodyMode::none};
         }
@@ -1298,7 +1267,7 @@ capy::task<void> finish_stream(Stream &stream, CloseMode mode, std::chrono::mill
             // in-flight body is accepted while it reads the response.
             (void)stream.shutdown(corosio::shutdown_send);
             if (delay.count() > 0) {
-                co_await corosio::delay(delay);
+                (void)co_await corosio::delay(delay);
             }
         } else {
             (void)stream.shutdown(corosio::shutdown_both);
@@ -1313,7 +1282,7 @@ capy::task<void> finish_stream(Stream &stream, CloseMode mode, std::chrono::mill
             (void)co_await stream.shutdown();
         }
         if (mode == CloseMode::lingering && delay.count() > 0) {
-            co_await corosio::delay(delay);
+            (void)co_await corosio::delay(delay);
         }
     }
 }
@@ -1474,33 +1443,17 @@ template <ByteStream Stream> class H1UpgradeCapability final : public UpgradeCap
         if (!req.is_websocket() || req.method() != Method::Get || req.version() != Version::Http11) {
             co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::not_websocket), nullptr};
         }
-        const auto key = req.header("sec-websocket-key");
+        const auto key = req.header(field::sec_websocket_key);
         if (!key.has_value() || key->size() != 24) {
             co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::missing_key), nullptr};
         }
-        const auto version = req.header("sec-websocket-version");
-        if (!version.has_value() || trim_ows(*version) != "13") {
-            co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::unsupported_version),
-                                                               nullptr};
+        auto negotiation = ::simple_http::detail::websocket_negotiate(
+            req, options, options.compression.value_or(m_limits.websocket_compression));
+        if (negotiation.error) {
+            co_return Result<std::unique_ptr<PreparedUpgrade>>{negotiation.error, nullptr};
         }
-        if (options.check_origin && !options.check_origin(req)) {
-            co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::origin_denied), nullptr};
-        }
-
-        WebSocketDeflateConfig deflate;
-        if (const auto negotiated = ::simple_http::detail::websocket_negotiate_deflate(
-                req, options.compression.value_or(m_limits.websocket_compression))) {
-            deflate = *negotiated;
-        }
-
-        std::string protocol;
-        if (options.select_protocol) {
-            const auto offered = ::simple_http::detail::websocket_offered_protocols(req);
-            protocol = options.select_protocol(req, offered);
-            if (!::simple_http::detail::websocket_protocol_offered(offered, protocol) || !is_http_token(protocol)) {
-                protocol.clear();
-            }
-        }
+        WebSocketDeflateConfig deflate = std::move(negotiation.deflate);
+        std::string protocol = std::move(negotiation.protocol);
 
         const auto accept = websocket_accept_key(*key);
         if (!accept.has_value()) {
@@ -1585,25 +1538,27 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
 
         // RFC 9112 §3.2.2: absolute-form overrides the Host field.
         if (head.absolute_form) {
-            head.headers.erase("host");
-            head.headers.add_lower("host", head.authority);
+            head.headers.erase(field::host);
+            head.headers.add_lower(field::host, head.authority);
         }
 
         // RFC 9112 §3.2: HTTP/1.1 requires exactly one Host; duplicates are a
         // smuggling vector on every version.
-        const std::size_t hosts = head.headers.count("host");
+        const std::size_t hosts = head.headers.count(field::host);
         if (hosts > 1 || (version == Version::Http11 && hosts == 0)) {
             co_await detail::send_plain(stream, status::bad_request, "bad host\n",
                                         detail::deadline_after(limits.effective_write_timeout()),
                                         std::chrono::milliseconds{0});
-            lingering_close = head.headers.contains("content-length") || head.headers.contains("transfer-encoding");
+            lingering_close =
+                head.headers.contains(field::content_length) || head.headers.contains(field::transfer_encoding);
             break;
         }
-        if (const auto host = head.headers.get("host"); host.has_value() && !detail::valid_host_bytes(*host)) {
+        if (const auto host = head.headers.get(field::host); host.has_value() && !detail::valid_host_bytes(*host)) {
             co_await detail::send_plain(stream, status::bad_request, "bad host\n",
                                         detail::deadline_after(limits.effective_write_timeout()),
                                         std::chrono::milliseconds{0});
-            lingering_close = head.headers.contains("content-length") || head.headers.contains("transfer-encoding");
+            lingering_close =
+                head.headers.contains(field::content_length) || head.headers.contains(field::transfer_encoding);
             break;
         }
 
@@ -1618,12 +1573,12 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                                         std::chrono::milliseconds{0});
             bool expects_continue = false;
             if (version == Version::Http11) {
-                head.headers.for_each("expect", [&expects_continue](std::string_view value) {
+                head.headers.for_each(field::expect, [&expects_continue](std::string_view value) {
                     expects_continue = expects_continue || value_has_token(value, "100-continue");
                 });
             }
             const bool body_may_follow =
-                head.headers.contains("content-length") || head.headers.contains("transfer-encoding");
+                head.headers.contains(field::content_length) || head.headers.contains(field::transfer_encoding);
             lingering_close = body_may_follow;
             if (expects_continue) {
                 // The peer is waiting for 100 and will not send the body.
@@ -1651,9 +1606,9 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             replay.method_token = head.method_token;
             replay.target = head.target;
             replay.headers = head.headers;
-            replay.headers.erase("connection");
-            replay.headers.erase("upgrade");
-            replay.headers.erase("http2-settings");
+            replay.headers.erase(field::connection);
+            replay.headers.erase(field::upgrade);
+            replay.headers.erase(field::http2_settings);
             if (auto ec = co_await detail::write_all_raw_progress(
                     stream, "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: h2c\r\n\r\n",
                     detail::deadline_after(limits.effective_write_timeout()), limits.effective_write_byte_timeout())) {
@@ -1668,7 +1623,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         // rejection can be answered without inviting the upload.
         bool expect_continue = false;
         if (version == Version::Http11 && mode != BodyMode::none && !(mode == BodyMode::fixed && body_length == 0)) {
-            head.headers.for_each("expect", [&expect_continue](std::string_view value) {
+            head.headers.for_each(field::expect, [&expect_continue](std::string_view value) {
                 expect_continue = expect_continue || value_has_token(value, "100-continue");
             });
         }

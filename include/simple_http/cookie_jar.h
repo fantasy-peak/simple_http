@@ -28,10 +28,10 @@
 
 #include "simple_http/core/http_date.h" // parse_http_date
 #include "simple_http/core/http_field.h"
+#include "simple_http/core/ip.h"        // is_loopback
 #include "simple_http/core/types.h"     // iequals_ci (Domain matching)
 #include "simple_http/core/url_parse.h" // parse_url
 #include "simple_http/proto/headers.h"
-#include <arpa/inet.h>
 #include <netinet/in.h>
 
 namespace simple_http {
@@ -61,18 +61,6 @@ inline CookieUrl cookie_url(std::string_view raw) {
     return out;
 }
 
-inline bool loopback_literal(std::string_view address) {
-    in_addr v4{};
-    if (::inet_pton(AF_INET, std::string(address).c_str(), &v4) == 1) {
-        return (ntohl(v4.s_addr) >> 24) == 127;
-    }
-    in6_addr v6{};
-    if (::inet_pton(AF_INET6, std::string(address).c_str(), &v6) == 1) {
-        return IN6_IS_ADDR_LOOPBACK(&v6);
-    }
-    return false;
-}
-
 } // namespace detail
 
 class CookieJar {
@@ -99,7 +87,7 @@ class CookieJar {
             return; // no host to scope a cookie to
         }
         for (const auto &[name, value] : headers) {
-            if (name != "set-cookie") {
+            if (name != field::set_cookie) {
                 continue;
             }
             auto cookie = parse_set_cookie(value, parsed);
@@ -203,7 +191,7 @@ class CookieJar {
         if (address.size() >= 2 && address.front() == '[' && address.back() == ']') {
             address = address.substr(1, address.size() - 2);
         }
-        if (detail::loopback_literal(address)) {
+        if (detail::is_loopback(address)) {
             return true;
         }
         const auto dot = domain.rfind('.');
@@ -295,20 +283,6 @@ class CookieJar {
 
     // Parses one "name=value; Domain=...; ..." header against the request URL
     // that produced it (defaults: host-only, path = the request's directory).
-    // RFC 6265 §4.1.1 cookie-octet, with the optional DQUOTE wrapping.
-    static bool valid_cookie_value(std::string_view value) noexcept {
-        if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
-            value = value.substr(1, value.size() - 2);
-        }
-        for (unsigned char c : value) {
-            if (c == 0x21 || (c >= 0x23 && c <= 0x2B) || (c >= 0x2D && c <= 0x3A) || (c >= 0x3C && c <= 0x5B) ||
-                (c >= 0x5D && c <= 0x7E)) {
-                continue;
-            }
-            return false;
-        }
-        return true;
-    }
 
     static std::optional<Cookie> parse_set_cookie(std::string_view header, const detail::CookieUrl &url) {
         const std::size_t semi = header.find(';');
@@ -327,7 +301,7 @@ class CookieJar {
         const std::string_view first_value =
             header.substr(eq + 1, semi == std::string_view::npos ? std::string_view::npos : semi - eq - 1);
         const std::string_view trimmed_value = trim_ows(first_value);
-        if (!valid_cookie_value(trimmed_value)) {
+        if (!valid_cookie_value(trimmed_value, /*allow_quoted=*/true)) {
             return std::nullopt;
         }
         out.value = std::string{trimmed_value};

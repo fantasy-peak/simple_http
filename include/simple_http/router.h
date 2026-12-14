@@ -724,10 +724,10 @@ class Router {
                 }
                 allow_value.append(method);
             }
-            res.header("allow", std::move(allow_value));
+            res.header(field::allow, std::move(allow_value));
             res.status(status::method_not_allowed);
             res.content_type("text/plain; charset=utf-8");
-            res.header("x-content-type-options", "nosniff");
+            res.header(field::x_content_type_options, "nosniff");
             co_await res.send("Method Not Allowed\n");
             co_return;
         }
@@ -741,12 +741,12 @@ class Router {
         // net/http's implicit 404 (http.NotFound): same body and headers.
         res.status(status::not_found);
         res.content_type("text/plain; charset=utf-8");
-        res.header("x-content-type-options", "nosniff");
+        res.header(field::x_content_type_options, "nosniff");
         co_await res.send("404 page not found\n");
     }
 
     Router *find_host_router(const Request &req) {
-        const auto host = req.header("host");
+        const auto host = req.header(field::host);
         if (!host) {
             return nullptr;
         }

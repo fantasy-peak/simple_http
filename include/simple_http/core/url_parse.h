@@ -46,26 +46,32 @@ inline std::optional<int> parse_int(std::string_view text) {
     return value;
 }
 
-// Splits "host", "host:port", "[v6]" or "[v6]:port"; brackets are removed.
-inline void split_host_port(std::string_view input, std::string_view &host, std::string_view &port) noexcept {
-    host = input;
-    port = {};
+// The two halves of "host", "host:port", "[v6]" or "[v6]:port"; brackets are
+// removed from the host.
+struct HostPort {
+    std::string_view host;
+    std::string_view port;
+};
+
+inline HostPort split_host_port(std::string_view input) noexcept {
+    HostPort out{input, {}};
     if (!input.empty() && input.front() == '[') {
         const auto close = input.find(']');
         if (close == std::string_view::npos) {
-            return;
+            return out;
         }
-        host = input.substr(1, close - 1);
+        out.host = input.substr(1, close - 1);
         if (close + 1 < input.size() && input[close + 1] == ':') {
-            port = input.substr(close + 2);
+            out.port = input.substr(close + 2);
         }
-        return;
+        return out;
     }
     const auto colon = input.rfind(':');
     if (colon != std::string_view::npos && input.find(':') == colon) {
-        host = input.substr(0, colon);
-        port = input.substr(colon + 1);
+        out.host = input.substr(0, colon);
+        out.port = input.substr(colon + 1);
     }
+    return out;
 }
 
 inline std::optional<std::size_t> parse_hex_size(std::string_view text) {

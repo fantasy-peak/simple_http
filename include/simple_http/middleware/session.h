@@ -213,20 +213,6 @@ struct SessionConfig {
 
 namespace detail {
 
-// RFC 6265 §4.1.1 cookie-octet. Quoting is not an escape, so anything outside
-// this set (SP, DQUOTE, comma, semicolon, control bytes) is refused rather than
-// emitted into a field an intermediary could split.
-inline bool valid_cookie_value(std::string_view value) noexcept {
-    for (const unsigned char c : value) {
-        const bool ok = c == 0x21 || (c >= 0x23 && c <= 0x2B) || (c >= 0x2D && c <= 0x3A) || (c >= 0x3C && c <= 0x5B) ||
-                        (c >= 0x5D && c <= 0x7E);
-        if (!ok) {
-            return false;
-        }
-    }
-    return true;
-}
-
 // A Path allows SP; a Domain/host does not. Both exclude ';', ',' and control
 // bytes, which would inject another cookie attribute.
 inline bool valid_cookie_attribute(std::string_view value, bool allow_space) noexcept {
@@ -247,8 +233,8 @@ inline bool valid_cookie_attribute(std::string_view value, bool allow_space) noe
 inline std::optional<std::string> format_cookie(std::string_view name, std::string_view value,
                                                 std::chrono::seconds max_age, std::string_view path, bool secure,
                                                 bool http_only, std::string_view same_site) {
-    if (!is_http_token(name) || !valid_cookie_value(value) || !valid_cookie_attribute(path, true) ||
-        (!same_site.empty() && !is_http_token(same_site))) {
+    if (!is_http_token(name) || !valid_cookie_value(value, /*allow_quoted=*/false) ||
+        !valid_cookie_attribute(path, true) || (!same_site.empty() && !is_http_token(same_site))) {
         return std::nullopt;
     }
     std::string field_value{name};
@@ -394,9 +380,9 @@ class SessionCommit {
 // before the head is handed to the engine. The head is the point of no return:
 // everything the handler set before send()/begin() is durable by the time the
 // client can see the response.
-class SessionSink final : public ResponseSink {
+class SessionSink final : public ForwardingSink {
   public:
-    SessionSink(ResponseSink &inner, SessionCommit &commit) : m_inner(inner), m_commit(commit) {}
+    SessionSink(ResponseSink &inner, SessionCommit &commit) : ForwardingSink(inner), m_commit(commit) {}
 
     capy::task<Error> send_head(int status, Headers headers, std::optional<std::size_t> content_length,
                                 bool bodyless) override {
@@ -416,22 +402,7 @@ class SessionSink final : public ResponseSink {
                                                       std::move(body));
     }
 
-    capy::task<Error> write_body(std::string_view data) override { co_return co_await m_inner.write_body(data); }
-    capy::task<Error> finish_body(std::string_view last) override { co_return co_await m_inner.finish_body(last); }
-    capy::task<Error> finish_body(std::string_view last, Headers trailers) override {
-        co_return co_await m_inner.finish_body(last, std::move(trailers));
-    }
-
-    [[nodiscard]] bool supports_trailers() const noexcept override { return m_inner.supports_trailers(); }
-    [[nodiscard]] bool head_request() const noexcept override { return m_inner.head_request(); }
-    [[nodiscard]] bool keep_alive() const noexcept override { return m_inner.keep_alive(); }
-    void close_after() noexcept override { m_inner.close_after(); }
-    [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_inner.upgrade_capability(); }
-    Error set_read_deadline(Deadline deadline) override { return m_inner.set_read_deadline(deadline); }
-    Error set_write_deadline(Deadline deadline) override { return m_inner.set_write_deadline(deadline); }
-
   private:
-    ResponseSink &m_inner;
     SessionCommit &m_commit;
 };
 

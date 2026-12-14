@@ -8,6 +8,7 @@
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/http_status.h"
+#include "simple_http/core/url_encoding.h"
 #include "simple_http/core/url_path.h"
 #include "simple_http/request.h"
 #include "simple_http/response.h"
@@ -21,19 +22,7 @@ namespace detail {
 // Re-encodes the bytes that would otherwise change the meaning of the
 // request-target (or split the request line).
 inline std::string reencode_clean_path(std::string_view normalized) {
-    static constexpr char kHex[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(normalized.size());
-    for (const unsigned char c : normalized) {
-        if (c == '%' || c == '?' || c == '#' || c == ' ' || c < 0x21 || c == 0x7F) {
-            out.push_back('%');
-            out.push_back(kHex[c >> 4]);
-            out.push_back(kHex[c & 0x0F]);
-        } else {
-            out.push_back(static_cast<char>(c));
-        }
-    }
-    return out;
+    return simple_http::detail::percent_encode_bytes(normalized, "%?# ");
 }
 
 } // namespace detail

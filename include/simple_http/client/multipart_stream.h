@@ -41,13 +41,23 @@
 namespace simple_http {
 
 struct MultipartStreamOptions {
-    StreamOptions spec{.method = Method::Post};
+    StreamOptions spec{.method = Method::Post, .headers = {}};
     std::string boundary; // empty = generate a per-request boundary
     std::size_t file_chunk_bytes{64 * 1024};
 };
 
 class MultipartStreamWriter {
   public:
+    // Construction goes through open(); callers cannot build this key.
+    struct FactoryKey {
+      private:
+        FactoryKey() = default;
+        friend class MultipartStreamWriter;
+    };
+
+    MultipartStreamWriter(FactoryKey, std::unique_ptr<ClientStream> stream, std::string boundary, std::size_t chunk)
+        : m_stream(std::move(stream)), m_boundary(std::move(boundary)), m_chunk_bytes(chunk) {}
+
     static capy::task<Result<std::unique_ptr<MultipartStreamWriter>>> open(Client &client, std::string url,
                                                                            MultipartStreamOptions options = {}) {
         std::string boundary = std::move(options.boundary);
@@ -67,8 +77,8 @@ class MultipartStreamWriter {
             co_return Result<std::unique_ptr<MultipartStreamWriter>>{ec, nullptr};
         }
         co_return Result<std::unique_ptr<MultipartStreamWriter>>{
-            Error{}, std::unique_ptr<MultipartStreamWriter>(
-                         new MultipartStreamWriter(std::move(stream), std::move(boundary), chunk))};
+            Error{},
+            std::make_unique<MultipartStreamWriter>(FactoryKey{}, std::move(stream), std::move(boundary), chunk)};
     }
 
     MultipartStreamWriter(const MultipartStreamWriter &) = delete;
@@ -167,9 +177,6 @@ class MultipartStreamWriter {
     }
 
   private:
-    MultipartStreamWriter(std::unique_ptr<ClientStream> stream, std::string boundary, std::size_t chunk)
-        : m_stream(std::move(stream)), m_boundary(std::move(boundary)), m_chunk_bytes(chunk) {}
-
     capy::task<Error> write_head(std::string_view name, std::string_view filename, std::string_view content_type) {
         if (m_finished) {
             co_return make_error_code(std::errc::operation_not_permitted);

@@ -24,6 +24,7 @@
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/http_version.h"
 #include "simple_http/detail/deadline.h"
+#include "simple_http/detail/h1_body_reader.h"
 #include "simple_http/proto/headers.h"
 
 namespace simple_http {
@@ -190,20 +191,23 @@ class SseParser {
 
 class SseStream {
   public:
-    enum class Mode { chunked, length, eof, none };
+    using Mode = detail::H1BodyReader::Mode;
 
     SseStream(capy::any_stream stream, Mode mode, std::uint64_t length, int status, Headers headers,
               std::string initial, std::chrono::milliseconds request_timeout = {})
-        : m_stream(std::move(stream)), m_mode(mode), m_remaining(length), m_status(status),
-          m_headers(std::move(headers)), m_raw(std::move(initial)),
+        : m_stream(std::move(stream)), m_status(status), m_headers(std::move(headers)),
           m_request_deadline(request_timeout.count() > 0 ? std::optional<std::chrono::steady_clock::time_point>(
                                                                std::chrono::steady_clock::now() + request_timeout)
-                                                         : std::nullopt) {}
+                                                         : std::nullopt) {
+        m_body.configure(mode, length, std::move(initial));
+    }
 
     // HTTP/2: a dedicated stream whose DATA frames supply the body. The head
     // must already be read; status/headers come from it.
     SseStream(std::shared_ptr<detail::StreamingTransport> transport, int status, Headers headers)
-        : m_transport(std::move(transport)), m_mode(Mode::eof), m_status(status), m_headers(std::move(headers)) {}
+        : m_transport(std::move(transport)), m_status(status), m_headers(std::move(headers)) {
+        m_body.configure(Mode::eof, 0);
+    }
 
     ~SseStream() {
         if (m_transport) {
@@ -252,18 +256,13 @@ class SseStream {
     }
 
   private:
-    struct BodyChunk {
-        std::string data;
-        bool eof{false};
-    };
+    friend class detail::H1BodyReader;
+
+    using BodyChunk = detail::H1BodyReader::Chunk;
 
     [[nodiscard]] bool request_expired() const noexcept {
         return m_request_deadline.has_value() && *m_request_deadline <= std::chrono::steady_clock::now();
     }
-
-    // Preserve the first I/O error (notably timed_out) instead of collapsing
-    // every short read into connection_reset/EOF.
-    [[nodiscard]] Error io_error() const { return m_io_error.value_or(make_error_code(std::errc::connection_reset)); }
 
     capy::task<std::tuple<Error, std::size_t>> read_some(capy::mutable_buffer buffer) {
         if (request_expired()) {
@@ -290,175 +289,19 @@ class SseStream {
             }
             co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(result.data), result.eof}};
         }
-        switch (m_mode) {
-        case Mode::none:
+        auto [ec, chunk] = co_await m_body.read(*this, SseParser::max_framing_line_bytes);
+        if (ec || chunk.eof) {
             m_done = true;
-            co_return Result<BodyChunk>{Error{}, BodyChunk{{}, true}};
-        case Mode::length:
-            co_return co_await read_length();
-        case Mode::eof:
-            co_return co_await read_until_eof();
-        case Mode::chunked:
-            co_return co_await read_chunked();
         }
-        co_return Result<BodyChunk>{make_error_code(std::errc::invalid_argument), {}};
+        co_return Result<BodyChunk>{ec, std::move(chunk)};
     }
-
-    capy::task<Result<BodyChunk>> read_length() {
-        if (m_remaining == 0) {
-            m_done = true;
-            co_return Result<BodyChunk>{Error{}, BodyChunk{{}, true}};
-        }
-        std::string data;
-        if (!m_raw.empty()) {
-            const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(m_remaining, m_raw.size()));
-            data.assign(m_raw, 0, take);
-            m_raw.erase(0, take);
-            m_remaining -= take;
-            co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(data), m_remaining == 0}};
-        }
-        std::array<char, 8192> buffer{};
-        auto [ec, n] = co_await read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
-        if (ec) {
-            co_return Result<BodyChunk>{ec, {}};
-        }
-        if (n == 0) {
-            co_return Result<BodyChunk>{make_error_code(std::errc::connection_reset), {}};
-        }
-        const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(m_remaining, n));
-        data.assign(buffer.data(), take);
-        if (take < n) {
-            m_raw.append(buffer.data() + take, n - take);
-        }
-        m_remaining -= take;
-        co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(data), m_remaining == 0}};
-    }
-
-    capy::task<Result<BodyChunk>> read_until_eof() {
-        if (!m_raw.empty()) {
-            std::string data = std::move(m_raw);
-            m_raw.clear();
-            co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(data), false}};
-        }
-        std::array<char, 8192> buffer{};
-        auto [ec, n] = co_await read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
-        if (ec) {
-            m_done = true;
-            co_return Result<BodyChunk>{ec, {}};
-        }
-        if (n == 0) {
-            m_done = true;
-            co_return Result<BodyChunk>{Error{}, BodyChunk{{}, true}};
-        }
-        co_return Result<BodyChunk>{Error{}, BodyChunk{std::string(buffer.data(), n), false}};
-    }
-
-    capy::task<Result<BodyChunk>> read_chunked() {
-        for (;;) {
-            if (m_chunk_phase == ChunkPhase::size) {
-                const std::size_t line_end = m_raw.find("\r\n");
-                if (line_end == std::string::npos) {
-                    if (!co_await fill_raw()) {
-                        co_return Result<BodyChunk>{io_error(), {}};
-                    }
-                    if (m_raw.size() > SseParser::max_framing_line_bytes) {
-                        co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
-                    }
-                    continue;
-                }
-                const std::string_view line{m_raw.data(), line_end};
-                const std::size_t semi = line.find(';');
-                const std::string_view size_text = line.substr(0, semi);
-                std::size_t size = 0;
-                const auto [ptr, ec] = std::from_chars(size_text.data(), size_text.data() + size_text.size(), size, 16);
-                if (ec != std::errc{} || ptr != size_text.data() + size_text.size()) {
-                    co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
-                }
-                m_raw.erase(0, line_end + 2);
-                m_chunk_remaining = size;
-                m_chunk_phase = size == 0 ? ChunkPhase::trailers : ChunkPhase::data;
-                continue;
-            }
-            if (m_chunk_phase == ChunkPhase::data) {
-                if (m_chunk_remaining == 0) {
-                    m_chunk_phase = ChunkPhase::data_crlf;
-                    continue;
-                }
-                if (m_raw.empty() && !co_await fill_raw()) {
-                    co_return Result<BodyChunk>{io_error(), {}};
-                }
-                const std::size_t take =
-                    static_cast<std::size_t>(std::min<std::uint64_t>(m_chunk_remaining, m_raw.size()));
-                std::string data = m_raw.substr(0, take);
-                m_raw.erase(0, take);
-                m_chunk_remaining -= take;
-                co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(data), false}};
-            }
-            if (m_chunk_phase == ChunkPhase::data_crlf) {
-                while (m_raw.size() < 2) {
-                    if (!co_await fill_raw()) {
-                        co_return Result<BodyChunk>{io_error(), {}};
-                    }
-                }
-                if (m_raw[0] != '\r' || m_raw[1] != '\n') {
-                    co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
-                }
-                m_raw.erase(0, 2);
-                m_chunk_phase = ChunkPhase::size;
-                continue;
-            }
-            // Trailers: consume through the blank line.
-            for (;;) {
-                const std::size_t line_end = m_raw.find("\r\n");
-                if (line_end == std::string::npos) {
-                    if (!co_await fill_raw()) {
-                        co_return Result<BodyChunk>{io_error(), {}};
-                    }
-                    if (m_raw.size() > SseParser::max_framing_line_bytes) {
-                        co_return Result<BodyChunk>{make_error_code(std::errc::protocol_error), {}};
-                    }
-                    continue;
-                }
-                const bool empty = line_end == 0;
-                m_raw.erase(0, line_end + 2);
-                if (empty) {
-                    m_done = true;
-                    co_return Result<BodyChunk>{Error{}, BodyChunk{{}, true}};
-                }
-            }
-        }
-    }
-
-    capy::task<bool> fill_raw() {
-        if (m_io_error) {
-            co_return false;
-        }
-        std::array<char, 8192> buffer{};
-        auto [ec, n] = co_await read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
-        if (ec) {
-            m_io_error = ec;
-            co_return false;
-        }
-        if (n == 0) {
-            co_return false;
-        }
-        m_raw.append(buffer.data(), n);
-        co_return true;
-    }
-
-    enum class ChunkPhase { size, data, data_crlf, trailers };
 
     std::optional<capy::any_stream> m_stream;
     std::shared_ptr<detail::StreamingTransport> m_transport;
-    Mode m_mode;
-    std::uint64_t m_remaining = 0;
-    std::uint64_t m_chunk_remaining = 0;
-    ChunkPhase m_chunk_phase = ChunkPhase::size;
+    detail::H1BodyReader m_body;
     int m_status = 0;
     Headers m_headers;
-    std::string m_raw;
     detail::Deadline m_request_deadline;
-    std::optional<Error> m_io_error;
     SseParser m_parser;
     std::deque<SseEvent> m_queue;
     bool m_done = false;

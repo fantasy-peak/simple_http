@@ -12,6 +12,7 @@
 // be arithmetic, bool, char, any string-like type, or anything streamable via
 // operator<<. Anything else renders as `<value>`.
 
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <sstream>
@@ -37,9 +38,9 @@ template <std::size_t N> void append_arg(std::string &out, const char (&value)[N
 template <typename T, typename = std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>>>
 void append_arg(std::string &out, T value) {
     if constexpr (std::is_integral_v<T>) {
-        char buffer[64];
-        const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
-        out.append(buffer, static_cast<std::size_t>(result.ptr - buffer));
+        std::array<char, 64> buffer{};
+        const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+        out.append(buffer.data(), static_cast<std::size_t>(result.ptr - buffer.data()));
     } else {
         std::ostringstream stream;
         stream << value;

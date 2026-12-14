@@ -47,6 +47,7 @@
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_method.h"
+#include "simple_http/core/ip.h"
 #include "simple_http/core/resolve.h"
 #include "simple_http/core/span.h"
 #include "simple_http/core/types.h"
@@ -147,16 +148,7 @@ struct H3Response {
 namespace detail {
 
 // RFC 9114 §4.2: response field names are tokens and MUST be lowercase.
-inline bool h3_valid_response_field_name(std::string_view name) {
-    return is_http_token(name) && name == ascii_lower_copy(name);
-}
-
-inline bool is_ip_literal(std::string_view host) {
-    std::string text{host};
-    in_addr v4{};
-    in6_addr v6{};
-    return ::inet_pton(AF_INET, text.c_str(), &v4) == 1 || ::inet_pton(AF_INET6, text.c_str(), &v6) == 1;
-}
+inline bool h3_valid_response_field_name(std::string_view name) { return is_lowercase_http_token(name); }
 
 // One exchange: the QUIC connection, the nghttp3 client connection and the
 // response state. Everything runs on the client's single-threaded io_context.
@@ -806,7 +798,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         owned.emplace_back("https");
         nva.push_back(make_nv(":scheme", owned.back()));
         {
-            const auto override = m_request.headers.get("host");
+            const auto override = m_request.headers.get(field::host);
             const std::string_view authority = override ? *override : std::string_view{m_request.authority};
             if (contains_invalid_field_value(authority)) {
                 return make_error_code(std::errc::invalid_argument);
@@ -818,8 +810,8 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         nva.push_back(make_nv(":path", owned.back()));
 
         for (const auto &[name, value] : m_request.headers) {
-            if (name.empty() || name.front() == ':' || is_hop_by_hop_field(name) || name == "host" ||
-                name == "content-length") {
+            if (name.empty() || name.front() == ':' || is_hop_by_hop_field(name) || name == field::host ||
+                name == field::content_length) {
                 continue;
             }
             if (!is_http_token(name) || contains_invalid_field_value(value)) {
@@ -831,7 +823,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         }
         if (!m_request.body.empty()) {
             owned.emplace_back(std::to_string(m_request.body.size()));
-            nva.push_back(make_nv("content-length", owned.back()));
+            nva.push_back(make_nv(field::content_length, owned.back()));
         }
         return {};
     }
@@ -1024,13 +1016,13 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
                                 static_cast<unsigned int>(quic::kHttp3AlpnWire.size())) != 0) {
             return make_errc_code(std::errc::invalid_argument);
         }
-        if (!sni.empty() && !detail::is_ip_literal(sni)) {
+        if (!sni.empty() && !::simple_http::detail::is_ip_literal(sni)) {
             (void)SSL_set_tlsext_host_name(ssl, sni.c_str());
         }
         if (verify) {
             X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
             X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-            if (detail::is_ip_literal(sni)) {
+            if (::simple_http::detail::is_ip_literal(sni)) {
                 if (X509_VERIFY_PARAM_set1_ip_asc(param, sni.c_str()) != 1) {
                     return make_errc_code(std::errc::invalid_argument);
                 }

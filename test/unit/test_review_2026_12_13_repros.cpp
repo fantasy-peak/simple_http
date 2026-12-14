@@ -1086,10 +1086,9 @@ TEST_CASE("limits: go_defaults matches net/http zero values", "[repro][limits]")
     CHECK(h2.effective_read_timeout().count() == 0);
     CHECK(h2.effective_write_timeout().count() == 0);
     CHECK(h2.effective_write_byte_timeout().count() == 0);
-    // net/http always arms its fixed 2s first-SETTINGS guard and clamps
-    // PingTimeout below 1 to the 15s default, even with zero config.
+    // net/http always arms its fixed 2s first-SETTINGS guard, even with zero
+    // config.
     CHECK(h2.effective_first_settings_timeout() == std::chrono::milliseconds{2000});
     CHECK(h2.effective_websocket_read_timeout().count() == 0);
     CHECK(h2.effective_websocket_write_timeout().count() == 0);
-    CHECK(h2.effective_ping_timeout() == std::chrono::milliseconds{15000});
 }

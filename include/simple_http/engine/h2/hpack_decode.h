@@ -80,10 +80,6 @@ class HpackDecoder {
     // malformed (truncated integer/string, bad index, ...). This is distinct
     // from header_list_too_large(): crossing the list cap is not a compression
     // error, but a malformed block that also crossed it is.
-    // Dynamic-table entry cap, a belt-and-braces bound on top of the RFC byte
-    // accounting (an entry can never be smaller than 32 bytes, so a legitimate
-    // table cannot exceed the size limit / 32 entries).
-    static constexpr std::size_t kDynamicTableMaxEntries = 255;
 
     // Default decoded-header-list bound (name + value + 32 per field,
     // RFC 9113 §6.5.2). A caller that advertises SETTINGS_MAX_HEADER_LIST_SIZE
@@ -270,8 +266,12 @@ inline void HpackDecoder::dynamic_insert(std::string name, std::string value) {
     evict_to_fit();
 }
 
+// RFC 7541 §4.1/§4.3: eviction is governed only by the byte budget. Each entry
+// is name + value + 32 bytes, so the entry count is already bounded by
+// `m_max_size / 32`; a separate count cap would evict entries the peer still
+// holds whenever the advertised table size exceeds 255 * 32 bytes.
 inline void HpackDecoder::evict_to_fit() {
-    while ((!m_dynamic.empty() && m_size > m_max_size) || m_dynamic.size() > kDynamicTableMaxEntries) {
+    while (!m_dynamic.empty() && m_size > m_max_size) {
         const auto &oldest = m_dynamic.back();
         const std::size_t entry_size = oldest.first.size() + oldest.second.size() + 32;
         m_size -= std::min(m_size, entry_size);

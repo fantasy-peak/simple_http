@@ -89,7 +89,7 @@ inline void parse_part_head(std::string_view head, MultipartPart &part) {
         if (colon != std::string_view::npos) {
             const std::string_view name = trim_ows(line.substr(0, colon));
             std::string_view value = trim_ows(line.substr(colon + 1));
-            if (iequals_ci(name, "content-disposition")) {
+            if (iequals_ci(name, field::content_disposition)) {
                 // form-data; name="field"; filename="f.txt" — split on
                 // semicolons *outside* quoted strings, since a legal filename
                 // may contain ';'.
@@ -129,7 +129,7 @@ inline void parse_part_head(std::string_view head, MultipartPart &part) {
                         }
                     }
                 }
-            } else if (iequals_ci(name, "content-type")) {
+            } else if (iequals_ci(name, field::content_type)) {
                 part.content_type = std::string{trim_ows(value)};
             }
         }

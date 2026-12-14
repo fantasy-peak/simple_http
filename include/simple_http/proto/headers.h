@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <concepts>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -31,10 +32,23 @@ class Headers {
         to_lower(name);
         m_fields.emplace_back(std::move(name), std::move(value));
     }
+    // Lets a `field::` constant (a string_view) be passed without spelling
+    // `std::string{...}` at every call site. A template, not an overload, so a
+    // `const char*` name still selects the plain `std::string` overload.
+    template <typename Name>
+        requires std::same_as<Name, std::string_view>
+    void add(Name name, std::string value) {
+        add(std::string{name}, std::move(value));
+    }
 
     // Adds a field, assuming the name is already lowercased (fast path).
     void add_lower(std::string lower_name, std::string value) {
         m_fields.emplace_back(std::move(lower_name), std::move(value));
+    }
+    template <typename Name>
+        requires std::same_as<Name, std::string_view>
+    void add_lower(Name lower_name, std::string value) {
+        add_lower(std::string{lower_name}, std::move(value));
     }
 
     // Case-insensitive lookup of the first matching field. Field names are
@@ -158,7 +172,7 @@ inline bool header_has_token(const Headers &headers, std::string_view name, std:
 // attached to a proxied message.
 inline std::vector<std::string> connection_tokens(const Headers &headers) {
     std::vector<std::string> tokens;
-    for (auto conn : headers.get_all("connection")) {
+    for (auto conn : headers.get_all(field::connection)) {
         std::size_t pos = 0;
         while (pos < conn.size()) {
             const std::size_t comma = conn.find(',', pos);
@@ -177,8 +191,31 @@ inline std::vector<std::string> connection_tokens(const Headers &headers) {
 // Adds a Date field unless the handler already supplied one. Every response
 // path in every engine needs this, so the rule lives in one place.
 inline void ensure_date(Headers &headers) {
-    if (!headers.contains("date"))
-        headers.add_lower("date", std::string{http_date_now()});
+    if (!headers.contains(field::date))
+        headers.add_lower(field::date, std::string{http_date_now()});
 }
+
+namespace detail {
+
+// Appends fields in HTTP/1.x wire form, skipping those `skip(name)` rejects and
+// refusing names/values that would not re-parse as the same field. Returns
+// false on the first invalid field.
+template <typename Skip> bool append_serialized_headers(std::string &out, const Headers &headers, Skip &&skip) {
+    for (const auto &[name, value] : headers.fields()) {
+        if (skip(name)) {
+            continue;
+        }
+        if (!is_http_token(name) || contains_invalid_field_value(value)) {
+            return false;
+        }
+        out.append(name);
+        out.append(": ");
+        out.append(value);
+        out.append("\r\n");
+    }
+    return true;
+}
+
+} // namespace detail
 
 } // namespace simple_http

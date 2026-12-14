@@ -18,6 +18,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -48,6 +49,7 @@
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/http_version.h"
+#include "simple_http/core/ip.h"
 #include "simple_http/core/limits.h"
 #include "simple_http/core/resolve.h"
 #include "simple_http/core/types.h"
@@ -85,6 +87,8 @@ inline constexpr std::chrono::seconds max_retry_after{60};
 // never sends CRLF cannot grow the read buffer without limit.
 inline constexpr std::size_t max_chunk_line_bytes = 8 * 1024;
 inline constexpr std::uint32_t max_h2_frame_size = 16 * 1024 * 1024;
+// RFC 9113 §6.5.2: SETTINGS_MAX_FRAME_SIZE is 2^14 .. 2^24-1.
+inline constexpr std::uint32_t h2_max_frame_size_setting = (1u << 24) - 1;
 
 enum class ProxyKind { None, Http, Socks5 };
 
@@ -406,23 +410,23 @@ capy::task<Result<ClientResponse>> finish_h1_response(Stream &stream, const h1::
     }
 
     // Go ignores Transfer-Encoding on HTTP/1.0 responses too.
-    const bool has_te = response.version == Version::Http11 && response.headers.contains("transfer-encoding");
+    const bool has_te = response.version == Version::Http11 && response.headers.contains(field::transfer_encoding);
     // TE and CL together, a repeated framing field, or a coding other than
     // chunked let two readers disagree about where the body ends.
-    if (has_te && response.headers.contains("content-length")) {
+    if (has_te && response.headers.contains(field::content_length)) {
         co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
     }
-    if (has_te && response.headers.count("transfer-encoding") != 1) {
+    if (has_te && response.headers.count(field::transfer_encoding) != 1) {
         co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
     }
-    const bool is_chunked = has_te && transfer_encoding_is_chunked(*response.headers.get("transfer-encoding"));
+    const bool is_chunked = has_te && transfer_encoding_is_chunked(*response.headers.get(field::transfer_encoding));
     if (has_te && !is_chunked) {
         co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
     }
     std::size_t length = 0;
     if (!is_chunked) {
-        if (const auto value = response.headers.get("content-length"); value.has_value()) {
-            if (response.headers.count("content-length") != 1) {
+        if (const auto value = response.headers.get(field::content_length); value.has_value()) {
+            if (response.headers.count(field::content_length) != 1) {
                 co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
             }
             // Full-consumption decimal parse: "5junk" and "-1" are not lengths.
@@ -435,7 +439,7 @@ capy::task<Result<ClientResponse>> finish_h1_response(Stream &stream, const h1::
             length = static_cast<std::size_t>(parsed);
         }
     }
-    if (!is_chunked && !response.headers.contains("content-length")) {
+    if (!is_chunked && !response.headers.contains(field::content_length)) {
         // EOF-delimited.
         std::string all = std::move(initial);
         if (max_body_bytes != 0 && all.size() > max_body_bytes) {
@@ -485,23 +489,16 @@ inline Error build_h1_request(std::string &request, Method method, std::string_v
     request += ' ';
     request += absolute_target.empty() ? path_query : absolute_target;
     request += " HTTP/1.1\r\n";
-    if (!headers.contains("host")) {
+    if (!headers.contains(field::host)) {
         request += "host: ";
         request += authority;
         request += "\r\n";
     }
-    for (const auto &header : headers.fields()) {
-        if (is_hop_by_hop_field(header.first) || header.first == "content-length" ||
-            header.first == "transfer-encoding") {
-            continue;
-        }
-        if (!is_http_token(header.first) || contains_invalid_field_value(header.second)) {
-            return make_error_code(std::errc::invalid_argument);
-        }
-        request += header.first;
-        request += ": ";
-        request += header.second;
-        request += "\r\n";
+    const auto skip = [](std::string_view name) {
+        return is_hop_by_hop_field(name) || name == field::content_length || name == field::transfer_encoding;
+    };
+    if (!append_serialized_headers(request, headers, skip)) {
+        return make_error_code(std::errc::invalid_argument);
     }
     if (!proxy_authorization.empty()) {
         request += "proxy-authorization: ";
@@ -547,14 +544,14 @@ capy::task<Result<ClientResponse>> read_h1_response(Stream &stream, Method metho
 
     const auto &head = parser.head();
     bool can_reuse = config.keep_alive && head.version == Version::Http11 && head.status != 101;
-    if (header_has_token(head.headers, "connection", "close")) {
+    if (header_has_token(head.headers, field::connection, "close")) {
         can_reuse = false;
     }
     const bool no_body = method == Method::Head || head.status == 204 || head.status == 304 || head.status == 101;
     if (!no_body) {
-        const auto transfer_encoding = head.headers.get("transfer-encoding");
+        const auto transfer_encoding = head.headers.get(field::transfer_encoding);
         const bool body_chunked = transfer_encoding.has_value() && transfer_encoding_is_chunked(*transfer_encoding);
-        if (!body_chunked && !head.headers.contains("content-length")) {
+        if (!body_chunked && !head.headers.contains(field::content_length)) {
             can_reuse = false;
         }
     }
@@ -1058,10 +1055,10 @@ template <ByteStream Stream> class H2FrameReader {
 // HTTP/2 ignores a malformed or repeated Content-Length (Go does the same);
 // HTTP/1 keeps its strict rejection.
 inline std::optional<std::size_t> h2_response_content_length(const Headers &headers) {
-    if (headers.count("content-length") != 1) {
+    if (headers.count(field::content_length) != 1) {
         return std::nullopt;
     }
-    const auto value = headers.get("content-length");
+    const auto value = headers.get(field::content_length);
     std::uint64_t parsed = 0;
     const auto [ptr, ec] = std::from_chars(value->data(), value->data() + value->size(), parsed);
     if (ec != std::errc{} || ptr != value->data() + value->size() ||
@@ -1278,6 +1275,96 @@ class H2ResponseReader {
     Error m_error{};
 };
 
+// One frame read off the wire, with its payload already read.
+struct H2ReadFrame {
+    h2::H2FrameHeader header;
+    std::string payload;
+};
+
+// Reads one frame and applies the connection-wide framing checks both response
+// drivers share: CONTINUATION ordering and the stream-id rules of RFC 9113 §6.
+template <class Reader>
+capy::task<Result<H2ReadFrame>> read_h2_frame(Reader &reader, const H2ResponseReader &response) {
+    auto [head_ec, head] = co_await reader.read_exact(h2::kH2FrameHeaderSize);
+    if (head_ec) {
+        co_return Result<H2ReadFrame>{head_ec, {}};
+    }
+    h2::H2FrameHeader frame;
+    if (!h2::parse_frame_header(head, frame) || frame.length > max_h2_frame_size) {
+        co_return Result<H2ReadFrame>{make_error_code(std::errc::protocol_error), {}};
+    }
+    auto [payload_ec, payload] = co_await reader.read_exact(frame.length);
+    if (payload_ec) {
+        co_return Result<H2ReadFrame>{payload_ec, {}};
+    }
+    const auto type = static_cast<h2::H2FrameType>(frame.type);
+    if (response.in_header_block() && type != h2::H2FrameType::Continuation) {
+        co_return Result<H2ReadFrame>{make_error_code(std::errc::protocol_error), {}};
+    }
+    if ((type == h2::H2FrameType::Ping || type == h2::H2FrameType::Settings) && frame.stream_id != 0) {
+        co_return Result<H2ReadFrame>{make_error_code(std::errc::protocol_error), {}};
+    }
+    if ((type == h2::H2FrameType::Data || type == h2::H2FrameType::Headers || type == h2::H2FrameType::RstStream ||
+         type == h2::H2FrameType::Priority || type == h2::H2FrameType::PushPromise) &&
+        frame.stream_id == 0) {
+        co_return Result<H2ReadFrame>{make_error_code(std::errc::protocol_error), {}};
+    }
+    co_return Result<H2ReadFrame>{Error{}, H2ReadFrame{frame, std::move(payload)}};
+}
+
+// Handles the frames that drive the response state machine (HEADERS, DATA,
+// RST_STREAM, GOAWAY). Returns the completed response when one of them ends the
+// exchange, or nullopt when the caller should keep reading.
+template <ByteStream Stream, class Reader>
+capy::task<std::optional<Result<ClientResponse>>>
+handle_h2_response_frame(Stream &stream, Reader &reader, H2ResponseReader &response, const h2::H2FrameHeader &frame,
+                         std::string_view payload) {
+    switch (static_cast<h2::H2FrameType>(frame.type)) {
+    case h2::H2FrameType::Headers:
+    case h2::H2FrameType::Continuation: {
+        const int rc = response.on_headers(frame, payload);
+        if (rc < 0) {
+            co_return std::make_optional(Result<ClientResponse>{response.error(), response.take()});
+        }
+        if (rc > 0) {
+            co_return std::make_optional(Result<ClientResponse>{Error{}, response.take()});
+        }
+        if (response.headers_done()) {
+            reader.head_done();
+        }
+        break;
+    }
+    case h2::H2FrameType::Data: {
+        const int rc = response.on_data(frame, payload);
+        if (rc < 0) {
+            co_return std::make_optional(Result<ClientResponse>{response.error(), response.take()});
+        }
+        if (frame.stream_id == 1 && !payload.empty()) {
+            std::string increment;
+            h2::append_u32(increment, static_cast<std::uint32_t>(payload.size()));
+            (void)co_await write_frame(stream, h2::H2FrameType::WindowUpdate, 0, 0, increment);
+            (void)co_await write_frame(stream, h2::H2FrameType::WindowUpdate, 0, 1, increment);
+        }
+        if (rc > 0) {
+            co_return std::make_optional(Result<ClientResponse>{Error{}, response.take()});
+        }
+        break;
+    }
+    case h2::H2FrameType::RstStream:
+        if (frame.stream_id == 1) {
+            co_return std::make_optional(
+                Result<ClientResponse>{make_error_code(std::errc::connection_reset), response.take()});
+        }
+        break;
+    case h2::H2FrameType::Goaway:
+        co_return std::make_optional(
+            Result<ClientResponse>{make_error_code(std::errc::connection_reset), response.take()});
+    default:
+        break;
+    }
+    co_return std::nullopt;
+}
+
 // Reads the response to stream 1. Used by the h2c-Upgrade path (where the
 // request was already sent as HTTP/1.1 and became stream 1, so no HEADERS frame
 // is written here).
@@ -1286,83 +1373,34 @@ capy::task<Result<ClientResponse>> read_h2_stream1(Stream &stream, Reader &reade
                                                    std::size_t max_body_bytes, Method method = Method::Get) {
     H2ResponseReader response(max_header_bytes, max_body_bytes, method);
     for (;;) {
-        auto [head_ec, head] = co_await reader.read_exact(h2::kH2FrameHeaderSize);
-        if (head_ec) {
-            co_return Result<ClientResponse>{head_ec, {}};
+        auto [frame_ec, f] = co_await read_h2_frame(reader, response);
+        if (frame_ec) {
+            co_return Result<ClientResponse>{frame_ec, {}};
         }
-        h2::H2FrameHeader frame;
-        if (!h2::parse_frame_header(head, frame) || frame.length > max_h2_frame_size) {
-            co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
-        }
-        auto [payload_ec, payload] = co_await reader.read_exact(frame.length);
-        if (payload_ec) {
-            co_return Result<ClientResponse>{payload_ec, {}};
-        }
-        {
-            const auto type = static_cast<h2::H2FrameType>(frame.type);
-            if (response.in_header_block() && type != h2::H2FrameType::Continuation) {
-                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
-            }
-            if ((type == h2::H2FrameType::Ping || type == h2::H2FrameType::Settings) && frame.stream_id != 0) {
-                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
-            }
-            if ((type == h2::H2FrameType::Data || type == h2::H2FrameType::Headers ||
-                 type == h2::H2FrameType::RstStream || type == h2::H2FrameType::Priority ||
-                 type == h2::H2FrameType::PushPromise) &&
-                frame.stream_id == 0) {
-                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
-            }
-        }
-        switch (static_cast<h2::H2FrameType>(frame.type)) {
+        switch (static_cast<h2::H2FrameType>(f.header.type)) {
         case h2::H2FrameType::Settings:
-            if ((frame.flags & h2::H2_FLAG_ACK) == 0) {
+            if ((f.header.flags & h2::H2_FLAG_ACK) == 0) {
                 (void)co_await write_frame(stream, h2::H2FrameType::Settings, h2::H2_FLAG_ACK, 0, {});
             }
             break;
         case h2::H2FrameType::Ping:
-            if ((frame.flags & h2::H2_FLAG_ACK) == 0) {
-                (void)co_await write_frame(stream, h2::H2FrameType::Ping, h2::H2_FLAG_ACK, 0, payload);
+            if ((f.header.flags & h2::H2_FLAG_ACK) == 0) {
+                (void)co_await write_frame(stream, h2::H2FrameType::Ping, h2::H2_FLAG_ACK, 0, f.payload);
             }
             break;
         case h2::H2FrameType::WindowUpdate:
             break;
         case h2::H2FrameType::Headers:
-        case h2::H2FrameType::Continuation: {
-            const int rc = response.on_headers(frame, payload);
-            if (rc < 0) {
-                co_return Result<ClientResponse>{response.error(), response.take()};
-            }
-            if (rc > 0) {
-                co_return Result<ClientResponse>{Error{}, response.take()};
-            }
-            if (response.headers_done()) {
-                reader.head_done();
-            }
-            break;
-        }
-        case h2::H2FrameType::Data: {
-            const int rc = response.on_data(frame, payload);
-            if (rc < 0) {
-                co_return Result<ClientResponse>{response.error(), response.take()};
-            }
-            if (frame.stream_id == 1 && !payload.empty()) {
-                std::string increment;
-                h2::append_u32(increment, static_cast<std::uint32_t>(payload.size()));
-                (void)co_await write_frame(stream, h2::H2FrameType::WindowUpdate, 0, 0, increment);
-                (void)co_await write_frame(stream, h2::H2FrameType::WindowUpdate, 0, 1, increment);
-            }
-            if (rc > 0) {
-                co_return Result<ClientResponse>{Error{}, response.take()};
-            }
-            break;
-        }
+        case h2::H2FrameType::Continuation:
+        case h2::H2FrameType::Data:
         case h2::H2FrameType::RstStream:
-            if (frame.stream_id == 1) {
-                co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), response.take()};
+        case h2::H2FrameType::Goaway: {
+            auto outcome = co_await handle_h2_response_frame(stream, reader, response, f.header, f.payload);
+            if (outcome) {
+                co_return std::move(*outcome);
             }
             break;
-        case h2::H2FrameType::Goaway:
-            co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), response.take()};
+        }
         default:
             break;
         }
@@ -1422,7 +1460,7 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
     h2::hpack_append_literal(block, ":scheme", url.tls ? "https" : "http");
     h2::hpack_append_literal(block, ":authority", url.authority);
     for (const auto &header : headers.fields()) {
-        if (is_hop_by_hop_field(header.first) || header.first == "host" || header.first == "content-length") {
+        if (is_hop_by_hop_field(header.first) || header.first == field::host || header.first == field::content_length) {
             continue;
         }
         // HPACK cannot split a field, but an invalid name/value is still a
@@ -1433,7 +1471,7 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
         h2::hpack_append_literal(block, header.first, header.second);
     }
     if (!body.empty()) {
-        h2::hpack_append_literal(block, "content-length", std::to_string(body.size()));
+        h2::hpack_append_literal(block, field::content_length, std::to_string(body.size()));
     }
     if (!co_await write_header_block(stream, block, 1, body.empty())) {
         co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
@@ -1484,85 +1522,61 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
             co_return Result<ClientResponse>{Error{}, response.take()};
         }
 
-        auto [head_ec, head] = co_await reader.read_exact(h2::kH2FrameHeaderSize);
-        if (head_ec) {
-            co_return Result<ClientResponse>{head_ec, {}};
+        auto [frame_ec, f] = co_await read_h2_frame(reader, response);
+        if (frame_ec) {
+            co_return Result<ClientResponse>{frame_ec, {}};
         }
-        h2::H2FrameHeader frame;
-        if (!h2::parse_frame_header(head, frame) || frame.length > max_h2_frame_size) {
-            co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
-        }
-        auto [payload_ec, payload] = co_await reader.read_exact(frame.length);
-        if (payload_ec) {
-            co_return Result<ClientResponse>{payload_ec, {}};
-        }
-        {
-            const auto type = static_cast<h2::H2FrameType>(frame.type);
-            if (response.in_header_block() && type != h2::H2FrameType::Continuation) {
-                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
-            }
-            if ((type == h2::H2FrameType::Ping || type == h2::H2FrameType::Settings) && frame.stream_id != 0) {
-                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
-            }
-            if ((type == h2::H2FrameType::Data || type == h2::H2FrameType::Headers ||
-                 type == h2::H2FrameType::RstStream || type == h2::H2FrameType::Priority ||
-                 type == h2::H2FrameType::PushPromise) &&
-                frame.stream_id == 0) {
-                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
-            }
-        }
-        switch (static_cast<h2::H2FrameType>(frame.type)) {
+        switch (static_cast<h2::H2FrameType>(f.header.type)) {
         case h2::H2FrameType::Settings:
-            if ((frame.flags & h2::H2_FLAG_ACK) == 0) {
+            if ((f.header.flags & h2::H2_FLAG_ACK) == 0) {
                 if (!co_await write_frame(stream, h2::H2FrameType::Settings, h2::H2_FLAG_ACK, 0, {})) {
                     co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
                 }
-                if (payload.size() % 6 != 0) {
+                const auto settings = h2::parse_settings(f.payload);
+                if (!settings) {
                     co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
                 }
-                for (std::size_t pos = 0; pos < payload.size(); pos += 6) {
-                    const auto id = static_cast<std::uint16_t>((static_cast<unsigned char>(payload[pos]) << 8) |
-                                                               static_cast<unsigned char>(payload[pos + 1]));
-                    const std::uint32_t value = h2::read_u32(payload, pos + 2);
-                    if (id == h2::H2_SETTINGS_INITIAL_WINDOW_SIZE) {
-                        if (value > kMaxWindow) {
-                            co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
-                        }
-                        stream_window += static_cast<std::int64_t>(value) - peer_initial_window;
-                        peer_initial_window = value;
-                        if (stream_window > kMaxWindow) {
-                            co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
-                        }
-                    } else if (id == h2::H2_SETTINGS_MAX_FRAME_SIZE) {
-                        if (value < 16384 || value > 16777215) {
-                            co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
-                        }
-                        peer_max_frame = value;
+                if (settings->initial_window_size) {
+                    const std::uint32_t value = *settings->initial_window_size;
+                    if (value > kMaxWindow) {
+                        co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
                     }
+                    stream_window += static_cast<std::int64_t>(value) - peer_initial_window;
+                    peer_initial_window = value;
+                    if (stream_window > kMaxWindow) {
+                        co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+                    }
+                }
+                if (settings->max_frame_size) {
+                    const std::uint32_t value = *settings->max_frame_size;
+                    if (value < h2_default_max_frame_payload || value > h2_max_frame_size_setting) {
+                        co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+                    }
+                    peer_max_frame = value;
                 }
             }
             break;
         case h2::H2FrameType::Ping:
-            if ((frame.flags & h2::H2_FLAG_ACK) == 0) {
-                if (!co_await write_frame(stream, h2::H2FrameType::Ping, h2::H2_FLAG_ACK, 0, payload)) {
+            if ((f.header.flags & h2::H2_FLAG_ACK) == 0) {
+                if (!co_await write_frame(stream, h2::H2FrameType::Ping, h2::H2_FLAG_ACK, 0, f.payload)) {
                     co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
                 }
             }
             break;
         case h2::H2FrameType::WindowUpdate: {
-            if (frame.length != 4) {
+            if (f.header.length != 4) {
                 co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
             }
-            const std::uint32_t increment = h2::read_u32(payload, 0) & 0x7fffffffu;
+            const std::uint32_t increment = h2::read_u32(f.payload, 0) & 0x7fffffffu;
             if (increment == 0) {
                 co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
             }
-            if (frame.stream_id == 0) {
+            if (f.header.stream_id == 0) {
                 conn_window += increment;
                 if (conn_window > kMaxWindow) {
                     co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
                 }
-            } else if (frame.stream_id == 1) {
+            } else if (f.header.stream_id == 1) {
                 stream_window += increment;
                 if (stream_window > kMaxWindow) {
                     co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
@@ -1571,42 +1585,16 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
             break;
         }
         case h2::H2FrameType::Headers:
-        case h2::H2FrameType::Continuation: {
-            const int rc = response.on_headers(frame, payload);
-            if (rc < 0) {
-                co_return Result<ClientResponse>{response.error(), response.take()};
-            }
-            if (rc > 0) {
-                co_return Result<ClientResponse>{Error{}, response.take()};
-            }
-            if (response.headers_done()) {
-                reader.head_done();
-            }
-            break;
-        }
-        case h2::H2FrameType::Data: {
-            const int rc = response.on_data(frame, payload);
-            if (rc < 0) {
-                co_return Result<ClientResponse>{response.error(), response.take()};
-            }
-            if (frame.stream_id == 1 && !payload.empty()) {
-                std::string increment;
-                h2::append_u32(increment, static_cast<std::uint32_t>(payload.size()));
-                (void)co_await write_frame(stream, h2::H2FrameType::WindowUpdate, 0, 0, increment);
-                (void)co_await write_frame(stream, h2::H2FrameType::WindowUpdate, 0, 1, increment);
-            }
-            if (rc > 0) {
-                co_return Result<ClientResponse>{Error{}, response.take()};
-            }
-            break;
-        }
+        case h2::H2FrameType::Continuation:
+        case h2::H2FrameType::Data:
         case h2::H2FrameType::RstStream:
-            if (frame.stream_id == 1) {
-                co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), response.take()};
+        case h2::H2FrameType::Goaway: {
+            auto outcome = co_await handle_h2_response_frame(stream, reader, response, f.header, f.payload);
+            if (outcome) {
+                co_return std::move(*outcome);
             }
             break;
-        case h2::H2FrameType::Goaway:
-            co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), response.take()};
+        }
         default:
             break;
         }
@@ -1688,8 +1676,8 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
             h2::hpack_append_literal(block, ":scheme", m_url.tls ? "https" : "http");
             h2::hpack_append_literal(block, ":authority", m_url.authority);
             for (const auto &header : m_options.headers.fields()) {
-                if (is_hop_by_hop_field(header.first) || header.first == "host" || header.first == "content-length" ||
-                    header.first == "connection") {
+                if (is_hop_by_hop_field(header.first) || header.first == field::host ||
+                    header.first == field::content_length || header.first == field::connection) {
                     continue;
                 }
                 if (!is_http_token(header.first) || contains_invalid_field_value(header.second)) {
@@ -2227,32 +2215,31 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
                 }
                 co_return Result<bool>{Error{}, true};
             }
-            if (frame.header.length % 6 != 0) {
+            const auto settings = h2::parse_settings(frame.payload);
+            if (!settings) {
                 co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
             }
             if (!co_await send_control(h2::H2FrameType::Settings, h2::H2_FLAG_ACK, {})) {
                 co_return Result<bool>{make_error_code(std::errc::broken_pipe), true};
             }
-            for (std::size_t pos = 0; pos < frame.payload.size(); pos += 6) {
-                const auto id = static_cast<std::uint16_t>((static_cast<unsigned char>(frame.payload[pos]) << 8) |
-                                                           static_cast<unsigned char>(frame.payload[pos + 1]));
-                const std::uint32_t value = h2::read_u32(frame.payload, pos + 2);
-                if (id == h2::H2_SETTINGS_INITIAL_WINDOW_SIZE) {
-                    if (value > kMaxWindow) {
-                        co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
-                    }
-                    m_stream_send_window += static_cast<std::int64_t>(value) - m_peer_initial_window;
-                    m_peer_initial_window = value;
-                    if (m_stream_send_window > kMaxWindow) {
-                        co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
-                    }
-                    m_window.set();
-                } else if (id == h2::H2_SETTINGS_MAX_FRAME_SIZE) {
-                    if (value < 16384 || value > 16777215) {
-                        co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
-                    }
-                    m_peer_max_frame = value;
+            if (settings->initial_window_size) {
+                const std::uint32_t value = *settings->initial_window_size;
+                if (value > kMaxWindow) {
+                    co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
                 }
+                m_stream_send_window += static_cast<std::int64_t>(value) - m_peer_initial_window;
+                m_peer_initial_window = value;
+                if (m_stream_send_window > kMaxWindow) {
+                    co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
+                }
+                m_window.set();
+            }
+            if (settings->max_frame_size) {
+                const std::uint32_t value = *settings->max_frame_size;
+                if (value < h2_default_max_frame_payload || value > h2_max_frame_size_setting) {
+                    co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
+                }
+                m_peer_max_frame = value;
             }
             co_return Result<bool>{Error{}, true};
         }
@@ -2477,19 +2464,13 @@ h2c_upgrade_exchange(Stream &stream, Method method, const ParsedUrl &url, Header
     request += " HTTP/1.1\r\nhost: ";
     request += url.authority;
     request += "\r\n";
-    for (const auto &header : headers.fields()) {
-        if (is_hop_by_hop_field(header.first) || header.first == "host" || header.first == "content-length" ||
-            header.first == "transfer-encoding" || header.first == "http2-settings" || header.first == "connection" ||
-            header.first == "upgrade") {
-            continue;
-        }
-        if (!is_http_token(header.first) || contains_invalid_field_value(header.second)) {
-            co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
-        }
-        request += header.first;
-        request += ": ";
-        request += header.second;
-        request += "\r\n";
+    const auto skip = [](std::string_view name) {
+        return is_hop_by_hop_field(name) || name == field::host || name == field::content_length ||
+               name == field::transfer_encoding || name == field::http2_settings || name == field::connection ||
+               name == field::upgrade;
+    };
+    if (!append_serialized_headers(request, headers, skip)) {
+        co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
     }
     if (!body.empty() || method == Method::Post || method == Method::Put || method == Method::Patch) {
         request += "content-length: ";
@@ -2520,7 +2501,7 @@ h2c_upgrade_exchange(Stream &stream, Method method, const ParsedUrl &url, Header
     }
     bool upgrade_h2c = false;
     parser.head().headers.for_each(
-        "upgrade", [&upgrade_h2c](std::string_view value) { upgrade_h2c = value_has_token(value, "h2c"); });
+        field::upgrade, [&upgrade_h2c](std::string_view value) { upgrade_h2c = value_has_token(value, "h2c"); });
     if (!upgrade_h2c || parser.head().version != Version::Http11) {
         co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
     }
@@ -2578,7 +2559,7 @@ inline Error decode_response_body(ClientResponse &response, Method method, std::
     if (method == Method::Head || response.status == 204 || response.status == 304) {
         return {};
     }
-    const auto encoding = response.headers.get("content-encoding");
+    const auto encoding = response.headers.get(field::content_encoding);
     if (!encoding.has_value()) {
         return {};
     }
@@ -2594,12 +2575,14 @@ inline Error decode_response_body(ClientResponse &response, Method method, std::
     // ratios are unbounded: a small gzip stream can expand to gigabytes. Bound
     // the decoded bytes as well (0 = no extra limit, the library-wide meaning).
     const std::size_t cap = max_body_bytes == 0 ? std::numeric_limits<std::size_t>::max() : max_body_bytes;
-    bool exceeded = false;
-    std::string out = decoder->write_bounded(response.body, cap, exceeded);
-    if (!exceeded) {
-        out += decoder->finish_bounded(cap - out.size(), exceeded);
+    auto bounded = decoder->write_bounded(response.body, cap);
+    std::string out = std::move(bounded.data);
+    if (!bounded.limit_exceeded) {
+        auto tail = decoder->finish_bounded(cap - out.size());
+        out += tail.data;
+        bounded.limit_exceeded = tail.limit_exceeded;
     }
-    if (exceeded) {
+    if (bounded.limit_exceeded) {
         return make_error_code(std::errc::message_size);
     }
     if (decoder->failed()) {
@@ -2607,8 +2590,8 @@ inline Error decode_response_body(ClientResponse &response, Method method, std::
     }
     response.body = std::move(out);
     response.uncompressed = true;
-    response.headers.erase("content-encoding");
-    response.headers.erase("content-length");
+    response.headers.erase(field::content_encoding);
+    response.headers.erase(field::content_length);
     return {};
 }
 
@@ -2654,59 +2637,26 @@ inline Error configure_client_tls(corosio::tls_context &tls, const ClientConfig 
 
 // Whether `url` bypasses the configured proxy, following Go's httpproxy
 // matchers: CIDR, IP, domain suffix, *.domain and host:port; "*" bypasses all.
-inline bool no_proxy_is_ip(std::string_view host) {
-    in_addr v4{};
-    in6_addr v6{};
-    return ::inet_pton(AF_INET, std::string(host).c_str(), &v4) == 1 ||
-           ::inet_pton(AF_INET6, std::string(host).c_str(), &v6) == 1;
-}
+inline bool no_proxy_is_ip(std::string_view host) { return is_ip_literal(host); }
 
 inline bool no_proxy_ip_equal(std::string_view entry, std::string_view host) {
     in_addr a4{};
     in_addr b4{};
-    if (::inet_pton(AF_INET, std::string(entry).c_str(), &a4) == 1 &&
-        ::inet_pton(AF_INET, std::string(host).c_str(), &b4) == 1) {
+    if (inet_pton_view(AF_INET, entry, &a4) && inet_pton_view(AF_INET, host, &b4)) {
         return a4.s_addr == b4.s_addr;
     }
     in6_addr a6{};
     in6_addr b6{};
-    return ::inet_pton(AF_INET6, std::string(entry).c_str(), &a6) == 1 &&
-           ::inet_pton(AF_INET6, std::string(host).c_str(), &b6) == 1 && std::memcmp(&a6, &b6, sizeof(a6)) == 0;
+    return inet_pton_view(AF_INET6, entry, &a6) && inet_pton_view(AF_INET6, host, &b6) &&
+           std::memcmp(&a6, &b6, sizeof(a6)) == 0;
 }
 
 inline bool no_proxy_cidr_match(std::string_view cidr, std::string_view host) {
-    const auto slash = cidr.find('/');
-    if (slash == std::string_view::npos) {
+    if (cidr.find('/') == std::string_view::npos) {
         return false;
     }
-    const std::string network(cidr.substr(0, slash));
-    const auto prefix_text = cidr.substr(slash + 1);
-    unsigned prefix = 0;
-    const auto [ptr, ec] = std::from_chars(prefix_text.data(), prefix_text.data() + prefix_text.size(), prefix);
-    if (ec != std::errc{} || ptr != prefix_text.data() + prefix_text.size()) {
-        return false;
-    }
-    const std::string host_text(host);
-    std::array<unsigned char, 16> net{};
-    std::array<unsigned char, 16> addr{};
-    const auto same_prefix = [prefix](const std::array<unsigned char, 16> &a, const std::array<unsigned char, 16> &b) {
-        for (unsigned bit = 0; bit < prefix; ++bit) {
-            const auto mask = static_cast<unsigned char>(0x80u >> (bit % 8));
-            if ((a[bit / 8] & mask) != (b[bit / 8] & mask)) {
-                return false;
-            }
-        }
-        return true;
-    };
-    if (::inet_pton(AF_INET, network.c_str(), net.data()) == 1 &&
-        ::inet_pton(AF_INET, host_text.c_str(), addr.data()) == 1) {
-        return prefix <= 32 && same_prefix(net, addr);
-    }
-    if (::inet_pton(AF_INET6, network.c_str(), net.data()) == 1 &&
-        ::inet_pton(AF_INET6, host_text.c_str(), addr.data()) == 1) {
-        return prefix <= 128 && same_prefix(net, addr);
-    }
-    return false;
+    const auto ip = parse_ip(host);
+    return ip && cidr_contains(cidr, host, *ip);
 }
 
 // Go's httpproxy matchers: CIDR and IP entries only match IP-literal hosts;
@@ -2736,9 +2686,7 @@ inline bool proxy_bypassed(const ClientConfig &config, const ParsedUrl &url) {
             }
             continue;
         }
-        std::string_view entry_host;
-        std::string_view entry_port;
-        split_host_port(entry, entry_host, entry_port);
+        const auto [entry_host, entry_port] = split_host_port(entry);
         if (entry_host.empty() || (!entry_port.empty() && entry_port != port)) {
             continue;
         }
@@ -3075,19 +3023,13 @@ websocket_handshake(Stream stream, const ParsedUrl &url, WebSocketOptions option
         request += "sec-websocket-extensions: permessage-deflate; server_no_context_takeover; "
                    "client_no_context_takeover\r\n";
     }
-    for (const auto &header : headers.fields()) {
-        if (header.first == "host" || header.first == "upgrade" || header.first == "connection" ||
-            header.first == "sec-websocket-key" || header.first == "sec-websocket-version" ||
-            header.first == "sec-websocket-extensions") {
-            continue;
-        }
-        if (!is_http_token(header.first) || contains_invalid_field_value(header.second)) {
-            co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::invalid_argument), nullptr};
-        }
-        request += header.first;
-        request += ": ";
-        request += header.second;
-        request += "\r\n";
+    const auto skip = [](std::string_view name) {
+        return name == field::host || name == field::upgrade || name == field::connection ||
+               name == field::sec_websocket_key || name == field::sec_websocket_version ||
+               name == field::sec_websocket_extensions;
+    };
+    if (!append_serialized_headers(request, headers, skip)) {
+        co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::invalid_argument), nullptr};
     }
     request += "\r\n";
     if (handshake_deadline.has_value()) {
@@ -3130,17 +3072,17 @@ websocket_handshake(Stream stream, const ParsedUrl &url, WebSocketOptions option
     if (parser.head().status != 101) {
         co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::protocol_error), nullptr};
     }
-    const auto accept = parser.head().headers.get("sec-websocket-accept");
+    const auto accept = parser.head().headers.get(field::sec_websocket_accept);
     const auto expected_accept = websocket_accept_key(key);
     if (!accept.has_value() || !expected_accept.has_value() || *accept != *expected_accept) {
         co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::protocol_error), nullptr};
     }
     bool connection_upgrade = false;
-    parser.head().headers.for_each("connection", [&connection_upgrade](std::string_view value) {
+    parser.head().headers.for_each(field::connection, [&connection_upgrade](std::string_view value) {
         connection_upgrade = connection_upgrade || value_has_token(value, "upgrade");
     });
     bool upgrade_websocket = false;
-    parser.head().headers.for_each("upgrade", [&upgrade_websocket](std::string_view value) {
+    parser.head().headers.for_each(field::upgrade, [&upgrade_websocket](std::string_view value) {
         upgrade_websocket = upgrade_websocket || value_has_token(value, "websocket");
     });
     if (!connection_upgrade || !upgrade_websocket) {
@@ -3149,7 +3091,7 @@ websocket_handshake(Stream stream, const ParsedUrl &url, WebSocketOptions option
     }
 
     if (options.deflate.enabled) {
-        const auto extensions = parser.head().headers.get("sec-websocket-extensions");
+        const auto extensions = parser.head().headers.get(field::sec_websocket_extensions);
         const auto negotiation = extensions.has_value() ? websocket_client_deflate_negotiation(*extensions)
                                                         : WebSocketDeflateClientNegotiation::none;
         if (negotiation == WebSocketDeflateClientNegotiation::invalid) {
@@ -3195,18 +3137,11 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
         request += options.last_event_id;
         request += "\r\n";
     }
-    for (const auto &header : options.headers.fields()) {
-        if (header.first == "host" || header.first == "accept" || header.first == "cache-control" ||
-            header.first == "last-event-id") {
-            continue;
-        }
-        if (!is_http_token(header.first) || contains_invalid_field_value(header.second)) {
-            co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::invalid_argument), nullptr};
-        }
-        request += header.first;
-        request += ": ";
-        request += header.second;
-        request += "\r\n";
+    const auto skip = [](std::string_view name) {
+        return name == field::host || name == field::accept || name == field::cache_control || name == "last-event-id";
+    };
+    if (!append_serialized_headers(request, options.headers, skip)) {
+        co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::invalid_argument), nullptr};
     }
     if (!proxy_authorization.empty()) {
         request += "proxy-authorization: ";
@@ -3266,7 +3201,7 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
     if (head.status != 200) {
         co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::protocol_error), nullptr};
     }
-    const auto content_type = head.headers.get("content-type");
+    const auto content_type = head.headers.get(field::content_type);
     if (options.require_event_stream &&
         (!content_type.has_value() || content_type->find("text/event-stream") == std::string_view::npos)) {
         co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::protocol_error), nullptr};
@@ -3274,10 +3209,10 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
 
     SseStream::Mode mode = SseStream::Mode::eof;
     std::uint64_t length = 0;
-    const auto te = head.headers.get("transfer-encoding");
-    const auto cl = head.headers.get("content-length");
+    const auto te = head.headers.get(field::transfer_encoding);
+    const auto cl = head.headers.get(field::content_length);
     if (te.has_value()) {
-        if (head.headers.count("transfer-encoding") != 1 || cl.has_value() || !transfer_encoding_is_chunked(*te)) {
+        if (head.headers.count(field::transfer_encoding) != 1 || cl.has_value() || !transfer_encoding_is_chunked(*te)) {
             co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::protocol_error), nullptr};
         }
         mode = SseStream::Mode::chunked;
@@ -3396,8 +3331,8 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         h2::hpack_append_literal(block, ":scheme", m_scheme);
         h2::hpack_append_literal(block, ":authority", m_authority);
         for (const auto &field : headers.fields()) {
-            if (is_hop_by_hop_field(field.first) || field.first == "host" || field.first == "content-length" ||
-                field.first == "connection") {
+            if (is_hop_by_hop_field(field.first) || field.first == field::host ||
+                field.first == field::content_length || field.first == field::connection) {
                 continue;
             }
             if (!is_http_token(field.first) || contains_invalid_field_value(field.second)) {
@@ -3406,7 +3341,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             h2::hpack_append_literal(block, field.first, field.second);
         }
         if (!body.empty()) {
-            h2::hpack_append_literal(block, "content-length", std::to_string(body.size()));
+            h2::hpack_append_literal(block, field::content_length, std::to_string(body.size()));
         }
         if (const auto ec = co_await send_header_block(state->id, block, body.empty())) {
             co_return Result<ClientResponse>{ec, {}};
@@ -3809,36 +3744,36 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             }
             co_return Error{};
         }
-        if (payload.size() % 6 != 0) {
+        const auto settings = h2::parse_settings(payload);
+        if (!settings) {
             co_return make_error_code(std::errc::protocol_error);
         }
-        for (std::size_t pos = 0; pos < payload.size(); pos += 6) {
-            const auto id = static_cast<std::uint16_t>((static_cast<unsigned char>(payload[pos]) << 8) |
-                                                       static_cast<unsigned char>(payload[pos + 1]));
-            const std::uint32_t value = h2::read_u32(payload, pos + 2);
-            if (id == h2::H2_SETTINGS_INITIAL_WINDOW_SIZE) {
-                if (value > static_cast<std::uint32_t>(kMaxWindow)) {
-                    co_return make_error_code(std::errc::protocol_error);
-                }
-                const auto delta = static_cast<std::int64_t>(value) - m_peer_initial_window;
-                for (auto &entry : m_streams) {
-                    auto &state = entry.second;
-                    state->send_window += delta;
-                    if (state->send_window > kMaxWindow) {
-                        co_return make_error_code(std::errc::protocol_error);
-                    }
-                    state->window.set();
-                }
-                m_peer_initial_window = value;
-            } else if (id == h2::H2_SETTINGS_MAX_FRAME_SIZE) {
-                if (value < 16384 || value > 16777215) {
-                    co_return make_error_code(std::errc::protocol_error);
-                }
-                m_peer_max_frame = value;
-            } else if (id == h2::H2_SETTINGS_MAX_CONCURRENT_STREAMS) {
-                m_peer_max_concurrent = value;
-                m_slot_event.set();
+        if (settings->initial_window_size) {
+            const std::uint32_t value = *settings->initial_window_size;
+            if (value > static_cast<std::uint32_t>(kMaxWindow)) {
+                co_return make_error_code(std::errc::protocol_error);
             }
+            const auto delta = static_cast<std::int64_t>(value) - m_peer_initial_window;
+            for (auto &entry : m_streams) {
+                auto &state = entry.second;
+                state->send_window += delta;
+                if (state->send_window > kMaxWindow) {
+                    co_return make_error_code(std::errc::protocol_error);
+                }
+                state->window.set();
+            }
+            m_peer_initial_window = value;
+        }
+        if (settings->max_frame_size) {
+            const std::uint32_t value = *settings->max_frame_size;
+            if (value < h2_default_max_frame_payload || value > h2_max_frame_size_setting) {
+                co_return make_error_code(std::errc::protocol_error);
+            }
+            m_peer_max_frame = value;
+        }
+        if (settings->max_concurrent_streams) {
+            m_peer_max_concurrent = *settings->max_concurrent_streams;
+            m_slot_event.set();
         }
         co_return co_await send_control(h2::H2FrameType::Settings, h2::H2_FLAG_ACK, 0, {});
     }
@@ -4303,17 +4238,22 @@ class RequestBuilder {
         m_headers.add(std::move(name), std::move(value));
         return *this;
     }
-    RequestBuilder &content_type(std::string_view type) { return header("content-type", std::string(type)); }
+    template <typename Name>
+        requires std::same_as<Name, std::string_view>
+    RequestBuilder &header(Name name, std::string value) {
+        return header(std::string{name}, std::move(value));
+    }
+    RequestBuilder &content_type(std::string_view type) { return header(field::content_type, std::string(type)); }
     RequestBuilder &body(std::string body) {
         m_body = std::move(body);
         return *this;
     }
     RequestBuilder &basic_auth(std::string_view user, std::string_view password) {
         const std::string encoded = base64_encode(std::string(user) + ":" + std::string(password));
-        return header("authorization", "Basic " + encoded);
+        return header(field::authorization, "Basic " + encoded);
     }
     RequestBuilder &bearer_auth(std::string_view token) {
-        return header("authorization", "Bearer " + std::string(token));
+        return header(field::authorization, "Bearer " + std::string(token));
     }
     // Per-request protocol policy (e.g. opt into the h2c upgrade for one call).
     RequestBuilder &version(HttpVersionPolicy policy) {
@@ -4504,11 +4444,11 @@ class Client {
             stream_options.method = Method::Get;
             stream_options.headers = std::move(options.headers);
             // Same precedence as the h1 handshake: SSE owns these fields.
-            stream_options.headers.erase("accept");
-            stream_options.headers.erase("cache-control");
+            stream_options.headers.erase(field::accept);
+            stream_options.headers.erase(field::cache_control);
             stream_options.headers.erase("last-event-id");
-            stream_options.headers.add_lower("accept", "text/event-stream");
-            stream_options.headers.add_lower("cache-control", "no-cache");
+            stream_options.headers.add_lower(field::accept, "text/event-stream");
+            stream_options.headers.add_lower(field::cache_control, "no-cache");
             if (!options.last_event_id.empty()) {
                 if (contains_invalid_field_value(options.last_event_id)) {
                     co_return SseResult{make_error_code(std::errc::invalid_argument), nullptr};
@@ -4533,7 +4473,7 @@ class Client {
                 co_return SseResult{make_error_code(std::errc::protocol_error), nullptr};
             }
             if (options.require_event_stream) {
-                const auto content_type = head.headers.get("content-type");
+                const auto content_type = head.headers.get(field::content_type);
                 if (!content_type.has_value() || content_type->find("text/event-stream") == std::string_view::npos) {
                     transport->close();
                     co_return SseResult{make_error_code(std::errc::protocol_error), nullptr};
@@ -4582,10 +4522,10 @@ class Client {
         // Go's transport advertises gzip itself and decodes the streamed body;
         // an explicit Accept-Encoding belongs to the caller.
         if (m_config.auto_decompress && options.method != Method::Head &&
-            !options.headers.contains("accept-encoding") && !options.headers.contains("range")) {
+            !options.headers.contains(field::accept_encoding) && !options.headers.contains(field::range)) {
             const std::string value = detail::accept_encoding_value(m_config);
             if (!value.empty()) {
-                options.headers.add("accept-encoding", value);
+                options.headers.add(field::accept_encoding, value);
                 options.auto_decompress = true;
                 options.max_body_bytes = m_config.max_body_bytes;
             }
@@ -5299,11 +5239,11 @@ class Client {
         // only remember whether we own the decoding. An explicit
         // Accept-Encoding or a Range request disables both, like Go.
         bool decode_encoding = false;
-        if (m_config.auto_decompress && method != Method::Head && !headers.contains("accept-encoding") &&
-            !headers.contains("range")) {
+        if (m_config.auto_decompress && method != Method::Head && !headers.contains(field::accept_encoding) &&
+            !headers.contains(field::range)) {
             const std::string value = detail::accept_encoding_value(m_config);
             if (!value.empty()) {
-                headers.add("accept-encoding", value);
+                headers.add(field::accept_encoding, value);
                 decode_encoding = true;
             }
         }
@@ -5311,7 +5251,7 @@ class Client {
         // to it) until a redirect to a non-matching host drops it.
         std::string manual_cookie;
         if (m_config.cookies) {
-            headers.for_each("cookie", [&manual_cookie](std::string_view value) {
+            headers.for_each(field::cookie, [&manual_cookie](std::string_view value) {
                 if (!manual_cookie.empty()) {
                     manual_cookie += "; ";
                 }
@@ -5322,7 +5262,7 @@ class Client {
         // net/http re-derives Referer from the URL of the request that produced
         // each redirect, unless the caller set one explicitly on the first
         // request; an automatically-set value must not be mistaken for that.
-        const auto explicit_referer_view = headers.get("referer");
+        const auto explicit_referer_view = headers.get(field::referer);
         const std::string explicit_referer =
             explicit_referer_view ? std::string{*explicit_referer_view} : std::string{};
         int redirects = 0;
@@ -5335,7 +5275,7 @@ class Client {
         const detail::ParsedUrl initial_parsed = *parsed;
         for (;;) {
             if (m_config.cookies) {
-                headers.erase("cookie");
+                headers.erase(field::cookie);
                 std::string cookie = copy_manual_cookie ? manual_cookie : std::string{};
                 const std::string jar = m_cookies.cookie_header(url);
                 if (!jar.empty()) {
@@ -5345,7 +5285,7 @@ class Client {
                     cookie += jar;
                 }
                 if (!cookie.empty()) {
-                    headers.add("cookie", std::move(cookie));
+                    headers.add(field::cookie, std::move(cookie));
                 }
             }
             ClientResponse response;
@@ -5364,7 +5304,7 @@ class Client {
                     break;
                 }
                 std::chrono::milliseconds wait = m_config.retry_initial_backoff;
-                if (const auto after = response.headers.get("retry-after"); after.has_value()) {
+                if (const auto after = response.headers.get(field::retry_after); after.has_value()) {
                     int seconds = 0;
                     const auto [ptr, parse_ec] = std::from_chars(after->data(), after->data() + after->size(), seconds);
                     if (parse_ec == std::errc{} && ptr == after->data() + after->size() && seconds > 0) {
@@ -5393,7 +5333,7 @@ class Client {
             if (!redirect_status || m_config.max_redirects <= 0) {
                 co_return Result<ClientResponse>{Error{}, std::move(response)};
             }
-            const auto location = response.headers.get("location");
+            const auto location = response.headers.get(field::location);
             if (!location.has_value()) {
                 co_return Result<ClientResponse>{Error{}, std::move(response)};
             }
@@ -5408,7 +5348,7 @@ class Client {
             // (url.Parse(loc).IsAbs(), i.e. it has a scheme). A "://" in the
             // query or fragment of a relative Location must not count.
             if (detail::has_uri_scheme(*location)) {
-                headers.erase("host");
+                headers.erase(field::host);
             }
             auto next_parsed = detail::parse_url(next_url);
             if (!next_parsed.has_value()) {
@@ -5425,17 +5365,17 @@ class Client {
             } else if (!secure_downgrade) {
                 referer = parsed->scheme + "://" + parsed->authority + parsed->path_query;
             }
-            headers.erase("referer");
+            headers.erase(field::referer);
             if (!referer.empty()) {
-                headers.add("referer", std::move(referer));
+                headers.add(field::referer, std::move(referer));
             }
             if (!copies_credentials_to(initial_parsed, *next_parsed)) {
                 // Go net/http drops these only when the target is not the
                 // initial host or a subdomain of it; a port or scheme change
                 // keeps them.
-                headers.erase("authorization");
-                headers.erase("cookie");
-                headers.erase("proxy-authorization");
+                headers.erase(field::authorization);
+                headers.erase(field::cookie);
+                headers.erase(field::proxy_authorization);
                 copy_manual_cookie = false;
             }
             // Go turns every non-GET/HEAD 301/302/303 into a GET and drops the
@@ -5444,10 +5384,10 @@ class Client {
                 method != Method::Head) {
                 method = Method::Get;
                 body.clear();
-                headers.erase("content-type");
-                headers.erase("content-length");
-                headers.erase("content-encoding");
-                headers.erase("content-language");
+                headers.erase(field::content_type);
+                headers.erase(field::content_length);
+                headers.erase(field::content_encoding);
+                headers.erase(field::content_language);
                 headers.erase("content-location");
             }
             url = std::move(next_url);

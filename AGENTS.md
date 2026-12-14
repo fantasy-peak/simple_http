@@ -680,14 +680,13 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 | `H2Limits::read_timeout` | 30 s（每流从创建起算；到点 body 读 `timed_out`；≤ 0 禁用） |
 | `H2Limits::write_timeout` | 0（每流从创建起算；到点 `RST_STREAM(INTERNAL_ERROR)`；≤ 0 禁用） |
 | `H2Limits::write_byte_timeout` | 30 s（连接 writer 进度预算；≤ 0 禁用） |
-| `H2Limits::read_idle_timeout` | 0（服务端 PING 健康检查预留；当前未接线） |
-| `H2Limits::ping_timeout` | 15 s（同上，预留） |
 | `H2Limits::first_settings_timeout` | 2 s |
 | `H2Limits::websocket_read_timeout` | 30 s |
 | `H2Limits::websocket_write_timeout` | 30 s |
 | `H2Limits::websocket_handshake_timeout` | 0（无 deadline；正值给升级响应一个新的绝对 deadline；负值禁用） |
 | `H2Limits::max_concurrent_streams` | 200 |
 | `H2Limits::max_frame_size` | 16384 |
+| `H2Limits::max_decoder_header_table_size` | 4096（对外宣告的 `SETTINGS_HEADER_TABLE_SIZE`；0 回退 RFC 默认值） |
 | `H2Limits::initial_window` | 1 MiB（单流接收窗口；RFC 默认 65535） |
 | `H2Limits::initial_connection_window` | 1 MiB（连接级接收窗口，建连时用 WINDOW_UPDATE 扩大；下限 65535） |
 | `H2Limits::max_header_list_size` | 64 KiB |
@@ -859,6 +858,8 @@ test/fuzz/run.sh --libfuzzer --time 60
 `test/fuzz/run.sh`（默认 20k 次/目标的 ASan/UBSan 确定性变异 smoke，不是
 libFuzzer campaign）。`openapi` / `client-diff` / `server-diff` / `0rtt` /
 `concurrency` 不在 CI 中，需要用 `test/run.sh` 手工运行或放进专用 job。
+CI 另外运行 `python3 test/lint_field_literals.py`，禁止在
+`core/http_field.h` 之外重新引入 HTTP 字段名字面量。
 CI 不跑外部 conformance/stress、sanitizer 套件、coverage、libFuzzer、
 format check、clang-tidy、CMake 构建。
 
@@ -1023,4 +1024,7 @@ test/external/stress/run.sh both
 # 格式
 ./format.sh
 ./format.sh --check
+
+# 字段字面量门禁
+python3 test/lint_field_literals.py
 ```

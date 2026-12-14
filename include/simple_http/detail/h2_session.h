@@ -80,13 +80,6 @@ struct H2UpgradeRequest {
 
 namespace detail {
 
-template <ByteStream Stream> capy::task<Result<>> h2_write_all(Stream &stream, std::string_view bytes) {
-    if (const auto ec = co_await ::simple_http::detail::stream_write_all(stream, bytes)) {
-        co_return Result<>{ec};
-    }
-    co_return Result<>{};
-}
-
 // Go's http2.Server.WriteByteTimeout: the deadline restarts whenever bytes are
 // written, so a slow but progressing peer is not cut off. `on_written` is
 // invoked after every successful chunk so the caller can track byte-level
@@ -150,17 +143,7 @@ template <ByteStream Stream> capy::task<Result<std::string>> h2_read_preface_pre
 // RFC 9113 §8.2.1: a regular field name is a lowercase run of tchars. A
 // non-token name or an uppercase one is a stream-level PROTOCOL_ERROR, the same
 // rule the HTTP/3 engine applies.
-inline bool h2_valid_header_name(std::string_view name) {
-    if (!is_http_token(name)) {
-        return false;
-    }
-    for (const char c : name) {
-        if (c >= 'A' && c <= 'Z') {
-            return false;
-        }
-    }
-    return true;
-}
+inline bool h2_valid_header_name(std::string_view name) { return is_lowercase_http_token(name); }
 
 // §8.2.1: a field value must be a field-value (no CTL except HTAB) and must not
 // start or end with SP/HTAB. Forwarding such a value to HTTP/1.1 would let
@@ -237,6 +220,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         // The decoder's default list cap is independent of the configured one;
         // make SETTINGS_MAX_HEADER_LIST_SIZE the single source of truth.
         m_decoder.set_max_list_size(m_limits.max_header_list_size);
+        m_decoder.set_max_table_size(m_limits.effective_max_decoder_header_table_size());
     }
 
     H2Connection(const H2Connection &) = delete;
@@ -247,65 +231,68 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     }
     [[nodiscard]] bool closing() const noexcept { return m_closing; }
 
-    capy::task<Error> send_response_head(std::uint32_t id, std::string block, bool end_stream) {
+    // The live stream for `id`, or nullptr when the connection is closing, the
+    // stream is gone, or it was reset. Callers re-check after every suspension.
+    [[nodiscard]] H2Stream *find_live_stream(std::uint32_t id) {
         if (m_closing) {
-            co_return make_error_code(std::errc::operation_canceled);
+            return nullptr;
         }
-        auto it = m_streams.find(id);
+        const auto it = m_streams.find(id);
         if (it == m_streams.end() || it->second->reset) {
+            return nullptr;
+        }
+        return it->second.get();
+    }
+
+    capy::task<Error> send_response_head(std::uint32_t id, std::string block, bool end_stream) {
+        if (find_live_stream(id) == nullptr) {
             co_return make_error_code(std::errc::operation_canceled);
         }
         if (auto ec = co_await wait_for_out_space(id)) {
             co_return ec;
         }
-        it = m_streams.find(id);
-        if (it == m_streams.end() || it->second->reset) {
+        H2Stream *stream = find_live_stream(id);
+        if (stream == nullptr) {
             co_return make_error_code(std::errc::operation_canceled);
         }
-        it->second->head_sent = true;
+        stream->head_sent = true;
         std::uint8_t flags = H2_FLAG_END_HEADERS;
         if (end_stream) {
             flags |= H2_FLAG_END_STREAM;
-            it->second->local_end = true;
+            stream->local_end = true;
         }
         append_headers(id, block, flags);
         co_return Error{};
     }
 
     capy::task<Error> send_response_data(std::uint32_t id, std::string_view data, bool end_stream) {
-        if (m_closing) {
-            co_return make_error_code(std::errc::operation_canceled);
-        }
-        auto stream_it = m_streams.find(id);
-        if (stream_it == m_streams.end() || stream_it->second->reset) {
+        H2Stream *stream = find_live_stream(id);
+        if (stream == nullptr) {
             co_return make_error_code(std::errc::operation_canceled);
         }
         if (data.empty()) {
             if (end_stream) {
                 append_frame(id, H2FrameType::Data, H2_FLAG_END_STREAM, {});
-                stream_it->second->local_end = true;
+                stream->local_end = true;
             }
             co_return Error{};
         }
         std::size_t offset = 0;
         while (offset < data.size()) {
-            if (m_closing) {
-                co_return make_error_code(std::errc::operation_canceled);
-            }
-            auto it = m_streams.find(id);
-            if (it == m_streams.end() || it->second->reset) {
+            stream = find_live_stream(id);
+            if (stream == nullptr) {
                 co_return make_error_code(std::errc::operation_canceled);
             }
             // The peer's window alone is not a memory bound.
             if (auto ec = co_await wait_for_out_space(id)) {
                 co_return ec;
             }
-            it = m_streams.find(id);
-            if (it == m_streams.end() || it->second->reset) {
+            stream = find_live_stream(id);
+            if (stream == nullptr) {
                 co_return make_error_code(std::errc::operation_canceled);
             }
             const std::int64_t allowed =
-                std::min({m_send_window, it->second->send_window, static_cast<std::int64_t>(m_peer_max_frame_size)});
+                std::min({m_send_window, stream->send_window, static_cast<std::int64_t>(m_peer_max_frame_size)});
             if (allowed <= 0) {
                 m_send_ready.clear();
                 auto [ec] = co_await m_send_ready.wait();
@@ -319,9 +306,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             const bool fin = end_stream && offset + chunk == data.size();
             append_frame(id, H2FrameType::Data, fin ? H2_FLAG_END_STREAM : 0, data.substr(offset, chunk));
             m_send_window -= static_cast<std::int64_t>(chunk);
-            it->second->send_window -= static_cast<std::int64_t>(chunk);
+            stream->send_window -= static_cast<std::int64_t>(chunk);
             if (fin) {
-                it->second->local_end = true;
+                stream->local_end = true;
             }
             offset += chunk;
         }
@@ -343,18 +330,14 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     // A trailing HEADERS section terminates the response (RFC 9113 §8.1): the
     // previous DATA frame must not carry END_STREAM.
     capy::task<Error> send_response_trailers(std::uint32_t id, Headers trailers) {
-        if (m_closing) {
-            co_return make_error_code(std::errc::operation_canceled);
-        }
-        auto it = m_streams.find(id);
-        if (it == m_streams.end() || it->second->reset) {
+        if (find_live_stream(id) == nullptr) {
             co_return make_error_code(std::errc::operation_canceled);
         }
         if (auto ec = co_await wait_for_out_space(id)) {
             co_return ec;
         }
-        it = m_streams.find(id);
-        if (it == m_streams.end() || it->second->reset) {
+        H2Stream *stream = find_live_stream(id);
+        if (stream == nullptr) {
             co_return make_error_code(std::errc::operation_canceled);
         }
         std::string block;
@@ -365,7 +348,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             }
             h2::hpack_append_literal(block, name, value);
         }
-        it->second->local_end = true;
+        stream->local_end = true;
         append_headers(id, block, static_cast<std::uint8_t>(H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM));
         co_return Error{};
     }
@@ -1088,37 +1071,12 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             if ((frame.flags & H2_FLAG_END_STREAM) == 0) {
                 // RFC 9113 §8.1: trailing HEADERS must end the stream. Decode
                 // the block first so HPACK stays in sync, then reset.
-                m_header_stream = frame.stream_id;
-                m_header_flags = frame.flags;
-                m_header_is_trailer = true;
-                m_header_malformed_trailer = true;
-                m_header_block.assign(block);
-                if ((frame.flags & H2_FLAG_END_HEADERS) == 0) {
-                    if (m_header_block.size() > header_block_limit()) {
-                        co_await send_goaway(H2_ENHANCE_YOUR_CALM);
-                        co_return false;
-                    }
-                    m_expect_continuation = true;
-                    co_return true;
-                }
-                co_return co_await finish_trailers();
+                co_return co_await begin_trailer_block(frame, block, /*malformed=*/true);
             }
             if (it->second->reset) {
                 // The RST is already queued; decode the block for HPACK and
                 // discard it, as Go does when st.resetQueued is set.
-                m_header_stream = frame.stream_id;
-                m_header_flags = frame.flags;
-                m_header_is_trailer = true;
-                m_header_block.assign(block);
-                if ((frame.flags & H2_FLAG_END_HEADERS) == 0) {
-                    if (m_header_block.size() > header_block_limit()) {
-                        co_await send_goaway(H2_ENHANCE_YOUR_CALM);
-                        co_return false;
-                    }
-                    m_expect_continuation = true;
-                    co_return true;
-                }
-                co_return co_await finish_trailers();
+                co_return co_await begin_trailer_block(frame, block);
             }
             if (it->second->remote_end) {
                 // HPACK state is connection-wide: decode a block even when its
@@ -1135,19 +1093,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 (void)co_await reset_stream(frame.stream_id, H2_STREAM_CLOSED);
                 co_return true;
             }
-            m_header_stream = frame.stream_id;
-            m_header_flags = frame.flags;
-            m_header_is_trailer = true;
-            m_header_block.assign(block);
-            if ((frame.flags & H2_FLAG_END_HEADERS) == 0) {
-                if (m_header_block.size() > header_block_limit()) {
-                    co_await send_goaway(H2_ENHANCE_YOUR_CALM);
-                    co_return false;
-                }
-                m_expect_continuation = true;
-                co_return true;
-            }
-            co_return co_await finish_trailers();
+            co_return co_await begin_trailer_block(frame, block);
         }
         m_last_stream_id = frame.stream_id;
         m_header_is_trailer = false;
@@ -1164,6 +1110,27 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         }
         m_expect_continuation = true;
         co_return true;
+    }
+
+    // Stores the first block of a trailing HEADERS section and either awaits
+    // the matching CONTINUATION frames or finishes the trailer section.
+    capy::task<bool> begin_trailer_block(const H2FrameHeader &frame, std::string_view block, bool malformed = false) {
+        m_header_stream = frame.stream_id;
+        m_header_flags = frame.flags;
+        m_header_is_trailer = true;
+        if (malformed) {
+            m_header_malformed_trailer = true;
+        }
+        m_header_block.assign(block);
+        if ((frame.flags & H2_FLAG_END_HEADERS) == 0) {
+            if (m_header_block.size() > header_block_limit()) {
+                co_await send_goaway(H2_ENHANCE_YOUR_CALM);
+                co_return false;
+            }
+            m_expect_continuation = true;
+            co_return true;
+        }
+        co_return co_await finish_trailers();
     }
 
     capy::task<bool> finish_trailers() {
@@ -1306,11 +1273,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             }
             // RFC 9113 §8.2.2: TE is the one connection-specific exception, and
             // only the value "trailers" is allowed.
-            if (name == "te" && !iequals_ci(trim_ows(value), "trailers")) {
+            if (name == field::te && !iequals_ci(trim_ows(value), "trailers")) {
                 (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
                 co_return true;
             }
-            if (name == "content-length") {
+            if (name == field::content_length) {
                 if (stream->has_content_length) {
                     (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
                     co_return true;
@@ -1328,11 +1295,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                     // END_STREAM, then ask the client to stop with NO_ERROR.
                     std::string block;
                     hpack_append_status(block, status::payload_too_large);
-                    hpack_append_literal(block, "content-length", "0");
-                    hpack_append_literal(block, "date", http_date_now());
-                    hpack_append_literal(block, "server", std::string{server_product});
+                    hpack_append_literal(block, field::content_length, "0");
+                    hpack_append_literal(block, field::date, http_date_now());
+                    hpack_append_literal(block, field::server, std::string{server_product});
                     if (!m_limits.alt_svc.empty()) {
-                        hpack_append_literal(block, "alt-svc", m_limits.alt_svc);
+                        hpack_append_literal(block, field::alt_svc, m_limits.alt_svc);
                     }
                     append_headers(stream->id, block,
                                    static_cast<std::uint8_t>(H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM));
@@ -1359,7 +1326,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                     (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
                     co_return true;
                 }
-                if (authority.empty() && !stream->headers.contains("host")) {
+                if (authority.empty() && !stream->headers.contains(field::host)) {
                     (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
                     co_return true;
                 }
@@ -1392,12 +1359,12 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
                 co_return true;
             }
-            if (const auto host = stream->headers.get("host"); host.has_value() && !iequals_ci(*host, authority)) {
+            if (const auto host = stream->headers.get(field::host); host.has_value() && !iequals_ci(*host, authority)) {
                 (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
                 co_return true;
             }
-            if (!stream->headers.contains("host")) {
-                stream->headers.add("host", authority);
+            if (!stream->headers.contains(field::host)) {
+                stream->headers.add(field::host, authority);
             }
         }
         stream->head_request = stream->method == Method::Head;
@@ -1558,11 +1525,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             if (!stream.head_sent && !stream.reset && !stream.local_end) {
                 std::string block;
                 hpack_append_status(block, status::payload_too_large);
-                hpack_append_literal(block, "content-length", "0");
-                hpack_append_literal(block, "date", http_date_now());
-                hpack_append_literal(block, "server", std::string{server_product});
+                hpack_append_literal(block, field::content_length, "0");
+                hpack_append_literal(block, field::date, http_date_now());
+                hpack_append_literal(block, field::server, std::string{server_product});
                 if (!m_limits.alt_svc.empty()) {
-                    hpack_append_literal(block, "alt-svc", m_limits.alt_svc);
+                    hpack_append_literal(block, field::alt_svc, m_limits.alt_svc);
                 }
                 append_headers(stream.id, block, static_cast<std::uint8_t>(H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM));
                 (void)co_await reset_stream(stream.id, H2_NO_ERROR);
@@ -1592,42 +1559,32 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         if ((frame.flags & H2_FLAG_ACK) != 0) {
             co_return true;
         }
-        if (payload.size() % 6 != 0) {
+        const auto settings = parse_settings(payload);
+        if (!settings) {
             co_await send_goaway(H2_FRAME_SIZE_ERROR);
             co_return false;
         }
         const std::int64_t old_initial = static_cast<std::int64_t>(m_peer_initial_window);
-        for (std::size_t pos = 0; pos < payload.size(); pos += 6) {
-            const std::uint16_t id = static_cast<std::uint16_t>((static_cast<unsigned char>(payload[pos]) << 8) |
-                                                                static_cast<unsigned char>(payload[pos + 1]));
-            const std::uint32_t value = read_u32(payload, pos + 2);
-            switch (id) {
-            case H2_SETTINGS_INITIAL_WINDOW_SIZE:
-                if (value > h2_max_window) {
-                    co_await send_goaway(H2_FLOW_CONTROL_ERROR);
-                    co_return false;
-                }
-                m_peer_initial_window = value;
-                break;
-            case H2_SETTINGS_MAX_FRAME_SIZE:
-                if (value < h2_default_max_frame_size || value > h2_max_frame_size_limit) {
-                    co_await send_goaway(H2_PROTOCOL_ERROR);
-                    co_return false;
-                }
-                m_peer_max_frame_size = value;
-                break;
-            case H2_SETTINGS_MAX_CONCURRENT_STREAMS:
-                break;
-            case H2_SETTINGS_ENABLE_PUSH:
-                // A server may receive the client's 0/1; other values are errors.
-                if (value > 1) {
-                    co_await send_goaway(H2_PROTOCOL_ERROR);
-                    co_return false;
-                }
-                break;
-            default:
-                break;
+        // A server may receive the client's ENABLE_PUSH 0/1; other values are
+        // errors. MAX_CONCURRENT_STREAMS is not used by this server.
+        if (settings->enable_push && *settings->enable_push > 1) {
+            co_await send_goaway(H2_PROTOCOL_ERROR);
+            co_return false;
+        }
+        if (settings->initial_window_size) {
+            if (*settings->initial_window_size > h2_max_window) {
+                co_await send_goaway(H2_FLOW_CONTROL_ERROR);
+                co_return false;
             }
+            m_peer_initial_window = *settings->initial_window_size;
+        }
+        if (settings->max_frame_size) {
+            if (*settings->max_frame_size < h2_default_max_frame_size ||
+                *settings->max_frame_size > h2_max_frame_size_limit) {
+                co_await send_goaway(H2_PROTOCOL_ERROR);
+                co_return false;
+            }
+            m_peer_max_frame_size = *settings->max_frame_size;
         }
         const std::int64_t delta = static_cast<std::int64_t>(m_peer_initial_window) - old_initial;
         if (delta != 0) {
@@ -1702,11 +1659,6 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             it->second->body->set_read_deadline(deadline);
         }
         return Error{};
-    }
-
-    [[nodiscard]] Deadline stream_write_deadline(std::uint32_t id) const {
-        const auto it = m_streams.find(id);
-        return it != m_streams.end() ? it->second->write_deadline : Deadline{};
     }
 
     Error set_stream_write_deadline(std::uint32_t id, Deadline deadline) {
@@ -2077,17 +2029,17 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             std::string block;
             block.reserve(128);
             h2::hpack_append_status(block, status::ok);
-            h2::hpack_append_literal(block, "date", http_date_now());
-            h2::hpack_append_literal(block, "server", server_product);
+            h2::hpack_append_literal(block, field::date, http_date_now());
+            h2::hpack_append_literal(block, field::server, server_product);
             if (!m_limits.alt_svc.empty()) {
-                h2::hpack_append_literal(block, "alt-svc", m_limits.alt_svc);
+                h2::hpack_append_literal(block, field::alt_svc, m_limits.alt_svc);
             }
             if (extra == nullptr) {
                 if (!m_protocol.empty()) {
-                    h2::hpack_append_literal(block, "sec-websocket-protocol", m_protocol);
+                    h2::hpack_append_literal(block, field::sec_websocket_protocol, m_protocol);
                 }
                 if (const auto extensions = websocket_deflate_response_value(m_deflate); !extensions.empty()) {
-                    h2::hpack_append_literal(block, "sec-websocket-extensions", extensions);
+                    h2::hpack_append_literal(block, field::sec_websocket_extensions, extensions);
                 }
             } else {
                 for (const auto &[name, value] : extra->fields()) {
@@ -2121,30 +2073,13 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::not_websocket),
                                                                    nullptr};
             }
-            const auto version = req.header("sec-websocket-version");
-            if (!version.has_value() || trim_ows(*version) != "13") {
-                co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::unsupported_version),
-                                                                   nullptr};
+            auto negotiation = ::simple_http::detail::websocket_negotiate(
+                req, options, options.compression.value_or(m_limits.websocket_compression));
+            if (negotiation.error) {
+                co_return Result<std::unique_ptr<PreparedUpgrade>>{negotiation.error, nullptr};
             }
-            if (options.check_origin && !options.check_origin(req)) {
-                co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::origin_denied),
-                                                                   nullptr};
-            }
-
-            WebSocketDeflateConfig deflate;
-            if (const auto negotiated = ::simple_http::detail::websocket_negotiate_deflate(
-                    req, options.compression.value_or(m_limits.websocket_compression))) {
-                deflate = *negotiated;
-            }
-
-            std::string protocol;
-            if (options.select_protocol) {
-                const auto offered = ::simple_http::detail::websocket_offered_protocols(req);
-                protocol = options.select_protocol(req, offered);
-                if (!::simple_http::detail::websocket_protocol_offered(offered, protocol) || !is_http_token(protocol)) {
-                    protocol.clear();
-                }
-            }
+            WebSocketDeflateConfig deflate = std::move(negotiation.deflate);
+            std::string protocol = std::move(negotiation.protocol);
 
             co_return Result<std::unique_ptr<PreparedUpgrade>>{
                 Error{}, std::make_unique<H2PreparedUpgrade>(m_connection, m_stream->id, m_stream->body, res, m_limits,
@@ -2398,6 +2333,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         put(H2_SETTINGS_MAX_CONCURRENT_STREAMS, m_limits.max_concurrent_streams);
         put(H2_SETTINGS_INITIAL_WINDOW_SIZE, effective_initial_window());
         put(H2_SETTINGS_MAX_FRAME_SIZE, effective_max_frame_size());
+        put(H2_SETTINGS_HEADER_TABLE_SIZE, m_limits.effective_max_decoder_header_table_size());
         put(H2_SETTINGS_MAX_HEADER_LIST_SIZE, static_cast<std::uint32_t>(m_limits.max_header_list_size));
         // RFC 8441: advertise that this endpoint accepts extended CONNECT.
         put(H2_SETTINGS_ENABLE_CONNECT_PROTOCOL, m_limits.enable_connect_protocol ? 1U : 0U);
@@ -2501,24 +2437,24 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
             co_return ec;
         }
         (void)trailers; // h2 trailers follow the body; nothing to announce
-        headers.erase("connection");
-        headers.erase("transfer-encoding");
-        headers.erase("content-length");
+        headers.erase(field::connection);
+        headers.erase(field::transfer_encoding);
+        headers.erase(field::content_length);
 
         std::string block;
         block.reserve(64 + headers.size() * 24);
         h2::hpack_append_status(block, status_code);
-        if (!headers.contains("date")) {
-            h2::hpack_append_literal(block, "date", http_date_now());
+        if (!headers.contains(field::date)) {
+            h2::hpack_append_literal(block, field::date, http_date_now());
         }
-        if (!headers.contains("server")) {
-            h2::hpack_append_literal(block, "server", server_product);
+        if (!headers.contains(field::server)) {
+            h2::hpack_append_literal(block, field::server, server_product);
         }
-        if (!m_alt_svc.empty() && !headers.contains("alt-svc")) {
-            h2::hpack_append_literal(block, "alt-svc", m_alt_svc);
+        if (!m_alt_svc.empty() && !headers.contains(field::alt_svc)) {
+            h2::hpack_append_literal(block, field::alt_svc, m_alt_svc);
         }
         if (content_length.has_value()) {
-            h2::hpack_append_literal(block, "content-length", std::to_string(*content_length));
+            h2::hpack_append_literal(block, field::content_length, std::to_string(*content_length));
         }
         for (const auto &header : headers.fields()) {
             if (is_hop_by_hop_field(header.first)) {

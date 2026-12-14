@@ -172,14 +172,14 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         Stream &stream = *it->second;
 
         ensure_date(headers);
-        if (!headers.contains("server"))
-            headers.add_lower("server", std::string{server_product});
-        headers.erase("content-length");
+        if (!headers.contains(field::server))
+            headers.add_lower(field::server, std::string{server_product});
+        headers.erase(field::content_length);
         // A HEAD response carries no DATA, so content-length would describe a
         // body the peer never receives. The old nghttp3 engine omitted it, and
         // strict clients (aioquic) reject the mismatch.
         if (content_length.has_value() && !stream.is_head)
-            headers.add_lower("content-length", std::to_string(*content_length));
+            headers.add_lower(field::content_length, std::to_string(*content_length));
 
         // §4.2: fields that describe the connection are not the peer's to
         // receive. nghttp3 rejects them inbound; outbound it would encode them.
@@ -194,8 +194,8 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
                 continue;
             nva.push_back(make_nv(name, value));
         }
-        if (!headers.contains("alt-svc") && !m_limits.alt_svc_value().empty())
-            nva.push_back(make_nv("alt-svc", m_limits.alt_svc_value()));
+        if (!headers.contains(field::alt_svc) && !m_limits.alt_svc_value().empty())
+            nva.push_back(make_nv(field::alt_svc, m_limits.alt_svc_value()));
 
         // A reader supplied at submit time is asked for the body later; not
         // supplying one is itself the end-of-stream signal. That is why a
@@ -960,21 +960,21 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
     // nghttp3 has already enforced the protocol ones.
     [[nodiscard]] bool finish_request(Stream &stream) noexcept {
         const bool authority_scheme = iequals_ci(stream.scheme, "http") || iequals_ci(stream.scheme, "https");
-        const bool has_host = stream.headers.contains("host");
+        const bool has_host = stream.headers.contains(field::host);
         if (authority_scheme) {
             if (stream.authority.empty() && !has_host)
                 return false;
             if (stream.seen_authority && stream.authority.empty())
                 return false;
-            if (has_host && stream.headers.get("host")->empty())
+            if (has_host && stream.headers.get(field::host)->empty())
                 return false;
-            if (stream.seen_authority && has_host && *stream.headers.get("host") != stream.authority)
+            if (stream.seen_authority && has_host && *stream.headers.get(field::host) != stream.authority)
                 return false;
         }
         // :authority is HTTP/3's Host; without this every request reaches
         // handlers host-less. Applied after the fields so a real Host wins.
         if (!stream.authority.empty() && !has_host)
-            stream.headers.add_lower("host", std::move(stream.authority));
+            stream.headers.add_lower(field::host, std::move(stream.authority));
         return true;
     }
 

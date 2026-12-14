@@ -4,6 +4,7 @@
 // sink (HTTP/1.x here); the facade only tracks status, headers and state.
 
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -99,6 +100,45 @@ class ResponseSink {
     [[nodiscard]] virtual UpgradeCapability *upgrade_capability() noexcept { return nullptr; }
 };
 
+// Base for a sink that decorates another sink: every method forwards. A
+// decorator overrides only the operations it needs to change.
+//
+// Head rewrites belong in the 5-argument send_head: Response::send(),
+// send_head_only(), begin() and the inherited send_head_and_body all dispatch
+// that overload (trailers travel with it). A decorator that overrides only the
+// 4-argument form would not see those paths.
+//
+// `send_head_and_body` is deliberately not forwarded, so the inherited default
+// routes the one-shot path through this sink's virtual send_head.
+class ForwardingSink : public ResponseSink {
+  public:
+    explicit ForwardingSink(ResponseSink &inner) noexcept : m_inner(inner) {}
+
+    capy::task<Error> send_head(int status, Headers headers, std::optional<std::size_t> content_length,
+                                bool bodyless) override {
+        co_return co_await m_inner.send_head(status, std::move(headers), content_length, bodyless);
+    }
+    capy::task<Error> send_head(int status, Headers headers, std::optional<std::size_t> content_length, bool bodyless,
+                                const Headers &trailers) override {
+        co_return co_await m_inner.send_head(status, std::move(headers), content_length, bodyless, trailers);
+    }
+    capy::task<Error> write_body(std::string_view data) override { co_return co_await m_inner.write_body(data); }
+    capy::task<Error> finish_body(std::string_view last) override { co_return co_await m_inner.finish_body(last); }
+    capy::task<Error> finish_body(std::string_view last, Headers trailers) override {
+        co_return co_await m_inner.finish_body(last, std::move(trailers));
+    }
+    [[nodiscard]] bool supports_trailers() const noexcept override { return m_inner.supports_trailers(); }
+    [[nodiscard]] bool head_request() const noexcept override { return m_inner.head_request(); }
+    [[nodiscard]] bool keep_alive() const noexcept override { return m_inner.keep_alive(); }
+    void close_after() noexcept override { m_inner.close_after(); }
+    [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_inner.upgrade_capability(); }
+    Error set_read_deadline(Deadline deadline) override { return m_inner.set_read_deadline(deadline); }
+    Error set_write_deadline(Deadline deadline) override { return m_inner.set_write_deadline(deadline); }
+
+  protected:
+    ResponseSink &m_inner;
+};
+
 class Response {
   public:
     Response(ResponseSink &sink, bool head_request) : m_sink(sink), m_head_request(head_request) {}
@@ -123,7 +163,13 @@ class Response {
         m_headers.add(std::move(name), std::move(value));
         return *this;
     }
-    Response &content_type(std::string_view type) { return header("content-type", std::string(type)); }
+    // Accepts a `field::` constant (string_view) as the name.
+    template <typename Name>
+        requires std::same_as<Name, std::string_view>
+    Response &header(Name name, std::string value) {
+        return header(std::string{name}, std::move(value));
+    }
+    Response &content_type(std::string_view type) { return header(field::content_type, std::string(type)); }
     // Adds a response trailer field. Must be called before the response head is
     // sent (HTTP/1.x needs the names in a Trailer header). Ignored for bodyless
     // responses.
@@ -135,6 +181,11 @@ class Response {
     Response &replace_header(std::string name, std::string value) {
         m_headers.erase(name);
         return header(std::move(name), std::move(value));
+    }
+    template <typename Name>
+        requires std::same_as<Name, std::string_view>
+    Response &replace_header(Name name, std::string value) {
+        return replace_header(std::string{name}, std::move(value));
     }
     Response &remove_header(std::string_view name) {
         m_headers.erase(name);

@@ -103,6 +103,13 @@ class ContentEncoder {
     [[nodiscard]] virtual bool ok() const noexcept { return true; }
 };
 
+// One bounded decode step: at most `max_output` bytes of output plus whether
+// this call hit the caller's cap.
+struct BoundedDecodeResult {
+    std::string data;
+    bool limit_exceeded{false};
+};
+
 // The decoding counterpart, used by the client. `write` returns whatever could
 // be decoded so far - empty is normal, since the codec may be waiting for more
 // input - and never loses bytes. `finish` is called once at end-of-body and
@@ -118,31 +125,32 @@ class ContentDecoder {
 
     // Bounded variants for untrusted input (the server's request
     // decompression). `max_output` is an absolute cap for this call; when the
-    // codec would exceed it, it returns at most that many bytes and sets
+    // codec would exceed it, the result carries at most that many bytes and
     // `limit_exceeded`. The stream is not usable afterwards - the caller is
     // expected to fail the body. The default cannot bound a third-party
     // codec's allocation; the bundled gzip/brotli decoders override it.
-    virtual std::string write_bounded(std::string_view data, std::size_t max_output, bool &limit_exceeded) {
-        limit_exceeded = false;
+    virtual BoundedDecodeResult write_bounded(std::string_view data, std::size_t max_output) {
         auto out = write(data);
         if (out.size() > max_output) {
             out.resize(max_output);
-            limit_exceeded = true;
+            return {std::move(out), true};
         }
-        return out;
+        return {std::move(out), false};
     }
-    virtual std::string finish_bounded(std::size_t max_output, bool &limit_exceeded) {
-        limit_exceeded = false;
+    virtual BoundedDecodeResult finish_bounded(std::size_t max_output) {
         auto out = finish();
         if (out.size() > max_output) {
             out.resize(max_output);
-            limit_exceeded = true;
+            return {std::move(out), true};
         }
-        return out;
+        return {std::move(out), false};
     }
 };
 
 namespace detail {
+
+// Stack buffer used by every streaming codec step.
+inline constexpr std::size_t kCodecChunkBytes = 16 * 1024;
 
 inline std::string zlib_run(z_stream &zs, bool &ok, std::string_view data, int flush) {
     // zlib's avail_in is a 32-bit uInt. Feeding a longer view in one go
@@ -156,11 +164,11 @@ inline std::string zlib_run(z_stream &zs, bool &ok, std::string_view data, int f
         zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(input));
         zs.avail_in = static_cast<uInt>(feed);
         for (;;) {
-            char buf[16 * 1024];
-            zs.next_out = reinterpret_cast<Bytef *>(buf);
-            zs.avail_out = sizeof(buf);
+            std::array<char, kCodecChunkBytes> buf;
+            zs.next_out = reinterpret_cast<Bytef *>(buf.data());
+            zs.avail_out = buf.size();
             const int rc = ::deflate(&zs, flush);
-            out.append(buf, sizeof(buf) - zs.avail_out);
+            out.append(buf.data(), buf.size() - zs.avail_out);
             if (rc == Z_STREAM_END) {
                 return out;
             }
@@ -192,15 +200,15 @@ inline std::string brotli_run(BrotliEncoderState *st, bool &ok, std::string_view
     const std::uint8_t *next_in = reinterpret_cast<const std::uint8_t *>(data.data());
     std::string out;
     for (;;) {
-        std::uint8_t buf[16 * 1024];
-        std::size_t avail_out = sizeof(buf);
-        std::uint8_t *next_out = buf;
+        std::array<std::uint8_t, kCodecChunkBytes> buf;
+        std::size_t avail_out = buf.size();
+        std::uint8_t *next_out = buf.data();
         std::size_t total_out = 0;
         if (!::BrotliEncoderCompressStream(st, op, &avail_in, &next_in, &avail_out, &next_out, &total_out)) {
             ok = false;
             break;
         }
-        out.append(reinterpret_cast<const char *>(buf), sizeof(buf) - avail_out);
+        out.append(reinterpret_cast<const char *>(buf.data()), buf.size() - avail_out);
         if (op == BROTLI_OPERATION_FINISH) {
             if (::BrotliEncoderIsFinished(st)) {
                 break;
@@ -294,11 +302,11 @@ class GzipDecoder final : public ContentDecoder {
     }
 
     std::string write(std::string_view data) override {
-        bool unused = false;
-        return run(data, std::numeric_limits<std::size_t>::max(), unused);
+        auto result = run(data, std::numeric_limits<std::size_t>::max());
+        return std::move(result.data);
     }
-    std::string write_bounded(std::string_view data, std::size_t max_output, bool &limit_exceeded) override {
-        return run(data, max_output, limit_exceeded);
+    BoundedDecodeResult write_bounded(std::string_view data, std::size_t max_output) override {
+        return run(data, max_output);
     }
 
     // inflate has no flush step: the stream ends where the data says it does,
@@ -313,8 +321,7 @@ class GzipDecoder final : public ContentDecoder {
     bool failed() const override { return m_failed; }
 
   private:
-    std::string run(std::string_view data, std::size_t max_output, bool &limit_exceeded) {
-        limit_exceeded = false;
+    BoundedDecodeResult run(std::string_view data, std::size_t max_output) {
         if (m_failed) {
             return {};
         }
@@ -329,7 +336,7 @@ class GzipDecoder final : public ContentDecoder {
                 // next bytes start another one.
                 if (::inflateReset(&m_zs) != Z_OK) {
                     m_failed = true;
-                    return out;
+                    return {std::move(out), false};
                 }
                 m_stream_end = false;
             }
@@ -338,18 +345,17 @@ class GzipDecoder final : public ContentDecoder {
             m_zs.avail_in = static_cast<uInt>(feed);
             bool padding_tail = false;
             for (;;) {
-                char buf[16 * 1024];
-                m_zs.next_out = reinterpret_cast<Bytef *>(buf);
-                m_zs.avail_out = sizeof(buf);
+                std::array<char, kCodecChunkBytes> buf;
+                m_zs.next_out = reinterpret_cast<Bytef *>(buf.data());
+                m_zs.avail_out = buf.size();
                 const int rc = ::inflate(&m_zs, Z_NO_FLUSH);
-                const std::size_t produced = sizeof(buf) - m_zs.avail_out;
+                const std::size_t produced = buf.size() - m_zs.avail_out;
                 const std::size_t room = max_output > out.size() ? max_output - out.size() : 0;
                 if (produced > room) {
-                    out.append(buf, room);
-                    limit_exceeded = true;
-                    return out;
+                    out.append(buf.data(), room);
+                    return {std::move(out), true};
                 }
-                out.append(buf, produced);
+                out.append(buf.data(), produced);
                 if (rc == Z_STREAM_END) {
                     m_stream_end = true;
                     if (m_zs.avail_in == 0) {
@@ -375,7 +381,7 @@ class GzipDecoder final : public ContentDecoder {
                     const uInt avail_in = m_zs.avail_in;
                     if (::inflateReset(&m_zs) != Z_OK) {
                         m_failed = true;
-                        return out;
+                        return {std::move(out), false};
                     }
                     m_zs.next_in = next_in;
                     m_zs.avail_in = avail_in;
@@ -392,7 +398,7 @@ class GzipDecoder final : public ContentDecoder {
                     break; // not enough input to make progress - not an error
                 }
                 m_failed = true;
-                return out;
+                return {std::move(out), false};
             }
             if (padding_tail) {
                 break;
@@ -403,7 +409,7 @@ class GzipDecoder final : public ContentDecoder {
                 break; // no progress on this chunk; the next write retries
             }
         }
-        return out;
+        return {std::move(out), false};
     }
 
     z_stream m_zs{};
@@ -426,35 +432,35 @@ class BrotliDecoderImpl final : public ContentDecoder {
     }
 
     std::string write(std::string_view data) override {
-        bool unused = false;
-        return run(data, std::numeric_limits<std::size_t>::max(), unused);
+        auto result = run(data, std::numeric_limits<std::size_t>::max());
+        return std::move(result.data);
     }
-    std::string write_bounded(std::string_view data, std::size_t max_output, bool &limit_exceeded) override {
-        return run(data, max_output, limit_exceeded);
+    BoundedDecodeResult write_bounded(std::string_view data, std::size_t max_output) override {
+        return run(data, max_output);
     }
 
-    std::string run(std::string_view data, std::size_t max_output, bool &limit_exceeded) {
-        limit_exceeded = false;
+    BoundedDecodeResult run(std::string_view data, std::size_t max_output) {
         if (!m_st || m_failed) {
             return {};
         }
         std::size_t avail_in = data.size();
         const std::uint8_t *next_in = reinterpret_cast<const std::uint8_t *>(data.data());
         std::string out;
+        bool limit_exceeded = false;
         for (;;) {
-            std::uint8_t buf[16 * 1024];
-            std::size_t avail_out = sizeof(buf);
-            std::uint8_t *next_out = buf;
+            std::array<std::uint8_t, kCodecChunkBytes> buf;
+            std::size_t avail_out = buf.size();
+            std::uint8_t *next_out = buf.data();
             const BrotliDecoderResult rc =
                 ::BrotliDecoderDecompressStream(m_st, &avail_in, &next_in, &avail_out, &next_out, nullptr);
-            const std::size_t produced = sizeof(buf) - avail_out;
+            const std::size_t produced = buf.size() - avail_out;
             const std::size_t room = max_output > out.size() ? max_output - out.size() : 0;
             if (produced > room) {
-                out.append(reinterpret_cast<const char *>(buf), room);
+                out.append(reinterpret_cast<const char *>(buf.data()), room);
                 limit_exceeded = true;
                 break;
             }
-            out.append(reinterpret_cast<const char *>(buf), produced);
+            out.append(reinterpret_cast<const char *>(buf.data()), produced);
             if (rc == BROTLI_DECODER_RESULT_SUCCESS) {
                 m_stream_end = true;
                 break;
@@ -468,7 +474,7 @@ class BrotliDecoderImpl final : public ContentDecoder {
             m_failed = true; // ERROR
             break;
         }
-        return out;
+        return {std::move(out), limit_exceeded};
     }
 
     std::string finish() override {

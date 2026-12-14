@@ -110,36 +110,6 @@ inline std::string_view next_line(std::string_view block, std::size_t &pos) {
 // Why a header line was rejected (the callers report it differently).
 enum class FieldLine { Ok, Malformed, NameTooLong };
 
-// Whether `c` may appear in a field name: RFC 9110 §5.6.2's tchar. Anything
-// else — a bracket, a space, a bare CR left behind by a line that did not end
-// in CRLF — makes the line malformed rather than something to fold into the
-// name.
-inline bool is_tchar(unsigned char c) {
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
-        return true;
-    }
-    switch (c) {
-    case '!':
-    case '#':
-    case '$':
-    case '%':
-    case '&':
-    case '\'':
-    case '*':
-    case '+':
-    case '-':
-    case '.':
-    case '^':
-    case '_':
-    case '`':
-    case '|':
-    case '~':
-        return true;
-    default:
-        return false;
-    }
-}
-
 // Whether a field value carries a byte it may not (RFC 9110 §5.5): a control
 // character other than HTAB, or DEL. obs-text (0x80-0xFF) stays legal. Letting
 // one through would put it into whatever the handler or the reverse proxy
@@ -187,7 +157,7 @@ inline FieldLine parse_field_line(std::string_view line, Headers &out) {
     }
     std::string_view key = line.substr(0, colon);
     for (char ch : key) {
-        if (!is_tchar(static_cast<unsigned char>(ch))) {
+        if (!::simple_http::is_token_char(static_cast<unsigned char>(ch))) {
             return FieldLine::Malformed;
         }
     }
@@ -398,7 +368,7 @@ class H1Parser {
             return false;
         }
         for (char ch : method_tok) {
-            if (!detail::is_tchar(static_cast<unsigned char>(ch))) {
+            if (!::simple_http::is_token_char(static_cast<unsigned char>(ch))) {
                 m_error = 40006; // method must be a token (RFC 9110 §5.6.2)
                 return false;
             }

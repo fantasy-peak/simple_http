@@ -9,6 +9,7 @@
 // files.
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -19,6 +20,40 @@
 #include "simple_http/core/http_field.h" // trim_ows
 
 namespace simple_http {
+
+namespace detail {
+
+// Calls `fn` for every comma-separated ETag candidate, splitting only outside
+// a quoted opaque-tag (`"a,b"` is one tag). Stops as soon as `fn` returns true.
+template <typename Fn> inline bool any_etag_item(std::string_view header_value, Fn &&fn) {
+    std::size_t pos = 0;
+    while (pos <= header_value.size()) {
+        std::size_t comma = pos;
+        bool quoted = false;
+        for (; comma < header_value.size(); ++comma) {
+            if (header_value[comma] == '"') {
+                quoted = !quoted;
+            } else if (header_value[comma] == ',' && !quoted) {
+                break;
+            }
+        }
+        if (comma == header_value.size()) {
+            comma = std::string_view::npos;
+        }
+        const auto item =
+            header_value.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos);
+        if (fn(item)) {
+            return true;
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+    return false;
+}
+
+} // namespace detail
 
 // nginx's shape: `"<mtime-hex>-<size-hex>"`, plus a representation suffix so
 // the brotli, gzip and identity encodings of one file never share a validator —
@@ -33,10 +68,10 @@ namespace simple_http {
 // is that a rewrite with the same size and mtime keeps the old validator, which
 // is why the odd in-place-edit-same-second case cannot be detected.
 inline std::string make_etag(std::int64_t mtime_unix, std::uint64_t size, std::string_view suffix) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "\"%llx-%llx", static_cast<unsigned long long>(mtime_unix),
+    std::array<char, 64> buf{};
+    std::snprintf(buf.data(), buf.size(), "\"%llx-%llx", static_cast<unsigned long long>(mtime_unix),
                   static_cast<unsigned long long>(size));
-    std::string out{buf};
+    std::string out{buf.data()};
     if (!suffix.empty()) {
         out.push_back('-');
         out += suffix;
@@ -56,60 +91,21 @@ inline bool etag_matches(std::string_view header_value, std::string_view etag) {
         return v;
     };
     const auto expected = strip(etag);
-    std::size_t pos = 0;
-    while (pos <= header_value.size()) {
-        // Split on commas outside a quoted opaque-tag: an ETag may legally be
-        // `"a,b"`, and a plain find(',') would cut it in half and miss a 304.
-        std::size_t comma = pos;
-        bool quoted = false;
-        for (; comma < header_value.size(); ++comma) {
-            if (header_value[comma] == '"')
-                quoted = !quoted;
-            else if (header_value[comma] == ',' && !quoted)
-                break;
-        }
-        if (comma == header_value.size())
-            comma = std::string_view::npos;
-        auto item = header_value.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos);
-        auto trimmed = strip(item);
-        if (trimmed == "*")
-            return true;
-        if (!trimmed.empty() && trimmed == expected)
-            return true;
-        if (comma == std::string_view::npos)
-            break;
-        pos = comma + 1;
-    }
-    return false;
+    return detail::any_etag_item(header_value, [&](std::string_view item) {
+        const auto trimmed = strip(item);
+        return trimmed == "*" || (!trimmed.empty() && trimmed == expected);
+    });
 }
 
 // Strong comparison (RFC 9110 §8.8.3.2): both tags must be strong (no W/) and
 // byte-identical. `*` matches any existing representation. Used for If-Match,
 // which unlike If-None-Match may not use the weak comparison.
 [[nodiscard]] inline bool etag_strong_matches(std::string_view header_value, std::string_view etag) {
-    std::size_t pos = 0;
-    while (pos <= header_value.size()) {
-        std::size_t comma = pos;
-        bool quoted = false;
-        for (; comma < header_value.size(); ++comma) {
-            if (header_value[comma] == '"')
-                quoted = !quoted;
-            else if (header_value[comma] == ',' && !quoted)
-                break;
-        }
-        if (comma == header_value.size())
-            comma = std::string_view::npos;
-        auto item = header_value.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos);
+    return detail::any_etag_item(header_value, [&](std::string_view item) {
         item = trim_ows(item);
-        if (item == "*")
-            return true;
-        if (!item.empty() && item.front() == '"' && !etag.empty() && etag.front() == '"' && item == etag)
-            return true;
-        if (comma == std::string_view::npos)
-            break;
-        pos = comma + 1;
-    }
-    return false;
+        return item == "*" ||
+               (!item.empty() && item.front() == '"' && !etag.empty() && etag.front() == '"' && item == etag);
+    });
 }
 
 // An inclusive byte range.

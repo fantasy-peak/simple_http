@@ -85,12 +85,14 @@ inline Middleware request_decompression(RequestDecompressionConfig config = {},
             } else if ((decoder = make_decoder(coding == ContentCoding::Gzip ? kEncodingGzip : kEncodingBrotli))) {
                 const std::size_t cap =
                     config.max_decoded_bytes == 0 ? std::numeric_limits<std::size_t>::max() : config.max_decoded_bytes;
-                bool exceeded = false;
-                std::string decoded = decoder->write_bounded(wire, cap, exceeded);
-                if (!exceeded) {
-                    decoded += decoder->finish_bounded(cap - decoded.size(), exceeded);
+                auto bounded = decoder->write_bounded(wire, cap);
+                std::string decoded = std::move(bounded.data);
+                if (!bounded.limit_exceeded) {
+                    auto tail = decoder->finish_bounded(cap - decoded.size());
+                    decoded += tail.data;
+                    bounded.limit_exceeded = tail.limit_exceeded;
                 }
-                if (exceeded) {
+                if (bounded.limit_exceeded) {
                     fail_status = status::payload_too_large;
                     fail_body = "decoded body too large";
                 } else if (decoder->failed()) {

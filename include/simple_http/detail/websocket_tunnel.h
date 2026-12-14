@@ -113,7 +113,7 @@ inline std::optional<std::string> websocket_tunnel_request_target(const Request 
 inline std::string build_websocket_tunnel_head(const Request &req, const WebSocketReverseProxyTarget &target,
                                                std::string_view request_target, std::string_view key) {
     const auto &in = req.headers();
-    const auto inbound_host = req.header("host");
+    const auto inbound_host = req.header(field::host);
     const auto tokens = connection_tokens(in);
 
     std::string host = target.host_header;
@@ -134,7 +134,7 @@ inline std::string build_websocket_tunnel_head(const Request &req, const WebSock
     out.append(key.empty() ? websocket_tunnel_client_key() : std::string{key});
     out.append("\r\n");
 
-    if (const auto version = in.get("sec-websocket-version"); version.has_value() && !contains_ctl(*version)) {
+    if (const auto version = in.get(field::sec_websocket_version); version.has_value() && !contains_ctl(*version)) {
         out.append("sec-websocket-version: ");
         out.append(*version);
         out.append("\r\n");
@@ -145,9 +145,9 @@ inline std::string build_websocket_tunnel_head(const Request &req, const WebSock
     // Fields the tunnel owns; a duplicated Host/Content-Length is a smuggling
     // vector, so both inbound and configured headers go through this filter.
     const auto blocked = [](std::string_view name) {
-        return name == "host" || name == "content-length" || name == "expect" || name == "sec-websocket-key" ||
-               name == "sec-websocket-version" || name == "forwarded" || name == "x-forwarded-for" ||
-               name == "x-forwarded-host" || name == "x-forwarded-proto";
+        return name == field::host || name == field::content_length || name == field::expect ||
+               name == field::sec_websocket_key || name == field::sec_websocket_version || name == field::forwarded ||
+               name == field::x_forwarded_for || name == field::x_forwarded_host || name == field::x_forwarded_proto;
     };
     for (const auto &[name, value] : in) {
         if (is_hop_by_hop_field(name) || contains_ctl(name) || contains_ctl(value) || blocked(name)) {
@@ -174,7 +174,7 @@ inline std::string build_websocket_tunnel_head(const Request &req, const WebSock
 
     std::string xff;
     if (target.preserve_inbound_forwarding) {
-        for (const auto prior : in.get_all("x-forwarded-for")) {
+        for (const auto prior : in.get_all(field::x_forwarded_for)) {
             if (!xff.empty()) {
                 xff.append(", ");
             }
@@ -237,7 +237,7 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
         co_return out;
     }
     std::string key;
-    if (const auto inbound_key = req.header("sec-websocket-key"); inbound_key.has_value()) {
+    if (const auto inbound_key = req.header(field::sec_websocket_key); inbound_key.has_value()) {
         key.assign(*inbound_key);
     }
 
@@ -337,7 +337,7 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
     // A refusal. Decode a chunked body, read a Content-Length body up to a cap,
     // or read a close-delimited body to EOF.
     out.body = std::move(after);
-    if (const auto te = out.headers.get("transfer-encoding"); te.has_value() && value_has_token(*te, "chunked")) {
+    if (const auto te = out.headers.get(field::transfer_encoding); te.has_value() && value_has_token(*te, "chunked")) {
         auto [body_ec, body] = co_await read_body(*backend, std::move(out.body), 0, true,
                                                   kMaxWebSocketTunnelRefusalBody, target.connect_timeout);
         if (body_ec) {
@@ -347,7 +347,7 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
         out.body = std::move(body);
         co_return out;
     }
-    if (!out.headers.contains("content-length")) {
+    if (!out.headers.contains(field::content_length)) {
         for (;;) {
             if (out.body.size() >= kMaxWebSocketTunnelRefusalBody) {
                 break;
@@ -364,7 +364,7 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
         co_return out;
     }
     std::size_t want = 0;
-    if (const auto length = parser.head().headers.get("content-length"); length.has_value()) {
+    if (const auto length = parser.head().headers.get(field::content_length); length.has_value()) {
         for (const char c : *length) {
             if (c < '0' || c > '9') {
                 want = 0;

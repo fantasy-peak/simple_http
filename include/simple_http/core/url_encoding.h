@@ -36,6 +36,25 @@ inline std::string percent_encode(std::string_view s, bool allow_slash, bool plu
     return out;
 }
 
+// Percent-encodes only the bytes in `escape` (plus every byte < 0x21 and DEL);
+// everything else stays literal. Used to re-serialize a normalized path without
+// disturbing characters the peer did not escape.
+inline std::string percent_encode_bytes(std::string_view s, std::string_view escape) {
+    std::string out;
+    out.reserve(s.size());
+    constexpr std::string_view kHex = "0123456789ABCDEF";
+    for (const unsigned char c : s) {
+        if (c < 0x21 || c == 0x7F || escape.find(static_cast<char>(c)) != std::string_view::npos) {
+            out.push_back('%');
+            out.push_back(kHex[c >> 4]);
+            out.push_back(kHex[c & 0xF]);
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
 } // namespace detail
 
 // Percent-encodes `s` for a URL query component: everything outside the

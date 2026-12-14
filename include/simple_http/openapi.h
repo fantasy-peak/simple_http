@@ -379,7 +379,7 @@ template <typename D> constexpr std::string_view integer_format() {
 // "type"/"anyOf"/"items"/"properties" keys, never the enclosing braces.
 // Nothing here relies on glaze's schema output — only its reflection.
 template <typename T, typename... Seen>
-void emit_type(JsonOut &j, type_list<Seen...> seen, std::size_t depth, bool skip_default_format) {
+void emit_type(JsonOut &j, type_list<Seen...>, std::size_t depth, bool skip_default_format) {
     using D = std::remove_cvref_t<T>;
     // A type already on this path is recursive: close it as "any" rather than
     // expanding forever. The depth check is a backstop for pathologically deep

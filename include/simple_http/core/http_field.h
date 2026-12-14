@@ -31,6 +31,7 @@ inline constexpr std::string_view access_control_request_headers = "access-contr
 inline constexpr std::string_view access_control_request_method = "access-control-request-method";
 inline constexpr std::string_view access_control_request_private_network = "access-control-request-private-network";
 inline constexpr std::string_view age = "age";
+inline constexpr std::string_view alt_svc = "alt-svc";
 inline constexpr std::string_view allow = "allow";
 inline constexpr std::string_view authorization = "authorization";
 inline constexpr std::string_view cache_control = "cache-control";
@@ -49,24 +50,37 @@ inline constexpr std::string_view date = "date";
 inline constexpr std::string_view etag = "etag";
 inline constexpr std::string_view expect = "expect";
 inline constexpr std::string_view expires = "expires";
+inline constexpr std::string_view forwarded = "forwarded";
 inline constexpr std::string_view host = "host";
+inline constexpr std::string_view http2_settings = "http2-settings";
 inline constexpr std::string_view if_match = "if-match";
 inline constexpr std::string_view if_modified_since = "if-modified-since";
 inline constexpr std::string_view if_none_match = "if-none-match";
 inline constexpr std::string_view if_range = "if-range";
 inline constexpr std::string_view if_unmodified_since = "if-unmodified-since";
+inline constexpr std::string_view keep_alive = "keep-alive";
 inline constexpr std::string_view last_modified = "last-modified";
 inline constexpr std::string_view link = "link";
 inline constexpr std::string_view location = "location";
 inline constexpr std::string_view origin = "origin";
 inline constexpr std::string_view permissions_policy = "permissions-policy";
+inline constexpr std::string_view proxy_authenticate = "proxy-authenticate";
+inline constexpr std::string_view proxy_authorization = "proxy-authorization";
+inline constexpr std::string_view proxy_connection = "proxy-connection";
 inline constexpr std::string_view range = "range";
 inline constexpr std::string_view referer = "referer";
 inline constexpr std::string_view referrer_policy = "referrer-policy";
 inline constexpr std::string_view retry_after = "retry-after";
+inline constexpr std::string_view sec_websocket_accept = "sec-websocket-accept";
+inline constexpr std::string_view sec_websocket_extensions = "sec-websocket-extensions";
+inline constexpr std::string_view sec_websocket_key = "sec-websocket-key";
+inline constexpr std::string_view sec_websocket_protocol = "sec-websocket-protocol";
+inline constexpr std::string_view sec_websocket_version = "sec-websocket-version";
 inline constexpr std::string_view server = "server";
 inline constexpr std::string_view set_cookie = "set-cookie";
 inline constexpr std::string_view strict_transport_security = "strict-transport-security";
+inline constexpr std::string_view te = "te";
+inline constexpr std::string_view trailer = "trailer";
 inline constexpr std::string_view transfer_encoding = "transfer-encoding";
 inline constexpr std::string_view upgrade = "upgrade";
 inline constexpr std::string_view user_agent = "user-agent";
@@ -74,7 +88,11 @@ inline constexpr std::string_view vary = "vary";
 inline constexpr std::string_view via = "via";
 inline constexpr std::string_view www_authenticate = "www-authenticate";
 inline constexpr std::string_view x_content_type_options = "x-content-type-options";
+inline constexpr std::string_view x_forwarded_for = "x-forwarded-for";
+inline constexpr std::string_view x_forwarded_host = "x-forwarded-host";
+inline constexpr std::string_view x_forwarded_proto = "x-forwarded-proto";
 inline constexpr std::string_view x_frame_options = "x-frame-options";
+inline constexpr std::string_view x_real_ip = "x-real-ip";
 inline constexpr std::string_view x_request_id = "x-request-id";
 inline constexpr std::string_view x_xss_protection = "x-xss-protection";
 
@@ -113,16 +131,16 @@ inline bool value_has_token(std::string_view value, std::string_view token) noex
 // lowercased, which is how Headers stores them.
 [[nodiscard]] inline bool is_hop_by_hop_field(std::string_view name) noexcept {
     static constexpr std::string_view kHop[] = {
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-        "http2-settings",
+        field::connection,
+        field::keep_alive,
+        field::proxy_authenticate,
+        field::proxy_authorization,
+        field::proxy_connection,
+        field::te,
+        field::trailer,
+        field::transfer_encoding,
+        field::upgrade,
+        field::http2_settings,
     };
     for (auto h : kHop) {
         if (name == h)
@@ -135,7 +153,7 @@ inline bool value_has_token(std::string_view value, std::string_view token) noex
 // and HTTP/3 (RFC 9114 §4.2). Kept separate from is_hop_by_hop_field: this is
 // the narrower validator set, and it excludes proxy-authenticate/trailer.
 [[nodiscard]] inline bool is_connection_specific_field(std::string_view name) noexcept {
-    return name == field::connection || name == "keep-alive" || name == "proxy-connection" ||
+    return name == field::connection || name == field::keep_alive || name == field::proxy_connection ||
            name == field::transfer_encoding || name == field::upgrade;
 }
 
@@ -148,8 +166,25 @@ inline bool value_has_token(std::string_view value, std::string_view token) noex
     if (name.empty() || name.front() == ':')
         return true;
     return name == field::content_length || name == field::host || name == field::connection ||
-           name == field::transfer_encoding || name == "keep-alive" || name == field::upgrade ||
-           name == "proxy-connection" || name == "te" || name == "trailer";
+           name == field::transfer_encoding || name == field::keep_alive || name == field::upgrade ||
+           name == field::proxy_connection || name == field::te || name == field::trailer;
+}
+
+// RFC 6265 §4.1.1 cookie-octet. `allow_quoted` accepts a value wrapped in
+// DQUOTEs (the jar's Set-Cookie parser); response serialization refuses them
+// because quoting is not an escape and could hide an attribute separator.
+inline bool valid_cookie_value(std::string_view value, bool allow_quoted) noexcept {
+    if (allow_quoted && value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+        value = value.substr(1, value.size() - 2);
+    }
+    for (const unsigned char c : value) {
+        if (c == 0x21 || (c >= 0x23 && c <= 0x2B) || (c >= 0x2D && c <= 0x3A) || (c >= 0x3C && c <= 0x5B) ||
+            (c >= 0x5D && c <= 0x7E)) {
+            continue;
+        }
+        return false;
+    }
+    return true;
 }
 
 } // namespace simple_http

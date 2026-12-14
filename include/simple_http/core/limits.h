@@ -157,12 +157,6 @@ struct H2Limits {
     // PING frames are not activity. 0 falls back to the listener's H1
     // idle/read timeout (Go ConfigureServer); negative disables.
     std::chrono::milliseconds idle_timeout{120000};
-    // Go http2.Server.ReadIdleTimeout/PingTimeout: send a PING after this much
-    // silence and close when no ACK arrives within ping_timeout. 0 disables
-    // the health check; ping_timeout <= 0 uses net/http's fixed 15s default.
-    // Reserved: the server engine does not wire this yet (AGENTS.md §5.5).
-    std::chrono::milliseconds read_idle_timeout{0};
-    std::chrono::milliseconds ping_timeout{h2_default_ping_timeout};
     // Go http2firstSettingsTimeout: wait for the client's first SETTINGS.
     // 0 uses the 2s default.
     std::chrono::milliseconds first_settings_timeout{2000};
@@ -188,6 +182,10 @@ struct H2Limits {
     std::int64_t initial_connection_window = h2_default_receive_window;
     std::uint32_t max_frame_size = h2_default_max_frame_size;
     std::uint32_t max_concurrent_streams = 200;
+    // Go http2.Server.MaxDecoderHeaderTableSize: the SETTINGS_HEADER_TABLE_SIZE
+    // we advertise, i.e. the largest dynamic table a peer may use when encoding
+    // toward us. 0 uses the RFC default of 4096.
+    std::uint32_t max_decoder_header_table_size = 4096;
     std::size_t max_header_list_size = 64 * 1024;
     std::size_t max_body_bytes = 64 * 1024 * 1024;
     std::size_t body_queue_frames = 16;
@@ -218,12 +216,8 @@ struct H2Limits {
     [[nodiscard]] std::chrono::milliseconds effective_websocket_write_timeout() const noexcept {
         return websocket_write_timeout.count() > 0 ? websocket_write_timeout : std::chrono::milliseconds{0};
     }
-    [[nodiscard]] std::chrono::milliseconds effective_read_idle_timeout() const noexcept {
-        return read_idle_timeout.count() > 0 ? read_idle_timeout : std::chrono::milliseconds{0};
-    }
-    // net/http clamps any value below 1 to the 15s default.
-    [[nodiscard]] std::chrono::milliseconds effective_ping_timeout() const noexcept {
-        return ping_timeout.count() > 0 ? ping_timeout : h2_default_ping_timeout;
+    [[nodiscard]] std::uint32_t effective_max_decoder_header_table_size() const noexcept {
+        return max_decoder_header_table_size == 0 ? 4096U : max_decoder_header_table_size;
     }
     [[nodiscard]] std::chrono::milliseconds effective_first_settings_timeout() const noexcept {
         if (first_settings_timeout.count() < 0) {
@@ -248,9 +242,7 @@ struct H2Limits {
         limits.read_timeout = std::chrono::milliseconds{0};
         limits.write_timeout = std::chrono::milliseconds{0};
         limits.write_byte_timeout = std::chrono::milliseconds{0};
-        limits.read_idle_timeout = std::chrono::milliseconds{0};
         limits.first_settings_timeout = std::chrono::milliseconds{0}; // fixed 2s, as net/http
-        limits.ping_timeout = std::chrono::milliseconds{0};           // default 15s, as net/http
         limits.websocket_read_timeout = std::chrono::milliseconds{0};
         limits.websocket_write_timeout = std::chrono::milliseconds{0};
         return limits;

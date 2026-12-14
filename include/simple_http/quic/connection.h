@@ -619,6 +619,10 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
 
     static QuicConnection *from(void *user_data) noexcept { return static_cast<QuicConnection *>(user_data); }
 
+    // Both roles share one callback table; only the handshake entry points
+    // differ (client_initial/recv_retry versus recv_client_initial).
+    static ngtcp2_callbacks make_callbacks(bool client);
+
     static int cb_recv_stream_data(ngtcp2_conn *, std::uint32_t flags, std::int64_t stream_id, std::uint64_t,
                                    const std::uint8_t *data, std::size_t datalen, void *user_data, void *) noexcept;
     static int cb_acked_stream_data_offset(ngtcp2_conn *, std::int64_t stream_id, std::uint64_t, std::uint64_t datalen,
@@ -815,6 +819,43 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
 // Definition
 // ---------------------------------------------------------------------------
 
+inline ngtcp2_callbacks QuicConnection::make_callbacks(bool client) {
+    ngtcp2_callbacks cb{};
+    // The crypto helper drives the handshake both ways; only the role-specific
+    // entry points differ.
+    if (client) {
+        cb.client_initial = ngtcp2_crypto_client_initial_cb;
+        cb.recv_retry = ngtcp2_crypto_recv_retry_cb;
+        cb.tls_early_data_rejected = &QuicConnection::cb_tls_early_data_rejected;
+    } else {
+        cb.recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
+    }
+    cb.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+    cb.encrypt = ngtcp2_crypto_encrypt_cb;
+    cb.decrypt = ngtcp2_crypto_decrypt_cb;
+    cb.hp_mask = ngtcp2_crypto_hp_mask_cb;
+    cb.update_key = ngtcp2_crypto_update_key_cb;
+    cb.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+    cb.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+    cb.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
+    cb.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
+    // Ours: the things only the application can answer.
+    cb.recv_stream_data = &QuicConnection::cb_recv_stream_data;
+    cb.acked_stream_data_offset = &QuicConnection::cb_acked_stream_data_offset;
+    cb.stream_close2 = &QuicConnection::cb_stream_close2;
+    cb.stream_reset = &QuicConnection::cb_stream_reset;
+    cb.recv_stop_sending = &QuicConnection::cb_recv_stop_sending;
+    cb.extend_max_stream_data = &QuicConnection::cb_extend_max_stream_data;
+    cb.extend_max_remote_streams_bidi = &QuicConnection::cb_extend_max_remote_streams_bidi;
+    cb.recv_tx_key = &QuicConnection::cb_recv_tx_key;
+    cb.recv_rx_key = &QuicConnection::cb_recv_rx_key;
+    cb.handshake_completed = &QuicConnection::cb_handshake_completed;
+    cb.get_new_connection_id2 = &QuicConnection::cb_get_new_connection_id;
+    cb.remove_connection_id = &QuicConnection::cb_remove_connection_id;
+    cb.rand = &QuicConnection::cb_rand;
+    return cb;
+}
+
 inline bool QuicConnection::init() {
     if (m_init_failed)
         return false;
@@ -844,37 +885,7 @@ inline bool QuicConnection::init() {
 
         auto params = make_ngtcp2_params(m_config, now());
 
-        static constexpr ngtcp2_callbacks callbacks = [] {
-            ngtcp2_callbacks cb{};
-            // The crypto helper drives the handshake both ways; only the two
-            // role-specific callbacks differ.
-            cb.client_initial = ngtcp2_crypto_client_initial_cb;
-            cb.recv_retry = ngtcp2_crypto_recv_retry_cb;
-            cb.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
-            cb.encrypt = ngtcp2_crypto_encrypt_cb;
-            cb.decrypt = ngtcp2_crypto_decrypt_cb;
-            cb.hp_mask = ngtcp2_crypto_hp_mask_cb;
-            cb.update_key = ngtcp2_crypto_update_key_cb;
-            cb.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
-            cb.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
-            cb.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
-            cb.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
-            cb.recv_stream_data = &QuicConnection::cb_recv_stream_data;
-            cb.acked_stream_data_offset = &QuicConnection::cb_acked_stream_data_offset;
-            cb.stream_close2 = &QuicConnection::cb_stream_close2;
-            cb.stream_reset = &QuicConnection::cb_stream_reset;
-            cb.recv_stop_sending = &QuicConnection::cb_recv_stop_sending;
-            cb.extend_max_stream_data = &QuicConnection::cb_extend_max_stream_data;
-            cb.extend_max_remote_streams_bidi = &QuicConnection::cb_extend_max_remote_streams_bidi;
-            cb.recv_tx_key = &QuicConnection::cb_recv_tx_key;
-            cb.recv_rx_key = &QuicConnection::cb_recv_rx_key;
-            cb.tls_early_data_rejected = &QuicConnection::cb_tls_early_data_rejected;
-            cb.handshake_completed = &QuicConnection::cb_handshake_completed;
-            cb.get_new_connection_id2 = &QuicConnection::cb_get_new_connection_id;
-            cb.remove_connection_id = &QuicConnection::cb_remove_connection_id;
-            cb.rand = &QuicConnection::cb_rand;
-            return cb;
-        }();
+        static const ngtcp2_callbacks callbacks = make_callbacks(/*client=*/true);
 
         const int rv = ngtcp2_conn_client_new(&m_conn, &dcid, &m_scid, &ps.path, m_client_options.version, &callbacks,
                                               &params.settings, &params.transport, ngtcp2_mem_default(), this);
@@ -956,36 +967,7 @@ inline bool QuicConnection::init() {
         params.transport.retry_scid_present = 1;
     }
 
-    static constexpr ngtcp2_callbacks callbacks = [] {
-        ngtcp2_callbacks cb{};
-        // The whole crypto layer is the helper's, not ours: these ten callbacks
-        // are where the handshake, packet protection and key updates live.
-        cb.recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
-        cb.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
-        cb.encrypt = ngtcp2_crypto_encrypt_cb;
-        cb.decrypt = ngtcp2_crypto_decrypt_cb;
-        cb.hp_mask = ngtcp2_crypto_hp_mask_cb;
-        cb.update_key = ngtcp2_crypto_update_key_cb;
-        cb.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
-        cb.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
-        cb.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
-        cb.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
-        // Ours: the things only the application can answer.
-        cb.recv_stream_data = &QuicConnection::cb_recv_stream_data;
-        cb.acked_stream_data_offset = &QuicConnection::cb_acked_stream_data_offset;
-        cb.stream_close2 = &QuicConnection::cb_stream_close2;
-        cb.stream_reset = &QuicConnection::cb_stream_reset;
-        cb.recv_stop_sending = &QuicConnection::cb_recv_stop_sending;
-        cb.extend_max_stream_data = &QuicConnection::cb_extend_max_stream_data;
-        cb.extend_max_remote_streams_bidi = &QuicConnection::cb_extend_max_remote_streams_bidi;
-        cb.recv_tx_key = &QuicConnection::cb_recv_tx_key;
-        cb.recv_rx_key = &QuicConnection::cb_recv_rx_key;
-        cb.handshake_completed = &QuicConnection::cb_handshake_completed;
-        cb.get_new_connection_id2 = &QuicConnection::cb_get_new_connection_id;
-        cb.remove_connection_id = &QuicConnection::cb_remove_connection_id;
-        cb.rand = &QuicConnection::cb_rand;
-        return cb;
-    }();
+    static const ngtcp2_callbacks callbacks = make_callbacks(/*client=*/false);
 
     const int rv = ngtcp2_conn_server_new(&m_conn, &client_scid, &m_scid, &ps.path, m_bootstrap.version, &callbacks,
                                           &params.settings, &params.transport, ngtcp2_mem_default(), this);

@@ -173,7 +173,7 @@ inline CorsPolicy make_policy(CorsConfig cfg) {
     }
 
     if (cfg.allow_headers.empty()) {
-        policy.allowed_headers = {"accept", "content-type", "x-requested-with"};
+        policy.allowed_headers = {std::string{field::accept}, std::string{field::content_type}, "x-requested-with"};
     } else {
         for (const auto &header : cfg.allow_headers) {
             if (header == "*") {

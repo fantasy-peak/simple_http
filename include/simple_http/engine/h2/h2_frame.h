@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -113,6 +114,58 @@ inline void append_u32(std::string &out, uint32_t v) {
     out.push_back(static_cast<char>((v >> 16) & 0xFF));
     out.push_back(static_cast<char>((v >> 8) & 0xFF));
     out.push_back(static_cast<char>(v & 0xFF));
+}
+
+// Well-known SETTINGS values from one SETTINGS payload. Unknown identifiers are
+// ignored (RFC 9113 §6.5.2); duplicate identifiers keep the last value.
+struct H2SettingsValues {
+    std::optional<uint32_t> header_table_size;
+    std::optional<uint32_t> enable_push;
+    std::optional<uint32_t> max_concurrent_streams;
+    std::optional<uint32_t> initial_window_size;
+    std::optional<uint32_t> max_frame_size;
+    std::optional<uint32_t> max_header_list_size;
+    std::optional<uint32_t> enable_connect_protocol;
+};
+
+// Parses a SETTINGS payload. Returns nullopt when its length is not a multiple
+// of six; the caller decides which values are legal for its role.
+[[nodiscard]] inline std::optional<H2SettingsValues> parse_settings(std::string_view payload) {
+    if (payload.size() % 6 != 0) {
+        return std::nullopt;
+    }
+    H2SettingsValues out;
+    for (std::size_t pos = 0; pos < payload.size(); pos += 6) {
+        const auto id = static_cast<uint16_t>((static_cast<unsigned char>(payload[pos]) << 8) |
+                                              static_cast<unsigned char>(payload[pos + 1]));
+        const uint32_t value = read_u32(payload, pos + 2);
+        switch (id) {
+        case H2_SETTINGS_HEADER_TABLE_SIZE:
+            out.header_table_size = value;
+            break;
+        case H2_SETTINGS_ENABLE_PUSH:
+            out.enable_push = value;
+            break;
+        case H2_SETTINGS_MAX_CONCURRENT_STREAMS:
+            out.max_concurrent_streams = value;
+            break;
+        case H2_SETTINGS_INITIAL_WINDOW_SIZE:
+            out.initial_window_size = value;
+            break;
+        case H2_SETTINGS_MAX_FRAME_SIZE:
+            out.max_frame_size = value;
+            break;
+        case H2_SETTINGS_MAX_HEADER_LIST_SIZE:
+            out.max_header_list_size = value;
+            break;
+        case H2_SETTINGS_ENABLE_CONNECT_PROTOCOL:
+            out.enable_connect_protocol = value;
+            break;
+        default:
+            break;
+        }
+    }
+    return out;
 }
 
 } // namespace simple_http::h2

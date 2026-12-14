@@ -92,7 +92,7 @@ inline std::string render_sse_comment(std::string_view text) {
 inline capy::task<Error> async_sse_begin(Response &response, int status = 200) {
     response.status(status);
     response.content_type("text/event-stream; charset=utf-8");
-    response.header("cache-control", "no-cache");
+    response.header(field::cache_control, "no-cache");
     co_return co_await response.begin();
 }
 
