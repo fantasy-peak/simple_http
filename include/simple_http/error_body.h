@@ -20,6 +20,7 @@
 #include <utility>
 
 #include "simple_http/core/async_types.h"
+#include "simple_http/core/http_field.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/json_escape.h"
 #include "simple_http/response.h"
@@ -108,9 +109,11 @@ inline std::string render_problem_details(const ProblemDetails &problem) {
     return out;
 }
 
-// Serializes `body` as JSON with `status_code`.
+// Serializes `body` as JSON with `status_code`. Other headers set on the
+// response by the handler/middleware are preserved; Content-Type is replaced
+// (not appended) so the envelope never emits a duplicate field.
 inline capy::task<Error> async_write_error(Response &res, int status_code, JsonError body) {
-    res.status(status_code).content_type("application/json");
+    res.status(status_code).replace_header(field::content_type, "application/json");
     co_return co_await res.send(render_json_error(body));
 }
 
@@ -118,13 +121,13 @@ inline capy::task<Error> async_write_error(Response &res, int status_code, JsonE
 // member always mirrors `status_code`, as the RFC requires.
 inline capy::task<Error> async_write_problem(Response &res, int status_code, ProblemDetails problem) {
     problem.status = status_code;
-    res.status(status_code).content_type("application/problem+json");
+    res.status(status_code).replace_header(field::content_type, "application/problem+json");
     co_return co_await res.send(render_problem_details(problem));
 }
 
-// Maps a transport/domain error code onto an HttpError. invalid_argument maps
-// to 400, message_size to 413, and everything else to 500; code stays empty so
-// the default renderer supplies "error".
+// Maps a transport/domain error code onto an HttpError. invalid_argument and
+// argument_out_of_domain map to 400, message_size to 413, and everything else
+// to 500; code stays empty so the default renderer supplies "error".
 inline HttpError http_error_from(std::error_code ec, std::string message = {}) {
     if (!ec) {
         return HttpError{};
@@ -138,23 +141,22 @@ inline HttpError http_error_from(std::error_code ec, std::string message = {}) {
     if (message.empty()) {
         message = ec.message();
     }
-    return HttpError{status_code, {}, std::move(message), {}, false};
+    return HttpError{.status = status_code, .message = std::move(message)};
 }
 
-// Renders HttpError with the standard application/json error envelope.
-inline capy::task<Error> render_http_error(Response &res, const HttpError &error) {
-    const int status_code = (error.status >= 100 && error.status <= 599) ? error.status : status::internal_server_error;
-    JsonError body{
-        .code = error.code.empty() ? std::string{"error"} : error.code,
-        .message = error.message.empty() ? std::string{"request failed"} : error.message,
-        .details = std::nullopt,
-        .details_json = std::nullopt,
-    };
+// Renders HttpError with the standard application/json error envelope. Takes
+// the error by value so a lazily-started task never captures a reference to a
+// caller's temporary.
+inline capy::task<Error> render_http_error(Response &res, HttpError error) {
+    const int status_code = is_valid_http_status(error.status) ? error.status : status::internal_server_error;
+    JsonError body;
+    body.code = error.code.empty() ? std::string{"error"} : std::move(error.code);
+    body.message = error.message.empty() ? std::string{"request failed"} : std::move(error.message);
     if (!error.details.empty()) {
         if (error.details_is_json) {
-            body.details_json = error.details;
+            body.details_json = std::move(error.details);
         } else {
-            body.details = error.details;
+            body.details = std::move(error.details);
         }
     }
     co_return co_await async_write_error(res, status_code, std::move(body));

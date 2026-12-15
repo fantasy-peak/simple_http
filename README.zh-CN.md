@@ -321,7 +321,13 @@ router.get("/users/{id}", make_json_handler<User>(
 `SIMPLE_HTTP_HAS_GLAZE` 门控。`extract<...>(fn)` 也接受同样的返回形态
 （`void`、`HttpError`、`JsonResult<T>`，直接返回或包在 `capy::task` 中）。
 一旦 `res.started()` 为真，返回错误只能关闭连接。可传自定义 mapper 输出
-`ProblemDetails` 或其他错误体；默认输出 `JsonError`。
+`ProblemDetails` 或其他错误体；默认输出 `JsonError`。handler 收到 `Response&`，
+成功与错误路径都可用 `res.header(...)` 设置响应头；错误路径保留
+`WWW-Authenticate`、`Retry-After` 等头，默认渲染器用 `application/json`
+替换 `Content-Type`（不追加重复字段）。`make_json_handler` 在成功路径只在
+handler 未设置 `Content-Type` 时补 `application/json`。`make_typed_handler` 在
+`typed_handler.h`（不依赖 glaze），`JsonResult<T>` 与 `make_json_handler` 在
+`json_handler.h`。
 
 ### 请求、响应与 body
 

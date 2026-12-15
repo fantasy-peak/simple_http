@@ -42,6 +42,7 @@
 #include "simple_http/core/types.h"
 #include "simple_http/error_body.h"
 #include "simple_http/json.h"
+#include "simple_http/json_handler.h"
 #include "simple_http/params.h"
 #include "simple_http/request.h"
 #include "simple_http/response.h"

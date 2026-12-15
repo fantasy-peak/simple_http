@@ -1264,20 +1264,45 @@ capy::task<bool> drain_declared(Stream &stream, std::string &input, std::uint64_
     co_return true;
 }
 
-enum class CloseMode { normal, lingering };
+enum class CloseMode { normal, lingering, draining };
+
+// Drain incoming bytes until EOF or the budget expires. Used after a
+// server-initiated WebSocket close so unread octets left in flight do not turn
+// the final close into an RST that discards the already-written Close frame.
+template <ByteStream Stream> capy::task<void> drain_until_close(Stream &stream, std::chrono::milliseconds budget) {
+    if (budget.count() <= 0) {
+        co_return;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + budget;
+    std::array<char, 1024> buffer{};
+    for (;;) {
+        const auto left = remaining(deadline);
+        if (left.count() <= 0) {
+            co_return;
+        }
+        auto [ec, n] =
+            co_await corosio::timeout(stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size())), left);
+        if (ec || n == 0) {
+            co_return;
+        }
+    }
+}
 
 // Go's closeWriteAndWait: half-close the send side (FIN for TCP, close_notify
 // for TLS), optionally wait rst_avoidance_delay, then close. The wait gives
 // the peer time to read the already-flushed response before the final close can
-// turn the exchange into an RST.
+// turn the exchange into an RST. `draining` additionally consumes the peer's
+// in-flight bytes (WebSocket upgrade teardown) until EOF or the same budget.
 template <ByteStream Stream>
 capy::task<void> finish_stream(Stream &stream, CloseMode mode, std::chrono::milliseconds delay) {
     if constexpr (requires { stream.shutdown(corosio::shutdown_send); }) {
-        if (mode == CloseMode::lingering) {
+        if (mode != CloseMode::normal) {
             // Go's CloseWrite: send FIN but keep receiving, so the peer's
             // in-flight body is accepted while it reads the response.
             (void)stream.shutdown(corosio::shutdown_send);
-            if (delay.count() > 0) {
+            if (mode == CloseMode::draining) {
+                co_await drain_until_close(stream, delay);
+            } else if (delay.count() > 0) {
                 (void)co_await corosio::delay(delay);
             }
         } else {
@@ -1292,7 +1317,9 @@ capy::task<void> finish_stream(Stream &stream, CloseMode mode, std::chrono::mill
         } else {
             (void)co_await stream.shutdown();
         }
-        if (mode == CloseMode::lingering && delay.count() > 0) {
+        if (mode == CloseMode::draining) {
+            co_await drain_until_close(stream, delay);
+        } else if (mode == CloseMode::lingering && delay.count() > 0) {
             (void)co_await corosio::delay(delay);
         }
     }
@@ -1495,6 +1522,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                          corosio::io_context *context = nullptr) {
     std::string input = std::move(initial);
     bool lingering_close = false;
+    bool upgraded_close = false;
     bool first_request = true;
     // One timer queue per connection, used only when the caller supplied the
     // worker context (the Server always does). Without it, reads fall back to
@@ -1736,6 +1764,11 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         // is still queued on this executor.
         cancel_state->active = false;
         if (response.upgraded()) {
+            // The upgraded protocol (WebSocket) owns its own close handshake
+            // and the peer may still be sending frames when the handler
+            // returns. Half-close and drain so the final Write/Close frames
+            // survive instead of being discarded by an RST.
+            upgraded_close = true;
             break;
         }
         if (request.cancelled()) {
@@ -1794,8 +1827,10 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         }
     }
 
-    co_await detail::finish_stream(stream, lingering_close ? detail::CloseMode::lingering : detail::CloseMode::normal,
-                                   limits.rst_avoidance_delay);
+    const auto close_mode = upgraded_close    ? detail::CloseMode::draining
+                            : lingering_close ? detail::CloseMode::lingering
+                                              : detail::CloseMode::normal;
+    co_await detail::finish_stream(stream, close_mode, limits.rst_avoidance_delay);
 }
 
 } // namespace simple_http::h1

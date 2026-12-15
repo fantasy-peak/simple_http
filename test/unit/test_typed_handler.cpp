@@ -17,6 +17,7 @@
 #include <simple_http/core/http_status.h>
 #include <simple_http/error_body.h>
 #include <simple_http/extract.h>
+#include <simple_http/json_handler.h>
 #include <simple_http/middleware/recovery.h>
 #include <simple_http/request.h>
 #include <simple_http/response.h>
@@ -84,6 +85,32 @@ TEST_CASE("typed_handler: defaults and invalid status are normalized", "[handler
     const auto sink = dispatch(router, make_request("/invalid"));
     CHECK(sink->last_status == status::internal_server_error);
     CHECK(sink->last_body == "{\"code\":\"error\",\"message\":\"request failed\"}");
+}
+
+TEST_CASE("typed_handler: direct HttpError return works", "[handler][typed]") {
+    Router router;
+    router.get("/direct", make_typed_handler([](Request &, Response &) -> HttpError {
+                   return HttpError{status::bad_request, "direct", "returned without task"};
+               }));
+    const auto sink = dispatch(router, make_request("/direct"));
+    CHECK(sink->last_status == status::bad_request);
+    CHECK(sink->last_body.find("\"code\":\"direct\"") != std::string::npos);
+}
+
+TEST_CASE("typed_handler: error responses keep handler-set headers", "[handler][typed]") {
+    Router router;
+    router.get("/limited", make_typed_handler([](Request &, Response &res) -> capy::task<HttpError> {
+                   res.header("retry-after", "5")
+                       .header("www-authenticate", "Bearer realm=\"api\"")
+                       .content_type("text/plain");
+                   co_return HttpError{status::too_many_requests, "rate_limited", "slow down"};
+               }));
+    const auto sink = dispatch(router, make_request("/limited"));
+    CHECK(sink->last_status == status::too_many_requests);
+    CHECK(sink->header("retry-after") == "5");
+    CHECK(sink->header("www-authenticate") == "Bearer realm=\"api\"");
+    CHECK(sink->header("content-type") == "application/json");
+    CHECK(sink->last_headers.count("content-type") == 1);
 }
 
 TEST_CASE("typed_handler: error after response started only closes the connection", "[handler][typed]") {
@@ -172,6 +199,9 @@ TEST_CASE("error_body: HttpError defaults and http_error_from", "[handler][typed
 
     const auto other = http_error_from(std::make_error_code(std::errc::io_error));
     CHECK(other.status == status::internal_server_error);
+
+    const auto domain = http_error_from(std::make_error_code(std::errc::argument_out_of_domain));
+    CHECK(domain.status == status::bad_request);
 }
 
 #if SIMPLE_HTTP_HAS_GLAZE
@@ -208,6 +238,22 @@ TEST_CASE("typed_handler: json handler honors status and result status", "[handl
     CHECK(accepted->last_status == status::accepted);
 }
 
+TEST_CASE("typed_handler: json handler preserves handler-set headers and content type", "[handler][typed][json]") {
+    Router router;
+    router.post("/headers", make_json_handler<TypedTestUser>(
+                                [](Request &, Response &res) -> capy::task<JsonResult<TypedTestUser>> {
+                                    res.header("x-custom", "yes").content_type("application/json; charset=utf-8");
+                                    res.header("location", "/users/1");
+                                    co_return TypedTestUser{1, "one"};
+                                },
+                                status::created));
+    const auto sink = dispatch(router, make_request("/headers", Method::Post));
+    CHECK(sink->last_status == status::created);
+    CHECK(sink->header("x-custom") == "yes");
+    CHECK(sink->header("location") == "/users/1");
+    CHECK(sink->header("content-type") == "application/json; charset=utf-8");
+}
+
 TEST_CASE("typed_handler: json handler maps errors through the mapper", "[handler][typed][json]") {
     Router router;
     router.get("/fail",
@@ -219,6 +265,19 @@ TEST_CASE("typed_handler: json handler maps errors through the mapper", "[handle
     CHECK(sink->last_body == "{\"code\":\"exists\",\"message\":\"already there\"}");
 }
 
+TEST_CASE("typed_handler: json handler error keeps handler-set headers", "[handler][typed][json]") {
+    Router router;
+    router.get("/fail",
+               make_json_handler<TypedTestUser>([](Request &, Response &res) -> capy::task<JsonResult<TypedTestUser>> {
+                   res.header("x-error-source", "handler");
+                   co_return HttpError{status::conflict, "exists", "already there"};
+               }));
+    const auto sink = dispatch(router, make_request("/fail"));
+    CHECK(sink->last_status == status::conflict);
+    CHECK(sink->header("x-error-source") == "handler");
+    CHECK(sink->header("content-type") == "application/json");
+}
+
 TEST_CASE("typed_handler: empty JsonResult is an internal error", "[handler][typed][json]") {
     Router router;
     router.get("/empty",
@@ -228,6 +287,37 @@ TEST_CASE("typed_handler: empty JsonResult is an internal error", "[handler][typ
     const auto sink = dispatch(router, make_request("/empty"));
     CHECK(sink->last_status == status::internal_server_error);
     CHECK(sink->last_body.find("\"code\":\"missing_result_value\"") != std::string::npos);
+}
+
+TEST_CASE("typed_handler: json handler accepts direct return and custom mapper", "[handler][typed][json]") {
+    Router router;
+    router.get("/direct",
+               make_json_handler<TypedTestUser>(
+                   [](Request &, Response &) -> JsonResult<TypedTestUser> { return TypedTestUser{9, "direct"}; },
+                   [](Response &res, const HttpError &error) -> capy::task<Error> {
+                       ProblemDetails problem;
+                       problem.title = error.code;
+                       problem.detail = error.message;
+                       co_return co_await async_write_problem(res, error.status, std::move(problem));
+                   }));
+    const auto ok = dispatch(router, make_request("/direct"));
+    CHECK(ok->last_status == status::ok);
+    CHECK(ok->last_body.find("\"name\":\"direct\"") != std::string::npos);
+
+    router.get("/fail", make_json_handler<TypedTestUser>(
+                            [](Request &, Response &) -> JsonResult<TypedTestUser> {
+                                return HttpError{status::conflict, "exists", "already there"};
+                            },
+                            [](Response &res, const HttpError &error) -> capy::task<Error> {
+                                ProblemDetails problem;
+                                problem.title = error.code;
+                                problem.detail = error.message;
+                                co_return co_await async_write_problem(res, error.status, std::move(problem));
+                            }));
+    const auto failed = dispatch(router, make_request("/fail"));
+    CHECK(failed->last_status == status::conflict);
+    CHECK(failed->header("content-type") == "application/problem+json");
+    CHECK(failed->last_body.find("\"title\":\"exists\"") != std::string::npos);
 }
 
 TEST_CASE("typed_handler: extract composes with JsonResult and errors", "[handler][typed][json]") {

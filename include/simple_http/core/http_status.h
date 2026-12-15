@@ -94,6 +94,9 @@ inline constexpr std::string_view reason_phrase(int status) noexcept {
     }
 }
 
+// HTTP status codes are three-digit numbers in 100..599 (RFC 9110 §15).
+inline constexpr bool is_valid_http_status(int code) noexcept { return code >= 100 && code <= 599; }
+
 // Common status codes, so a handler can write `status::not_found` rather than
 // 404. Plain ints rather than an enum: the set of status codes is open (an
 // application is free to invent 599), and Response::status() already takes an

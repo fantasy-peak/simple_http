@@ -103,7 +103,7 @@ include/
     client_errors.h  client_stream.h
     websocket_upgrade.h  websocket_reverse_proxy.h  websocket_reverse_proxy_target.h
     jwks.h  jwks_fetch.h  file_response.h  upload.h
-    multipart.h  multipart_stream.h  params.h  json.h  error_body.h  typed_handler.h
+    multipart.h  multipart_stream.h  params.h  json.h  error_body.h  typed_handler.h  json_handler.h
     openapi.h  openapi_doc.h  http_reverse_proxy.h  sse.h  sse_writer.h
     app_state.h  core/async_types.h
     middleware.h                    非 glaze 中间件聚合头 + maybe_not_modified
@@ -117,7 +117,7 @@ include/
     quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（宏门控）
 test/
   support/ws_test_support.h         测试用 router.ws 兼容包装
-  unit/                             Catch2 单测（676 个 TEST_CASE）
+  unit/                             Catch2 单测（681 个 TEST_CASE）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/…）
   fixtures/conformance_server.cpp   外部合规/压力夹具
@@ -146,6 +146,9 @@ test/
   `middleware/cors.h`，不再间接拉入 zlib/brotli 与其他中间件。
 - `proto.h` 不包含 `core/glaze_support.h`：该头会拉 `<glaze/glaze.hpp>`，而
   proto 的值类型不需要它。需要 `SIMPLE_HTTP_HAS_GLAZE` 时显式包含。
+- `typed_handler.h` 不依赖 glaze；`JsonResult<T>` 与 `make_json_handler<T>` 在
+  `json_handler.h`，受 `SIMPLE_HTTP_HAS_GLAZE` 门控。`no_glaze.h` 只包含前者，
+  因此不会因 typed handler 拉入 glaze。
 - `detail/` 是内部实现，公共头可以包含，用户代码不应直接包含。
 
 ---
@@ -540,10 +543,13 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   错误体。`JsonError::details` 按 JSON 字符串转义；已序列化的数组/对象放
   `details_json`，原样输出（校验错误用它）。
 - typed handler：`typed_handler.h` 的 `make_typed_handler(fn[, mapper])`
-  （handler 自己写成功响应，返回 `HttpError`）与 `make_json_handler<T>(fn[,
-  mapper][, status])`（glaze 门控，返回 `JsonResult<T>` 自动序列化）；两者都在
-  响应已开始（`res.started()`）时只关闭连接。`extract<...>` 的 handler 同样接受
-  `HttpError` / `JsonResult<T>` 返回值。
+  （无 glaze；handler 自己写成功响应，返回 `HttpError`）与 `json_handler.h` 的
+  `make_json_handler<T>(fn[, mapper][, status])`（glaze 门控，返回
+  `JsonResult<T>` 自动序列化）；两者都在响应已开始（`res.started()`）时只关闭
+  连接。handler 收到 `Response&`，可调用 `res.header(...)` 设置响应头；
+  `make_json_handler` 只在 handler 未设置 `Content-Type` 时补
+  `application/json`。`extract<...>` 的 handler 同样接受 `HttpError` /
+  `JsonResult<T>` 返回值。
 - multipart：
   - 服务端整块：`MultipartForm` 解析（`multipart.h`）；
   - 服务端增量：`MultipartStreamParser` / `read_multipart_stream`；
@@ -595,6 +601,8 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 - 升级为 WebSocket 后 HTTP deadline 清除：101 写只受
   `websocket_handshake_timeout`（>0）约束，帧阶段使用
   `websocket_read_timeout` / `websocket_write_timeout`。
+- 升级连接在 handler 返回后半关闭发送方向并 drain 对端在途字节（预算
+  `rst_avoidance_delay`），避免立即 close 触发 RST 丢弃已写的帧或 Close。
 
 ### 5.2 HTTP/2
 
@@ -777,7 +785,7 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（660 个 `TEST_CASE`） |
+| `unit` | fast | Catch2 单测（681 个 `TEST_CASE`） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |

@@ -343,6 +343,14 @@ serializes `T` with glaze and is gated on `SIMPLE_HTTP_HAS_GLAZE`.
 `JsonResult<T>`, directly or as `capy::task`). Once `res.started()` is true, a
 returned error can only close the connection. A custom mapper can emit
 `ProblemDetails` or any other error body; the default renders `JsonError`.
+Handlers receive `Response&`, so they can set response headers with
+`res.header(...)` on both success and error; error headers such as
+`WWW-Authenticate` or `Retry-After` are preserved and the default renderer
+replaces `Content-Type` with `application/json`. `make_json_handler` defaults
+`Content-Type` to `application/json` on success only when the handler did not
+set one. `make_typed_handler`
+lives in `typed_handler.h` (no glaze); `JsonResult<T>` and `make_json_handler`
+live in `json_handler.h`.
 
 ### Request, response and body
 
