@@ -1609,6 +1609,8 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                     stream, capy::mutable_buffer(read_scratch.data(), head_want), deadline);
                 ec = read_ec;
                 n = read_n;
+            } else if (detail::expired(deadline)) {
+                ec = make_error_code(std::errc::timed_out);
             } else {
                 const std::uint64_t generation = deadline_timer->park_read(deadline);
                 auto [read_ec, read_n] =

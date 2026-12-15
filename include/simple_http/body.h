@@ -51,13 +51,12 @@ class Body {
         return m_trailers ? *m_trailers : kEmpty;
     }
 
-    // A Body without a provider reports end-of-body. The common provider path
-    // returns its task directly, avoiding a wrapper coroutine frame per read.
+    // A Body without a provider reports end-of-body.
     [[nodiscard]] capy::task<Result<ReadResult>> read() {
         if (!m_reader) {
-            return empty_read();
+            co_return Result<ReadResult>{Error{}, ReadResult::end()};
         }
-        return m_reader();
+        co_return co_await m_reader();
     }
 
     // `max_bytes == 0` means no extra limit.
@@ -84,8 +83,6 @@ class Body {
     [[nodiscard]] bool valid() const noexcept { return static_cast<bool>(m_reader); }
 
   private:
-    static capy::task<Result<ReadResult>> empty_read() { co_return Result<ReadResult>{Error{}, ReadResult::end()}; }
-
     Reader m_reader;
     mutable std::shared_ptr<Headers> m_trailers;
 };
