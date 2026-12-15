@@ -302,6 +302,27 @@ body extractor（`Json` / `Form`）。可用提取器：`Path`、`Query`、`Json
 `static ValidationResult validate(const T &)`，`ValidationResult` 暴露
 `.errors`、`has_value()` 与 `operator bool`。
 
+### Typed handler 结果
+
+handler 可以不手写每个错误响应，而是直接返回错误值。`HttpError` 与提取器
+共用（`ExtractError` 是它的别名），因此两条路径渲染同一个 `JsonError` 包装：
+
+```cpp
+router.get("/users/{id}", make_json_handler<User>(
+    [&repo](Request &req, Response &) -> capy::task<JsonResult<User>> {
+        auto user = co_await repo.find(req.path_param("id"));
+        if (!user) co_return HttpError{404, "user_not_found", "no such user"};
+        co_return *user; // glaze 序列化为 200 application/json
+    }));
+```
+
+`make_typed_handler(fn[, mapper])` 是不依赖 glaze 的形态：`fn` 自己写成功响应，
+返回 `HttpError{}`（或错误）；`make_json_handler<T>` 用 glaze 序列化 `T`，受
+`SIMPLE_HTTP_HAS_GLAZE` 门控。`extract<...>(fn)` 也接受同样的返回形态
+（`void`、`HttpError`、`JsonResult<T>`，直接返回或包在 `capy::task` 中）。
+一旦 `res.started()` 为真，返回错误只能关闭连接。可传自定义 mapper 输出
+`ProblemDetails` 或其他错误体；默认输出 `JsonError`。
+
 ### 请求、响应与 body
 
 ```cpp

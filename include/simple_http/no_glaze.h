@@ -20,6 +20,7 @@
 #include "simple_http/router.h"
 #include "simple_http/server.h"
 #include "simple_http/sse_writer.h"
+#include "simple_http/typed_handler.h"
 #include "simple_http/upload.h"
 #include "simple_http/validation.h"
 #include "simple_http/websocket.h"

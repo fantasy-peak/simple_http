@@ -321,6 +321,29 @@ Available extractors: `Path`, `Query`, `Json`, `Form`, `State`,
 `static ValidationResult validate(const T &)`; `ValidationResult` exposes
 `.errors`, `has_value()` and `operator bool`.
 
+### Typed handler results
+
+Handlers can return errors instead of writing every error response by hand.
+`HttpError` is shared with the extractors (`ExtractError` is an alias), so both
+render the same `JsonError` envelope:
+
+```cpp
+router.get("/users/{id}", make_json_handler<User>(
+    [&repo](Request &req, Response &) -> capy::task<JsonResult<User>> {
+        auto user = co_await repo.find(req.path_param("id"));
+        if (!user) co_return HttpError{404, "user_not_found", "no such user"};
+        co_return *user; // glaze -> 200 application/json
+    }));
+```
+
+`make_typed_handler(fn[, mapper])` is the glaze-free form where `fn` writes the
+success response and returns `HttpError{}` (or an error); `make_json_handler<T>`
+serializes `T` with glaze and is gated on `SIMPLE_HTTP_HAS_GLAZE`.
+`extract<...>(fn)` accepts the same return shapes (`void`, `HttpError`,
+`JsonResult<T>`, directly or as `capy::task`). Once `res.started()` is true, a
+returned error can only close the connection. A custom mapper can emit
+`ProblemDetails` or any other error body; the default renders `JsonError`.
+
 ### Request, response and body
 
 ```cpp

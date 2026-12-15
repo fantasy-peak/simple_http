@@ -103,7 +103,7 @@ include/
     client_errors.h  client_stream.h
     websocket_upgrade.h  websocket_reverse_proxy.h  websocket_reverse_proxy_target.h
     jwks.h  jwks_fetch.h  file_response.h  upload.h
-    multipart.h  multipart_stream.h  params.h  json.h  error_body.h
+    multipart.h  multipart_stream.h  params.h  json.h  error_body.h  typed_handler.h
     openapi.h  openapi_doc.h  http_reverse_proxy.h  sse.h  sse_writer.h
     app_state.h  core/async_types.h
     middleware.h                    非 glaze 中间件聚合头 + maybe_not_modified
@@ -117,7 +117,7 @@ include/
     quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（宏门控）
 test/
   support/ws_test_support.h         测试用 router.ws 兼容包装
-  unit/                             Catch2 单测（660 个 TEST_CASE）
+  unit/                             Catch2 单测（676 个 TEST_CASE）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/…）
   fixtures/conformance_server.cpp   外部合规/压力夹具
@@ -535,8 +535,15 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 - 一个 descriptor 挂多个 method 时 operationId 自动加 `_<method>` 后缀；
   `Method::Connect`（WebSocket 升级）不是合法的 OAS path-item key，不写入文档。
 - JSON 辅助：`json.h` 的 `async_read_json_body` / `async_write_json`；错误体：
-  `error_body.h` 的 `JsonError` / `ProblemDetails`。`JsonError::details` 按 JSON
-  字符串转义；已序列化的数组/对象放 `details_json`，原样输出（校验错误用它）。
+  `error_body.h` 的 `JsonError` / `ProblemDetails`；`HttpError` 是 handler 与
+  提取器共享的错误类型（`ExtractError` 为其别名），`render_http_error` 输出标准
+  错误体。`JsonError::details` 按 JSON 字符串转义；已序列化的数组/对象放
+  `details_json`，原样输出（校验错误用它）。
+- typed handler：`typed_handler.h` 的 `make_typed_handler(fn[, mapper])`
+  （handler 自己写成功响应，返回 `HttpError`）与 `make_json_handler<T>(fn[,
+  mapper][, status])`（glaze 门控，返回 `JsonResult<T>` 自动序列化）；两者都在
+  响应已开始（`res.started()`）时只关闭连接。`extract<...>` 的 handler 同样接受
+  `HttpError` / `JsonResult<T>` 返回值。
 - multipart：
   - 服务端整块：`MultipartForm` 解析（`multipart.h`）；
   - 服务端增量：`MultipartStreamParser` / `read_multipart_stream`；

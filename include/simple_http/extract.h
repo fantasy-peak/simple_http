@@ -46,53 +46,23 @@
 #include "simple_http/request.h"
 #include "simple_http/response.h"
 #include "simple_http/router.h" // Handler
+#include "simple_http/typed_handler.h"
 #include "simple_http/validation.h"
 
 namespace simple_http {
 
-// A failure an extractor decides on, rendered by render_http_error() unless the
-// caller installs its own wrapper. `status` is the HTTP status, `code`/`message`
-// populate the JsonError body, and `details` is an optional JSON fragment (the
-// validation extractor puts the field-error array there). status == 0 is the
-// internal "success" marker used between extraction steps.
-struct ExtractError {
-    int status{status::bad_request};
-    std::string code;
-    std::string message;
-    std::string details;
-    // True when `details` is an already-serialized JSON value (the validation
-    // extractor's field-error array); false when it is a plain string.
-    bool details_is_json{false};
-};
+// Extractors share HttpError with handler error returns so both layers render
+// the same JSON error envelope.
+using ExtractError = HttpError;
 
 namespace detail {
-inline ExtractError extract_ok() {
-    return ExtractError{0, {}, {}, {}};
-}
+inline ExtractError extract_ok() { return HttpError{}; }
 } // namespace detail
 
 // A body read can fail because it was malformed/truncated (400) or because the
 // decoded representation exceeded the configured limit (413).
 inline int body_error_status(const Error &ec) {
     return ec == std::errc::message_size ? status::payload_too_large : status::bad_request;
-}
-
-// Renders an ExtractError as the standard JSON error body.
-inline capy::task<Error> render_http_error(Response &res, const ExtractError &error) {
-    JsonError body{
-        .code = error.code.empty() ? std::string{"error"} : error.code,
-        .message = error.message.empty() ? std::string{"request failed"} : error.message,
-        .details = std::nullopt,
-        .details_json = std::nullopt,
-    };
-    if (!error.details.empty()) {
-        if (error.details_is_json) {
-            body.details_json = error.details;
-        } else {
-            body.details = error.details;
-        }
-    }
-    co_return co_await async_write_error(res, error.status, std::move(body));
 }
 
 // A structural string usable as a non-type template parameter, so a header or
@@ -343,14 +313,14 @@ template <std::size_t I, typename E, typename... Rest> struct type_at<I, E, Rest
 
 template <typename... Es> using extracted_values = std::tuple<typename Extractor<Es>::value_type...>;
 
-// Whether F is callable as (extracted..., Request&, Response&) and returns
-// either nothing or a coroutine task.
+// Whether F is callable as (extracted..., Request&, Response&) and returns a
+// supported handler result: void, HttpError, or JsonResult<T>, directly or as
+// capy::task<...>.
 template <typename F, typename Tuple, typename = void> struct is_extract_handler : std::false_type {};
 template <typename F, typename... Vs>
 struct is_extract_handler<
     F, std::tuple<Vs...>,
-    std::enable_if_t<std::is_void_v<std::invoke_result_t<F &, Vs &&..., Request &, Response &>> ||
-                     std::is_same_v<std::invoke_result_t<F &, Vs &&..., Request &, Response &>, capy::task<void>>>>
+    std::enable_if_t<handler_result_supported<std::invoke_result_t<F &, Vs &&..., Request &, Response &>>::value>>
     : std::true_type {};
 
 // Runs the extractors in order, stopping at the first failure.
@@ -372,12 +342,30 @@ capy::task<std::optional<ExtractError>> run_extractors(Tuple &values, Request &r
 template <typename Fn, typename Tuple, std::size_t... Is>
 capy::task<void> invoke_extracted(Fn &fn, Tuple values, Request &req, Response &res, std::index_sequence<Is...>) {
     using Result = std::invoke_result_t<Fn &, decltype(std::move(std::get<Is>(values)))..., Request &, Response &>;
+    using Inner = typename handler_return_traits<Result>::inner;
     if constexpr (std::is_same_v<Result, capy::task<void>>) {
         co_await fn(std::move(std::get<Is>(values))..., req, res);
-    } else {
-        static_assert(std::is_void_v<Result>, "extract handler must return void or capy::task<void>");
+        co_return;
+    } else if constexpr (std::is_void_v<Result>) {
         fn(std::move(std::get<Is>(values))..., req, res);
         co_return;
+    } else if constexpr (std::is_same_v<Inner, HttpError>) {
+        HttpError error = co_await await_handler_call<HttpError>(fn, std::move(std::get<Is>(values))..., req, res);
+        if (error.failed()) {
+            co_await respond_http_error(res, std::move(error), &render_http_error);
+        }
+        co_return;
+    } else if constexpr (is_json_result_type<Inner>::value) {
+#if SIMPLE_HTTP_HAS_GLAZE
+        Inner result = co_await await_handler_call<Inner>(fn, std::move(std::get<Is>(values))..., req, res);
+        co_await respond_json_result(res, std::move(result), &render_http_error, status::ok);
+        co_return;
+#else
+        static_assert(sizeof(Fn) == 0, "returning JsonResult<T> from extract handlers requires glaze");
+#endif
+    } else {
+        static_assert(sizeof(Fn) == 0,
+                      "extract handler must return void, HttpError, or JsonResult<T> (directly or as capy::task)");
     }
 }
 
@@ -392,8 +380,9 @@ template <typename... Es, typename F> Handler extract(F &&fn) {
 
     using Fn = std::decay_t<F>;
     using Values = detail::extracted_values<Es...>;
-    static_assert(detail::is_extract_handler<Fn, Values>::value,
-                  "extract handler must be callable as (extracted..., Request&, Response&)");
+    static_assert(
+        detail::is_extract_handler<Fn, Values>::value,
+        "extract handler must be callable as (extracted..., Request&, Response&) with a supported return type");
 
     auto function = std::make_shared<Fn>(std::forward<F>(fn));
     return [function](Request &req, Response &res) -> capy::task<void> {

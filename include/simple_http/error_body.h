@@ -16,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 #include "simple_http/core/async_types.h"
@@ -46,6 +47,22 @@ struct ProblemDetails {
     int status{};
     std::string detail;
     std::string instance;
+};
+
+// Shared error value for handlers and extractors. status == 0 marks success
+// (the handler already answered); any other status is rendered as a JSON
+// error unless the caller installs a custom mapper. `details` is either an
+// escaped string or, when details_is_json is true, an already-serialized JSON
+// value emitted verbatim.
+struct HttpError {
+    int status{0};
+    std::string code;
+    std::string message;
+    std::string details;
+    bool details_is_json{false};
+
+    [[nodiscard]] bool failed() const noexcept { return status != 0; }
+    explicit operator bool() const noexcept { return failed(); }
 };
 
 namespace detail {
@@ -103,6 +120,44 @@ inline capy::task<Error> async_write_problem(Response &res, int status_code, Pro
     problem.status = status_code;
     res.status(status_code).content_type("application/problem+json");
     co_return co_await res.send(render_problem_details(problem));
+}
+
+// Maps a transport/domain error code onto an HttpError. invalid_argument maps
+// to 400, message_size to 413, and everything else to 500; code stays empty so
+// the default renderer supplies "error".
+inline HttpError http_error_from(std::error_code ec, std::string message = {}) {
+    if (!ec) {
+        return HttpError{};
+    }
+    int status_code = status::internal_server_error;
+    if (ec == std::errc::invalid_argument || ec == std::errc::argument_out_of_domain) {
+        status_code = status::bad_request;
+    } else if (ec == std::errc::message_size) {
+        status_code = status::payload_too_large;
+    }
+    if (message.empty()) {
+        message = ec.message();
+    }
+    return HttpError{status_code, {}, std::move(message), {}, false};
+}
+
+// Renders HttpError with the standard application/json error envelope.
+inline capy::task<Error> render_http_error(Response &res, const HttpError &error) {
+    const int status_code = (error.status >= 100 && error.status <= 599) ? error.status : status::internal_server_error;
+    JsonError body{
+        .code = error.code.empty() ? std::string{"error"} : error.code,
+        .message = error.message.empty() ? std::string{"request failed"} : error.message,
+        .details = std::nullopt,
+        .details_json = std::nullopt,
+    };
+    if (!error.details.empty()) {
+        if (error.details_is_json) {
+            body.details_json = error.details;
+        } else {
+            body.details = error.details;
+        }
+    }
+    co_return co_await async_write_error(res, status_code, std::move(body));
 }
 
 } // namespace simple_http
