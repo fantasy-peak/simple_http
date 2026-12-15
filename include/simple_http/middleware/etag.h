@@ -99,6 +99,16 @@ class EtagSink final : public ResponseSink {
         if (m_config.weak) {
             value.insert(0, "W/");
         }
+        if (m_if_none_match.has_value() && etag_matches(*m_if_none_match, value)) {
+            headers.erase(field::content_type);
+            headers.erase(field::content_length);
+            headers.erase(field::content_encoding);
+            headers.erase(field::last_modified);
+            headers.add_lower(std::string{field::etag}, value);
+            m_mode = Mode::passthrough;
+            co_return co_await m_inner.send_head(status::not_modified, std::move(headers), std::nullopt, true,
+                                                 Headers{});
+        }
         headers.add_lower(std::string{field::etag}, value);
         m_mode = Mode::passthrough;
         co_return co_await m_inner.send_head_and_body(status_code, std::move(headers), content_length, true, trailers,

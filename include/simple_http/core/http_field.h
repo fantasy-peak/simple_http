@@ -157,17 +157,48 @@ inline bool value_has_token(std::string_view value, std::string_view token) noex
            name == field::transfer_encoding || name == field::upgrade;
 }
 
-// Whether a field must be kept out of a trailer section (RFC 9110 §6.5.1): a
-// pseudo-header, a field needed for framing (Content-Length, Transfer-Encoding)
-// or routing (Host), or one of the hop-by-hop fields (RFC 9110 §7.6.1). Every
-// engine's send_trailers() filters through this so the same field is refused on
-// every version.
+// Whether a field must be kept out of a trailer section (RFC 9110 §6.5.1),
+// aligned with Go's httpguts.ValidTrailerHeader: pseudo-headers, framing and
+// routing fields, request modifiers/conditionals, authentication, response
+// control and payload-processing fields. Case-insensitive because HTTP field
+// names are.
 [[nodiscard]] inline bool is_forbidden_trailer_field(std::string_view name) {
-    if (name.empty() || name.front() == ':')
+    if (name.empty() || name.front() == ':') {
         return true;
-    return name == field::content_length || name == field::host || name == field::connection ||
-           name == field::transfer_encoding || name == field::keep_alive || name == field::upgrade ||
-           name == field::proxy_connection || name == field::te || name == field::trailer;
+    }
+    if (name.size() >= 3 && iequals_ci(name.substr(0, 3), "if-")) {
+        return true;
+    }
+    static constexpr std::string_view kForbidden[] = {
+        field::authorization,
+        field::cache_control,
+        field::connection,
+        field::content_encoding,
+        field::content_length,
+        field::content_range,
+        field::content_type,
+        field::expect,
+        field::host,
+        field::keep_alive,
+        "max-forwards",
+        "pragma",
+        field::proxy_authenticate,
+        field::proxy_authorization,
+        field::proxy_connection,
+        field::range,
+        "realm",
+        field::te,
+        field::trailer,
+        field::transfer_encoding,
+        field::upgrade,
+        field::www_authenticate,
+    };
+    for (const auto forbidden : kForbidden) {
+        if (iequals_ci(name, forbidden)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // RFC 6265 §4.1.1 cookie-octet. `allow_quoted` accepts a value wrapped in

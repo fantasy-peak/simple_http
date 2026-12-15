@@ -142,12 +142,17 @@ namespace detail {
 // alphabet or be trailing '=' padding. The lenient decoder stops at the first
 // stray byte, which lets `token + "!"` verify as the token here while another
 // service reads it as a different string.
-inline std::optional<std::string> base64_decode_strict_alphabet(const std::array<int, 256> &rev, std::string_view in) {
+inline std::optional<std::string> base64_decode_strict_alphabet(const std::array<int, 256> &rev, std::string_view in,
+                                                                bool allow_padding, bool require_padding) {
     std::size_t padding = 0;
     std::size_t chars = 0;
+    int last_symbol = 0;
     bool padding_seen = false;
     for (const unsigned char c : in) {
         if (c == '=') {
+            if (!allow_padding) {
+                return std::nullopt;
+            }
             padding_seen = true;
             if (++padding > 2) {
                 return std::nullopt;
@@ -157,13 +162,30 @@ inline std::optional<std::string> base64_decode_strict_alphabet(const std::array
         if (padding_seen || rev[c] == -1) {
             return std::nullopt;
         }
+        last_symbol = rev[c];
         ++chars;
     }
     // A single leftover symbol cannot encode a byte (RFC 4648 §3.2).
     if (chars % 4 == 1) {
         return std::nullopt;
     }
-    if (padding != 0 && in.size() % 4 != 0) {
+    if (allow_padding) {
+        if (padding != 0) {
+            if (in.size() % 4 != 0 || chars % 4 == 0 || padding != 4 - (chars % 4)) {
+                return std::nullopt;
+            }
+        } else if (require_padding && chars % 4 != 0) {
+            return std::nullopt;
+        }
+    } else if (padding != 0) {
+        return std::nullopt;
+    }
+    // Unused trailing bits must be zero (Go's Strict decoders / RFC 4648 §3.5):
+    // otherwise several spellings decode to the same bytes.
+    if (chars % 4 == 2 && (last_symbol & 0x0F) != 0) {
+        return std::nullopt;
+    }
+    if (chars % 4 == 3 && (last_symbol & 0x03) != 0) {
         return std::nullopt;
     }
     return base64_decode_alphabet(rev, in);
@@ -171,15 +193,19 @@ inline std::optional<std::string> base64_decode_strict_alphabet(const std::array
 
 } // namespace detail
 
-// Strict decoders: nullopt when the input is not entirely base64/base64url
-// (trailing junk, data after padding, or a stray character). Use these where
-// the value is a credential or a signature.
+// Strict decoders: nullopt when the input is not entirely canonical
+// base64/base64url (trailing junk, data after padding, non-zero unused bits, or
+// a stray character). The standard form requires canonical '=' padding; the
+// URL form is the unpadded base64url used by JWS/JWK. Use these where the value
+// is a credential or a signature.
 inline std::optional<std::string> base64_decode_strict(std::string_view in) {
-    return detail::base64_decode_strict_alphabet(detail::base64_std_reverse(), in);
+    return detail::base64_decode_strict_alphabet(detail::base64_std_reverse(), in, /*allow_padding=*/true,
+                                                 /*require_padding=*/true);
 }
 
 inline std::optional<std::string> base64_url_decode_strict(std::string_view in) {
-    return detail::base64_decode_strict_alphabet(detail::base64_url_reverse(), in);
+    return detail::base64_decode_strict_alphabet(detail::base64_url_reverse(), in, /*allow_padding=*/false,
+                                                 /*require_padding=*/false);
 }
 
 } // namespace simple_http

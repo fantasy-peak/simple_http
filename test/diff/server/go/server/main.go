@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math"
 	"net"
@@ -644,6 +645,20 @@ func makeHandler(state *serverState, staticRoot string) http.Handler {
 	mux.Handle("POST /csrf/submit", csrfPlain)
 	mux.HandleFunc("POST /csrf/exempt", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /etag/head", func(w http.ResponseWriter, r *http.Request) {
+		const body = "etag-body"
+		tag := fmt.Sprintf("\"%d-%d\"", len(body), crc32.ChecksumIEEE([]byte(body)))
+		w.Header().Set("ETag", tag)
+		w.Header().Set("Content-Type", "text/plain")
+		if r.Header.Get("If-None-Match") == tag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = io.WriteString(w, body)
+		}
 	})
 	mux.HandleFunc("GET /jwt/me", jwtHandler)
 	guarded := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool {

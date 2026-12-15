@@ -35,7 +35,12 @@ inline Handler make_websocket_reverse_proxy(WebSocketReverseProxyTarget target) 
         WebSocketUpgradeOptions options;
         options.compression = false; // the tunnel relays frames verbatim
         if (target.guard) {
-            options.check_origin = target.guard;
+            // The guard is an additional gate; the default same-origin Origin
+            // check still applies or a guard that only authenticates the
+            // caller would allow cross-site WebSocket hijacking.
+            options.check_origin = [guard = target.guard](const Request &request) {
+                return websocket_default_origin_allowed(request) && guard(request);
+            };
         }
 
         auto [upgrade_ec, prepared] = co_await WebSocketUpgrade::prepare(req, res, options);

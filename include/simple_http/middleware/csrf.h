@@ -145,13 +145,16 @@ inline Middleware csrf(CsrfConfig config = {}) {
         bool exempt = false;
         if (!safe && !config.exempt_paths.empty()) {
             // Canonicalize so `..` and encoded segments cannot bypass an exemption.
+            // A path that cannot be normalized (traversal, bad escape) is never
+            // exempt: falling back to the raw path would let `/hook/../admin`
+            // inherit the `/hook/` exemption.
             PathError path_error = PathError::None;
-            const auto normalized = decode_and_normalize(req.path(), path_error);
-            const std::string_view check_path = normalized ? std::string_view{*normalized} : req.path();
-            for (const auto &prefix : config.exempt_paths) {
-                if (check_path == prefix || (prefix.ends_with('/') && check_path.starts_with(prefix))) {
-                    exempt = true;
-                    break;
+            if (const auto normalized = decode_and_normalize(req.path(), path_error)) {
+                for (const auto &prefix : config.exempt_paths) {
+                    if (*normalized == prefix || (prefix.ends_with('/') && normalized->starts_with(prefix))) {
+                        exempt = true;
+                        break;
+                    }
                 }
             }
         }

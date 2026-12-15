@@ -531,8 +531,12 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
     }
 
     bool on_trailers_begin(std::int64_t stream_id) noexcept override {
-        if (m_h3 == nullptr || m_streams.find(stream_id) == m_streams.end())
+        auto it = m_streams.find(stream_id);
+        if (m_h3 == nullptr || it == m_streams.end())
             return false;
+        // A trailer section is its own field section: reset the decoded-list
+        // budget so it cannot inherit (or bypass) the initial header budget.
+        it->second->decoded_field_bytes = 0;
         if (nghttp3_conn_get_frame_payload_left2(m_h3, stream_id) > m_limits.max_header_bytes) {
             m_oversize_stream = stream_id;
             return false;
@@ -551,6 +555,10 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         Stream &stream = *it->second;
         if (stream.headers_rejected)
             return;
+        if (!account_decoded_field(stream, name, value)) {
+            reject_stream(stream_id, stream, kH3ExcessiveLoad);
+            return;
+        }
         if (contains_ctl(name) || contains_ctl(value) || has_leading_or_trailing_ws(value) || !is_http_token(name)) {
             reject_stream(stream_id, stream, kH3MessageError);
             return;
@@ -574,15 +582,11 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
 
         // Bound the decoded list, not just the compressed block: QPACK dynamic
         // references let a small block expand into a large name/value list.
-        constexpr std::size_t kFieldOverhead = 32;
-        const std::size_t limit = m_limits.max_header_bytes;
-        const std::size_t field_cost = name.size() + value.size() + kFieldOverhead;
-        if (stream.decoded_field_bytes > limit || field_cost > limit - stream.decoded_field_bytes) {
+        if (!account_decoded_field(stream, name, value)) {
             if (!stream.headers_done)
                 reject_stream(stream_id, stream, kH3ExcessiveLoad);
             return;
         }
-        stream.decoded_field_bytes += field_cost;
 
         // §4.2 forbids CR, LF and NUL in a field; HTTP/3 has no folding, so they
         // survive decoding. §8.2.1 also rejects leading/trailing SP/HTAB.
@@ -975,6 +979,17 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         // handlers host-less. Applied after the fields so a real Host wins.
         if (!stream.authority.empty() && !has_host)
             stream.headers.add_lower(field::host, std::move(stream.authority));
+        return true;
+    }
+
+    [[nodiscard]] bool account_decoded_field(Stream &stream, std::string_view name, std::string_view value) noexcept {
+        constexpr std::size_t kFieldOverhead = 32;
+        const std::size_t limit = m_limits.max_header_bytes;
+        const std::size_t field_cost = name.size() + value.size() + kFieldOverhead;
+        if (stream.decoded_field_bytes > limit || field_cost > limit - stream.decoded_field_bytes) {
+            return false;
+        }
+        stream.decoded_field_bytes += field_cost;
         return true;
     }
 

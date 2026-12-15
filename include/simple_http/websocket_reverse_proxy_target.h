@@ -24,7 +24,8 @@ struct WebSocketReverseProxyTarget {
     bool verify_peer{true};
     std::string ca_file;
     Headers headers;
-    // Runs before the tunnel is opened; false answers 403.
+    // Runs before the tunnel is opened; false answers 403. Applied in addition
+    // to the default same-origin Origin check.
     std::function<bool(const Request &)> guard;
     ResolveFn resolve;
     // Per-request upstream request-target (path + query). Empty rewrite_path

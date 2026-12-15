@@ -1515,16 +1515,20 @@ inline void QuicConnection::close_now() {
 inline void QuicConnection::finish_close() {
     if (m_conn != nullptr && !m_close_sent) {
         m_close_sent = true;
-        std::array<std::uint8_t, kMaxDatagram> buf{};
+        const std::size_t datagram_size = max_datagram_size(m_config.max_udp_payload_size);
+        std::vector<std::uint8_t> buf(datagram_size);
         ngtcp2_path_storage ps;
         ngtcp2_path_storage_zero(&ps);
         ngtcp2_pkt_info pi{};
         const ngtcp2_ssize n =
             ngtcp2_conn_write_connection_close(m_conn, &ps.path, &pi, buf.data(), buf.size(), &m_last_error, now());
+        if (n < 0) {
+            SIMPLE_HTTP_ERROR_LOG("quic: write_connection_close: {}", ngtcp2_strerror(static_cast<int>(n)));
+        }
         if (n > 0) {
-            // The terminal packet is built into a stack buffer; the sink wants
-            // ownership, so hand it a copy — this is once per connection, not
-            // per datagram, and not worth threading a buffer through.
+            // The terminal packet is built into a scratch buffer; the sink
+            // wants ownership, so hand it a copy — this is once per connection,
+            // not per datagram, and not worth threading a buffer through.
             SendItem item;
             item.data.assign(buf.data(), buf.data() + n);
             item.to = endpoint_from_addr(ps.path.remote);

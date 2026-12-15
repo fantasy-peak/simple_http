@@ -44,12 +44,18 @@ TEST_CASE("sse: chunk boundaries and CRLF are handled", "[proto][sse]") {
     CHECK(events[0].data == "partial");
 }
 
-TEST_CASE("sse: finish flushes a trailing event", "[proto][sse]") {
+TEST_CASE("sse: finish discards a truncated trailing event", "[proto][sse]") {
+    // WHATWG: an event is only dispatched once its terminating blank line has
+    // arrived, so EOF in the middle of an event discards it.
     SseParser parser;
     CHECK(parser.feed("data: last").empty());
-    const auto events = parser.finish();
-    REQUIRE(events.size() == 1);
-    CHECK(events[0].data == "last");
+    CHECK(parser.finish().empty());
+
+    // A complete event followed by an incomplete one keeps only the first.
+    const auto first = parser.feed("data: first\n\ndata: second");
+    REQUIRE(first.size() == 1);
+    CHECK(first[0].data == "first");
+    CHECK(parser.finish().empty());
 }
 
 TEST_CASE("sse: an id persists across events", "[proto][sse]") {

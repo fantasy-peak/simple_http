@@ -248,8 +248,8 @@ class Router {
         try {
             m_http_reverse_proxy_regex.emplace_back(std::regex(full),
                                                     HttpReverseProxyRoute{std::move(target), std::move(middleware)});
-        } catch (const std::regex_error &) {
-            SIMPLE_HTTP_ERROR_LOG("invalid reverse-proxy regex [{}]", full);
+        } catch (const std::regex_error &error) {
+            throw std::runtime_error("simple_http: invalid reverse-proxy regex [" + full + "]: " + error.what());
         }
         return *this;
     }
@@ -313,12 +313,13 @@ class Router {
     // Serves files under `root` at URL paths under `prefix`. Lookup happens
     // after exact/template routing and before the 404.
     Router &static_files(std::string prefix, std::filesystem::path root, std::size_t max_bytes = 64 * 1024 * 1024) {
+        auto [full, middleware] = scoped(std::move(prefix));
         PathError error = PathError::None;
-        auto key = decode_and_normalize(prefix.empty() ? "/" : prefix, error);
+        auto key = decode_and_normalize(full.empty() ? "/" : full, error);
         if (!key.has_value()) {
             return *this;
         }
-        StaticMount mount{std::move(*key), std::move(root), {}, {}, false, max_bytes};
+        StaticMount mount{std::move(*key), std::move(root), {}, {}, false, max_bytes, std::move(middleware)};
         std::error_code ec;
         mount.canonical_root = std::filesystem::weakly_canonical(mount.root, ec);
         if (!ec) {
@@ -344,6 +345,22 @@ class Router {
             res.status(status::ok);
             co_await res.send({});
             co_return;
+        }
+        // Go's ServeMux matches percent-unescaped segments, and global
+        // middleware runs against the same path. Canonicalize once before the
+        // chain so routing, middleware and static lookup cannot disagree about
+        // which resource a target names (e.g. /%73ecret.txt vs /secret.txt).
+        PathError path_error = PathError::None;
+        if (auto normalized = decode_and_normalize(req.path(), path_error);
+            normalized.has_value() && *normalized != req.path()) {
+            // decode_and_normalize drops a trailing slash; routing middleware
+            // (redirect_slashes) and regex patterns observe the original shape.
+            if (req.path().ends_with('/') && !normalized->ends_with('/')) {
+                normalized->push_back('/');
+            }
+            if (*normalized != req.path()) {
+                req.set_normalized_path(std::move(*normalized));
+            }
         }
         co_await run_chain(0, req, res);
         if (!res.started()) {
@@ -794,7 +811,7 @@ class Router {
         }
         PathError error = PathError::None;
         const auto normalized = decode_and_normalize(path, error);
-        return normalized.has_value() && under_prefix(*normalized, m_static->prefix);
+        return normalized.has_value() && *normalized == path && under_prefix(*normalized, m_static->prefix);
     }
 
     capy::task<bool> serve_static(Request &req, Response &res) {
@@ -809,7 +826,29 @@ class Router {
         if (!normalized.has_value() || !under_prefix(*normalized, m_static->prefix)) {
             co_return false;
         }
-        std::string relative = normalized->substr(m_static->prefix.size());
+        // decode_and_normalize drops a trailing slash. The mount root may be
+        // requested with one ("/assets/" -> index.html); any other spelling
+        // must already be the canonical path so static lookup cannot disagree
+        // with route matching about which resource a path names.
+        const bool mount_root_slash =
+            *normalized == m_static->prefix && req.path().size() == normalized->size() + 1 && req.path().back() == '/';
+        if (*normalized != req.path() && !mount_root_slash) {
+            co_return false;
+        }
+        if (m_static->middleware.empty()) {
+            co_return co_await serve_static_inner(req, res, *normalized);
+        }
+        bool served = false;
+        const std::string path = *normalized;
+        Handler handler = [this, &served, &path](Request &inner_req, Response &inner_res) -> capy::task<void> {
+            served = co_await serve_static_inner(inner_req, inner_res, path);
+        };
+        co_await run_route_chain(m_static->middleware, 0, req, res, handler);
+        co_return served || res.started();
+    }
+
+    capy::task<bool> serve_static_inner(Request &req, Response &res, std::string_view normalized) {
+        std::string relative{normalized.substr(m_static->prefix.size())};
         if (relative.empty() || relative == "/") {
             relative = "/index.html";
         }
@@ -871,9 +910,12 @@ class Router {
 
         const std::string content_type{mime::by_extension(file_text)};
 
-        // Precompressed siblings are served with the original type.
+        // Precompressed siblings are served with the original type. Selection
+        // is recorded but not written to the Response until the request is
+        // actually served, so a later miss/416/fallback cannot inherit
+        // Content-Encoding for a body that never carried that representation.
         auto accept = req.header(field::accept_encoding);
-        bool encoding_chosen = false;
+        std::string selected_encoding;
         if (accept) {
             const auto try_sibling = [&](std::string_view suffix, std::string_view coding) {
                 std::string sibling_text = file_text;
@@ -888,10 +930,7 @@ class Router {
                 if (::stat(sibling_text.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
                     file_text = std::move(sibling_text);
                     original = st;
-                    res.header(std::string{field::content_encoding}, std::string{coding});
-                    // Only an encoded representation varies by Accept-Encoding.
-                    res.header(std::string{field::vary}, "Accept-Encoding");
-                    encoding_chosen = true;
+                    selected_encoding.assign(coding);
                     return true;
                 }
                 return false;
@@ -902,17 +941,22 @@ class Router {
             // Highest q wins; ties go to brotli (negotiate_encoding's rule).
             if (br_q > 0 && br_q >= gzip_q) {
                 (void)try_sibling(".br", "br");
-                if (!encoding_chosen && gzip_q > 0) {
+                if (selected_encoding.empty() && gzip_q > 0) {
                     (void)try_sibling(".gz", "gzip");
                 }
             } else if (gzip_q > 0) {
                 (void)try_sibling(".gz", "gzip");
-                if (!encoding_chosen && br_q > 0) {
+                if (selected_encoding.empty() && br_q > 0) {
                     (void)try_sibling(".br", "br");
                 }
             }
         }
-        (void)encoding_chosen;
+        const bool encoding_chosen = !selected_encoding.empty();
+        const auto add_vary = [&] {
+            if (encoding_chosen) {
+                res.header(std::string{field::vary}, "Accept-Encoding");
+            }
+        };
 
         const auto size = static_cast<std::uint64_t>(original.st_size);
         if (size > m_static->max_bytes) {
@@ -936,6 +980,7 @@ class Router {
             precondition_failed = since.has_value() && modified > *since;
         }
         if (precondition_failed) {
+            add_vary();
             res.remove_header(field::content_encoding);
             res.status(status::precondition_failed);
             co_await res.send({});
@@ -961,6 +1006,7 @@ class Router {
             // Go's writeNotModified: drop representation metadata, and drop
             // Last-Modified once an ETag is present (here only when an outer
             // middleware supplied one).
+            add_vary();
             res.remove_header(field::content_encoding);
             if (res.headers().contains(field::etag)) {
                 res.remove_header(field::last_modified);
@@ -985,6 +1031,8 @@ class Router {
                 bool unsatisfiable = false;
                 range = parse_range(*range_header, size, unsatisfiable);
                 if (unsatisfiable) {
+                    add_vary();
+                    res.remove_header(field::content_encoding);
                     res.header(std::string{field::content_range}, "bytes */" + std::to_string(size));
                     res.status(status::range_not_satisfiable);
                     co_await res.send({});
@@ -993,10 +1041,22 @@ class Router {
             }
         }
 
+        const bool had_vary = res.headers().contains(field::vary);
+        if (encoding_chosen) {
+            res.header(std::string{field::content_encoding}, selected_encoding);
+            add_vary();
+        }
+
         // async_send_file owns the status, Content-Type, Accept-Ranges and
         // Content-Range, and streams the body from corosio's file backend.
         const auto send_ec = co_await async_send_file(res, file_text, content_type, range);
         if (send_ec && !res.started()) {
+            if (encoding_chosen) {
+                res.remove_header(field::content_encoding);
+                if (!had_vary) {
+                    res.remove_header(field::vary);
+                }
+            }
             co_return false;
         }
         co_return true;
@@ -1046,6 +1106,7 @@ class Router {
         std::string root_text;
         bool canonical_ready = false;
         std::size_t max_bytes = 64 * 1024 * 1024;
+        std::vector<Middleware> middleware;
     };
 
     std::optional<StaticMount> m_static;

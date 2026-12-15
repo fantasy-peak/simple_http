@@ -933,6 +933,19 @@ capy::task<> run_policy_group(corosio::io_context &ioc) {
         emit(co_await get_observation(ioc, client, base + "/cookies", "policy.cookies"));
     }
 
+    // Domain trailing dots must not widen cookie scope.
+    {
+        http::CookieJar jar;
+        http::Headers headers;
+        headers.add("set-cookie", std::string{"x=1; Domain=com..; Path=/"});
+        jar.store("http://evil.com./", headers);
+        Observation obs;
+        obs.case_id = "policy.cookie_domain_trailing_dots";
+        obs.body = jar.cookie_header("http://victim.com./");
+        obs.body_encoding = "utf8";
+        emit(std::move(obs));
+    }
+
     // RFC 6265 §5.1.4: a cookie-path ending in "/" matches descendants.
     {
         http::CookieJar jar;

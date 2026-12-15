@@ -169,12 +169,16 @@ class MultipartStreamParser {
             if (at == std::string::npos) {
                 break;
             }
-            if (m_buf.size() - at < m_break.size() + 2) {
+            std::size_t marker = at + m_break.size();
+            while (marker < m_buf.size() && (m_buf[marker] == ' ' || m_buf[marker] == '\t')) {
+                ++marker; // RFC 2046 transport padding
+            }
+            if (m_buf.size() - marker < 2) {
                 safe_end = at; // not enough lookahead to classify this occurrence
                 break;
             }
-            const char c0 = m_buf[at + m_break.size()];
-            const char c1 = m_buf[at + m_break.size() + 1];
+            const char c0 = m_buf[marker];
+            const char c1 = m_buf[marker + 1];
             if ((c0 == '-' && c1 == '-') || (c0 == '\r' && c1 == '\n')) {
                 delimiter = at;
                 safe_end = at;
@@ -229,19 +233,25 @@ class MultipartStreamParser {
     }
 
     bool pump_after_body(bool eof) {
-        if (m_buf.size() < 2) {
+        // RFC 2046 §5.1.1: the boundary delimiter may be followed by transport
+        // padding (LWSP) before CRLF or the closing "--".
+        std::size_t pad = 0;
+        while (pad < m_buf.size() && (m_buf[pad] == ' ' || m_buf[pad] == '\t')) {
+            ++pad;
+        }
+        if (m_buf.size() - pad < 2) {
             if (eof) {
                 m_phase = Phase::Error;
             }
             return false;
         }
-        if (m_buf.compare(0, 2, "--") == 0) {
-            m_buf.erase(0, 2);
+        if (m_buf.compare(pad, 2, "--") == 0) {
+            m_buf.erase(0, pad + 2);
             m_phase = Phase::Done;
             return true;
         }
-        if (m_buf.compare(0, 2, "\r\n") == 0) {
-            m_buf.erase(0, 2);
+        if (m_buf.compare(pad, 2, "\r\n") == 0) {
+            m_buf.erase(0, pad + 2);
             m_phase = Phase::Headers;
             return true;
         }

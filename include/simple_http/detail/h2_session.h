@@ -1359,6 +1359,13 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
                 co_return true;
             }
+            // Go's NewServerRequest rejects userinfo in :authority for
+            // http/https targets (RFC 9113 §8.3.1).
+            if ((iequals_ci(scheme, "http") || iequals_ci(scheme, "https")) &&
+                authority.find('@') != std::string::npos) {
+                (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
+                co_return true;
+            }
             if (const auto host = stream->headers.get(field::host); host.has_value() && !iequals_ci(*host, authority)) {
                 (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
                 co_return true;

@@ -968,6 +968,10 @@ const drainLimit = 256 << 10
 
 func rawCases() []rawCase {
 	big := strings.Repeat("a", 70*1024)
+	// Go accepts a head up to MaxHeaderBytes + 4096 bytes (the bufio slop), so
+	// 64 KiB + 2 KiB is over the configured limit yet still within what
+	// net/http reads. The C++ side has to use the same effective ceiling.
+	slop := strings.Repeat("s", 66*1024)
 	under := strings.Repeat("b", 200<<10)
 	atLimit := strings.Repeat("c", drainLimit)
 	overLimit := strings.Repeat("d", drainLimit+1)
@@ -1002,6 +1006,8 @@ func rawCases() []rawCase {
 		{ID: "raw.host_empty", Request: "GET /plain HTTP/1.1\r\nHost:\r\n\r\n"},
 		{ID: "raw.obs_fold", Request: "GET /plain HTTP/1.1\r\nHost: x\r\nX-Test: a\r\n b\r\n\r\n"},
 		{ID: "raw.large_head", Request: "GET /plain HTTP/1.1\r\nHost: x\r\nX-Big: " + big + "\r\n\r\n"},
+		{ID: "raw.head_within_bufio_slop",
+			Request: "GET /plain HTTP/1.1\r\nHost: x\r\nX-Big: " + slop + "\r\n\r\n"},
 		// The handler (/plain) never reads the body. A Content-Length body with
 		// at least drainLimit bytes left is not drained; the head says "close".
 		{ID: "raw.drain_fixed_under",
@@ -1261,6 +1267,35 @@ func runETag(h harness, target string) {
 	emit(obs)
 }
 
+func runETagHead(h harness, target string) {
+	base := h.base(target, caseSpec{})
+	client := clientFor("h1", nil)
+	first, _ := http.NewRequest("GET", base+"/etag/head", nil)
+	resp, err := client.Do(first)
+	etag := ""
+	getStatus := 0
+	if err == nil {
+		getStatus = resp.StatusCode
+		etag = resp.Header.Get("ETag")
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	second, _ := http.NewRequest("HEAD", base+"/etag/head", nil)
+	if etag != "" {
+		second.Header.Set("If-None-Match", etag)
+	}
+	resp, err = client.Do(second)
+	obs := observe(resp, err, false)
+	obs.Case = "middleware.etag_head_conditional"
+	obs.Target = target
+	if obs.Notes == nil {
+		obs.Notes = map[string]string{}
+	}
+	obs.Notes["get_status"] = fmt.Sprint(getStatus)
+	obs.Notes["etag_present"] = fmt.Sprint(etag != "")
+	emit(obs)
+}
+
 func runRate(h harness, target string) {
 	base := h.base(target, caseSpec{})
 	client := clientFor("h1", nil)
@@ -1379,6 +1414,7 @@ func main() {
 	case "static":
 		for _, target := range []string{"cpp", "go"} {
 			runETag(h, target)
+			runETagHead(h, target)
 			runIfModifiedSince(h, target)
 		}
 	}

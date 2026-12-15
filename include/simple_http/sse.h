@@ -104,15 +104,18 @@ class SseParser {
         return out;
     }
 
+    // WHATWG HTML, "Interpreting an event stream": at end of file any pending
+    // data is discarded. An event only exists once its terminating blank line
+    // arrived, so flushing the buffer here would turn a truncated stream into
+    // a valid event.
     std::vector<SseEvent> finish() {
-        std::vector<SseEvent> out;
-        if (!m_buf.empty()) {
-            process_line(m_buf, out);
-            m_buf.clear();
-        }
+        m_buf.clear();
         m_scan_from = 0;
-        dispatch(out);
-        return out;
+        m_data.clear();
+        m_event.clear();
+        m_retry.reset();
+        m_has_data = false;
+        return {};
     }
 
   private:

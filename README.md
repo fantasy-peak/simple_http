@@ -192,7 +192,10 @@ Redirect handling mirrors Go: `Referer` is derived from the redirecting URL (an
 auto-derived value is suppressed on an HTTPS-to-HTTP downgrade, while an
 explicitly set one is carried across hops), and `Authorization`/`Cookie` are
 kept while the target host is the initial host or a subdomain of it — scheme
-and port are not compared.
+and port are not compared. `RequestBuilder::max_redirects(0)` disables
+following redirects for one request, overriding `ClientConfig::max_redirects`
+(`async_fetch_jwks_json` uses this so an HTTPS JWKS URL cannot redirect to
+plaintext).
 
 Client timeouts map to Go: `ClientConfig::request_timeout` is
 `http.Client.Timeout` (the whole exchange, including the body),

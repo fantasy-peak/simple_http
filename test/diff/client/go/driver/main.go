@@ -872,6 +872,21 @@ func runPolicyGroup() error {
 		emit(obs)
 	}
 
+	// Domain trailing dots must not widen cookie scope.
+	{
+		jar, _ := cookiejar.New(nil)
+		response := &http.Response{Header: http.Header{"Set-Cookie": []string{"x=1; Domain=com..; Path=/"}}}
+		setURL, _ := url.Parse("http://evil.com./")
+		jar.SetCookies(setURL, response.Cookies())
+		getURL, _ := url.Parse("http://victim.com./")
+		var pairs []string
+		for _, cookie := range jar.Cookies(getURL) {
+			pairs = append(pairs, cookie.Name+"="+cookie.Value)
+		}
+		emit(observation{Case: "policy.cookie_domain_trailing_dots", Target: "go",
+			Body: strings.Join(pairs, "; "), BodyEncoding: "utf8"})
+	}
+
 	// Request timeout.
 	{
 		client := &http.Client{Timeout: 200 * time.Millisecond}

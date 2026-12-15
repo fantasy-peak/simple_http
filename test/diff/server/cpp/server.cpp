@@ -660,6 +660,12 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
     router.post("/csrf/exempt", [](http::Request &, http::Response &res) -> http::Task {
         co_await send_text(res, http::status::no_content, "");
     });
+    router.route(http::Method::Get, "/etag/head", {http::middleware::etag()},
+                 [](http::Request &, http::Response &res) -> http::Task {
+                     res.status(http::status::ok);
+                     res.content_type("text/plain");
+                     co_await res.send("etag-body");
+                 });
     router.get("/jwt/me", [](http::Request &req, http::Response &res) -> http::Task {
         const http::Principal *value = http::principal(req);
         co_await send_text(res, http::status::ok, value ? value->subject : "missing");

@@ -206,6 +206,9 @@ struct RequestOptions {
     std::size_t max_body_bytes = 0; // 0 = ClientConfig::max_body_bytes
     std::chrono::milliseconds head_timeout{0};
     std::chrono::milliseconds idle_timeout{0};
+    // Per-request override for ClientConfig::max_redirects; 0 disables
+    // following redirects.
+    std::optional<int> max_redirects;
     // HTTP/3 only: offer cached resumption state as 0-RTT early data.
     bool allow_zero_rtt = false;
 };
@@ -515,6 +518,26 @@ inline Error build_h1_request(std::string &request, Method method, std::string_v
     }
     request += "\r\n";
     return Error{};
+}
+
+// RFC 3986 authority for a request Host override: no userinfo, path, query,
+// fragment, control or whitespace.
+inline bool valid_request_authority(std::string_view value) {
+    return !value.empty() && !contains_invalid_url_byte(value) && !has_leading_or_trailing_ws(value) &&
+           value.find_first_of("/@?#") == std::string_view::npos;
+}
+
+// HTTP/2 :authority follows Go's Request.Host override: an explicit host header
+// replaces the URL authority; an absent/empty host falls back to the URL.
+inline std::optional<std::string> h2_request_authority(const Headers &headers, std::string_view fallback) {
+    const auto host = headers.get(field::host);
+    if (!host.has_value() || host->empty()) {
+        return std::string{fallback};
+    }
+    if (!valid_request_authority(*host)) {
+        return std::nullopt;
+    }
+    return std::string{*host};
 }
 
 // Reads and parses one HTTP/1.1 response. `initial` carries bytes already read
@@ -994,7 +1017,11 @@ template <ByteStream Stream> class H2FrameReader {
   public:
     H2FrameReader(Stream &stream, std::string initial, std::chrono::milliseconds head_timeout = {},
                   std::chrono::milliseconds idle_timeout = {})
-        : m_stream(stream), m_buf(std::move(initial)), m_head_timeout(head_timeout), m_idle_timeout(idle_timeout) {}
+        : m_stream(stream), m_buf(std::move(initial)), m_head_timeout(head_timeout), m_idle_timeout(idle_timeout) {
+        if (head_timeout.count() > 0) {
+            m_head_deadline = deadline_after(head_timeout);
+        }
+    }
 
     capy::task<Result<std::string>> read_exact(std::size_t size) {
         while (m_buf.size() - m_read_offset < size) {
@@ -1018,21 +1045,46 @@ template <ByteStream Stream> class H2FrameReader {
         co_return Result<std::string>{Error{}, std::move(out)};
     }
 
-    void head_done() noexcept { m_head_done = true; }
+    void head_done() noexcept {
+        m_head_done = true;
+        m_head_deadline.reset();
+    }
+
+    // Arms the absolute head budget. Used by the one-shot h2 path, where Go
+    // starts ResponseHeaderTimeout only after the request body is written.
+    void start_head_timeout(std::chrono::milliseconds timeout) {
+        if (m_head_done || timeout.count() <= 0) {
+            return;
+        }
+        m_head_timeout = timeout;
+        m_head_deadline = deadline_after(timeout);
+    }
 
   private:
     capy::task<Result<std::size_t>> read_some(std::array<char, io_buffer_size> &buffer) {
-        const auto timeout = m_head_done ? m_idle_timeout : m_head_timeout;
-        if (timeout.count() <= 0) {
-            co_return co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+        if (m_head_done) {
+            if (m_idle_timeout.count() <= 0) {
+                co_return co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+            }
+            auto [ec, n] = co_await corosio::timeout(
+                m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size())), m_idle_timeout);
+            if (ec == capy::cond::timeout) {
+                co_return Result<std::size_t>{make_client_error(ClientErrc::body_idle_timeout), 0};
+            }
+            co_return Result<std::size_t>{ec, n};
         }
-        auto [ec, n] =
-            co_await corosio::timeout(m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size())), timeout);
-        if (ec == capy::cond::timeout) {
-            co_return Result<std::size_t>{
-                make_client_error(m_head_done ? ClientErrc::body_idle_timeout : ClientErrc::response_head_timeout), 0};
+        if (m_head_deadline.has_value()) {
+            if (expired(m_head_deadline)) {
+                co_return Result<std::size_t>{make_client_error(ClientErrc::response_head_timeout), 0};
+            }
+            auto [ec, n] = co_await corosio::timeout(
+                m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size())), *m_head_deadline);
+            if (ec == capy::cond::timeout) {
+                co_return Result<std::size_t>{make_client_error(ClientErrc::response_head_timeout), 0};
+            }
+            co_return Result<std::size_t>{ec, n};
         }
-        co_return Result<std::size_t>{ec, n};
+        co_return co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
     }
 
     // Drop consumed bytes in one move per 4 KiB instead of on every frame.
@@ -1049,6 +1101,7 @@ template <ByteStream Stream> class H2FrameReader {
     std::size_t m_read_offset{0};
     std::chrono::milliseconds m_head_timeout;
     std::chrono::milliseconds m_idle_timeout;
+    Deadline m_head_deadline;
     bool m_head_done{false};
 };
 
@@ -1095,6 +1148,7 @@ class H2ResponseReader {
     H2ResponseReader(std::size_t max_header_bytes, std::size_t max_body_bytes, Method method = Method::Get)
         : m_max_header_bytes(max_header_bytes), m_max_body_bytes(max_body_bytes), m_method(method) {
         m_response.version = Version::Http2;
+        m_decoder.set_max_list_size(max_header_bytes != 0 ? max_header_bytes : std::numeric_limits<std::size_t>::max());
     }
 
     [[nodiscard]] bool headers_done() const noexcept { return m_headers_done; }
@@ -1454,11 +1508,15 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
         co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
     }
 
+    const auto authority = h2_request_authority(headers, url.authority);
+    if (!authority.has_value()) {
+        co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
+    }
     std::string block;
     h2::hpack_append_literal(block, ":method", to_string(method));
     h2::hpack_append_literal(block, ":path", url.path_query);
     h2::hpack_append_literal(block, ":scheme", url.tls ? "https" : "http");
-    h2::hpack_append_literal(block, ":authority", url.authority);
+    h2::hpack_append_literal(block, ":authority", *authority);
     for (const auto &header : headers.fields()) {
         if (is_hop_by_hop_field(header.first) || header.first == field::host || header.first == field::content_length) {
             continue;
@@ -1481,7 +1539,8 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
     // that grant more credit. A body larger than the initial 65535-byte window
     // must not be pushed out in one burst: the peer would answer with
     // FLOW_CONTROL_ERROR.
-    H2FrameReader<Stream> reader(stream, {}, options.head_timeout, options.idle_timeout);
+    const auto head_budget = options.head_timeout.count() > 0 ? options.head_timeout : config.response_header_timeout;
+    H2FrameReader<Stream> reader(stream, {}, std::chrono::milliseconds{0}, options.idle_timeout);
     H2ResponseReader response(config.max_header_bytes, effective_max_body_bytes(config, options), method);
     constexpr std::int64_t kDefaultWindow = 65535;
     constexpr std::int64_t kMaxWindow = 0x7fffffff;
@@ -1491,6 +1550,7 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
     std::uint32_t peer_max_frame = h2_default_max_frame_payload;
     std::size_t offset = 0;
     bool body_sent = body.empty();
+    bool head_timer_started = false;
     for (;;) {
         while (!body_sent) {
             const auto allowed = std::min({conn_window, stream_window, static_cast<std::int64_t>(peer_max_frame)});
@@ -1515,6 +1575,11 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
             if (last) {
                 body_sent = true;
             }
+        }
+        if (body_sent && !head_timer_started) {
+            // Go starts ResponseHeaderTimeout once the request body is written.
+            reader.start_head_timeout(head_budget);
+            head_timer_started = true;
         }
         // A complete early response ends the exchange; keep uploading only the
         // bytes already granted by the current windows.
@@ -1657,6 +1722,10 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
     // (SSE/GET); otherwise finish() ends it.
     capy::task<Error> start(corosio::io_context &context) {
         auto self = shared_from_this();
+        const auto authority = h2_request_authority(m_options.headers, m_url.authority);
+        if (!authority.has_value()) {
+            co_return make_error_code(std::errc::invalid_argument);
+        }
         // The whole-stream budget starts at the first I/O, so it must bound the
         // request-head writes too, not just the read pump that starts below.
         m_request_deadline =
@@ -1674,7 +1743,7 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
             h2::hpack_append_literal(block, ":method", to_string(m_options.method));
             h2::hpack_append_literal(block, ":path", m_url.path_query);
             h2::hpack_append_literal(block, ":scheme", m_url.tls ? "https" : "http");
-            h2::hpack_append_literal(block, ":authority", m_url.authority);
+            h2::hpack_append_literal(block, ":authority", *authority);
             for (const auto &header : m_options.headers.fields()) {
                 if (is_hop_by_hop_field(header.first) || header.first == field::host ||
                     header.first == field::content_length || header.first == field::connection) {
@@ -2173,7 +2242,11 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
                 co_return false;
             }
             write_guard guard{m_write};
-            ok = co_await write_frame(*m_stream, type, flags, 0, payload);
+            ok = co_await write_frame_progress(*m_stream, type, flags, 0, payload, m_config.write_byte_timeout,
+                                               m_request_deadline);
+        }
+        if (!ok) {
+            fail(write_failure());
         }
         co_return ok;
     }
@@ -2191,13 +2264,15 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
                 co_return lock_ec;
             }
             write_guard guard{m_write};
-            ok = co_await write_frame(*m_stream, h2::H2FrameType::WindowUpdate, 0, 0, payload);
+            ok = co_await write_frame_progress(*m_stream, h2::H2FrameType::WindowUpdate, 0, 0, payload,
+                                               m_config.write_byte_timeout, m_request_deadline);
             if (ok) {
-                ok = co_await write_frame(*m_stream, h2::H2FrameType::WindowUpdate, 0, kStreamId, payload);
+                ok = co_await write_frame_progress(*m_stream, h2::H2FrameType::WindowUpdate, 0, kStreamId, payload,
+                                                   m_config.write_byte_timeout, m_request_deadline);
             }
         }
         if (!ok) {
-            fail(make_error_code(std::errc::broken_pipe));
+            fail(write_failure());
             co_return m_error;
         }
         m_conn_recv_window += static_cast<std::int64_t>(size);
@@ -2456,13 +2531,17 @@ template <ByteStream Stream>
 capy::task<Result<ClientResponse>>
 h2c_upgrade_exchange(Stream &stream, Method method, const ParsedUrl &url, Headers headers, const std::string &body,
                      const ClientConfig &config, const RequestOptions &options = {}) {
+    const auto authority = h2_request_authority(headers, url.authority);
+    if (!authority.has_value()) {
+        co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
+    }
     std::string request;
     request.reserve(320);
     request += to_string(method);
     request.push_back(' ');
     request += url.path_query;
     request += " HTTP/1.1\r\nhost: ";
-    request += url.authority;
+    request += *authority;
     request += "\r\n";
     const auto skip = [](std::string_view name) {
         return is_hop_by_hop_field(name) || name == field::host || name == field::content_length ||
@@ -2487,8 +2566,10 @@ h2c_upgrade_exchange(Stream &stream, Method method, const ParsedUrl &url, Header
         co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
     }
 
+    const auto head_budget = options.head_timeout.count() > 0 ? options.head_timeout : config.response_header_timeout;
     h1::H1ResponseParser parser{true};
-    const H1HeadReadOptions head_options{.max_header_bytes = config.max_header_bytes, .reset_on_read_error = true};
+    const H1HeadReadOptions head_options{
+        .max_header_bytes = config.max_header_bytes, .head_timeout = head_budget, .reset_on_read_error = true};
     if (const auto head_ec = co_await read_h1_response_head(stream, parser, head_options)) {
         co_return Result<ClientResponse>{head_ec, {}};
     }
@@ -2512,7 +2593,7 @@ h2c_upgrade_exchange(Stream &stream, Method method, const ParsedUrl &url, Header
     if (!co_await detail::write_frame(stream, h2::H2FrameType::Settings, 0, 0, detail::h2_client_settings())) {
         co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
     }
-    H2FrameReader<Stream> reader(stream, std::move(initial), options.head_timeout, options.idle_timeout);
+    H2FrameReader<Stream> reader(stream, std::move(initial), head_budget, options.idle_timeout);
     co_return co_await read_h2_stream1(stream, reader, config.max_header_bytes, max_body_bytes, method);
 }
 
@@ -2842,6 +2923,22 @@ inline Error proxy_failure(Error ec) {
 
 template <ByteStream Stream> capy::task<Error> proxy_write_all(Stream &stream, std::string_view bytes) {
     co_return co_await stream_write_all(stream, bytes);
+}
+
+inline std::string authority_with_port(const ParsedUrl &url) {
+    std::string out;
+    if (url.host.find(':') != std::string::npos) {
+        out.reserve(url.host.size() + 10);
+        out.push_back('[');
+        out.append(url.host);
+        out.push_back(']');
+    } else {
+        out.reserve(url.host.size() + 8);
+        out.append(url.host);
+    }
+    out.push_back(':');
+    out.append(std::to_string(url.port));
+    return out;
 }
 
 template <ByteStream Stream>
@@ -3294,6 +3391,10 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         if (!usable()) {
             co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
         }
+        const auto authority = h2_request_authority(headers, m_authority);
+        if (!authority.has_value()) {
+            co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
+        }
 
         // Wait for a stream slot under the peer's SETTINGS_MAX_CONCURRENT_STREAMS.
         for (;;) {
@@ -3329,7 +3430,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         h2::hpack_append_literal(block, ":method", to_string(method));
         h2::hpack_append_literal(block, ":path", path_query);
         h2::hpack_append_literal(block, ":scheme", m_scheme);
-        h2::hpack_append_literal(block, ":authority", m_authority);
+        h2::hpack_append_literal(block, ":authority", *authority);
         for (const auto &field : headers.fields()) {
             if (is_hop_by_hop_field(field.first) || field.first == field::host ||
                 field.first == field::content_length || field.first == field::connection) {
@@ -4264,6 +4365,12 @@ class RequestBuilder {
         m_options.max_body_bytes = limit;
         return *this;
     }
+    // Overrides ClientConfig::max_redirects for this request; 0 disables
+    // following redirects.
+    RequestBuilder &max_redirects(int limit) {
+        m_options.max_redirects = limit;
+        return *this;
+    }
     // Bounds the wait for the response head and the silence between body
     // chunks. Zero disables the corresponding budget.
     RequestBuilder &timeout(std::chrono::milliseconds head, std::chrono::milliseconds idle = {}) {
@@ -4404,10 +4511,9 @@ class Client {
             auto [ec, response] = co_await corosio::timeout(
                 send_impl(method, std::move(url), std::move(headers), std::move(body), options),
                 m_config.request_timeout);
-            if (ec) {
-                co_return Result<ClientResponse>{ec, {}};
-            }
-            co_return Result<ClientResponse>{Error{}, std::move(response)};
+            // A body-phase failure still carries the parsed head; only a timeout
+            // (or a failure before the head) leaves status == 0.
+            co_return Result<ClientResponse>{ec, std::move(response)};
         }
         co_return co_await send_impl(method, std::move(url), std::move(headers), std::move(body), options);
     }
@@ -4527,7 +4633,9 @@ class Client {
             if (!value.empty()) {
                 options.headers.add(field::accept_encoding, value);
                 options.auto_decompress = true;
-                options.max_body_bytes = m_config.max_body_bytes;
+                if (options.max_body_bytes == 0) {
+                    options.max_body_bytes = m_config.max_body_bytes;
+                }
             }
         }
 
@@ -5030,9 +5138,10 @@ class Client {
             if (http_proxy && !url.tls && !tunnel_plaintext) {
                 co_return Error{};
             }
-            const auto tunnel_ec = http_proxy
-                                       ? co_await detail::http_connect_tunnel(socket, url.authority, m_config.proxy)
-                                       : co_await detail::socks5_tunnel(socket, url, m_config.proxy);
+            const auto tunnel_ec =
+                http_proxy
+                    ? co_await detail::http_connect_tunnel(socket, detail::authority_with_port(url), m_config.proxy)
+                    : co_await detail::socks5_tunnel(socket, url, m_config.proxy);
             if (tunnel_ec) {
                 co_return tunnel_ec;
             }
@@ -5330,7 +5439,8 @@ class Client {
             }
             const bool redirect_status = response.status == 301 || response.status == 302 || response.status == 303 ||
                                          response.status == 307 || response.status == 308;
-            if (!redirect_status || m_config.max_redirects <= 0) {
+            const int max_redirects = options.max_redirects.value_or(m_config.max_redirects);
+            if (!redirect_status || max_redirects <= 0) {
                 co_return Result<ClientResponse>{Error{}, std::move(response)};
             }
             const auto location = response.headers.get(field::location);
@@ -5340,7 +5450,7 @@ class Client {
             std::string next_url = detail::resolve_redirect_location(*parsed, *location);
             // Go allows one follow per max_redirects; the next 3xx over the
             // budget is an error, not the last response.
-            if (redirects >= m_config.max_redirects) {
+            if (redirects >= max_redirects) {
                 co_return Result<ClientResponse>{make_client_error(ClientErrc::too_many_redirects), {}};
             }
             ++redirects;

@@ -186,7 +186,9 @@ int main() {
 
 重定向与 Go 一致：`Referer` 取自跳转前的 URL（HTTPS→HTTP 仅抑制自动推导值，
 显式设置的值逐跳保留）；`Authorization`/`Cookie` 以初始请求主机为基准，在目标
-主机相同或为其子域时保留，不比较 scheme 与端口。
+主机相同或为其子域时保留，不比较 scheme 与端口。`RequestBuilder::max_redirects(0)`
+可对单次请求禁用重定向，覆盖 `ClientConfig::max_redirects`（`async_fetch_jwks_json`
+借此防止 HTTPS JWKS URL 被重定向到明文）。
 
 客户端超时对齐 Go：`ClientConfig::request_timeout` 是
 `http.Client.Timeout`（整个交换，含 body），`response_header_timeout` 是

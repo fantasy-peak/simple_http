@@ -23,6 +23,7 @@
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/types.h"
+#include "simple_http/core/url_encoding.h"
 #include "simple_http/proto/headers.h"
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/corosio/io_context.hpp>
@@ -166,6 +167,17 @@ class Request {
     void set_path(std::string path) {
         m_path = std::move(path);
         m_target = m_path;
+        if (!m_query.empty()) {
+            m_target.push_back('?');
+            m_target.append(m_query);
+        }
+    }
+    // Installs a decoded/normalized path (as produced by decode_and_normalize)
+    // while keeping the wire target unambiguous: characters that would split
+    // the target or be re-decoded are percent-encoded in m_target.
+    void set_normalized_path(std::string path) {
+        m_path = std::move(path);
+        m_target = detail::percent_encode_bytes(m_path, "%?# ");
         if (!m_query.empty()) {
             m_target.push_back('?');
             m_target.append(m_query);

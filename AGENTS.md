@@ -117,7 +117,7 @@ include/
     quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（宏门控）
 test/
   support/ws_test_support.h         测试用 router.ws 兼容包装
-  unit/                             Catch2 单测（586 个 TEST_CASE）
+  unit/                             Catch2 单测（660 个 TEST_CASE）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/…）
   fixtures/conformance_server.cpp   外部合规/压力夹具
@@ -471,7 +471,7 @@ auto [st_ec, stream] = co_await client.open_stream(url, StreamOptions{});
   `max_connections_per_host` 时 FIFO 等待。HTTP/2 每个 key 一个持久会话，
   请求在会话上并发开流。`Client` 绑定单个 executor，池与会话不做线程同步。
 - `RequestBuilder`：`header`、`content_type`、`basic_auth`、`bearer_auth`、
-  `body`、`max_body_bytes`、`timeout`、`version`、`allow_zero_rtt`、`send`。
+  `body`、`max_body_bytes`、`max_redirects`、`timeout`、`version`、`allow_zero_rtt`、`send`。
 - `send()` 返回 `Result<ClientResponse>`；自动跟随重定向、Cookie、状态码重试、
   自动解压（默认只 gzip）。没有 `.json(...)`。响应头已解析、body 读取失败时
   `ec` 与 `ClientResponse` 同时返回（`status`/`headers` 有效，`body` 可能不完整，
@@ -671,7 +671,7 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 | `H1Limits::websocket_read_timeout` | 30 s（升级后；≤ 0 禁用） |
 | `H1Limits::websocket_write_timeout` | 30 s（升级后；≤ 0 禁用） |
 | `H1Limits::websocket_handshake_timeout` | 0（无 deadline；正值给 101 写一个新的绝对 deadline；负值禁用） |
-| `H1Limits::max_header_bytes` | 64 KiB（431） |
+| `H1Limits::max_header_bytes` | 64 KiB（431；与 Go `net/http` 一致，额外容忍 4096 字节 bufio 余量） |
 | `H1Limits::max_body_bytes` | 64 MiB（413）；0 = 不限 |
 | `H1Limits::drain_limit_bytes` | 256 KiB |
 | `H1Limits::rst_avoidance_delay` | 500 ms（未读 body 时 half-close 后的等待） |
@@ -770,7 +770,7 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（586 个 `TEST_CASE`） |
+| `unit` | fast | Catch2 单测（660 个 `TEST_CASE`） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |

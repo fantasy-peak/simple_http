@@ -1078,6 +1078,13 @@ capy::task<HeadReadResult> read_head(Stream &stream, std::string &input, const H
         start_header();
     }
     const Deadline idle_deadline = deadline_after(plan.idle_budget);
+    // Go net/http limits a request head to MaxHeaderBytes plus one bufio read
+    // buffer (4096 bytes) of slop (initialReadLimitSize). Mirror that limit so
+    // acceptance does not depend on how the head was split across reads.
+    const std::size_t head_limit =
+        limits.max_header_bytes > std::numeric_limits<std::size_t>::max() - head_read_buffer_size
+            ? std::numeric_limits<std::size_t>::max()
+            : limits.max_header_bytes + head_read_buffer_size;
 
     for (;;) {
         if (!header_started && input.size() >= 4) {
@@ -1085,6 +1092,10 @@ capy::task<HeadReadResult> read_head(Stream &stream, std::string &input, const H
         }
         const H1Parser::State state = parser.parse_head(input);
         if (state == H1Parser::State::Done) {
+            if (parser.consumed() > head_limit) {
+                co_return HeadReadResult{Result<ParsedHead>{make_error_code(std::errc::message_size), {}},
+                                         request_start};
+            }
             ParsedHead head = std::move(parser.head());
             input.erase(0, parser.consumed());
             co_return HeadReadResult{Result<ParsedHead>{Error{}, std::move(head)}, request_start};
@@ -1092,7 +1103,7 @@ capy::task<HeadReadResult> read_head(Stream &stream, std::string &input, const H
         if (state == H1Parser::State::Error) {
             co_return HeadReadResult{Result<ParsedHead>{make_error_code(std::errc::protocol_error), {}}, request_start};
         }
-        if (input.size() >= limits.max_header_bytes) {
+        if (input.size() >= head_limit) {
             co_return HeadReadResult{Result<ParsedHead>{make_error_code(std::errc::message_size), {}}, request_start};
         }
         std::array<char, head_read_buffer_size> buffer{};

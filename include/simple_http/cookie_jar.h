@@ -52,6 +52,10 @@ inline CookieUrl cookie_url(std::string_view raw) {
     }
     out.scheme = parsed->scheme;
     out.host = parsed->host;
+    // Go's canonicalHost strips the trailing dot of an FQDN before matching.
+    while (out.host.size() > 1 && out.host.back() == '.') {
+        out.host.pop_back();
+    }
     out.path = parsed->path_query;
     const std::size_t query = out.path.find('?');
     if (query != std::string::npos) {
@@ -244,11 +248,47 @@ class CookieJar {
     // subdomains; both are host-only in practice. The optional predicate adds
     // the full public-suffix check (co.uk, github.io, ...).
     bool domain_is_acceptable(std::string_view domain) const {
-        if (domain.empty() || domain.find('.') == std::string_view::npos)
+        if (domain.empty() || domain.front() == '.' || domain.back() == '.' ||
+            domain.find("..") != std::string_view::npos)
+            return false;
+        if (domain.find('.') == std::string_view::npos)
             return false;
         if (looks_like_ip(domain))
             return false;
         return !m_public_suffix || !m_public_suffix(domain);
+    }
+
+    // Go's ParseSetCookie drops a Domain attribute whose name does not parse
+    // as a DNS domain (leaving the cookie host-only). A leading dot has already
+    // been stripped by the caller; a single trailing dot is accepted here and
+    // then rejected by domain_is_acceptable as Go's cookiejar rejects it.
+    static bool valid_domain_attribute(std::string_view domain) {
+        if (domain.empty() || domain.size() > 255 || domain.front() == '.')
+            return false;
+        bool saw_alpha = false;
+        std::size_t label_length = 0;
+        char previous = 0;
+        for (const char ch : domain) {
+            const unsigned char c = static_cast<unsigned char>(ch);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+                saw_alpha = true;
+                ++label_length;
+            } else if ((c >= '0' && c <= '9') || c == '-') {
+                if (c == '-' && label_length == 0)
+                    return false;
+                ++label_length;
+            } else if (c == '.') {
+                if (label_length == 0 || previous == '-')
+                    return false;
+                label_length = 0;
+            } else {
+                return false;
+            }
+            if (label_length > 63)
+                return false;
+            previous = ch;
+        }
+        return label_length <= 63 && previous != '-' && saw_alpha;
     }
 
     static bool domain_matches(std::string_view cookie_domain, std::string_view host) {
@@ -323,10 +363,7 @@ class CookieJar {
                 if (!val.empty() && val.front() == '.') {
                     val.remove_prefix(1);
                 }
-                if (!val.empty() && val.back() == '.') {
-                    val.remove_suffix(1); // RFC 6265 §5.1.3: trailing dot is ignored
-                }
-                if (!val.empty()) {
+                if (!val.empty() && valid_domain_attribute(val)) {
                     out.domain = ascii_lower_copy(val);
                     out.host_only = false;
                 }

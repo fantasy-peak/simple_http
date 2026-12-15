@@ -13,7 +13,7 @@ import sys
 from aioquic.asyncio.client import connect
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.h3.connection import H3Connection
-from aioquic.h3.events import DataReceived, HeadersReceived
+from aioquic.h3.events import DataReceived, HeadersReceived, ResetReceived
 from aioquic.quic.configuration import QuicConfiguration
 
 
@@ -59,6 +59,23 @@ class H3Client(QuicConnectionProtocol):
         self.transmit()
         return await asyncio.wait_for(waiter, timeout=10)
 
+    async def request_with_trailers(self, method: bytes, authority: str, path: str, trailers):
+        stream_id = self._quic.get_next_available_stream_id()
+        headers = [
+            (b":method", method),
+            (b":scheme", b"https"),
+            (b":authority", authority.encode()),
+            (b":path", path.encode()),
+        ]
+        self._http.send_headers(stream_id, headers, end_stream=False)
+        self._http.send_data(stream_id, b"x", end_stream=False)
+        self._http.send_headers(stream_id, trailers, end_stream=True)
+
+        waiter = asyncio.get_running_loop().create_future()
+        self._waiters[stream_id] = waiter
+        self.transmit()
+        return await asyncio.wait_for(waiter, timeout=10)
+
     def _buffer(self, stream_id):
         return self._buffers.setdefault(stream_id, {"headers": [], "data": b""})
 
@@ -79,6 +96,10 @@ class H3Client(QuicConnectionProtocol):
                 self._buffer(stream_id)["data"] += http_event.data
                 if http_event.stream_ended:
                     self._finish(stream_id)
+            elif isinstance(http_event, ResetReceived):
+                waiter = self._waiters.pop(stream_id, None)
+                if waiter is not None and not waiter.done():
+                    waiter.set_result(("reset", http_event.error_code))
 
 
 def status_of(headers) -> int:
@@ -105,6 +126,17 @@ async def run(port: int) -> bool:
         headers, body = await client.request(b"POST", "127.0.0.1", "/echo", payload)
         if status_of(headers) != 200 or body != payload:
             print(f"FAIL: POST status={status_of(headers)} body={body!r}")
+            return False
+
+        # A trailer section is its own decoded field list and shares the
+        # max_header_bytes budget. QPACK can encode 1000 repetitions of the
+        # same pair in a small block, so the decoded-list accounting is what
+        # has to reject it; the whole stream is reset rather than the handler
+        # seeing a truncated request.
+        trailers = [(b"x-a", b"a" * 100) for _ in range(1000)]
+        result = await client.request_with_trailers(b"POST", "127.0.0.1", "/echo", trailers)
+        if not (isinstance(result, tuple) and result and result[0] == "reset"):
+            print(f"FAIL: oversized trailers were not reset: {result!r}")
             return False
 
         # HEAD: HEADERS carries END_STREAM and there is no DATA.
