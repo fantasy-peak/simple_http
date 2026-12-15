@@ -198,6 +198,8 @@ struct ParsedHead {
 
 class H1Parser {
   public:
+    H1Parser() { m_head.headers.reserve(8); }
+
     enum class State { NeedMore, Done, Error };
 
     // Appends freshly-read bytes to the internal buffer.

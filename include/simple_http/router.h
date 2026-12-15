@@ -4,6 +4,7 @@
 // templates. Handlers and middleware are coroutines.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -350,19 +351,25 @@ class Router {
         // middleware runs against the same path. Canonicalize once before the
         // chain so routing, middleware and static lookup cannot disagree about
         // which resource a target names (e.g. /%73ecret.txt vs /secret.txt).
-        PathError path_error = PathError::None;
-        if (auto normalized = decode_and_normalize(req.path(), path_error);
-            normalized.has_value() && *normalized != req.path()) {
-            // decode_and_normalize drops a trailing slash; routing middleware
-            // (redirect_slashes) and regex patterns observe the original shape.
-            if (req.path().ends_with('/') && !normalized->ends_with('/')) {
-                normalized->push_back('/');
-            }
-            if (*normalized != req.path()) {
-                req.set_normalized_path(std::move(*normalized));
+        if (!path_is_normalized(req.path())) {
+            PathError path_error = PathError::None;
+            if (auto normalized = decode_and_normalize(req.path(), path_error);
+                normalized.has_value() && *normalized != req.path()) {
+                // decode_and_normalize drops a trailing slash; routing middleware
+                // (redirect_slashes) and regex patterns observe the original shape.
+                if (req.path().ends_with('/') && !normalized->ends_with('/')) {
+                    normalized->push_back('/');
+                }
+                if (*normalized != req.path()) {
+                    req.set_normalized_path(std::move(*normalized));
+                }
             }
         }
-        co_await run_chain(0, req, res);
+        if (m_middleware.empty()) {
+            co_await dispatch_route(req, res);
+        } else {
+            co_await run_chain(0, req, res);
+        }
         if (!res.started()) {
             res.status(status::internal_server_error);
             co_await res.send("handler produced no response\n");
@@ -449,9 +456,39 @@ class Router {
         }
     }
 
-    // Segments are views into `path`, so a request costs one vector allocation
-    // instead of one per segment.
-    static void split(std::string_view path, std::vector<std::string_view> &out) {
+    // Segments are views into `path`. Small paths stay on the stack so the
+    // common route lookup does not allocate.
+    struct PathParts {
+        static constexpr std::size_t inline_capacity = 16;
+        std::array<std::string_view, inline_capacity> small{};
+        std::vector<std::string_view> large;
+        std::size_t count = 0;
+        bool overflowed = false;
+
+        void clear() noexcept {
+            count = 0;
+            overflowed = false;
+            large.clear();
+        }
+        void push_back(std::string_view part) {
+            if (!overflowed && count < inline_capacity) {
+                small[count++] = part;
+                return;
+            }
+            if (!overflowed) {
+                large.assign(small.begin(), small.begin() + static_cast<std::ptrdiff_t>(count));
+                overflowed = true;
+            }
+            large.push_back(part);
+            ++count;
+        }
+        [[nodiscard]] std::size_t size() const noexcept { return count; }
+        [[nodiscard]] std::string_view operator[](std::size_t index) const noexcept {
+            return overflowed ? large[index] : small[index];
+        }
+    };
+
+    static void split(std::string_view path, PathParts &out) {
         out.clear();
         if (path == "/") {
             return;
@@ -462,7 +499,7 @@ class Router {
         }
         while (pos <= path.size()) {
             const std::size_t slash = path.find('/', pos);
-            out.emplace_back(path.substr(pos, slash == std::string_view::npos ? std::string_view::npos : slash - pos));
+            out.push_back(path.substr(pos, slash == std::string_view::npos ? std::string_view::npos : slash - pos));
             if (slash == std::string_view::npos) {
                 break;
             }
@@ -472,12 +509,15 @@ class Router {
 
     // Registration-time variant that owns the segments.
     static void split_owned(std::string_view path, std::vector<std::string> &out) {
-        std::vector<std::string_view> parts;
+        PathParts parts;
         split(path, parts);
-        out.assign(parts.begin(), parts.end());
+        out.reserve(parts.size());
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            out.emplace_back(parts[i]);
+        }
     }
 
-    static bool segments_equal(const std::vector<std::string> &pattern, const std::vector<std::string_view> &parts) {
+    static bool segments_equal(const std::vector<std::string> &pattern, const PathParts &parts) {
         if (pattern.size() != parts.size()) {
             return false;
         }
@@ -500,7 +540,7 @@ class Router {
 
     const Route *find_route(std::string_view path, Method method,
                             std::vector<std::pair<std::string, std::string>> &params) const {
-        std::vector<std::string_view> parts;
+        PathParts parts;
         split(path, parts);
         if (const Route *route = find_in(m_exact, parts, method, params); route != nullptr) {
             return route;
@@ -508,8 +548,8 @@ class Router {
         return find_in(m_templated, parts, method, params);
     }
 
-    static const Route *find_in(const std::vector<Route> &routes, const std::vector<std::string_view> &parts,
-                                Method method, std::vector<std::pair<std::string, std::string>> &params) {
+    static const Route *find_in(const std::vector<Route> &routes, const PathParts &parts, Method method,
+                                std::vector<std::pair<std::string, std::string>> &params) {
         // An explicit method always wins over the GET fallback used for HEAD.
         for (const auto &route : routes) {
             if (route.method == method && match_route(route, parts, params)) {
@@ -527,7 +567,7 @@ class Router {
         return nullptr;
     }
 
-    static bool match_route(const Pattern &route, const std::vector<std::string_view> &parts,
+    static bool match_route(const Pattern &route, const PathParts &parts,
                             std::vector<std::pair<std::string, std::string>> &params) {
         params.clear();
         const std::size_t count = route.segments.size();
@@ -565,7 +605,7 @@ class Router {
     }
 
     bool serves_route(Method method, std::string_view path) const {
-        std::vector<std::string_view> parts;
+        PathParts parts;
         std::vector<std::pair<std::string, std::string>> params;
         split(path, parts);
         for (const auto &route : m_exact) {
@@ -589,7 +629,7 @@ class Router {
     // Returns the sorted, unique Allow tokens, or nullopt when no route matches
     // this path. Sorted like net/http's ServeMux (slices.Sorted).
     std::optional<std::vector<std::string>> allowed(std::string_view path) const {
-        std::vector<std::string_view> parts;
+        PathParts parts;
         std::vector<std::pair<std::string, std::string>> params;
         std::vector<Method> methods;
         split(path, parts);
@@ -686,7 +726,11 @@ class Router {
         const Route *route = find_route(req.path(), req.method(), req.path_params_mutable());
         if (route != nullptr) {
             if (route->handler) {
-                co_await run_route_chain(route->middleware, 0, req, res, route->handler);
+                if (route->middleware.empty()) {
+                    co_await route->handler(req, res);
+                } else {
+                    co_await run_route_chain(route->middleware, 0, req, res, route->handler);
+                }
             }
             co_return;
         }
@@ -763,6 +807,9 @@ class Router {
     }
 
     Router *find_host_router(const Request &req) {
+        if (m_hosts.empty()) {
+            return nullptr;
+        }
         const auto host = req.header(field::host);
         if (!host) {
             return nullptr;

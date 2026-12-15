@@ -86,6 +86,9 @@ class ResponseSink {
     // False when the protocol cannot carry a trailer section (HTTP/1.0). The
     // facade then keeps one-shot framing and drops the fields.
     [[nodiscard]] virtual bool supports_trailers() const noexcept { return true; }
+    // False when a one-shot send has already emitted the complete message so
+    // the trailing finish_body() call can be skipped.
+    [[nodiscard]] virtual bool finish_body_needed() const noexcept { return true; }
     [[nodiscard]] virtual bool head_request() const noexcept = 0;
     [[nodiscard]] virtual bool keep_alive() const noexcept = 0;
     virtual void close_after() noexcept = 0;
@@ -245,6 +248,9 @@ class Response {
                                                          std::move(body)))
             co_return ec;
         m_finished = true;
+        if (!sink().finish_body_needed()) {
+            co_return Error{};
+        }
         co_return co_await sink().finish_body({}, std::move(trailers));
     }
 

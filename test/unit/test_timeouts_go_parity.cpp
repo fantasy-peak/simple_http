@@ -320,6 +320,86 @@ TEST_CASE("h2: idle timeout is not refreshed by PING", "[timeouts][h2]") {
     CHECK(std::chrono::steady_clock::now() - started < std::chrono::milliseconds{350});
 }
 
+TEST_CASE("h1: ResponseController can shorten a parked read deadline", "[timeouts][h1][controller]") {
+    ScriptedStream stream;
+    stream.in = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+    stream.hold_reads->store(true);
+    const auto hold_reads = stream.hold_reads;
+
+    H1Limits limits;
+    limits.idle_timeout = std::chrono::milliseconds{1000};
+    limits.read_header_timeout = std::chrono::milliseconds{1000};
+    limits.read_timeout = std::chrono::milliseconds{5000};
+    limits.write_timeout = std::chrono::milliseconds{0};
+    limits.write_byte_timeout = std::chrono::milliseconds{0};
+
+    corosio::io_context context{1};
+    std::error_code observed{};
+    std::chrono::milliseconds elapsed{};
+    Router router;
+    router.post("/", [&](Request &req, Response &res) -> capy::task<void> {
+        auto shorten = [&res]() -> capy::task<> {
+            co_await corosio::delay(std::chrono::milliseconds{20});
+            (void)res.set_read_deadline(std::chrono::steady_clock::now() + std::chrono::milliseconds{60});
+        };
+        capy::run_async(context.get_executor())(shorten());
+        const auto started = std::chrono::steady_clock::now();
+        auto [ec, chunk] = co_await req.body().read();
+        (void)chunk;
+        elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+        observed = ec;
+        hold_reads->store(false);
+        res.status(200);
+        co_await res.send("ok");
+    });
+
+    auto session = [&]() -> capy::task<> {
+        co_await h1::session(std::move(stream), router, limits, "peer", {}, false, std::nullopt, &context);
+    };
+    REQUIRE(run_until_done(context, session, std::chrono::milliseconds{1000}));
+    CHECK(observed == std::errc::timed_out);
+    CHECK(elapsed >= std::chrono::milliseconds{50});
+    CHECK(elapsed < std::chrono::milliseconds{500});
+}
+
+TEST_CASE("h1: ResponseController can shorten a parked write deadline", "[timeouts][h1][controller]") {
+    ScriptedStream stream;
+    stream.in = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    stream.write_gate = std::make_shared<std::atomic<bool>>(false);
+
+    H1Limits limits;
+    limits.idle_timeout = std::chrono::milliseconds{1000};
+    limits.read_header_timeout = std::chrono::milliseconds{1000};
+    limits.read_timeout = std::chrono::milliseconds{0};
+    limits.write_timeout = std::chrono::milliseconds{5000};
+    limits.write_byte_timeout = std::chrono::milliseconds{0};
+
+    corosio::io_context context{1};
+    std::error_code observed{};
+    std::chrono::milliseconds elapsed{};
+    Router router;
+    router.get("/", [&](Request &, Response &res) -> capy::task<void> {
+        auto shorten = [&res]() -> capy::task<> {
+            co_await corosio::delay(std::chrono::milliseconds{20});
+            (void)res.set_write_deadline(std::chrono::steady_clock::now() + std::chrono::milliseconds{60});
+        };
+        capy::run_async(context.get_executor())(shorten());
+        const auto started = std::chrono::steady_clock::now();
+        res.status(200);
+        res.content_type("text/plain");
+        observed = co_await res.send("ok");
+        elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+    });
+
+    auto session = [&]() -> capy::task<> {
+        co_await h1::session(std::move(stream), router, limits, "peer", {}, false, std::nullopt, &context);
+    };
+    REQUIRE(run_until_done(context, session, std::chrono::milliseconds{1000}));
+    CHECK(observed == std::errc::timed_out);
+    CHECK(elapsed >= std::chrono::milliseconds{50});
+    CHECK(elapsed < std::chrono::milliseconds{500});
+}
+
 TEST_CASE("h1: ResponseController can clear an expired write deadline", "[timeouts][h1][controller]") {
     ScriptedStream stream;
     stream.in = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";

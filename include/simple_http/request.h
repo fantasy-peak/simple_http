@@ -144,13 +144,31 @@ class Request {
     // before it is dispatched. Registering on an already-stopped source runs
     // the action immediately (std::stop_callback semantics).
     void set_cancel_handler(std::function<void()> handler) {
-        if (m_cancel == nullptr) {
-            m_cancel = std::make_shared<CancelState>();
-        }
+        ensure_cancel_state();
         m_cancel->action = std::move(handler);
-        m_cancel->context = m_context;
-        m_cancel->owner_thread = std::this_thread::get_id();
-        m_cancel->callback.emplace(m_cancel->source.get_token(), CancelCallback{m_cancel});
+        m_cancel->handler_fn = nullptr;
+        m_cancel->handler_ctx = nullptr;
+        m_cancel->active = true;
+        install_cancel_callback();
+    }
+    // Internal: allocation-free form for protocol sessions. The action runs
+    // only while active; the session calls clear_cancel_handler() before its
+    // stream goes away.
+    void set_cancel_handler(void (*fn)(void *), void *ctx) {
+        ensure_cancel_state();
+        m_cancel->action = {};
+        m_cancel->handler_fn = fn;
+        m_cancel->handler_ctx = ctx;
+        m_cancel->active = true;
+        install_cancel_callback();
+    }
+    // Internal: disables the session's transport cancel action.
+    void clear_cancel_handler() noexcept {
+        if (m_cancel != nullptr) {
+            m_cancel->active = false;
+            m_cancel->handler_fn = nullptr;
+            m_cancel->handler_ctx = nullptr;
+        }
     }
 
     template <typename T> [[nodiscard]] T *app_state() const noexcept {
@@ -238,10 +256,25 @@ class Request {
     struct CancelState {
         std::stop_source source;
         std::function<void()> action;
+        void (*handler_fn)(void *) = nullptr;
+        void *handler_ctx = nullptr;
+        bool active = true;
         corosio::io_context *context = nullptr;
         std::thread::id owner_thread{};
         std::optional<std::stop_callback<CancelCallback>> callback;
     };
+
+    void ensure_cancel_state() {
+        if (m_cancel == nullptr) {
+            m_cancel = std::make_shared<CancelState>();
+        }
+    }
+
+    void install_cancel_callback() {
+        m_cancel->context = m_context;
+        m_cancel->owner_thread = std::this_thread::get_id();
+        m_cancel->callback.emplace(m_cancel->source.get_token(), CancelCallback{m_cancel});
+    }
 
     void parse_target() {
         const std::size_t q = m_target.find('?');
@@ -279,7 +312,30 @@ class Request {
 // thread runs it inline.
 inline void Request::CancelCallback::operator()() const {
     const auto state_ptr = state.lock();
-    if (!state_ptr || !state_ptr->action) {
+    if (!state_ptr || !state_ptr->active) {
+        return;
+    }
+    if (state_ptr->handler_fn != nullptr) {
+        auto invoke = [state_ptr] {
+            if (state_ptr->active && state_ptr->handler_fn != nullptr) {
+                state_ptr->handler_fn(state_ptr->handler_ctx);
+            }
+        };
+        if (state_ptr->context == nullptr) {
+            if (std::this_thread::get_id() == state_ptr->owner_thread) {
+                invoke();
+            }
+            return;
+        }
+        if (!state_ptr->context->get_executor().running_in_this_thread()) {
+            capy::run_async(state_ptr->context->get_executor())(
+                detail::run_cancel_handler(std::function<void()>{std::move(invoke)}));
+        } else {
+            invoke();
+        }
+        return;
+    }
+    if (!state_ptr->action) {
         return;
     }
     // Without the connection executor there is no thread to marshal to. A

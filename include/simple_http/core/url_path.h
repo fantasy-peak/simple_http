@@ -157,6 +157,41 @@ inline std::optional<std::string> decode_and_normalize(std::string_view raw, Pat
     return out;
 }
 
+// True when decode_and_normalize(raw, err) would succeed and return exactly
+// `raw`. Callers that only need the canonical key can skip the copy/allocation
+// for the common already-clean case.
+inline bool path_is_normalized(std::string_view raw) noexcept {
+    if (raw.empty() || raw.front() != '/' || raw.size() > kMaxPathBytes) {
+        return false;
+    }
+    if (raw == "/") {
+        return true;
+    }
+    std::size_t count = 0;
+    std::size_t pos = 1;
+    for (;;) {
+        const std::size_t slash = raw.find('/', pos);
+        const std::string_view segment =
+            raw.substr(pos, slash == std::string_view::npos ? std::string_view::npos : slash - pos);
+        if (segment.empty() || segment.size() > kMaxSegmentBytes || segment == "." || segment == "..") {
+            return false;
+        }
+        if (++count > kMaxSegments) {
+            return false;
+        }
+        for (const unsigned char c : segment) {
+            if (c == '%' || c == '\\' || c <= 0x20 || c == 0x7F) {
+                return false;
+            }
+        }
+        if (slash == std::string_view::npos) {
+            break;
+        }
+        pos = slash + 1;
+    }
+    return true;
+}
+
 // Whether `path` lies at or under `prefix`, comparing whole segments.
 //
 // A plain starts_with would let "/apixyz" match a reserved "/api"; requiring a
