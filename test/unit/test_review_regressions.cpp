@@ -741,16 +741,15 @@ TEST_CASE("multipart stream: a boundary-like string inside data is data", "[revi
     CHECK(ended);
 }
 
-TEST_CASE("request: cancel without an executor only signals the stop token", "[review][request]") {
+TEST_CASE("request: cancel without an executor runs the handler inline", "[review][request]") {
     auto request = make_request("/cancel", Method::Get);
-    std::atomic<bool> ran{false};
-    request->set_cancel_handler([&ran] { ran.store(true); });
+    bool ran = false;
+    request->set_cancel_handler([&ran] { ran = true; });
 
-    std::thread canceller([&request] { request->cancel(); });
-    canceller.join();
+    request->cancel();
 
     CHECK(request->cancelled());
-    CHECK_FALSE(ran.load());
+    CHECK(ran);
 }
 
 TEST_CASE("gzip: concatenated members split across writes decode", "[review][encoding]") {

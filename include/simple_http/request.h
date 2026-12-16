@@ -10,7 +10,6 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <type_traits>
 #include <typeindex>
 #include <unordered_map>
@@ -25,21 +24,9 @@
 #include "simple_http/core/types.h"
 #include "simple_http/core/url_encoding.h"
 #include "simple_http/proto/headers.h"
-#include <boost/capy/ex/run_async.hpp>
 #include <boost/corosio/io_context.hpp>
 
 namespace simple_http {
-
-namespace detail {
-
-// Runs a request's cancellation action after Request::cancel() marshals it to
-// the connection executor.
-inline capy::task<> run_cancel_handler(std::function<void()> handler) {
-    handler();
-    co_return;
-}
-
-} // namespace detail
 
 class Request {
   public:
@@ -125,50 +112,50 @@ class Request {
 
     // Request-scoped cancellation, built on std::stop_source (the same model
     // capy uses for per-operation cancellation). `cancel()` is idempotent and
-    // may be called from any thread. The session installs a transport action
-    // with set_cancel_handler(); std::stop_callback runs it at most once,
-    // marshalled to the connection executor through `io_context()`. `cancelled()`
-    // is a cheap stop-token poll.
+    // runs on the request's executor only. The session installs a transport
+    // action with set_cancel_handler(); cancel() signals the stop token and
+    // runs that action inline at most once. `cancelled()` is a cheap
+    // stop-token poll.
     void cancel() {
-        if (m_cancel != nullptr) {
-            m_cancel->source.request_stop();
+        if (m_cancel.source.stop_requested()) {
+            return;
         }
+        m_cancel.source.request_stop();
+        invoke_cancel_handler();
     }
-    [[nodiscard]] bool cancelled() const noexcept { return m_cancel != nullptr && m_cancel->source.stop_requested(); }
+    [[nodiscard]] bool cancelled() const noexcept { return m_cancel.source.stop_requested(); }
     // The token form lets sinks/sessions observe cancellation without touching
-    // connection state (stop_requested() is thread-safe).
-    [[nodiscard]] std::stop_token stop_token() const noexcept {
-        return m_cancel != nullptr ? m_cancel->source.get_token() : std::stop_token{};
-    }
+    // connection state.
+    [[nodiscard]] std::stop_token stop_token() const noexcept { return m_cancel.source.get_token(); }
     // Internal: set by the h1/h2/h3 session after the request is built and
-    // before it is dispatched. Registering on an already-stopped source runs
-    // the action immediately (std::stop_callback semantics).
+    // before it is dispatched. Setting a handler after cancel() runs it
+    // immediately.
     void set_cancel_handler(std::function<void()> handler) {
-        ensure_cancel_state();
-        m_cancel->action = std::move(handler);
-        m_cancel->handler_fn = nullptr;
-        m_cancel->handler_ctx = nullptr;
-        m_cancel->active = true;
-        install_cancel_callback();
+        m_cancel.action = std::move(handler);
+        m_cancel.handler_fn = nullptr;
+        m_cancel.handler_ctx = nullptr;
+        m_cancel.active = true;
+        if (m_cancel.source.stop_requested()) {
+            invoke_cancel_handler();
+        }
     }
     // Internal: allocation-free form for protocol sessions. The action runs
     // only while active; the session calls clear_cancel_handler() before its
     // stream goes away.
     void set_cancel_handler(void (*fn)(void *), void *ctx) {
-        ensure_cancel_state();
-        m_cancel->action = {};
-        m_cancel->handler_fn = fn;
-        m_cancel->handler_ctx = ctx;
-        m_cancel->active = true;
-        install_cancel_callback();
+        m_cancel.action = {};
+        m_cancel.handler_fn = fn;
+        m_cancel.handler_ctx = ctx;
+        m_cancel.active = true;
+        if (m_cancel.source.stop_requested()) {
+            invoke_cancel_handler();
+        }
     }
     // Internal: disables the session's transport cancel action.
     void clear_cancel_handler() noexcept {
-        if (m_cancel != nullptr) {
-            m_cancel->active = false;
-            m_cancel->handler_fn = nullptr;
-            m_cancel->handler_ctx = nullptr;
-        }
+        m_cancel.active = false;
+        m_cancel.handler_fn = nullptr;
+        m_cancel.handler_ctx = nullptr;
     }
 
     template <typename T> [[nodiscard]] T *app_state() const noexcept {
@@ -244,36 +231,23 @@ class Request {
     }
 
   private:
-    struct CancelState;
-
-    // std::stop_callback body. A weak reference breaks the callback -> state
-    // ownership cycle; the action keeps its own keep-alives.
-    struct CancelCallback {
-        std::weak_ptr<CancelState> state;
-        void operator()() const;
-    };
-
     struct CancelState {
         std::stop_source source;
         std::function<void()> action;
         void (*handler_fn)(void *) = nullptr;
         void *handler_ctx = nullptr;
-        bool active = true;
-        corosio::io_context *context = nullptr;
-        std::thread::id owner_thread{};
-        std::optional<std::stop_callback<CancelCallback>> callback;
+        bool active = false;
     };
 
-    void ensure_cancel_state() {
-        if (m_cancel == nullptr) {
-            m_cancel = std::make_shared<CancelState>();
+    void invoke_cancel_handler() const {
+        if (!m_cancel.active) {
+            return;
         }
-    }
-
-    void install_cancel_callback() {
-        m_cancel->context = m_context;
-        m_cancel->owner_thread = std::this_thread::get_id();
-        m_cancel->callback.emplace(m_cancel->source.get_token(), CancelCallback{m_cancel});
+        if (m_cancel.handler_fn != nullptr) {
+            m_cancel.handler_fn(m_cancel.handler_ctx);
+        } else if (m_cancel.action) {
+            m_cancel.action();
+        }
     }
 
     void parse_target() {
@@ -304,55 +278,7 @@ class Request {
     bool m_websocket = false;
     std::vector<std::pair<std::string, std::string>> m_params;
     std::unordered_map<std::type_index, std::shared_ptr<void>> m_state;
-    std::shared_ptr<CancelState> m_cancel{std::make_shared<CancelState>()};
+    CancelState m_cancel;
 };
-
-// std::stop_callback may run on the thread calling cancel(). Transport state
-// is single-threaded, so a foreign thread only posts the action; the owning
-// thread runs it inline.
-inline void Request::CancelCallback::operator()() const {
-    const auto state_ptr = state.lock();
-    if (!state_ptr || !state_ptr->active) {
-        return;
-    }
-    if (state_ptr->handler_fn != nullptr) {
-        auto invoke = [state_ptr] {
-            if (state_ptr->active && state_ptr->handler_fn != nullptr) {
-                state_ptr->handler_fn(state_ptr->handler_ctx);
-            }
-        };
-        if (state_ptr->context == nullptr) {
-            if (std::this_thread::get_id() == state_ptr->owner_thread) {
-                invoke();
-            }
-            return;
-        }
-        if (!state_ptr->context->get_executor().running_in_this_thread()) {
-            capy::run_async(state_ptr->context->get_executor())(
-                detail::run_cancel_handler(std::function<void()>{std::move(invoke)}));
-        } else {
-            invoke();
-        }
-        return;
-    }
-    if (!state_ptr->action) {
-        return;
-    }
-    // Without the connection executor there is no thread to marshal to. A
-    // same-thread cancel is the owner thread and may run inline; one from any
-    // other thread must not touch transport state, so only the stop token is
-    // signalled.
-    if (state_ptr->context == nullptr) {
-        if (std::this_thread::get_id() == state_ptr->owner_thread) {
-            state_ptr->action();
-        }
-        return;
-    }
-    if (!state_ptr->context->get_executor().running_in_this_thread()) {
-        capy::run_async(state_ptr->context->get_executor())(detail::run_cancel_handler(state_ptr->action));
-    } else {
-        state_ptr->action();
-    }
-}
 
 } // namespace simple_http

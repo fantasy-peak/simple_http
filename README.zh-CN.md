@@ -341,6 +341,10 @@ auto [ec, body]   = co_await req.body().read_all();  // Result<std::string>
 auto [ec2, chunk] = co_await req.body().read();     // Result<ReadResult>
 ```
 
+`req.cancel()` 是幂等的，只能在请求所属 executor 上调用；它会发出 stop token
+并内联执行已安装的 transport cancel handler。需要从其他线程取消时，先把调用
+投递到该 executor。
+
 ```cpp
 res.status(200).content_type("text/plain");
 co_await res.send("hello");    // 一次性
@@ -494,8 +498,8 @@ test/run.sh unit '[h2]'
   `SO_REUSEPORT` 共享监听端口。每个 worker 有自己的阻塞 I/O 线程池
   （`ServerConfig::thread_pool_size`，默认 1），用于 POSIX 文件读取与 DNS
   解析。连接及其引擎、`Request`、`Response`、`Body`、`WebSocket` 整个生命
-  周期都在同一个 executor 上。`Request::cancel()` / `cancelled()` 是仅有的
-  跨线程安全请求操作。
+  周期都在同一个 executor 上。`Request::cancel()` 也只能在请求所属 executor
+  上调用。
 - **错误处理**：异步操作返回 `Result<T>`，首元素是 `std::error_code`。
   handler 抛异常时转为 500（响应已开始则关闭连接）；客户端失败以值返回。
 - **反压**：HTTP/1.1 请求体按需拉取；HTTP/2 只暂停受影响的那条流；

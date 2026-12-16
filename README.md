@@ -364,6 +364,10 @@ auto [ec, body]  = co_await req.body().read_all();   // Result<std::string>
 auto [ec2, chunk] = co_await req.body().read();      // Result<ReadResult>
 ```
 
+`req.cancel()` is idempotent and must be called on the request's executor; it
+signals the stop token and runs any installed transport cancel handler inline.
+To cancel from another thread, post the call to that executor first.
+
 ```cpp
 res.status(200).content_type("text/plain");
 co_await res.send("hello");    // one-shot
@@ -519,8 +523,7 @@ tools.
   its own blocking-I/O thread pool (`ServerConfig::thread_pool_size`, default
   1) for file reads and DNS resolution on POSIX. A connection, its engines,
   `Request`, `Response`, `Body` and `WebSocket` stay on one executor for their
-  whole life. `Request::cancel()` / `cancelled()` are the only cross-thread-safe
-  request operations.
+  whole life. `Request::cancel()` may only be called on the request's executor.
 - **Errors.** Asynchronous operations return `Result<T>` whose first element is
   `std::error_code`. Handler exceptions become 500 (or close the connection if
   the response has started); client failures are values.

@@ -179,8 +179,8 @@ engine（h1 / h2 / h3）
 - 连接上的引擎、sink、handler、`Body`、`Response`、`WebSocket` 全部只在
   该连接的 executor 上执行。
 - handler 中的对象都是 **owner-thread only**：`Request`、`Body`、`Response`、
-  `WebSocket`、中间件/提取/会话对象都不能跨线程调用（`Request::cancel()` 与
-  `cancelled()` 例外，内部是原子/线程安全的）。
+  `WebSocket`、中间件/提取/会话对象都不能跨线程调用；`Request::cancel()` 同样
+  只能在请求所属 executor 上调用。
 - 需要换线程时显式把工作投递到目标 executor（例如
   `capy::run_async(target.get_executor())(task())`），完成后再回到连接 executor；
   不要依赖库内 hop。
@@ -366,7 +366,9 @@ req.set_target(...); req.set_path(...); req.set_peer(...);
 
 - `Body::read()` → `Result<ReadResult>`；`read_all()` → `Result<std::string>`。
   `ReadResult{data, eof}` 区分 EOF 与空 chunk。
-- 取消：`Request::cancel()` 是幂等的；`stop_token()` 用于绑定内层操作。
+- 取消：`Request::cancel()` 是幂等的，只能在请求所属 executor 上调用；它在
+  当前线程同步设置 stop token 并内联执行会话的 transport cancel action，跨线程
+  取消需先投递到该 executor。`stop_token()` 用于绑定内层操作。
 
 ```cpp
 res.status(200).content_type("text/plain");
