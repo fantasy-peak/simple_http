@@ -98,6 +98,7 @@ bool h2_has_rst_stream(std::string_view out, std::uint32_t stream_id, std::uint3
 bool run_with_watchdog(corosio::io_context &context, std::chrono::milliseconds limit,
                        std::function<capy::task<>()> body) {
     bool finished = false;
+    std::stop_source stop;
     auto runner = [&]() -> capy::task<> {
         co_await body();
         finished = true;
@@ -105,10 +106,12 @@ bool run_with_watchdog(corosio::io_context &context, std::chrono::milliseconds l
     auto watchdog = [&]() -> capy::task<> {
         co_await corosio::delay(limit);
         if (!finished) {
+            stop.request_stop();
+            co_await corosio::delay(std::chrono::milliseconds{20});
             context.stop();
         }
     };
-    capy::run_async(context.get_executor())(runner());
+    capy::run_async(context.get_executor(), stop.get_token())(runner());
     capy::run_async(context.get_executor())(watchdog());
     context.run();
     return finished;

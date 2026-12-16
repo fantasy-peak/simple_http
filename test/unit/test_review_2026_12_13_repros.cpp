@@ -149,6 +149,7 @@ int h2_rst_code(std::string_view out, std::uint32_t stream_id) {
 template <class Session>
 bool run_until_done(corosio::io_context &context, Session &session, std::chrono::milliseconds limit) {
     bool done = false;
+    std::stop_source stop;
     auto body = [&]() -> capy::task<> {
         co_await session();
         done = true;
@@ -159,10 +160,12 @@ bool run_until_done(corosio::io_context &context, Session &session, std::chrono:
             co_await corosio::delay(std::chrono::milliseconds{10});
         }
         if (!done) {
+            stop.request_stop();
+            co_await corosio::delay(std::chrono::milliseconds{20});
             context.stop();
         }
     };
-    capy::run_async(context.get_executor())(body());
+    capy::run_async(context.get_executor(), stop.get_token())(body());
     capy::run_async(context.get_executor())(watchdog());
     context.run();
     return done;
@@ -625,14 +628,17 @@ TEST_CASE("h2: an open stream is not polled at the idle cadence", "[repro][h2]")
 
     corosio::io_context context{1};
     std::size_t observed = 0;
+    std::stop_source stop;
     auto driver = [&]() -> capy::task<> {
         co_await corosio::delay(350ms);
         observed = *reads;
+        stop.request_stop();
+        co_await corosio::delay(std::chrono::milliseconds{20});
         context.stop();
     };
     capy::run_async(context.get_executor())(driver());
     auto session = [&]() -> capy::task<> { co_await h2::session(std::move(stream), router, limits, "peer", context); };
-    capy::run_async(context.get_executor())(session());
+    capy::run_async(context.get_executor(), stop.get_token())(session());
     context.run();
 
     INFO("read calls in 350 ms: " << observed);
@@ -673,14 +679,17 @@ TEST_CASE("h2: websocket handshake timeout resets only its stream", "[repro][h2]
         co_await corosio::delay(100ms);
         gate->store(true);
     };
-    auto stopper = [&context]() -> capy::task<> {
+    std::stop_source stop;
+    auto stopper = [&context, &stop]() -> capy::task<> {
         co_await corosio::delay(300ms);
+        stop.request_stop();
+        co_await corosio::delay(std::chrono::milliseconds{20});
         context.stop();
     };
     capy::run_async(context.get_executor())(opener());
     capy::run_async(context.get_executor())(stopper());
     auto session = [&]() -> capy::task<> { co_await h2::session(std::move(stream), router, limits, "peer", context); };
-    capy::run_async(context.get_executor())(session());
+    capy::run_async(context.get_executor(), stop.get_token())(session());
     context.run();
 
     CHECK(accepted.load());

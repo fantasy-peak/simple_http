@@ -183,6 +183,12 @@ TEST_CASE("batch3: QUIC CONNECTION_CLOSE fits a configured jumbo payload", "[rev
         if (handshook) {
             closing = true;
             client->close(0, close_reason);
+            if (server) {
+                server->close(0, {});
+            }
+            // Let both run_loop coroutines observe the close wake before the
+            // reactor is stopped, so their self-references unwind.
+            co_await corosio::delay(std::chrono::milliseconds{10});
         }
         context.stop();
     };

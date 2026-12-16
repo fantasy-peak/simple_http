@@ -50,6 +50,7 @@ using review_test::ScriptedStream;
 template <class Session>
 bool run_until_done(corosio::io_context &context, Session &session, std::chrono::milliseconds limit) {
     bool done = false;
+    std::stop_source stop;
     auto body = [&]() -> capy::task<> {
         co_await session();
         done = true;
@@ -60,10 +61,12 @@ bool run_until_done(corosio::io_context &context, Session &session, std::chrono:
             co_await corosio::delay(10ms);
         }
         if (!done) {
+            stop.request_stop();
+            co_await corosio::delay(std::chrono::milliseconds{20});
             context.stop();
         }
     };
-    capy::run_async(context.get_executor())(body());
+    capy::run_async(context.get_executor(), stop.get_token())(body());
     capy::run_async(context.get_executor())(watchdog());
     context.run();
     return done;
@@ -604,6 +607,7 @@ TEST_CASE("HTTP/2: a failed WebSocket upgrade resets only its stream", "[parity]
     corosio::io_context context{1};
     bool got_ok = false;
     bool done = false;
+    std::stop_source stop;
     auto driver = [&]() -> capy::task<> {
         co_await corosio::delay(150ms); // let the upgrade deadline fire
         gate->store(true);              // flush the queued 200 + RST
@@ -618,11 +622,13 @@ TEST_CASE("HTTP/2: a failed WebSocket upgrade resets only its stream", "[parity]
         co_await corosio::delay(300ms);
         got_ok = data_frame_on_stream(*out, 3, "ok");
         done = true;
+        stop.request_stop();
+        co_await corosio::delay(std::chrono::milliseconds{20});
         context.stop();
     };
     auto session = [&]() -> capy::task<> { co_await h2::session(std::move(stream), router, limits, "peer", context); };
     capy::run_async(context.get_executor())(driver());
-    capy::run_async(context.get_executor())(session());
+    capy::run_async(context.get_executor(), stop.get_token())(session());
     context.run();
 
     const int rst = rst_code_on_stream(*out, 1);

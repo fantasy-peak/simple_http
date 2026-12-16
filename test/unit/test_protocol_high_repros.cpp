@@ -327,11 +327,13 @@ TEST_CASE("repro H-07: h2 cancel of a fully written request sends RST_STREAM", "
         result = ec;
         co_return;
     };
-    auto watcher = [&]() -> capy::task<> {
+    auto watcher = [&, session]() -> capy::task<> {
         while (!has_headers_on(*out, 1, h2::kH2ClientPreface.size())) {
             co_await corosio::delay(std::chrono::milliseconds{1});
         }
         stop.request_stop();
+        co_await corosio::delay(std::chrono::milliseconds{20});
+        session->close();
         co_await corosio::delay(std::chrono::milliseconds{20});
         context.stop();
         co_return;

@@ -86,6 +86,7 @@ bool h2_has_goaway(std::string_view out, std::uint32_t error_code) {
 // returning false when the watchdog had to stop the context (i.e. it hung).
 template <class Body> bool run_with_watchdog(corosio::io_context &context, Body body, std::chrono::milliseconds limit) {
     bool done = false;
+    std::stop_source stop;
     auto runner = [&]() -> capy::task<> {
         co_await body();
         done = true;
@@ -93,10 +94,12 @@ template <class Body> bool run_with_watchdog(corosio::io_context &context, Body 
     auto watchdog = [&]() -> capy::task<> {
         co_await corosio::delay(limit);
         if (!done) {
+            stop.request_stop();
+            co_await corosio::delay(std::chrono::milliseconds{20});
             context.stop();
         }
     };
-    capy::run_async(context.get_executor())(runner());
+    capy::run_async(context.get_executor(), stop.get_token())(runner());
     capy::run_async(context.get_executor())(watchdog());
     context.run();
     return done;

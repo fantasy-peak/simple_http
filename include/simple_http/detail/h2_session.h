@@ -659,6 +659,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         // The writer and pump must observe the session's cancellation, or a
         // stopped server leaves them parked on the connection.
         const std::stop_token token = co_await capy::this_coro::stop_token;
+        m_handler_stop = token;
         m_deadlines = std::make_shared<DeadlineQueue>(m_context);
         m_deadlines->start();
         // DeadlineQueue::run() holds a self-reference, so an abandoned session
@@ -1926,7 +1927,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             while (!self->m_dispatch.empty()) {
                 std::shared_ptr<H2Stream> stream = std::move(self->m_dispatch.front());
                 self->m_dispatch.pop_front();
-                capy::run_async(self->m_context.get_executor())(run_stream(self, std::move(stream)));
+                capy::run_async(self->m_context.get_executor(),
+                                self->m_handler_stop)(run_stream(self, std::move(stream)));
             }
             if (self->m_closing) {
                 co_return;
@@ -2497,6 +2499,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     capy::async_event m_out_space;
     capy::async_event m_idle;
     std::shared_ptr<DeadlineQueue> m_deadlines;
+    // Session cancellation reaches dispatched handlers so a stopping server
+    // does not leave their coroutine frames and stream state behind.
+    std::stop_token m_handler_stop;
     Deadline m_idle_deadline;
     std::uint64_t m_idle_timer = 0; // DeadlineQueue handle
     // net/http's fixed firstSettingsTimeout (2s): the first frame must be

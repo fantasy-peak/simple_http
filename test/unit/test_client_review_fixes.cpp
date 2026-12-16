@@ -527,11 +527,13 @@ TEST_CASE("client: h2 writes RST_STREAM(CANCEL) on cancellation", "[review][clie
         result = ec;
         co_return;
     };
-    auto watcher = [&]() -> capy::task<> {
+    auto watcher = [&, session]() -> capy::task<> {
         while (out->size() < 40000) {
             co_await corosio::delay(std::chrono::milliseconds{1});
         }
         stop.request_stop();
+        co_await corosio::delay(std::chrono::milliseconds{20});
+        session->close();
         co_await corosio::delay(std::chrono::milliseconds{20});
         context.stop();
         co_return;
