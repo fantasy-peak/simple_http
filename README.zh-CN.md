@@ -226,7 +226,9 @@ server.router().route({simple_http::Method::Get, simple_http::Method::Connect}, 
 升级是 `Response` 的能力，不是路由类型：h1 升级的 method 是 `Get`，h2 RFC 8441
 extended CONNECT 是 `Connect`，两者都置 `is_websocket()`。
 `WebSocketUpgrade::prepare` 只校验、不写 wire；`PreparedUpgrade::accept_tunnel`
-返回字节透明的 `TunnelStream` 供反代使用。`make_websocket_reverse_proxy(target)` 是普通 `Handler`。
+返回字节透明的 `TunnelStream` 供反代使用。`make_websocket_reverse_proxy(target)` 是普通 `Handler`；
+`WebSocketReverseProxyTarget::handshake_timeout` 约束 TCP 连接后的 TLS 握手、
+upgrade 请求与响应以及拒绝响应体读取，`idle_timeout` 是任一方向流量都会刷新的隧道级空闲预算。
 
 客户端：
 

@@ -565,7 +565,8 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   响应 cap 64 MiB）；WebSocket 用
   `make_websocket_reverse_proxy(WebSocketReverseProxyTarget{...})`，走字节透明
   tunnel，带 `guard`、`rewrite_path`、`preserve_host`、
-  `preserve_inbound_forwarding`。
+  `preserve_inbound_forwarding`；`handshake_timeout` 约束拨号后的 TLS 握手、
+  upgrade 写、响应头和拒绝响应体读取，`idle_timeout` 是隧道双向活动刷新预算。
 - 会话/安全：`MemorySessionStore` + `middleware::session`；`middleware::csrf`；
   `jwt` / `jwks` / `jwks_fetch`（HS256/RS256/ES256，JWKS 可选）；
   `TokenBucket` / `RateLimiter` + `middleware::rate_limit`。

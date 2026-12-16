@@ -238,7 +238,10 @@ Upgrade is a `Response` capability, not a route type: an h1 upgrade has method
 `is_websocket()`. `WebSocketUpgrade::prepare` validates without writing the
 wire; `PreparedUpgrade::accept_tunnel` returns a byte-transparent
 `TunnelStream` for reverse proxies. `make_websocket_reverse_proxy(target)` is an ordinary
-`Handler`.
+`Handler`; `WebSocketReverseProxyTarget::handshake_timeout` bounds the TLS
+handshake, upgrade request/response and refusal body after TCP connect, and
+`idle_timeout` is a tunnel-wide inactivity budget reset by traffic in either
+direction.
 
 Client side:
 
