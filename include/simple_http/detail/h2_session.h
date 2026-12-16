@@ -207,6 +207,12 @@ struct H2Stream {
     // cancels the Request so handlers observe cancellation rather than run as
     // if nothing happened.
     bool cancel_before_dispatch = false;
+    // A short Content-Length body is reported through body reads. The protocol
+    // reset is emitted after the handler returns only if it observed the body
+    // error; a handler that never reads its body can still answer normally
+    // (Go's http2 server behavior).
+    bool short_body_error = false;
+    bool body_read = false;
     bool local_end = false;
     bool head_sent = false; // response HEADERS has been queued
     bool websocket = false; // RFC 8441 extended CONNECT with :protocol websocket
@@ -1264,7 +1270,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             it->second->trailers->add(field.name, field.value);
         }
         if (!it->second->end_remote()) {
-            (void)co_await reset_stream(id, H2_PROTOCOL_ERROR);
+            it->second->short_body_error = true;
         }
         co_return true;
     }
@@ -1657,7 +1663,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             }
         }
         if ((frame.flags & H2_FLAG_END_STREAM) != 0 && !stream.end_remote()) {
-            (void)co_await reset_stream(stream.id, H2_PROTOCOL_ERROR);
+            stream.short_body_error = true;
         }
     }
 
@@ -1854,7 +1860,12 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 
     capy::task<void> dispatch_stream(std::shared_ptr<H2Stream> stream) {
         auto queue = stream->body;
-        Body body([queue]() -> capy::task<Result<ReadResult>> { co_return co_await queue->pop(); }, stream->trailers);
+        Body body(
+            [queue, stream]() -> capy::task<Result<ReadResult>> {
+                stream->body_read = true;
+                co_return co_await queue->pop();
+            },
+            stream->trailers);
         Request request(stream->method, stream->method_token, Version::Http2, stream->target,
                         std::move(stream->headers), std::move(body), m_peer, true, m_secure, &m_context,
                         m_router.state_ptr());
@@ -1919,6 +1930,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         // the stream so a half-closed peer is not left waiting.
         if (!stream->reset && stream->websocket && !stream->local_end) {
             (void)co_await send_response_data(stream->id, {}, true);
+        }
+        // A handler that read the short body has observed the protocol error;
+        // reset the stream after its response, matching Go's stream error.
+        if (stream->short_body_error && stream->body_read && !stream->reset) {
+            (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
         }
     }
 
