@@ -169,23 +169,19 @@ capy::task<> plain_session(Stream stream, Router &router, const TcpListenerConfi
     }
 }
 
-// A positive value is an explicit override; zero derives Go's minimum positive
-// listener budget; a negative value disables the deadline.
+// Positive: explicit override; zero: derive from listener limits; negative: disabled.
 inline std::chrono::milliseconds effective_handshake_timeout(const TlsConfig &tls, const H1Limits &limits) noexcept {
     if (tls.handshake_timeout.count() > 0) {
         return tls.handshake_timeout;
     }
-    if (tls.handshake_timeout.count() == 0) {
-        return limits.effective_tls_handshake_timeout();
-    }
-    return std::chrono::milliseconds{0};
+    return tls.handshake_timeout.count() == 0 ? limits.effective_tls_handshake_timeout() : std::chrono::milliseconds{0};
 }
 
 inline capy::task<> tls_session(corosio::tcp_socket socket, const corosio::tls_context &context, Router &router,
                                 const TcpListenerConfig &config, std::string peer, corosio::io_context &io_context) {
     corosio::openssl_stream tls(std::move(socket), context);
-    Error ec{};
     const auto handshake_timeout = effective_handshake_timeout(*config.tls, config.h1_limits);
+    Error ec{};
     if (handshake_timeout.count() > 0) {
         auto [handshake_ec] = co_await corosio::timeout(tls.handshake(corosio::tls_role::server), handshake_timeout);
         ec = handshake_ec;
@@ -205,14 +201,41 @@ inline capy::task<> tls_session(corosio::tcp_socket socket, const corosio::tls_c
     }
 }
 
-inline capy::task<> counted_session(capy::task<> session, ServerRuntime *runtime,
-                                    std::atomic<std::size_t> *listener_active) {
+// Route an accepted connection to the listener's configured protocol stack.
+inline capy::task<> dispatch_session(corosio::tcp_socket peer, Router &router, const ListenerRuntime &listener,
+                                     std::string peer_text, corosio::io_context &context) {
+    const auto &config = listener.config;
+    if (listener.tls != nullptr) {
+        co_await tls_session(std::move(peer), *listener.tls, router, config, std::move(peer_text), context);
+        co_return;
+    }
+    switch (config.plaintext) {
+    case PlaintextProtocols::Http2:
+        co_await h2::session(std::move(peer), router, config.h2_limits, std::move(peer_text), context);
+        break;
+    case PlaintextProtocols::Both:
+        co_await plain_session(std::move(peer), router, config, std::move(peer_text), context);
+        break;
+    case PlaintextProtocols::Http1WithH2cUpgrade:
+        co_await h1::session(std::move(peer), router, config.h1_limits, std::move(peer_text), {}, false,
+                             h1::H2cUpgradeConfig{config.h2_limits, &context}, &context);
+        break;
+    case PlaintextProtocols::Http1:
+    default:
+        co_await h1::session(std::move(peer), router, config.h1_limits, std::move(peer_text), {}, false, std::nullopt,
+                             &context);
+        break;
+    }
+}
+
+inline capy::task<> counted_session(capy::task<> session, ServerRuntime &runtime,
+                                    std::atomic<std::size_t> &listener_active) {
     struct Guard {
-        ServerRuntime *runtime;
-        std::atomic<std::size_t> *listener_active;
+        ServerRuntime &runtime;
+        std::atomic<std::size_t> &listener_active;
         ~Guard() {
-            runtime->active_connections.fetch_sub(1, std::memory_order_relaxed);
-            listener_active->fetch_sub(1, std::memory_order_relaxed);
+            runtime.active_connections.fetch_sub(1, std::memory_order_relaxed);
+            listener_active.fetch_sub(1, std::memory_order_relaxed);
         }
     } guard{runtime, listener_active};
     co_await std::move(session);
@@ -221,6 +244,7 @@ inline capy::task<> counted_session(capy::task<> session, ServerRuntime *runtime
 inline capy::task<> accept_loop(corosio::io_context &context, corosio::tcp_acceptor &acceptor,
                                 ListenerRuntime &listener, Router &router, ServerRuntime &runtime) {
     const std::stop_token token = runtime.stop.get_token();
+    const auto executor = context.get_executor();
     for (;;) {
         auto [ec, peer] = co_await acceptor.accept();
         if (ec) {
@@ -241,43 +265,12 @@ inline capy::task<> accept_loop(corosio::io_context &context, corosio::tcp_accep
         if (listener.config.socket_setup) {
             listener.config.socket_setup(peer);
         }
-        std::string peer_text = h1::detail::peer_string(peer);
+        auto peer_text = h1::detail::peer_string(peer);
         runtime.active_connections.fetch_add(1, std::memory_order_relaxed);
         listener.active->fetch_add(1, std::memory_order_relaxed);
-
-        const auto executor = context.get_executor();
-        if (listener.tls != nullptr) {
-            capy::run_async(executor, token)(counted_session(
-                tls_session(std::move(peer), *listener.tls, router, listener.config, std::move(peer_text), context),
-                &runtime, listener.active.get()));
-            continue;
-        }
-        switch (listener.config.plaintext) {
-        case PlaintextProtocols::Http2:
-            capy::run_async(executor, token)(counted_session(
-                h2::session(std::move(peer), router, listener.config.h2_limits, std::move(peer_text), context),
-                &runtime, listener.active.get()));
-            break;
-        case PlaintextProtocols::Both:
-            capy::run_async(executor, token)(
-                counted_session(plain_session(std::move(peer), router, listener.config, std::move(peer_text), context),
-                                &runtime, listener.active.get()));
-            break;
-        case PlaintextProtocols::Http1WithH2cUpgrade:
-            // By value: the coroutine frame must own it across suspension.
-            capy::run_async(executor, token)(counted_session(
-                h1::session(std::move(peer), router, listener.config.h1_limits, std::move(peer_text), {}, false,
-                            h1::H2cUpgradeConfig{listener.config.h2_limits, &context}, &context),
-                &runtime, listener.active.get()));
-            break;
-        case PlaintextProtocols::Http1:
-        default:
-            capy::run_async(executor,
-                            token)(counted_session(h1::session(std::move(peer), router, listener.config.h1_limits,
-                                                               std::move(peer_text), {}, false, std::nullopt, &context),
-                                                   &runtime, listener.active.get()));
-            break;
-        }
+        capy::run_async(executor, token)(
+            counted_session(dispatch_session(std::move(peer), router, listener, std::move(peer_text), context), runtime,
+                            *listener.active));
     }
 }
 
@@ -310,22 +303,11 @@ class Server {
         }
         try {
             build_listeners();
-            for (auto &listener : m_listeners) {
-                if (listener.config.tls.has_value()) {
-                    listener.tls = std::make_shared<corosio::tls_context>();
-                    if (auto ec = configure_tls(*listener.config.tls, *listener.tls)) {
-                        m_listeners.clear();
-                        return ec;
-                    }
-                }
+            if (auto ec = init_listener_tls()) {
+                return ec;
             }
+            reset_runtime();
 
-            m_workers.clear();
-            m_runtime.active_connections.store(0, std::memory_order_relaxed);
-            m_runtime.active_requests.store(0, std::memory_order_relaxed);
-            m_runtime.draining.store(false, std::memory_order_relaxed);
-            m_runtime.stop = std::stop_source{};
-            m_router.set_request_counter(&m_runtime.active_requests);
             corosio::io_context_options worker_options;
             worker_options.thread_pool_size = std::max(1U, m_config.thread_pool_size);
             const unsigned count = std::max(1U, m_config.worker_threads);
@@ -341,29 +323,15 @@ class Server {
                 worker->acceptors.resize(m_listeners.size());
                 for (std::size_t li = 0; li < m_listeners.size(); ++li) {
                     auto &listener = m_listeners[li];
-                    corosio::endpoint endpoint = listener.config.listen;
+                    auto endpoint = listener.config.listen;
                     if (index != 0 && listener.bound_port != 0) {
                         endpoint = corosio::endpoint(endpoint.address(), listener.bound_port);
                     }
                     auto &acceptor = worker->acceptors[li];
-                    if (count == 1) {
-                        acceptor.emplace(worker->context, endpoint);
-                    } else {
-                        acceptor.emplace(worker->context);
-                        const corosio::family family = endpoint.is_v4() ? corosio::family::v4 : corosio::family::v6;
-                        if (auto ec = acceptor->open(family)) {
-                            cleanup_workers();
-                            return ec;
-                        }
-                        (void)acceptor->set_option(corosio::socket_option::reuse_port{true});
-                        if (auto ec = acceptor->bind(endpoint)) {
-                            cleanup_workers();
-                            return ec;
-                        }
-                        if (auto ec = acceptor->listen(128)) {
-                            cleanup_workers();
-                            return ec;
-                        }
+                    acceptor.emplace(worker->context);
+                    if (auto ec = open_acceptor(*acceptor, endpoint, count > 1)) {
+                        cleanup_workers();
+                        return ec;
                     }
                     if (listener.config.listener_setup) {
                         listener.config.listener_setup(*acceptor);
@@ -400,13 +368,8 @@ class Server {
             return;
         }
         // A handler may call stop(); joining its own thread would terminate.
-        // Request the stop and let the owning thread finish the teardown.
         if (on_worker_thread()) {
-            m_runtime.draining.store(true, std::memory_order_relaxed);
-            m_runtime.stop.request_stop();
-            for (auto &worker : m_workers) {
-                worker->context.stop();
-            }
+            request_worker_stop();
             SIMPLE_HTTP_ERROR_LOG("Server::stop() from a worker thread; deferring shutdown");
             return;
         }
@@ -414,29 +377,16 @@ class Server {
         m_runtime.draining.store(true, std::memory_order_relaxed);
         // In-flight requests get the full grace period; then idle keep-alive
         // sessions are cancelled so their coroutine frames are released.
-        const auto deadline = std::chrono::steady_clock::now() + m_config.shutdown_grace;
-        while (m_runtime.active_requests.load(std::memory_order_relaxed) != 0 &&
-               std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds{2});
-        }
+        wait_until([this] { return m_runtime.active_requests.load(std::memory_order_relaxed) == 0; },
+                   std::chrono::steady_clock::now() + m_config.shutdown_grace);
         m_runtime.stop.request_stop();
-        const auto drain_deadline =
-            std::chrono::steady_clock::now() + std::min(m_config.shutdown_grace, std::chrono::milliseconds{500});
-        while (m_runtime.active_connections.load(std::memory_order_relaxed) != 0 &&
-               std::chrono::steady_clock::now() < drain_deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds{2});
-        }
+        wait_until([this] { return m_runtime.active_connections.load(std::memory_order_relaxed) == 0; },
+                   std::chrono::steady_clock::now() +
+                       std::min(m_config.shutdown_grace, std::chrono::milliseconds{500}));
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
         shutdown_quic();
 #endif
-        for (auto &worker : m_workers) {
-            worker->context.stop();
-        }
-        for (auto &worker : m_workers) {
-            if (worker->thread.joinable()) {
-                worker->thread.join();
-            }
-        }
+        stop_workers();
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
         cleanup_quic();
 #endif
@@ -483,7 +433,7 @@ class Server {
     // The bound HTTP/3 UDP port, or 0 when no QUIC listener is running.
     [[nodiscard]] std::uint16_t quic_port() const noexcept {
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
-        return m_quic_endpoints.empty() ? 0 : m_quic_endpoints.front()->port();
+        return m_quic.endpoints.empty() ? 0 : m_quic.endpoints.front()->port();
 #else
         return 0;
 #endif
@@ -628,14 +578,72 @@ class Server {
         return nullptr;
     }
 
-    void cleanup_workers() noexcept {
+    [[nodiscard]] static Error open_acceptor(corosio::tcp_acceptor &acceptor, corosio::endpoint endpoint,
+                                             bool shared_port) {
+        const auto family = endpoint.is_v4() ? corosio::family::v4 : corosio::family::v6;
+        if (auto ec = acceptor.open(family)) {
+            return ec;
+        }
+        (void)acceptor.set_option(corosio::socket_option::reuse_address{true});
+        if (shared_port) {
+            (void)acceptor.set_option(corosio::socket_option::reuse_port{true});
+        }
+        if (auto ec = acceptor.bind(endpoint)) {
+            return ec;
+        }
+        return acceptor.listen(128);
+    }
+
+    [[nodiscard]] Error init_listener_tls() {
+        for (auto &listener : m_listeners) {
+            if (!listener.config.tls.has_value()) {
+                continue;
+            }
+            listener.tls = std::make_shared<corosio::tls_context>();
+            if (auto ec = configure_tls(*listener.config.tls, *listener.tls)) {
+                m_listeners.clear();
+                return ec;
+            }
+        }
+        return Error{};
+    }
+
+    void reset_runtime() {
+        m_workers.clear();
+        m_runtime.active_connections.store(0, std::memory_order_relaxed);
+        m_runtime.active_requests.store(0, std::memory_order_relaxed);
+        m_runtime.draining.store(false, std::memory_order_relaxed);
+        m_runtime.stop = std::stop_source{};
+        m_router.set_request_counter(&m_runtime.active_requests);
+    }
+
+    void request_worker_stop() noexcept {
+        m_runtime.draining.store(true, std::memory_order_relaxed);
+        m_runtime.stop.request_stop();
         for (auto &worker : m_workers) {
             worker->context.stop();
+        }
+    }
+
+    void stop_workers() noexcept {
+        request_worker_stop();
+        for (auto &worker : m_workers) {
             if (worker->thread.joinable()) {
                 worker->thread.join();
             }
         }
+    }
+
+    void cleanup_workers() noexcept {
+        stop_workers();
         m_workers.clear();
+    }
+
+    template <typename Predicate>
+    static void wait_until(Predicate &&predicate, std::chrono::steady_clock::time_point deadline) {
+        while (!predicate() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        }
     }
 
     [[nodiscard]] static Error configure_tls(const TlsConfig &config, corosio::tls_context &tls) {
@@ -711,6 +719,16 @@ class Server {
     }
 
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
+    struct QuicState {
+        H3Limits limits{};
+        std::shared_ptr<quic::QuicTlsContext> tls;
+        std::shared_ptr<quic::SharedCidRegistry<quic::QuicConnection>> cids;
+        std::vector<std::shared_ptr<quic::QuicEndpoint>> endpoints;
+        std::array<std::uint8_t, 32> secret{};
+        std::shared_ptr<std::atomic<std::size_t>> active;
+        std::shared_ptr<std::atomic<std::size_t>> global_active;
+    };
+
     [[nodiscard]] Error configure_quic() {
         if (!m_config.quic.enable) {
             return Error{};
@@ -726,30 +744,30 @@ class Server {
             early.validate_ticket_appdata = [settings](std::string_view ticket) {
                 return h3::ticket_settings_compatible_for_zero_rtt(ticket, settings);
             };
-            m_quic_tls = std::make_shared<quic::QuicTlsContext>(m_config.quic.tls, std::move(early));
+            m_quic.tls = std::make_shared<quic::QuicTlsContext>(m_config.quic.tls, std::move(early));
 
             quic::QuicEndpointConfig endpoint_config = m_config.quic.endpoint;
-            if (RAND_bytes(m_quic_secret.data(), static_cast<int>(m_quic_secret.size())) != 1) {
-                m_quic_tls.reset();
+            if (RAND_bytes(m_quic.secret.data(), static_cast<int>(m_quic.secret.size())) != 1) {
+                m_quic.tls.reset();
                 return make_error_code(std::errc::io_error);
             }
-            endpoint_config.shared_secret = m_quic_secret;
+            endpoint_config.shared_secret = m_quic.secret;
             endpoint_config.use_shared_secret = true;
-            m_quic_active = std::make_shared<std::atomic<std::size_t>>(0);
-            m_quic_global_active = std::make_shared<std::atomic<std::size_t>>(0);
-            endpoint_config.active = m_quic_active;
-            endpoint_config.global_active = m_quic_global_active;
-            m_quic_cids = std::make_shared<quic::SharedCidRegistry<quic::QuicConnection>>();
+            m_quic.active = std::make_shared<std::atomic<std::size_t>>(0);
+            m_quic.global_active = std::make_shared<std::atomic<std::size_t>>(0);
+            endpoint_config.active = m_quic.active;
+            endpoint_config.global_active = m_quic.global_active;
+            m_quic.cids = std::make_shared<quic::SharedCidRegistry<quic::QuicConnection>>();
 
             const auto serve = [this](std::shared_ptr<quic::QuicConnection> connection, std::function<void()> done) {
-                auto engine = std::make_shared<h3::H3Engine>(std::move(connection), m_quic_limits);
+                auto engine = std::make_shared<h3::H3Engine>(std::move(connection), m_quic.limits);
                 engine->run(m_router, std::move(done));
             };
 
             std::uint16_t port = m_config.quic.port;
             for (auto &worker : m_workers) {
-                auto endpoint = std::make_shared<quic::QuicEndpoint>(worker->context, m_quic_tls->native_handle(),
-                                                                     endpoint_config, serve, m_quic_cids);
+                auto endpoint = std::make_shared<quic::QuicEndpoint>(worker->context, m_quic.tls->native_handle(),
+                                                                     endpoint_config, serve, m_quic.cids);
                 const quic::Endpoint bind = quic::Endpoint::from(corosio::endpoint(corosio::ipv4_address::any(), port));
                 error_code ec;
                 if (!endpoint->open(bind, /*reuse_port=*/true, ec)) {
@@ -759,21 +777,21 @@ class Server {
                 if (port == 0) {
                     port = endpoint->port();
                 }
-                m_quic_endpoints.push_back(std::move(endpoint));
+                m_quic.endpoints.push_back(std::move(endpoint));
             }
 
             // The Alt-Svc value needs the bound port, so it is rendered only
             // after open(). Every engine created from here on copies it.
-            m_quic_limits = m_config.quic.h3_limits;
-            m_quic_limits.h3_alt_svc = m_config.quic.alt_svc;
-            m_quic_limits.h3_alt_svc_max_age = m_config.quic.alt_svc_max_age;
-            m_quic_limits.alt_svc = m_quic_limits.render_alt_svc(port);
+            m_quic.limits = m_config.quic.h3_limits;
+            m_quic.limits.h3_alt_svc = m_config.quic.alt_svc;
+            m_quic.limits.h3_alt_svc_max_age = m_config.quic.alt_svc_max_age;
+            m_quic.limits.alt_svc = m_quic.limits.render_alt_svc(port);
             // Every TCP listener advertises the QUIC endpoint, not just h3.
             for (auto &listener : m_listeners) {
-                listener.config.h1_limits.alt_svc = m_quic_limits.alt_svc;
-                listener.config.h2_limits.alt_svc = m_quic_limits.alt_svc;
+                listener.config.h1_limits.alt_svc = m_quic.limits.alt_svc;
+                listener.config.h2_limits.alt_svc = m_quic.limits.alt_svc;
             }
-            for (auto &endpoint : m_quic_endpoints) {
+            for (auto &endpoint : m_quic.endpoints) {
                 endpoint->start();
             }
             return Error{};
@@ -784,21 +802,21 @@ class Server {
     }
 
     void cleanup_quic() noexcept {
-        for (auto &endpoint : m_quic_endpoints) {
+        for (auto &endpoint : m_quic.endpoints) {
             endpoint->close();
         }
-        m_quic_endpoints.clear();
-        m_quic_cids.reset();
-        m_quic_tls.reset();
+        m_quic.endpoints.clear();
+        m_quic.cids.reset();
+        m_quic.tls.reset();
     }
 
     void shutdown_quic() noexcept {
-        for (std::size_t i = 0; i < m_quic_endpoints.size() && i < m_workers.size(); ++i) {
+        for (std::size_t i = 0; i < m_quic.endpoints.size() && i < m_workers.size(); ++i) {
             if (m_workers[i]->context.stopped()) {
                 continue;
             }
             auto done = std::make_shared<std::binary_semaphore>(0);
-            capy::run_async(m_workers[i]->context.get_executor())(shutdown_quic_endpoint(m_quic_endpoints[i], done));
+            capy::run_async(m_workers[i]->context.get_executor())(shutdown_quic_endpoint(m_quic.endpoints[i], done));
             (void)done->try_acquire_for(std::chrono::seconds(1));
         }
     }
@@ -819,13 +837,7 @@ class Server {
     std::vector<ListenerRuntime> m_listeners;
     Router m_router;
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
-    H3Limits m_quic_limits{};
-    std::shared_ptr<quic::QuicTlsContext> m_quic_tls;
-    std::shared_ptr<quic::SharedCidRegistry<quic::QuicConnection>> m_quic_cids;
-    std::vector<std::shared_ptr<quic::QuicEndpoint>> m_quic_endpoints;
-    std::array<std::uint8_t, 32> m_quic_secret{};
-    std::shared_ptr<std::atomic<std::size_t>> m_quic_active;
-    std::shared_ptr<std::atomic<std::size_t>> m_quic_global_active;
+    QuicState m_quic;
 #endif
     std::vector<std::unique_ptr<Worker>> m_workers;
     bool m_started = false;
