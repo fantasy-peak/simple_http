@@ -131,10 +131,19 @@ class CookieJar {
                 })) {
                 continue;
             }
-            m_cookies.erase(std::remove_if(m_cookies.begin(), m_cookies.end(), same_key), m_cookies.end());
+            const bool deleting = expired(incoming);
+            const bool replacing = std::any_of(m_cookies.begin(), m_cookies.end(), same_key);
             const std::size_t cookie_bytes =
                 incoming.name.size() + incoming.value.size() + incoming.domain.size() + incoming.path.size();
-            if (!expired(incoming) && cookie_bytes <= kMaxCookieBytes && m_cookies.size() < kMaxCookies) {
+            // Validate a new cookie before touching an existing entry: an
+            // oversized or over-cap new cookie must not delete the old one.
+            const bool store_ok =
+                !deleting && cookie_bytes <= kMaxCookieBytes && (replacing || m_cookies.size() < kMaxCookies);
+            if (!deleting && !store_ok) {
+                continue;
+            }
+            m_cookies.erase(std::remove_if(m_cookies.begin(), m_cookies.end(), same_key), m_cookies.end());
+            if (store_ok) {
                 m_cookies.push_back(std::move(*cookie));
             }
         }
@@ -327,6 +336,115 @@ class CookieJar {
         return false;
     }
 
+    // RFC 6265 §5.1.1 cookie-date parsing: flexible delimiters and the legacy
+    // two-digit-year forms, unlike the strict IMF-fixdate HTTP header parser.
+    static std::optional<std::int64_t> parse_cookie_date(std::string_view input) {
+        const auto is_delim = [](unsigned char c) noexcept {
+            return c == 0x09 || (c >= 0x20 && c <= 0x2F) || (c >= 0x3B && c <= 0x40) || (c >= 0x5B && c <= 0x60) ||
+                   (c >= 0x7B && c <= 0x7E);
+        };
+        const auto parse_digits = [](std::string_view text) -> std::optional<int> {
+            if (text.empty() || text.size() > 4) {
+                return std::nullopt;
+            }
+            int value = 0;
+            for (const char c : text) {
+                if (c < '0' || c > '9') {
+                    return std::nullopt;
+                }
+                value = value * 10 + (c - '0');
+            }
+            return value;
+        };
+        bool have_time = false;
+        bool have_day = false;
+        bool have_month = false;
+        bool have_year = false;
+        int hour = 0;
+        int minute = 0;
+        int second = 0;
+        int day = 0;
+        int month = 0;
+        int year = 0;
+        std::size_t pos = 0;
+        while (pos < input.size()) {
+            while (pos < input.size() && is_delim(static_cast<unsigned char>(input[pos]))) {
+                ++pos;
+            }
+            if (pos >= input.size()) {
+                break;
+            }
+            const std::size_t start = pos;
+            while (pos < input.size() && !is_delim(static_cast<unsigned char>(input[pos]))) {
+                ++pos;
+            }
+            const std::string_view token = input.substr(start, pos - start);
+            if (!have_time && token.find(':') != std::string_view::npos) {
+                const std::size_t c1 = token.find(':');
+                const std::size_t c2 = token.find(':', c1 + 1);
+                if (c2 == std::string_view::npos || token.find(':', c2 + 1) != std::string_view::npos) {
+                    continue;
+                }
+                const auto h = parse_digits(token.substr(0, c1));
+                const auto m = parse_digits(token.substr(c1 + 1, c2 - c1 - 1));
+                const auto s = parse_digits(token.substr(c2 + 1));
+                if (h && m && s && *h >= 0 && *h <= 23 && *m >= 0 && *m <= 59 && *s >= 0 && *s <= 59) {
+                    hour = *h;
+                    minute = *m;
+                    second = *s;
+                    have_time = true;
+                }
+                continue;
+            }
+            if (const auto digits = parse_digits(token)) {
+                if (!have_day && token.size() <= 2) {
+                    if (*digits >= 1 && *digits <= 31) {
+                        day = *digits;
+                        have_day = true;
+                    }
+                    continue;
+                }
+                if (!have_year) {
+                    if (token.size() <= 2) {
+                        year = *digits <= 69 ? 2000 + *digits : 1900 + *digits;
+                    } else if (*digits >= 1601) {
+                        year = *digits;
+                    }
+                    if (*digits >= 1601 || token.size() <= 2) {
+                        have_year = true;
+                    }
+                    continue;
+                }
+                continue;
+            }
+            if (!have_month && token.size() >= 3) {
+                for (int i = 0; i < 12; ++i) {
+                    if (iequals_ci(token.substr(0, 3), detail::kMonths[i])) {
+                        month = i + 1;
+                        have_month = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!have_time || !have_day || !have_month || !have_year || year < 1601 || year > 9999) {
+            return std::nullopt;
+        }
+        // Validate the calendar day via the civil-date round trip.
+        const std::int64_t y = static_cast<std::int64_t>(year) - (month <= 2 ? 1 : 0);
+        const std::int64_t era = (y >= 0 ? y : y - 399) / 400;
+        const unsigned yoe = static_cast<unsigned>(y - era * 400);
+        const unsigned doy =
+            (153u * static_cast<unsigned>(month + (month > 2 ? -3 : 9)) + 2u) / 5u + static_cast<unsigned>(day - 1);
+        const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+        const std::int64_t days = era * 146097 + static_cast<std::int64_t>(doe) - 719468;
+        const auto back = detail::civil_from_days(days);
+        if (back.year != year || static_cast<int>(back.month) != month || static_cast<int>(back.day) != day) {
+            return std::nullopt;
+        }
+        return days * 86400 + hour * 3600 + minute * 60 + second;
+    }
+
     // Parses one "name=value; Domain=...; ..." header against the request URL
     // that produced it (defaults: host-only, path = the request's directory).
 
@@ -387,7 +505,7 @@ class CookieJar {
                 }
             } else if (iequals_ci(key, "expires")) {
                 if (!max_age_seen) {
-                    if (const auto unix = parse_http_date(val)) {
+                    if (const auto unix = parse_cookie_date(val)) {
                         out.expires = *unix;
                     }
                 }

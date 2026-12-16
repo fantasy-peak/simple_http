@@ -43,6 +43,9 @@ inline constexpr std::uint64_t kOutLowWatermark = 256u << 10; // 256 KiB: wake i
 
 // Bounded request-body queue depth, in frames.
 inline constexpr std::size_t kBodyQueueFrames = 16;
+// Bound frames paused behind the ByteQueue so tiny DATA frames cannot amplify
+// the byte-oriented flow-control window into unbounded queue overhead.
+inline constexpr std::size_t kMaxPausedBodyFrames = 1024;
 
 struct H3Stream {
     // --- request head -------------------------------------------------------

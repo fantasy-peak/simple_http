@@ -21,6 +21,9 @@ namespace detail {
 // `inet_pton` needs a NUL-terminated string; copy into a stack buffer so an
 // address check does not allocate on every call.
 inline bool inet_pton_view(int family, std::string_view text, void *out) noexcept {
+    if (text.find('\0') != std::string_view::npos) {
+        return false;
+    }
     std::array<char, INET6_ADDRSTRLEN> buffer{};
     if (text.size() >= buffer.size()) {
         return false;

@@ -41,7 +41,7 @@ inline std::string render_sse_event(std::string_view data, std::string_view even
         frame += "data: \n";
     } else {
         std::size_t pos = 0;
-        while (pos < data.size()) {
+        do {
             std::size_t end = pos;
             while (end < data.size() && data[end] != '\n' && data[end] != '\r') {
                 ++end;
@@ -56,7 +56,7 @@ inline std::string render_sse_event(std::string_view data, std::string_view even
                 ++end;
             }
             pos = end + 1;
-        }
+        } while (pos < data.size() || (pos == data.size() && (data.back() == '\n' || data.back() == '\r')));
     }
     frame += '\n';
     return frame;

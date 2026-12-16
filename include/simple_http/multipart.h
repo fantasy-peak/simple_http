@@ -58,6 +58,23 @@ inline bool valid_boundary_token(std::string_view value) noexcept {
     return true;
 }
 
+// A quoted boundary may hold interior SP (RFC 2046 bchars) but still not
+// end in one or exceed the 70-character limit.
+inline bool valid_quoted_boundary(std::string_view value) noexcept {
+    constexpr std::string_view kAllowedPunctuation = "'()+_,-./:=?";
+    if (value.empty() || value.size() > 70 || value.back() == ' ') {
+        return false;
+    }
+    for (const unsigned char c : value) {
+        if (std::isalnum(c) != 0 || c == ' ' ||
+            kAllowedPunctuation.find(static_cast<char>(c)) != std::string_view::npos) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 inline std::string unquote(std::string_view s) {
     if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
         // A quoted-string may escape the quote and the backslash itself.
@@ -145,44 +162,75 @@ inline void parse_part_head(std::string_view head, MultipartPart &part) {
 // Extracts `boundary="..."` from "multipart/form-data; boundary=...". A missing,
 // empty or control-byte-containing boundary is rejected (RFC 7578 §4.1).
 inline std::optional<std::string> multipart_boundary(std::string_view content_type) {
-    std::size_t pos = 0;
-    for (;;) {
-        const std::size_t eq = content_type.find('=', pos);
-        if (eq == std::string_view::npos) {
-            return std::nullopt;
+    const std::size_t first_semi = content_type.find(';');
+    if (first_semi == std::string_view::npos) {
+        return std::nullopt;
+    }
+    std::size_t pos = first_semi + 1;
+    while (pos < content_type.size()) {
+        while (pos < content_type.size() &&
+               (content_type[pos] == ';' || content_type[pos] == ' ' || content_type[pos] == '\t')) {
+            ++pos;
         }
-        std::size_t name_start = eq;
-        while (name_start > pos && content_type[name_start - 1] != ';' && content_type[name_start - 1] != ' ' &&
-               content_type[name_start - 1] != '\t') {
-            --name_start;
+        if (pos >= content_type.size()) {
+            break;
         }
-        std::string_view name = content_type.substr(name_start, eq - name_start);
-        while (!name.empty() && (name.front() == ' ' || name.front() == '\t' || name.front() == ';')) {
-            name.remove_prefix(1);
+        const std::size_t name_start = pos;
+        while (pos < content_type.size() && content_type[pos] != '=' && content_type[pos] != ';') {
+            ++pos;
         }
-        std::string_view value = content_type.substr(eq + 1);
-        while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
-            value.remove_prefix(1);
+        const std::string_view name = trim_ows(content_type.substr(name_start, pos - name_start));
+        if (pos >= content_type.size() || content_type[pos] == ';') {
+            continue;
         }
-        if (iequals_ci(name, "boundary")) {
-            std::string out;
-            if (!value.empty() && value.front() == '"') {
-                value.remove_prefix(1);
-                const std::size_t quote = value.find('"');
-                out.append(value.substr(0, quote == std::string_view::npos ? value.size() : quote));
-            } else {
-                const std::size_t semi = value.find(';');
-                const std::string_view raw = value.substr(0, semi == std::string_view::npos ? value.size() : semi);
-                const std::string_view trimmed = trim_ows(raw);
-                out.append(trimmed.data(), trimmed.size());
+        ++pos; // consume '='
+        while (pos < content_type.size() && (content_type[pos] == ' ' || content_type[pos] == '\t')) {
+            ++pos;
+        }
+        std::string value;
+        const bool quoted = pos < content_type.size() && content_type[pos] == '"';
+        if (quoted) {
+            ++pos;
+            bool closed = false;
+            while (pos < content_type.size()) {
+                const char c = content_type[pos++];
+                if (c == '\\' && pos < content_type.size()) {
+                    value.push_back(content_type[pos++]);
+                    continue;
+                }
+                if (c == '"') {
+                    closed = true;
+                    break;
+                }
+                value.push_back(c);
             }
-            if (out.empty() || !multipart_detail::valid_param(out)) {
+            if (!closed) {
                 return std::nullopt;
             }
-            return std::optional<std::string>{std::move(out)};
+            while (pos < content_type.size() && content_type[pos] != ';') {
+                if (content_type[pos] != ' ' && content_type[pos] != '\t') {
+                    return std::nullopt;
+                }
+                ++pos;
+            }
+        } else {
+            const std::size_t value_start = pos;
+            while (pos < content_type.size() && content_type[pos] != ';') {
+                ++pos;
+            }
+            const std::string_view trimmed = trim_ows(content_type.substr(value_start, pos - value_start));
+            value.assign(trimmed);
         }
-        pos = eq + 1;
+        if (iequals_ci(name, "boundary")) {
+            const bool valid =
+                quoted ? multipart_detail::valid_quoted_boundary(value) : multipart_detail::valid_boundary_token(value);
+            if (!valid) {
+                return std::nullopt;
+            }
+            return value;
+        }
     }
+    return std::nullopt;
 }
 
 // Parses `body` as multipart/form-data with `boundary` (raw token, no leading
@@ -202,13 +250,35 @@ inline std::optional<std::vector<MultipartPart>> parse_multipart(std::string_vie
         pos = 2;
     }
     const std::string break_delim = "\r\n" + delim;
+    const auto valid_delim_at = [&](std::size_t at) {
+        if (at + delim.size() > body.size() || body.substr(at, delim.size()) != delim) {
+            return false;
+        }
+        std::size_t tail = at + delim.size();
+        while (tail < body.size() && (body[tail] == ' ' || body[tail] == '\t')) {
+            ++tail;
+        }
+        return body.substr(tail, 2) == "\r\n" || body.substr(tail, 2) == "--";
+    };
     // RFC 2046 §5.1.1: an optional preamble may precede the first delimiter.
-    if (body.substr(pos, delim.size()) != delim) {
-        const std::size_t first = body.find(break_delim, pos);
-        if (first == std::string_view::npos) {
+    if (!valid_delim_at(pos)) {
+        std::size_t search = pos;
+        bool found = false;
+        while (search < body.size()) {
+            const std::size_t first = body.find(break_delim, search);
+            if (first == std::string_view::npos) {
+                break;
+            }
+            if (valid_delim_at(first + 2)) {
+                pos = first + 2;
+                found = true;
+                break;
+            }
+            search = first + 1;
+        }
+        if (!found) {
             return std::nullopt;
         }
-        pos = first + 2;
     }
 
     for (;;) {

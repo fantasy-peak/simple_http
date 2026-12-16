@@ -32,7 +32,11 @@ struct WebSocketReverseProxyTarget {
     // means "use the frontend path as-is".
     std::function<std::string(const Request &)> rewrite_target;
     std::chrono::milliseconds connect_timeout{10000};
-    // Per-message read budget on both tunnel legs (<= 0 disables it).
+    // Absolute budget for the TLS handshake, upgrade request write, response
+    // head and the refusal body read after TCP connect (<= 0 disables it).
+    std::chrono::milliseconds handshake_timeout{10000};
+    // Tunnel-wide inactivity budget (any traffic in either direction resets
+    // it; <= 0 disables it).
     std::chrono::milliseconds idle_timeout{120000};
 };
 

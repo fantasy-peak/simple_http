@@ -211,6 +211,9 @@ struct RequestOptions {
     std::optional<int> max_redirects;
     // HTTP/3 only: offer cached resumption state as 0-RTT early data.
     bool allow_zero_rtt = false;
+    // Raw wire method token, for extension methods whose Method enum is
+    // Unknown. Empty uses to_string(method).
+    std::string method_token;
 };
 
 namespace detail {
@@ -495,8 +498,8 @@ inline bool valid_request_authority(std::string_view value) {
 inline Error build_h1_request(std::string &request, Method method, std::string_view path_query,
                               std::string_view authority, const Headers &headers, std::size_t body_size,
                               bool keep_alive, std::string_view absolute_target = {},
-                              std::string_view proxy_authorization = {}) {
-    const auto method_text = to_string(method);
+                              std::string_view proxy_authorization = {}, std::string_view method_token = {}) {
+    const auto method_text = method_token.empty() ? to_string(method) : method_token;
     if (!is_http_token(method_text)) {
         return make_error_code(std::errc::invalid_argument);
     }
@@ -622,7 +625,7 @@ capy::task<Result<ClientResponse>> exchange(Stream &stream, Method method, const
     std::string request;
     if (const auto build_ec =
             detail::build_h1_request(request, method, url.path_query, url.authority, headers, body.size(),
-                                     config.keep_alive, absolute_target, proxy_authorization)) {
+                                     config.keep_alive, absolute_target, proxy_authorization, options.method_token)) {
         co_return Result<ClientResponse>{build_ec, {}};
     }
     std::size_t written = 0;
@@ -846,9 +849,9 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
                     target = m_absolute_prefix + job->path_query;
                 }
                 std::string request;
-                if (const auto build_ec =
-                        build_h1_request(request, job->method, job->path_query, m_authority, job->headers,
-                                         job->body.size(), true, target, m_proxy_authorization)) {
+                if (const auto build_ec = build_h1_request(request, job->method, job->path_query, m_authority,
+                                                           job->headers, job->body.size(), true, target,
+                                                           m_proxy_authorization, job->options.method_token)) {
                     complete_job(build_ec);
                     continue;
                 }
@@ -1573,7 +1576,8 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
         co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
     }
     std::string block;
-    h2::hpack_append_literal(block, ":method", to_string(method));
+    h2::hpack_append_literal(block, ":method",
+                             options.method_token.empty() ? std::string{to_string(method)} : options.method_token);
     h2::hpack_append_literal(block, ":path", url.path_query);
     h2::hpack_append_literal(block, ":scheme", url.tls ? "https" : "http");
     h2::hpack_append_literal(block, ":authority", *authority);
@@ -2457,43 +2461,53 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
         }
         m_header_block.clear();
         if (!m_head_ready) {
-            std::optional<int> status;
+            int status = -1;
+            bool status_seen = false;
+            bool regular_seen = false;
             for (const auto &field : fields) {
-                if (field.name != ":status") {
+                if (field.name.empty()) {
+                    return make_error_code(std::errc::protocol_error);
+                }
+                if (field.name.front() == ':') {
+                    if (regular_seen || field.name != ":status" || status_seen) {
+                        return make_error_code(std::errc::protocol_error);
+                    }
+                    if (field.value.size() != 3) {
+                        return make_error_code(std::errc::protocol_error);
+                    }
+                    const auto parsed = parse_int(field.value);
+                    if (!parsed.has_value() || *parsed < 100 || *parsed > 999) {
+                        return make_error_code(std::errc::protocol_error);
+                    }
+                    status = *parsed;
+                    status_seen = true;
                     continue;
                 }
-                // Exactly three decimal digits, 100..999 (Go and the h1 parser
-                // accept codes outside 100..599).
-                if (field.value.size() != 3) {
-                    return make_error_code(std::errc::protocol_error);
-                }
-                status = parse_int(field.value);
-                if (!status.has_value() || *status < 100 || *status > 999) {
+                regular_seen = true;
+                if (!is_http_token(field.name) || contains_invalid_field_value(field.value) ||
+                    is_connection_specific_field(field.name) || field.name == field::te ||
+                    std::any_of(field.name.begin(), field.name.end(),
+                                [](unsigned char c) { return c >= 'A' && c <= 'Z'; })) {
                     return make_error_code(std::errc::protocol_error);
                 }
             }
-            if (!status.has_value()) {
+            if (!status_seen) {
                 return make_error_code(std::errc::protocol_error);
             }
-            if (*status == 101) {
+            if (status == 101) {
                 // 101 is an HTTP/1.1 status; RFC 9113 §8.1 forbids it in h2.
                 return make_error_code(std::errc::protocol_error);
             }
-            if (*status < 200) {
+            if (status < 200) {
                 // Informational (Early Hints, ...): discard and keep waiting.
                 return (frame.header.flags & h2::H2_FLAG_END_STREAM) != 0 ? make_error_code(std::errc::protocol_error)
                                                                           : Error{};
             }
-            m_head.status = *status;
+            m_head.status = status;
             m_head.version = Version::Http2;
             for (const auto &field : fields) {
                 if (field.name.empty() || field.name.front() == ':') {
                     continue;
-                }
-                if (!is_http_token(field.name) || contains_invalid_field_value(field.value) ||
-                    std::any_of(field.name.begin(), field.name.end(),
-                                [](unsigned char c) { return c >= 'A' && c <= 'Z'; })) {
-                    return make_error_code(std::errc::protocol_error);
                 }
                 m_head.headers.add(field.name, field.value);
             }
@@ -2501,6 +2515,9 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
             m_ready.set();
             m_body_allowed = h2_response_has_body(m_options.method, m_head.status);
             m_content_length = h2_response_content_length(m_head.headers);
+            if (m_head.headers.contains(field::content_length) && !m_content_length.has_value()) {
+                return make_error_code(std::errc::protocol_error);
+            }
             if ((frame.header.flags & h2::H2_FLAG_END_STREAM) != 0) {
                 end_response();
             }
@@ -2512,9 +2529,10 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
         }
         for (const auto &field : fields) {
             if (field.name.empty() || field.name.front() == ':' || !is_http_token(field.name) ||
-                contains_invalid_field_value(field.value) ||
-                std::any_of(field.name.begin(), field.name.end(),
-                            [](unsigned char c) { return c >= 'A' && c <= 'Z'; })) {
+                contains_invalid_field_value(field.value) || is_connection_specific_field(field.name) ||
+                field.name == field::te || std::any_of(field.name.begin(), field.name.end(), [](unsigned char c) {
+                    return c >= 'A' && c <= 'Z';
+                })) {
                 return make_error_code(std::errc::protocol_error);
             }
             m_trailer_bytes += field.name.size() + field.value.size();
@@ -2597,7 +2615,7 @@ h2c_upgrade_exchange(Stream &stream, Method method, const ParsedUrl &url, Header
     }
     std::string request;
     request.reserve(320);
-    request += to_string(method);
+    request += options.method_token.empty() ? std::string{to_string(method)} : options.method_token;
     request.push_back(' ');
     request += url.path_query;
     request += " HTTP/1.1\r\nhost: ";
@@ -3539,7 +3557,8 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         } cleanup{this, state->id};
 
         std::string block;
-        h2::hpack_append_literal(block, ":method", to_string(method));
+        h2::hpack_append_literal(block, ":method",
+                                 options.method_token.empty() ? std::string{to_string(method)} : options.method_token);
         h2::hpack_append_literal(block, ":path", path_query);
         h2::hpack_append_literal(block, ":scheme", m_scheme);
         h2::hpack_append_literal(block, ":authority", *authority);
@@ -3869,6 +3888,13 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
     }
 
     capy::task<void> read_loop(std::shared_ptr<H2ClientSession> self) {
+        // Do not consume server frames before the client preface and SETTINGS
+        // are on the wire (a request may also be waiting on m_ready before it
+        // registers its stream). wait_ready() observes start failures too.
+        if (const auto ready_ec = co_await wait_ready()) {
+            close();
+            co_return;
+        }
         for (;;) {
             if (m_closed) {
                 break;
@@ -3897,8 +3923,9 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                 break;
             }
         }
-        m_closed = true;
-        fail_all(make_error_code(std::errc::connection_reset));
+        // Wake every session-owned task (including control_writer parked on
+        // m_control_ready) before the read loop returns.
+        close();
         (void)self;
     }
 
@@ -4294,7 +4321,10 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         // the read loop free while a DATA upload holds the write lock.
         if (!payload.empty()) {
             enqueue_control(h2::H2FrameType::WindowUpdate, 0, 0, make_window_increment(payload.size()));
-            if (m_streams.find(frame.stream_id) != m_streams.end()) {
+            const auto stream_it = m_streams.find(frame.stream_id);
+            // A stream failed on this DATA frame is about to be reset; only the
+            // connection-level credit is needed (RFC 9113 §6.9).
+            if (stream_it != m_streams.end() && !stream_it->second->error) {
                 enqueue_control(h2::H2FrameType::WindowUpdate, 0, frame.stream_id,
                                 make_window_increment(payload.size()));
             }
@@ -4712,7 +4742,9 @@ class Client {
 
     capy::task<Result<ClientResponse>> send(Method method, std::string url, Headers headers, std::string body,
                                             RequestOptions options = {}) {
-        if (!is_http_token(to_string(method))) {
+        const std::string_view method_text =
+            options.method_token.empty() ? std::string_view{to_string(method)} : std::string_view{options.method_token};
+        if (!is_http_token(method_text)) {
             co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
         }
         // 0-RTT replays the request before the handshake, so only safe methods
@@ -4721,7 +4753,10 @@ class Client {
             options.allow_zero_rtt = true;
         }
         method = wire_method(method);
-        if (options.allow_zero_rtt && method != Method::Get && method != Method::Head) {
+        if (options.allow_zero_rtt && (method != Method::Get && method != Method::Head
+                                           ? true
+                                           : (!options.method_token.empty() && options.method_token != "GET" &&
+                                              options.method_token != "HEAD"))) {
             co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
         }
         if (m_config.request_timeout.count() > 0) {
@@ -5593,7 +5628,7 @@ class Client {
             explicit_referer_view ? std::string{*explicit_referer_view} : std::string{};
         int redirects = 0;
         auto parsed = detail::parse_url(url);
-        if (!parsed.has_value()) {
+        if (!parsed.has_value() || (parsed->scheme != "http" && parsed->scheme != "https")) {
             co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
         }
         // net/http compares every redirect target with the *initial* request
@@ -5678,7 +5713,7 @@ class Client {
                 headers.erase(field::host);
             }
             auto next_parsed = detail::parse_url(next_url);
-            if (!next_parsed.has_value()) {
+            if (!next_parsed.has_value() || (next_parsed->scheme != "http" && next_parsed->scheme != "https")) {
                 co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
             }
             // Match net/http: an auto-derived Referer uses the URL that produced
@@ -5710,6 +5745,7 @@ class Client {
             if ((response.status == 301 || response.status == 302 || response.status == 303) && method != Method::Get &&
                 method != Method::Head) {
                 method = Method::Get;
+                options.method_token.clear();
                 body.clear();
                 headers.erase(field::content_type);
                 headers.erase(field::content_length);
@@ -5736,6 +5772,7 @@ class Client {
             }
             h3::H3Request request;
             request.method = method;
+            request.method_token = options.method_token;
             request.path_query = url.path_query;
             request.authority = url.authority;
             request.headers = std::move(headers);

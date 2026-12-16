@@ -207,6 +207,15 @@ inline std::optional<std::int64_t> parse_http_date(std::string_view s) {
     };
     if (s[3] != ',' || s[4] != ' ')
         return std::nullopt;
+    bool valid_day = false;
+    for (const auto day_name : detail::kDays) {
+        if (s.compare(0, 3, day_name) == 0) {
+            valid_day = true;
+            break;
+        }
+    }
+    if (!valid_day)
+        return std::nullopt;
 
     auto day = digits(5, 2);
     auto year = digits(12, 4);

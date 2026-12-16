@@ -3,7 +3,9 @@
 // Structured access logging for the coroutine-native backend.
 
 #include <chrono>
+#include <exception>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -26,19 +28,30 @@ inline Middleware access_log() {
     return [](Request &req, Response &res, Next next) -> Task {
 #if SIMPLE_HTTP_ENABLE_LOG
         const auto start = std::chrono::steady_clock::now();
+        // Snapshot the original request target before downstream middleware rewrites it.
+        std::string method{req.method_token()};
+        std::string path{req.path()};
+        std::string query{req.query()};
 #endif
-        co_await next();
+        std::exception_ptr thrown;
+        try {
+            co_await next();
+        } catch (...) {
+            thrown = std::current_exception();
+        }
 #if SIMPLE_HTTP_ENABLE_LOG
         const auto elapsed_us =
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
-        const int status = res.status_code();
+        // A handler that wrote no response is turned into a 500 by the router;
+        // an escaping exception also becomes a 500 (or closes a started one).
+        const int status = (!res.started() || thrown) ? status::internal_server_error : res.status_code();
 
         std::vector<Attr> attrs;
         attrs.reserve(12);
-        attrs.emplace_back("method", req.method_token());
-        attrs.emplace_back("path", req.path());
-        if (!req.query().empty()) {
-            attrs.emplace_back("query", req.query());
+        attrs.emplace_back("method", method);
+        attrs.emplace_back("path", path);
+        if (!query.empty()) {
+            attrs.emplace_back("query", query);
         }
         attrs.emplace_back("status", static_cast<std::int64_t>(status));
         attrs.emplace_back("duration_ms", static_cast<double>(elapsed_us) / 1000.0);
@@ -56,6 +69,9 @@ inline Middleware access_log() {
         log_with_attrs(level, "access", source_location::current(), "request",
                        span<const Attr>{attrs.data(), attrs.size()});
 #endif
+        if (thrown) {
+            std::rethrow_exception(thrown);
+        }
     };
 }
 

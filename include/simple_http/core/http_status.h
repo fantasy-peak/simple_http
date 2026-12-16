@@ -59,6 +59,8 @@ inline constexpr std::string_view reason_phrase(int status) noexcept {
         return "Gone";
     case 411:
         return "Length Required";
+    case 412:
+        return "Precondition Failed";
     case 413:
         return "Payload Too Large";
     case 414:
@@ -71,6 +73,8 @@ inline constexpr std::string_view reason_phrase(int status) noexcept {
         return "Expectation Failed";
     case 422:
         return "Unprocessable Content";
+    case 425:
+        return "Too Early";
     case 426:
         return "Upgrade Required";
     case 429:

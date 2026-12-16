@@ -152,11 +152,13 @@ inline capy::task<Error> async_send_file(Response &response, std::string path, s
     }
 
     if (content_type.empty()) {
-        response.content_type(mime::by_extension(path));
+        if (!response.headers().contains(field::content_type)) {
+            response.content_type(mime::by_extension(path));
+        }
     } else {
-        response.content_type(content_type);
+        response.replace_header(field::content_type, content_type);
     }
-    response.header(std::string{field::accept_ranges}, "bytes");
+    response.replace_header(field::accept_ranges, "bytes");
     if (range.has_value()) {
         response.status(206);
         response.header(std::string{field::content_range}, detail::content_range_value(first, range->last, total));

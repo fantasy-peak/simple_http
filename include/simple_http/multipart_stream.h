@@ -111,28 +111,69 @@ class MultipartStreamParser {
     }
 
     bool pump_start() {
-        // RFC 7578 §4.1: an optional CRLF may precede the first boundary.
-        if (m_buf.size() >= 2 && m_buf.compare(0, 2, "\r\n") == 0) {
-            m_buf.erase(0, 2);
+        for (;;) {
+            std::size_t delim_at = std::string::npos;
+            bool at_very_start = false;
+            if (!m_preamble_trimmed && m_buf.size() >= m_delim.size() &&
+                m_buf.compare(0, m_delim.size(), m_delim) == 0) {
+                delim_at = 0;
+                at_very_start = true;
+            }
+            if (!at_very_start) {
+                const std::size_t brk = m_buf.find(m_break);
+                if (brk != std::string::npos) {
+                    delim_at = brk + 2;
+                }
+            }
+            if (delim_at == std::string::npos) {
+                // Discard preamble while retaining the tail that could still
+                // complete a split "\r\n--boundary".
+                const std::size_t keep = m_break.size();
+                if (m_buf.size() > keep) {
+                    m_buf.erase(0, m_buf.size() - keep);
+                    m_preamble_trimmed = true;
+                }
+                return false;
+            }
+            const std::size_t marker_begin = delim_at + m_delim.size();
+            std::size_t marker = marker_begin;
+            while (marker < m_buf.size() && (m_buf[marker] == ' ' || m_buf[marker] == '\t')) {
+                ++marker;
+            }
+            if (marker - marker_begin > kMaxBoundaryPadding) {
+                m_phase = Phase::Error;
+                return false;
+            }
+            if (m_buf.size() - marker < 2) {
+                if (delim_at >= 2) {
+                    m_buf.erase(0, delim_at - 2);
+                    m_preamble_trimmed = true;
+                }
+                return false;
+            }
+            const char c0 = m_buf[marker];
+            const char c1 = m_buf[marker + 1];
+            if ((c0 == '-' && c1 == '-') || (c0 == '\r' && c1 == '\n')) {
+                m_buf.erase(0, marker_begin);
+                m_phase = Phase::AfterBody; // shared delimiter-tail handling
+                return true;
+            }
+            // Not a real delimiter: treat it as part of the ignored preamble.
+            m_buf.erase(0, delim_at + 1);
+            m_preamble_trimmed = true;
         }
-        if (m_buf.size() < m_delim.size()) {
-            return false;
-        }
-        if (m_buf.compare(0, m_delim.size(), m_delim) != 0) {
-            m_phase = Phase::Error;
-            return false;
-        }
-        m_buf.erase(0, m_delim.size());
-        m_phase = Phase::AfterBody; // shared delimiter-tail handling
-        return true;
     }
 
     bool pump_headers(MultipartStreamCallbacks &cb) {
         const auto head_end = m_buf.find("\r\n\r\n");
         if (head_end == std::string::npos) {
-            if (m_buf.size() > 64 * 1024) {
+            if (m_buf.size() > kMaxPartHeaderBytes) {
                 m_phase = Phase::Error;
             }
+            return false;
+        }
+        if (head_end > kMaxPartHeaderBytes) {
+            m_phase = Phase::Error;
             return false;
         }
         MultipartPart part;
@@ -274,10 +315,12 @@ class MultipartStreamParser {
     // RFC 2046 allows LWSP transport padding on a boundary line; cap what we
     // hold undecided so a peer cannot grow the buffer without bound.
     static constexpr std::size_t kMaxBoundaryPadding = 1024;
+    static constexpr std::size_t kMaxPartHeaderBytes = 64 * 1024;
 
     std::string m_delim; // "--boundary"
     std::string m_break; // "\r\n--boundary"
     std::string m_buf;
+    bool m_preamble_trimmed{false};
     std::size_t m_max_part_bytes;
     std::size_t m_max_parts;
     std::size_t m_parts{0};

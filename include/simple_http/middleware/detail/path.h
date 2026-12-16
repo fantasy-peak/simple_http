@@ -19,7 +19,7 @@ inline bool path_is_excluded(const std::vector<std::string> &excluded, std::stri
         }
         if (entry.back() == '/') {
             const std::string_view prefix{entry.data(), entry.size() - 1};
-            if (path == prefix || (path.size() > entry.size() && path.substr(0, entry.size()) == entry)) {
+            if (path == prefix || path.starts_with(entry)) {
                 return true;
             }
         } else if (path == entry) {

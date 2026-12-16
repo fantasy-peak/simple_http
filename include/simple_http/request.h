@@ -74,21 +74,32 @@ class Request {
             }
             const std::string_view cookie_header = field_line.second;
             std::size_t pos = 0;
-            for (;;) {
+            while (pos <= cookie_header.size()) {
                 const std::size_t semi = cookie_header.find(';', pos);
-                std::string_view pair =
-                    cookie_header.substr(pos, semi == std::string_view::npos ? std::string_view::npos : semi - pos);
-                while (!pair.empty() && pair.front() == ' ') {
-                    pair.remove_prefix(1);
-                }
-                const std::size_t eq = pair.find('=');
-                if (eq != std::string_view::npos && pair.substr(0, eq) == name) {
-                    std::string_view value = pair.substr(eq + 1);
-                    if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
-                        value.remove_prefix(1);
-                        value.remove_suffix(1);
+                const std::string_view part = trim_ows(
+                    cookie_header.substr(pos, semi == std::string_view::npos ? std::string_view::npos : semi - pos));
+                if (!part.empty()) {
+                    const std::size_t eq = part.find('=');
+                    const std::string_view part_name = trim_ows(part.substr(0, eq));
+                    if (!part_name.empty() && is_http_token(part_name) && part_name == name) {
+                        std::string_view value = eq == std::string_view::npos
+                                                     ? std::string_view{field_line.second.data(), 0}
+                                                     : part.substr(eq + 1);
+                        if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+                            value.remove_prefix(1);
+                            value.remove_suffix(1);
+                        }
+                        bool valid = true;
+                        for (const unsigned char c : value) {
+                            if (c < 0x20 || c >= 0x7F || c == '"' || c == ';' || c == '\\') {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if (valid) {
+                            return value;
+                        }
                     }
-                    return value;
                 }
                 if (semi == std::string_view::npos) {
                     break;

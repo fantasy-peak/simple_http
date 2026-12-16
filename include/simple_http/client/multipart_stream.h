@@ -13,8 +13,10 @@
 // File reads go through corosio::stream_file, which runs the blocking preadv()
 // calls on corosio's thread pool instead of the client executor.
 
+#include <cerrno>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -124,12 +126,25 @@ class MultipartStreamWriter {
 #if !defined(_WIN32)
         const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) {
-            co_return make_error_code(std::errc::no_such_file_or_directory);
+            const int saved = errno;
+            if (saved == ENOENT || saved == ENOTDIR) {
+                co_return make_error_code(std::errc::no_such_file_or_directory);
+            }
+            if (saved == EACCES || saved == EPERM) {
+                co_return make_error_code(std::errc::permission_denied);
+            }
+            co_return make_error_code(std::errc::io_error);
         }
         struct stat info{};
-        if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
+        if (::fstat(fd, &info) != 0) {
+            const int saved = errno;
             ::close(fd);
-            co_return make_error_code(std::errc::no_such_file_or_directory);
+            co_return make_error_code(saved == ENOENT || saved == ENOTDIR ? std::errc::no_such_file_or_directory
+                                                                          : std::errc::io_error);
+        }
+        if (!S_ISREG(info.st_mode)) {
+            ::close(fd);
+            co_return make_error_code(std::errc::invalid_argument);
         }
         if (const auto assign_ec = in.assign(fd)) {
             ::close(fd);
@@ -167,24 +182,34 @@ class MultipartStreamWriter {
         if (m_finished) {
             co_return Error{};
         }
-        m_finished = true;
-        std::string closing = m_first ? "--" + m_boundary + "--\r\n" : "\r\n--" + m_boundary + "--\r\n";
-        m_first = false;
-        if (auto ec = co_await m_stream->write(closing)) {
+        if (m_finish_error.has_value()) {
+            co_return *m_finish_error;
+        }
+        if (!m_closing_sent) {
+            std::string closing = m_first ? "--" + m_boundary + "--\r\n" : "\r\n--" + m_boundary + "--\r\n";
+            if (auto ec = co_await m_stream->write(closing)) {
+                m_finish_error = ec;
+                co_return ec;
+            }
+            m_closing_sent = true;
+            m_first = false;
+        }
+        if (auto ec = co_await m_stream->finish()) {
+            m_finish_error = ec;
             co_return ec;
         }
-        co_return co_await m_stream->finish();
+        m_finished = true;
+        co_return Error{};
     }
 
   private:
     capy::task<Error> write_head(std::string_view name, std::string_view filename, std::string_view content_type) {
-        if (m_finished) {
+        if (m_finished || m_closing_sent || m_finish_error.has_value()) {
             co_return make_error_code(std::errc::operation_not_permitted);
         }
         std::string out;
         if (m_first) {
             out = "--" + m_boundary + "\r\n";
-            m_first = false;
         } else {
             out = "\r\n--" + m_boundary + "\r\n";
         }
@@ -203,7 +228,11 @@ class MultipartStreamWriter {
             out += "\r\n";
         }
         out += "\r\n";
-        co_return co_await m_stream->write(out);
+        if (auto ec = co_await m_stream->write(out)) {
+            co_return ec;
+        }
+        m_first = false;
+        co_return Error{};
     }
 
     // Go's escapeQuotes: backslash-escape `"` and `\` (RFC 7578 §4.2).
@@ -222,7 +251,9 @@ class MultipartStreamWriter {
     std::unique_ptr<ClientStream> m_stream;
     std::string m_boundary;
     std::size_t m_chunk_bytes{64 * 1024};
+    std::optional<Error> m_finish_error;
     bool m_first{true};
+    bool m_closing_sent{false};
     bool m_finished{false};
 };
 

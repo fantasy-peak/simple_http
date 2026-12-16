@@ -656,9 +656,6 @@ class Server {
         if (auto ec = tls.use_private_key_file(config.private_key_file, corosio::tls_file_format::pem)) {
             return ec;
         }
-        if (config.setup) {
-            config.setup(tls);
-        }
         if (config.mutual) {
             std::ifstream input(config.ca_file, std::ios::binary);
             if (!input) {
@@ -675,7 +672,13 @@ class Server {
                 return ec;
             }
         }
-        return config.alpn_http2 ? tls.set_alpn({"h2", "http/1.1"}) : tls.set_alpn({"http/1.1"});
+        if (auto ec = config.alpn_http2 ? tls.set_alpn({"h2", "http/1.1"}) : tls.set_alpn({"http/1.1"})) {
+            return ec;
+        }
+        if (config.setup) {
+            config.setup(tls);
+        }
+        return {};
     }
 
     // Effective listener set: explicit listeners win, else one synthesized from

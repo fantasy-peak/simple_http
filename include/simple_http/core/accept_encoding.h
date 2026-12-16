@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "simple_http/core/http_field.h" // trim_ows
 #include "simple_http/core/qvalue.h"     // parse_qvalue
@@ -109,6 +110,25 @@ inline AcceptEncoding parse_accept_encoding(std::string_view header) {
         pos = comma + 1;
     }
     return ae;
+}
+
+// Parses all field lines of Accept-Encoding as the comma-joined list RFC 9110
+// §5.3 specifies.
+inline AcceptEncoding parse_accept_encoding(const std::vector<std::string_view> &values) {
+    if (values.empty()) {
+        return AcceptEncoding{};
+    }
+    if (values.size() == 1) {
+        return parse_accept_encoding(values.front());
+    }
+    std::string joined;
+    for (const auto value : values) {
+        if (!joined.empty()) {
+            joined += ", ";
+        }
+        joined.append(value);
+    }
+    return parse_accept_encoding(joined);
 }
 
 // Resolves identity's quality. An explicit `identity;q=` wins outright;

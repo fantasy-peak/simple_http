@@ -332,8 +332,14 @@ class GzipDecoder final : public ContentDecoder {
             // truncates it and decodes only a prefix. Stream in representable
             // chunks, as the encoder does.
             if (m_stream_end) {
-                // A member ended exactly at the previous chunk boundary; the
-                // next bytes start another one.
+                // A member ended on an earlier call. Trailing zero padding is
+                // ignored; the first non-zero byte starts another member.
+                while (offset < data.size() && data[offset] == '\0') {
+                    ++offset;
+                }
+                if (offset == data.size()) {
+                    break;
+                }
                 if (::inflateReset(&m_zs) != Z_OK) {
                     m_failed = true;
                     return {std::move(out), false};
@@ -377,8 +383,13 @@ class GzipDecoder final : public ContentDecoder {
                         padding_tail = true;
                         break;
                     }
-                    Bytef *next_in = m_zs.next_in;
-                    const uInt avail_in = m_zs.avail_in;
+                    // Skip any zero padding before a following member.
+                    uInt skip = 0;
+                    while (skip < m_zs.avail_in && m_zs.next_in[skip] == 0) {
+                        ++skip;
+                    }
+                    Bytef *next_in = m_zs.next_in + skip;
+                    const uInt avail_in = m_zs.avail_in - skip;
                     if (::inflateReset(&m_zs) != Z_OK) {
                         m_failed = true;
                         return {std::move(out), false};

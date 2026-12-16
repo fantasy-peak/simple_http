@@ -83,7 +83,7 @@ inline std::string render_json_error(const JsonError &body) {
     detail::json_string_into(out, body.message);
     // Omit an absent details member instead of emitting null: clients treat the
     // field as optional, and the differential harness compares field by field.
-    if (body.details_json) {
+    if (body.details_json && !body.details_json->empty()) {
         out += ",\"details\":";
         out += *body.details_json;
     } else if (body.details) {

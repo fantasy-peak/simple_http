@@ -782,7 +782,9 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
         // a valid reset is simply dropped.
         constexpr std::size_t kTokenLen = NGTCP2_STATELESS_RESET_TOKENLEN;
         constexpr std::size_t kMinTotal = kTokenLen + NGTCP2_MIN_STATELESS_RESET_RANDLEN;
-        if (packet_len <= kMinTotal)
+        // Reset output is 1 header byte + rand_len + token; it must be
+        // strictly smaller than the triggering packet.
+        if (packet_len <= kMinTotal + 1)
             return;
         std::array<std::uint8_t, kMaxDatagram> buf;
         std::array<std::uint8_t, NGTCP2_STATELESS_RESET_TOKENLEN> token;
@@ -800,7 +802,7 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
         }
         std::array<std::uint8_t, kMaxDatagram> rand;
         const std::size_t rand_len =
-            std::min(packet_len - 1 - kTokenLen, rand.size() - kTokenLen); // >= 5 by the check above
+            std::min(packet_len - 2 - kTokenLen, rand.size() - kTokenLen - 1); // >= 5 by the check above
         if (RAND_bytes(rand.data(), static_cast<int>(rand_len)) != 1)
             return;
         const ngtcp2_ssize n =

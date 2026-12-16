@@ -4,6 +4,7 @@
 // frontend, dial and handshake the backend, then either relay its refusal as an
 // ordinary HTTP response or splice both byte streams.
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -84,7 +85,11 @@ inline Handler make_websocket_reverse_proxy(WebSocketReverseProxyTarget target) 
         if (tunnel.status != status::switching_protocols) {
             const int code = tunnel.status >= 200 && tunnel.status <= 599 ? tunnel.status : status::bad_gateway;
             res.status(code);
+            const auto nominated = connection_tokens(tunnel.headers);
             for (const auto &[name, value] : tunnel.headers.fields()) {
+                if (std::find(nominated.begin(), nominated.end(), name) != nominated.end()) {
+                    continue;
+                }
                 if (detail::websocket_tunnel_header_allowed(name, value)) {
                     res.header(name, value);
                 }

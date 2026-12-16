@@ -87,6 +87,12 @@ class SseParser {
                 }
                 break;
             }
+            if (end - pos > max_line_bytes) {
+                m_buf.clear();
+                m_scan_from = 0;
+                m_overflow = true;
+                return out;
+            }
             process_line(std::string_view{m_buf.data() + pos, end - pos}, out);
             pos = end + term;
             m_scan_from = pos;

@@ -146,8 +146,10 @@ inline capy::task<void> forward_http_request(Request &req, Response &res, const 
     url.append(outbound.target());
 
     Client client{*req.io_context(), std::move(config)};
-    auto [ec, upstream] =
-        co_await client.send(outbound.method(), std::move(url), std::move(outbound.headers()), std::move(body));
+    RequestOptions send_options;
+    send_options.method_token = outbound.method_token();
+    auto [ec, upstream] = co_await client.send(outbound.method(), std::move(url), std::move(outbound.headers()),
+                                               std::move(body), std::move(send_options));
     if (ec) {
         const bool timeout = ec == std::errc::timed_out || ec == capy::cond::timeout ||
                              is_client_error(ec, ClientErrc::response_head_timeout) ||

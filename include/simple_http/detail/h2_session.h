@@ -63,6 +63,9 @@ using simple_http::detail::expired;
 
 inline constexpr std::uint32_t h2_max_frame_size_limit = 16777215;
 inline constexpr std::uint32_t h2_max_window = 0x7FFFFFFFU;
+// Bounds the per-stream queue of frames that arrived while the handler's
+// ByteQueue was full; otherwise tiny DATA frames amplify the byte window.
+inline constexpr std::size_t h2_max_pending_frames = 1024;
 // Cap our DATA chunks even when the peer advertises a huge frame/window.
 inline constexpr std::size_t h2_max_data_chunk = std::size_t{64} * 1024;
 // Time a closing connection gives its writer to flush a queued GOAWAY before
@@ -200,6 +203,10 @@ struct H2Stream {
     bool remote_end = false;
     bool finish_pending = false;
     bool reset = false;
+    // Peer RST arrived before the handler was dispatched; dispatch_stream
+    // cancels the Request so handlers observe cancellation rather than run as
+    // if nothing happened.
+    bool cancel_before_dispatch = false;
     bool local_end = false;
     bool head_sent = false; // response HEADERS has been queued
     bool websocket = false; // RFC 8441 extended CONNECT with :protocol websocket
@@ -927,6 +934,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 if (it->second->active_request != nullptr) {
                     it->second->active_request->clear_cancel_handler();
                     it->second->active_request->cancel();
+                } else {
+                    it->second->cancel_before_dispatch = true;
                 }
                 m_send_ready.set(); // wake a handler parked on flow control
                 m_out_space.set();  // or on the local outbound budget
@@ -1636,6 +1645,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             // Invariant: only consumed bytes return credit, so one stream can
             // never hold more unconsumed body than its receive window.
             assert(stream.recv_unconsumed <= static_cast<std::uint64_t>(effective_initial_window()));
+            if (stream.pending.size() >= h2_max_pending_frames) {
+                stream.pending.clear();
+                (void)co_await reset_stream(stream.id, H2_ENHANCE_YOUR_CALM);
+                co_return;
+            }
             stream.received_body += data.size();
             if (!stream.body->try_push(std::string(data))) {
                 stream.pending.emplace_back(data);
@@ -1844,6 +1858,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                         std::move(stream->headers), std::move(body), m_peer, true, m_secure, &m_context,
                         m_router.state_ptr());
         request.set_websocket(stream->websocket);
+        if (stream->cancel_before_dispatch) {
+            request.cancel();
+        }
         const auto self = this->shared_from_this();
         request.set_cancel_handler([self, id = stream->id] { self->cancel_stream(id); });
         H2Sink<Stream> sink(this->shared_from_this(), stream, stream->head_request, request.stop_token(),
@@ -2135,7 +2152,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                     h2::hpack_append_literal(block, field::sec_websocket_extensions, extensions);
                 }
             } else {
+                const auto nominated = connection_tokens(*extra);
                 for (const auto &[name, value] : extra->fields()) {
+                    if (std::find(nominated.begin(), nominated.end(), name) != nominated.end()) {
+                        continue;
+                    }
                     if (!::simple_http::detail::websocket_tunnel_header_allowed(name, value)) {
                         continue;
                     }

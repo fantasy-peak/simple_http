@@ -858,7 +858,11 @@ class Router {
         }
         PathError error = PathError::None;
         const auto normalized = decode_and_normalize(path, error);
-        return normalized.has_value() && *normalized == path && under_prefix(*normalized, m_static->prefix);
+        if (!normalized.has_value() || !under_prefix(*normalized, m_static->prefix)) {
+            return false;
+        }
+        return *normalized == path ||
+               (path.size() == normalized->size() + 1 && path.back() == '/' && path.starts_with(*normalized));
     }
 
     capy::task<bool> serve_static(Request &req, Response &res) {
@@ -961,9 +965,9 @@ class Router {
         // is recorded but not written to the Response until the request is
         // actually served, so a later miss/416/fallback cannot inherit
         // Content-Encoding for a body that never carried that representation.
-        auto accept = req.header(field::accept_encoding);
+        const auto accept_values = req.headers().get_all(field::accept_encoding);
         std::string selected_encoding;
-        if (accept) {
+        if (!accept_values.empty()) {
             const auto try_sibling = [&](std::string_view suffix, std::string_view coding) {
                 std::string sibling_text = file_text;
                 sibling_text.append(suffix);
@@ -982,7 +986,7 @@ class Router {
                 }
                 return false;
             };
-            const AcceptEncoding ae = parse_accept_encoding(*accept);
+            const AcceptEncoding ae = parse_accept_encoding(accept_values);
             const double br_q = coding_q(ae.br, ae);
             const double gzip_q = coding_q(ae.gzip, ae);
             // Highest q wins; ties go to brotli (negotiate_encoding's rule).

@@ -69,6 +69,7 @@ namespace simple_http::h3 {
 
 struct H3Request {
     Method method{Method::Get};
+    std::string method_token;
     std::string path_query{"/"};
     std::string authority;
     Headers headers;
@@ -246,7 +247,9 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     void begin() {
         auto self = shared_from_this();
         capy::run_async(m_context.get_executor(), m_stop.get_token())(receive_loop(self));
-        capy::run_async(m_context.get_executor(), m_stop.get_token())(send_loop(std::move(self)));
+        // Not tied to m_stop: shutdown needs this loop to flush a queued
+        // CONNECTION_CLOSE before exiting.
+        capy::run_async(m_context.get_executor())(send_loop(std::move(self)));
         m_conn->run();
     }
 
@@ -392,7 +395,13 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         if (h3() != nullptr) {
             const std::uint64_t code = rx_error.value_or(tx_error.value_or(0));
             const int rv = nghttp3_conn_close_stream(h3(), stream_id, code);
-            if (rv != 0 && rv != NGHTTP3_ERR_STREAM_NOT_FOUND) {
+            if (rv == NGHTTP3_ERR_H3_CLOSED_CRITICAL_STREAM) {
+                SIMPLE_HTTP_ERROR_LOG("h3 client: critical stream closed by peer (stream={})", stream_id);
+                m_h3_dead = true;
+                fail(make_error_code(std::errc::protocol_error));
+                if (m_conn)
+                    m_conn->close(NGHTTP3_H3_CLOSED_CRITICAL_STREAM, "http3: critical stream closed");
+            } else if (rv != 0 && rv != NGHTTP3_ERR_STREAM_NOT_FOUND) {
                 SIMPLE_HTTP_DEBUG_LOG("h3 client: close_stream failed: {}", nghttp3_strerror(rv));
             }
         }
@@ -714,7 +723,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
                 (void)sent;
                 if (ec) {
                     // UDP loss is QUIC's business; only teardown stops the loop.
-                    if (self->m_stop.stop_requested() || ec == capy::cond::canceled) {
+                    if (ec == capy::cond::canceled) {
                         co_return;
                     }
                 }
@@ -727,7 +736,10 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
                 continue;
             }
             auto [ec] = co_await self->m_send_wake.wait();
-            if (self->m_stop.stop_requested() || ec) {
+            if (ec) {
+                co_return;
+            }
+            if (self->m_stop.stop_requested() && self->m_out.empty()) {
                 co_return;
             }
         }
@@ -851,7 +863,8 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     }
 
     Error build_headers(std::vector<nghttp3_nv> &nva, std::deque<std::string> &owned) const {
-        const std::string_view method = to_string(m_request.method);
+        const std::string_view method =
+            m_request.method_token.empty() ? to_string(m_request.method) : std::string_view{m_request.method_token};
         if (!is_http_token(method)) {
             return make_error_code(std::errc::protocol_error);
         }

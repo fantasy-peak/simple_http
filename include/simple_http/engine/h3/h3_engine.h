@@ -84,6 +84,11 @@ inline constexpr std::uint64_t kH3RequestCancelled = NGHTTP3_H3_REQUEST_CANCELLE
 inline constexpr std::uint64_t kH3MessageError = NGHTTP3_H3_MESSAGE_ERROR;
 inline constexpr int kStatusTooEarly = 425;
 
+inline bool h3_valid_authority_value(std::string_view value) noexcept {
+    return !value.empty() && !contains_invalid_url_byte(value) && !has_leading_or_trailing_ws(value) &&
+           value.find_first_of("/@?#") == std::string_view::npos;
+}
+
 // Upper bound on stream data held while nghttp3 does not exist yet (0-RTT keys
 // installed but the peer's stream credit not applied, or a late registration).
 inline constexpr std::size_t kMaxPendingReadBytes = 64 * 1024;
@@ -625,7 +630,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
                 }
                 stream.scheme = std::string{value};
             } else if (name == ":authority") {
-                if (value.empty() || contains_invalid_url_byte(value)) {
+                if (!h3_valid_authority_value(value)) {
                     reject_stream(stream_id, stream, kH3MessageError);
                     return;
                 }
@@ -715,6 +720,13 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
             return;
         }
 
+        if (stream.paused_frames.size() >= kMaxPausedBodyFrames) {
+            m_conn->extend_connection_offset(data.size());
+            stream.body_consumed += data.size();
+            stream.paused_frames.clear();
+            reset_stream(stream_id, kH3ExcessiveLoad);
+            return;
+        }
         std::string chunk{reinterpret_cast<const char *>(data.data()), data.size()};
         if (stream.body == nullptr || !stream.paused_frames.empty() || !stream.body->has_space()) {
             stream.paused_frames.push_back(std::move(chunk));
@@ -981,15 +993,20 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
     // nghttp3 has already enforced the protocol ones.
     [[nodiscard]] bool finish_request(Stream &stream) noexcept {
         const bool authority_scheme = iequals_ci(stream.scheme, "http") || iequals_ci(stream.scheme, "https");
-        const bool has_host = stream.headers.contains(field::host);
+        if (stream.headers.count(field::host) > 1)
+            return false;
+        const auto host_value = stream.headers.get(field::host);
+        const bool has_host = host_value.has_value();
+        if (has_host && !h3_valid_authority_value(*host_value))
+            return false;
         if (authority_scheme) {
             if (stream.authority.empty() && !has_host)
                 return false;
             if (stream.seen_authority && stream.authority.empty())
                 return false;
-            if (has_host && stream.headers.get(field::host)->empty())
+            if (has_host && host_value->empty())
                 return false;
-            if (stream.seen_authority && has_host && *stream.headers.get(field::host) != stream.authority)
+            if (stream.seen_authority && has_host && !iequals_ci(*host_value, stream.authority))
                 return false;
         }
         // :authority is HTTP/3's Host; without this every request reaches

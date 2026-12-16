@@ -34,6 +34,7 @@
 
 #if SIMPLE_HTTP_HAS_GLAZE
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -177,6 +178,7 @@ struct Header {
     std::string alg;
     std::string typ;
     std::string kid;
+    std::optional<std::vector<std::string>> crit;
 };
 
 struct Payload {
@@ -295,17 +297,30 @@ inline std::string ecdsa_raw_to_der(std::string_view raw) {
     return out;
 }
 
+inline bool is_ec_p256(EVP_PKEY *key) {
+    if (key == nullptr || EVP_PKEY_is_a(key, "EC") != 1) {
+        return false;
+    }
+    std::array<char, 64> group{};
+    std::size_t group_len = 0;
+    if (EVP_PKEY_get_utf8_string_param(key, OSSL_PKEY_PARAM_GROUP_NAME, group.data(), group.size(), &group_len) != 1) {
+        return false;
+    }
+    return std::string_view{group.data(), group_len} == "prime256v1";
+}
+
 inline bool verify_signature(std::string_view secret, EVP_PKEY *public_key, std::string_view alg,
                              std::string_view input, std::string_view signature) {
     if (alg == "HS256") {
         return !secret.empty() && verify_hmac(secret, input, signature);
     }
     if (alg == "RS256") {
-        return public_key != nullptr && verify_openssl(public_key, input, signature);
+        return public_key != nullptr && EVP_PKEY_is_a(public_key, "RSA") == 1 &&
+               verify_openssl(public_key, input, signature);
     }
     if (alg == "ES256") {
         const std::string der = ecdsa_raw_to_der(signature);
-        return public_key != nullptr && !der.empty() && verify_openssl(public_key, input, der);
+        return is_ec_p256(public_key) && !der.empty() && verify_openssl(public_key, input, der);
     }
     return false;
 }
@@ -398,10 +413,13 @@ class JwtVerifier {
         // Real tokens carry claims this verifier does not need (`jti`, `azp`,
         // `nonce`, ...) and headers such as `cty`/`x5c`. Rejecting unknown keys
         // would reject valid tokens; every key that matters is checked below.
-        constexpr auto jwt_opts = glz::opts{.error_on_unknown_keys = false};
+        constexpr detail::StrictJwtJsonOpts jwt_opts{};
         jwt_detail::Header header{};
         jwt_detail::Payload payload{};
         if (glz::read<jwt_opts>(header, *header_json)) {
+            return reject(JwtErrc::malformed);
+        }
+        if (header.crit.has_value()) {
             return reject(JwtErrc::malformed);
         }
         if (glz::read<jwt_opts>(payload, *payload_json)) {

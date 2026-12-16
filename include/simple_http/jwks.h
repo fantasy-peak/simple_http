@@ -59,11 +59,23 @@ struct JwkDocument {
 // A key ready for signature verification. Exactly one of public_key / secret is
 // set; `alg` empty means "usable for any algorithm matching this key type".
 struct JwkKey {
+    std::string kty;
     std::string kid;
     std::string alg;
     std::shared_ptr<EVP_PKEY> public_key; // RSA / EC
     std::string secret;                   // oct
 };
+
+namespace detail {
+
+// JWT/JWKS allow unknown extension members, but the JSON document itself must
+// end after the object; reject trailing garbage that another parser would see.
+struct StrictJwtJsonOpts : glz::opts {
+    bool validate_trailing_whitespace = true;
+    constexpr StrictJwtJsonOpts() : glz::opts{.error_on_unknown_keys = false} {}
+};
+
+} // namespace detail
 
 class Jwks {
   public:
@@ -74,7 +86,7 @@ class Jwks {
     static std::optional<Jwks> parse(std::string_view json) {
         // An IdP routinely publishes members this verifier does not use;
         // rejecting unknown keys would make the whole document unparseable.
-        constexpr auto jwks_opts = glz::opts{.error_on_unknown_keys = false};
+        constexpr detail::StrictJwtJsonOpts jwks_opts{};
         JwkDocument document{};
         if (glz::read<jwks_opts>(document, json)) {
             return std::nullopt;
@@ -83,6 +95,7 @@ class Jwks {
         Jwks out;
         for (auto &jwk : document.keys) {
             JwkKey key;
+            key.kty = jwk.kty;
             key.kid = jwk.kid;
             key.alg = jwk.alg;
             if (jwk.kty == "RSA") {
@@ -107,11 +120,27 @@ class Jwks {
 
     // Selects a key for a token. A non-empty kid must match exactly; an empty
     // kid is only accepted when exactly one key can speak `alg`. A key with an
-    // explicit `alg` must match the token's algorithm.
+    // explicit `alg` must match the token's algorithm, and the key type must
+    // match the algorithm family.
     const JwkKey *find(std::string_view kid, std::string_view alg) const {
+        const auto compatible = [alg](const JwkKey &key) {
+            if (!key.alg.empty() && key.alg != alg) {
+                return false;
+            }
+            if (alg == "HS256") {
+                return !key.secret.empty();
+            }
+            if (alg == "RS256") {
+                return key.kty == "RSA" && key.public_key != nullptr;
+            }
+            if (alg == "ES256") {
+                return key.kty == "EC" && key.public_key != nullptr;
+            }
+            return false;
+        };
         const JwkKey *candidate = nullptr;
         for (const auto &key : m_keys) {
-            if (!key.alg.empty() && key.alg != alg) {
+            if (!compatible(key)) {
                 continue;
             }
             if (!kid.empty()) {

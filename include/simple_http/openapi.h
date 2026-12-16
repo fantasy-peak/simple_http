@@ -289,8 +289,9 @@ template <typename T> struct is_std_array : std::false_type {};
 template <typename E, std::size_t N> struct is_std_array<std::array<E, N>> : std::true_type {};
 
 template <typename T> struct is_map : std::false_type {};
-template <typename K, typename V> struct is_map<std::map<K, V>> : std::true_type {};
-template <typename K, typename V> struct is_map<std::unordered_map<K, V>> : std::true_type {};
+template <typename K, typename V, typename C, typename A> struct is_map<std::map<K, V, C, A>> : std::true_type {};
+template <typename K, typename V, typename H, typename E, typename A>
+struct is_map<std::unordered_map<K, V, H, E, A>> : std::true_type {};
 
 template <typename T> struct is_set : std::false_type {};
 template <typename T, typename C, typename A> struct is_set<std::set<T, C, A>> : std::true_type {};

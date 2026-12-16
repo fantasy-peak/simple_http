@@ -1451,7 +1451,11 @@ template <ByteStream Stream> class H1PreparedUpgrade final : public PreparedUpgr
                 head += "\r\n";
             }
         } else {
+            const auto nominated = connection_tokens(*extra);
             for (const auto &[name, value] : extra->fields()) {
+                if (std::find(nominated.begin(), nominated.end(), name) != nominated.end()) {
+                    continue;
+                }
                 if (!::simple_http::detail::websocket_tunnel_header_allowed(name, value)) {
                     continue;
                 }

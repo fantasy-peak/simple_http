@@ -29,6 +29,7 @@ inline Middleware timeout(std::chrono::milliseconds deadline) {
             res.sink().close_after();
             co_return;
         }
+        res.remove_header(field::content_type);
         res.status(status::gateway_timeout).content_type("text/plain");
         co_await res.send("Gateway Timeout");
     };

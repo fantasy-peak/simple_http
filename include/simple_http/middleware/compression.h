@@ -31,11 +31,12 @@ inline Middleware compression(CompressionConfig config = {}, std::function<bool(
             co_return;
         }
 
-        const auto accept = req.header(field::accept_encoding);
-        const AcceptEncoding ae = accept ? parse_accept_encoding(*accept) : AcceptEncoding{};
-        auto encoding = accept ? negotiate_encoding(ae, config) : std::nullopt;
+        const auto accept_values = req.headers().get_all(field::accept_encoding);
+        const bool has_accept = !accept_values.empty();
+        const AcceptEncoding ae = parse_accept_encoding(accept_values);
+        auto encoding = has_accept ? negotiate_encoding(ae, config) : std::nullopt;
         if (!encoding) {
-            if (accept && identity_q(ae) == 0.0) {
+            if (has_accept && identity_q(ae) == 0.0) {
                 res.status(status::not_acceptable).content_type("text/plain");
                 co_await res.send("not acceptable");
                 co_return;

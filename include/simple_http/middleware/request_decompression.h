@@ -80,8 +80,9 @@ inline Middleware request_decompression(RequestDecompressionConfig config = {},
             auto [read_ec, wire] = co_await req.body().read_all();
             std::unique_ptr<ContentDecoder> decoder;
             if (read_ec) {
-                fail_status = status::bad_request;
-                fail_body = "could not read request body";
+                fail_status = read_ec == std::errc::message_size ? status::payload_too_large : status::bad_request;
+                fail_body =
+                    read_ec == std::errc::message_size ? "request body too large" : "could not read request body";
             } else if ((decoder = make_decoder(coding == ContentCoding::Gzip ? kEncodingGzip : kEncodingBrotli))) {
                 const std::size_t cap =
                     config.max_decoded_bytes == 0 ? std::numeric_limits<std::size_t>::max() : config.max_decoded_bytes;
