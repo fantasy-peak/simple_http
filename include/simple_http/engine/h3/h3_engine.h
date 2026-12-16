@@ -82,6 +82,7 @@ inline constexpr std::uint64_t kH3InternalError = NGHTTP3_H3_INTERNAL_ERROR;
 inline constexpr std::uint64_t kH3ExcessiveLoad = NGHTTP3_H3_EXCESSIVE_LOAD;
 inline constexpr std::uint64_t kH3RequestCancelled = NGHTTP3_H3_REQUEST_CANCELLED;
 inline constexpr std::uint64_t kH3MessageError = NGHTTP3_H3_MESSAGE_ERROR;
+inline constexpr int kStatusTooEarly = 425;
 
 // Upper bound on stream data held while nghttp3 does not exist yet (0-RTT keys
 // installed but the peer's stream credit not applied, or a late registration).
@@ -429,6 +430,13 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
                     reset_stream(id, it->second->reject_code);
             }
         }
+        if (!m_zero_rtt_rejections.empty()) {
+            auto rejected = std::move(m_zero_rtt_rejections);
+            m_zero_rtt_rejections.clear();
+            for (std::int64_t id : rejected) {
+                capy::run_async(m_context.get_executor())(reject_zero_rtt_stream(shared_from_this(), id));
+            }
+        }
     }
 
     void on_acked_stream_data(std::int64_t stream_id, std::uint64_t datalen) noexcept override {
@@ -655,6 +663,15 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
             reject_stream(stream_id, stream, kH3MessageError);
             return;
         }
+        // RFC 9001 §9.2 / RFC 8470: 0-RTT is only for safe, idempotent
+        // requests. Reject any other early request with 425 Too Early instead
+        // of replaying it into the router (the application's handler never
+        // runs).
+        if (stream.used_zero_rtt && stream.method != Method::Get && stream.method != Method::Head) {
+            stream.headers_rejected = true;
+            m_zero_rtt_rejections.push_back(stream_id);
+            return;
+        }
         // Per-stream deadlines start when the request head is complete, like
         // Go's HTTP/2 processHeaders path.
         arm_stream_deadlines(stream_id, stream);
@@ -678,9 +695,9 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
             return;
         }
         Stream &stream = *it->second;
-        if (stream.reset || stream.out_aborted) {
-            // The stream is going away (local cancel or reset); do not park
-            // bytes nobody will read, but return the connection credit.
+        if (stream.reset || stream.out_aborted || stream.headers_rejected) {
+            // The stream is going away or was rejected; do not park bytes
+            // nobody will read, but return the credit.
             m_conn->extend_stream_offset(stream_id, data.size());
             m_conn->extend_connection_offset(data.size());
             return;
@@ -999,6 +1016,20 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         stream.headers_rejected = true;
         stream.reject_code = code;
         m_rejected_streams.push_back(stream_id);
+    }
+
+    static capy::task<> reject_zero_rtt_stream(std::shared_ptr<H3Engine> self, std::int64_t stream_id) {
+        if (!self->m_alive || self->h3() == nullptr)
+            co_return;
+        if (const auto ec = co_await self->submit_response(stream_id, kStatusTooEarly, Headers{}, std::nullopt,
+                                                           /*bodyless=*/true)) {
+            (void)ec;
+            co_return;
+        }
+        // We already answered; stop waiting for the rest of the uploaded body.
+        self->m_conn->shutdown_stream_read(stream_id, kH3RequestCancelled);
+        self->m_conn->flush();
+        co_return;
     }
 
     void spawn_handler(std::int64_t stream_id) {
@@ -1354,6 +1385,9 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
 
     std::vector<std::int64_t> m_rejected_streams;
     std::deque<PendingRead> m_pending_reads;
+    // 0-RTT requests rejected with 425 Too Early (processed off the nghttp3
+    // callback stack).
+    std::vector<std::int64_t> m_zero_rtt_rejections;
     std::size_t m_pending_read_bytes{0};
     std::int64_t m_oversize_stream{-1};
 

@@ -119,13 +119,19 @@ class CookieJar {
             // expired cookie is the deletion form: remove the old one and do
             // not store the tombstone.
             const Cookie &incoming = *cookie;
-            m_cookies.erase(std::remove_if(m_cookies.begin(), m_cookies.end(),
-                                           [&](const Cookie &existing) {
-                                               return existing.name == incoming.name &&
-                                                      iequals_ci(existing.domain, incoming.domain) &&
-                                                      existing.path == incoming.path;
-                                           }),
-                            m_cookies.end());
+            const auto same_key = [&](const Cookie &existing) {
+                return existing.name == incoming.name && iequals_ci(existing.domain, incoming.domain) &&
+                       existing.path == incoming.path;
+            };
+            // RFC 6265bis §5.7: a cookie received over a non-secure channel
+            // must not overwrite or delete an existing Secure cookie.
+            const bool secure_channel = parsed.secure || loopback_domain(parsed.host);
+            if (!secure_channel && std::any_of(m_cookies.begin(), m_cookies.end(), [&](const Cookie &existing) {
+                    return existing.secure && same_key(existing);
+                })) {
+                continue;
+            }
+            m_cookies.erase(std::remove_if(m_cookies.begin(), m_cookies.end(), same_key), m_cookies.end());
             const std::size_t cookie_bytes =
                 incoming.name.size() + incoming.value.size() + incoming.domain.size() + incoming.path.size();
             if (!expired(incoming) && cookie_bytes <= kMaxCookieBytes && m_cookies.size() < kMaxCookies) {

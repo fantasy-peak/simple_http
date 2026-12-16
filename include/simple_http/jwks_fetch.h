@@ -51,10 +51,10 @@ inline capy::task<Result<std::string>> async_fetch_jwks_json(Client &client, std
 }
 
 // Convenience overload that owns the client for the duration of the fetch.
-inline capy::task<Result<std::string>> async_fetch_jwks_json(corosio::io_context &context, const ClientConfig &config,
+inline capy::task<Result<std::string>> async_fetch_jwks_json(corosio::io_context &context, ClientConfig config,
                                                              std::string url,
                                                              std::size_t max_bytes = std::size_t{1} << 20) {
-    Client client(context, config);
+    Client client(context, std::move(config));
     auto [ec, body] = co_await async_fetch_jwks_json(client, std::move(url), max_bytes);
     co_return Result<std::string>{ec, std::move(body)};
 }

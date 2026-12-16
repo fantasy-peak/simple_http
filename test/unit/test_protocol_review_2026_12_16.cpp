@@ -1886,8 +1886,7 @@ TEST_CASE("review20261216: h2 persistent read loop is not blocked by a stalled f
         req1_done.store(true);
     };
     auto upload_fn = [&]() -> capy::task<> {
-        auto [ec, response] =
-            co_await session->request(Method::Post, "/u", Headers{}, body, RequestOptions{});
+        auto [ec, response] = co_await session->request(Method::Post, "/u", Headers{}, body, RequestOptions{});
         (void)ec;
         (void)response;
     };

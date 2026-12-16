@@ -35,7 +35,6 @@ inline Middleware clean_path() {
         const std::string_view raw = req.target();
         const std::size_t qmark = raw.find('?');
         const std::string_view path = raw.substr(0, qmark);
-        const std::string_view query = qmark == std::string_view::npos ? std::string_view{} : raw.substr(qmark);
         PathError err = PathError::None;
         auto normalized = decode_and_normalize(path, err);
         if (!normalized) {
@@ -43,8 +42,8 @@ inline Middleware clean_path() {
             co_await res.send({});
             co_return;
         }
-        if (*normalized != path) {
-            req.set_target(detail::reencode_clean_path(*normalized) + std::string{query});
+        if (*normalized != req.path()) {
+            req.set_normalized_path(std::move(*normalized));
         }
         co_await next();
     };
@@ -55,21 +54,17 @@ inline Middleware clean_path() {
 // rewrite affects what the handler sees, not route selection.
 inline Middleware strip_prefix(std::string prefix) {
     return [prefix = std::move(prefix)](Request &req, Response &, Next next) -> capy::task<void> {
-        std::string target;
+        std::string target_path;
         const std::string_view path = req.path();
         if (path == prefix) {
-            target = "/";
+            target_path = "/";
         } else if (path.size() > prefix.size() && path.starts_with(prefix) && path[prefix.size()] == '/') {
-            target.assign(path.substr(prefix.size()));
+            target_path.assign(path.substr(prefix.size()));
         } else {
             co_await next();
             co_return;
         }
-        if (!req.query().empty()) {
-            target.push_back('?');
-            target.append(req.query());
-        }
-        req.set_target(std::move(target));
+        req.set_normalized_path(std::move(target_path));
         co_await next();
     };
 }
@@ -80,12 +75,15 @@ inline Middleware strip_prefix(std::string prefix) {
 
 inline Middleware redirect_slashes() {
     return [](Request &req, Response &res, Next next) -> capy::task<void> {
-        const std::string_view path = req.path();
+        // The target carries the wire-encoded path; using it avoids turning a
+        // decoded '?'/'#' back into a query/fragment delimiter in Location.
+        const std::string_view target = req.target();
+        const std::string_view raw_path = target.substr(0, target.find('?'));
         // A target beginning with "//" (or "/\", which WHATWG URL parsers treat
         // as "//") would shorten to a scheme-relative Location: never redirect
         // those.
-        if (path.size() > 1 && path.back() == '/' && path[1] != '/' && path[1] != '\\') {
-            std::string location{path.substr(0, path.size() - 1)};
+        if (raw_path.size() > 1 && raw_path.back() == '/' && raw_path[1] != '/' && raw_path[1] != '\\') {
+            std::string location{raw_path.substr(0, raw_path.size() - 1)};
             if (!req.query().empty()) {
                 location.push_back('?');
                 location.append(req.query());

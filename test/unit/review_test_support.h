@@ -93,8 +93,7 @@ class ScriptedStream {
     std::shared_ptr<std::atomic<bool>> write_fail;
     // When non-zero, a DATA frame for this stream id parks before writing
     // (holding the HTTP/2 client's write lock in the calling coroutine).
-    std::shared_ptr<std::atomic<std::uint32_t>> block_data_stream_id =
-        std::make_shared<std::atomic<std::uint32_t>>(0);
+    std::shared_ptr<std::atomic<std::uint32_t>> block_data_stream_id = std::make_shared<std::atomic<std::uint32_t>>(0);
     // Bytes appended here are picked up by the next read, so a test can feed a
     // second request after the session has taken ownership of the stream.
     std::shared_ptr<std::string> feed = std::make_shared<std::string>();

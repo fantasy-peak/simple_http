@@ -48,12 +48,12 @@ class QueryParams {
             const std::size_t amp = raw.find('&', pos);
             const std::size_t end = amp == std::string_view::npos ? raw.size() : amp;
             if (end > pos) {
-                const std::size_t eq = raw.find('=', pos);
-                if (eq == std::string_view::npos || eq > end) {
-                    out.m_items.emplace_back(decode(raw.substr(pos, end - pos)), std::string{});
+                const std::string_view segment = raw.substr(pos, end - pos);
+                const std::size_t eq = segment.find('=');
+                if (eq == std::string_view::npos) {
+                    out.m_items.emplace_back(decode(segment), std::string{});
                 } else {
-                    out.m_items.emplace_back(decode(raw.substr(pos, eq - pos)),
-                                             decode(raw.substr(eq + 1, end - eq - 1)));
+                    out.m_items.emplace_back(decode(segment.substr(0, eq)), decode(segment.substr(eq + 1)));
                 }
             }
             if (amp == std::string_view::npos) {

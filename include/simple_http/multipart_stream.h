@@ -169,9 +169,17 @@ class MultipartStreamParser {
             if (at == std::string::npos) {
                 break;
             }
-            std::size_t marker = at + m_break.size();
+            const std::size_t marker_begin = at + m_break.size();
+            std::size_t marker = marker_begin;
             while (marker < m_buf.size() && (m_buf[marker] == ' ' || m_buf[marker] == '\t')) {
                 ++marker; // RFC 2046 transport padding
+            }
+            if (marker - marker_begin > kMaxBoundaryPadding) {
+                // Bound the undecided lookahead: otherwise endless padding
+                // after a boundary candidate grows m_buf without limit and is
+                // rescanned on every feed.
+                m_phase = Phase::Error;
+                return false;
             }
             if (m_buf.size() - marker < 2) {
                 safe_end = at; // not enough lookahead to classify this occurrence
@@ -239,6 +247,10 @@ class MultipartStreamParser {
         while (pad < m_buf.size() && (m_buf[pad] == ' ' || m_buf[pad] == '\t')) {
             ++pad;
         }
+        if (pad > kMaxBoundaryPadding) {
+            m_phase = Phase::Error;
+            return false;
+        }
         if (m_buf.size() - pad < 2) {
             if (eof) {
                 m_phase = Phase::Error;
@@ -258,6 +270,10 @@ class MultipartStreamParser {
         m_phase = Phase::Error;
         return false;
     }
+
+    // RFC 2046 allows LWSP transport padding on a boundary line; cap what we
+    // hold undecided so a peer cannot grow the buffer without bound.
+    static constexpr std::size_t kMaxBoundaryPadding = 1024;
 
     std::string m_delim; // "--boundary"
     std::string m_break; // "\r\n--boundary"

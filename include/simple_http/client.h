@@ -3561,10 +3561,6 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         }
         state->headers_sent = true;
 
-        const bool head_budget = options.head_timeout.count() > 0;
-        const auto head_deadline_opt = detail::deadline_after(options.head_timeout);
-        const auto head_deadline = head_deadline_opt.value_or(std::chrono::steady_clock::time_point::max());
-
         std::size_t offset = 0;
         while (offset < body.size()) {
             for (;;) {
@@ -3601,22 +3597,17 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                 if (m_conn_send_window > 0 && state->send_window > 0) {
                     continue; // the frame size, not the window, was the limit
                 }
-                // While the head has not arrived, the head budget also bounds
-                // an upload parked on flow control. `finish_state` wakes this
+                // An upload parked on flow control is bounded by the body idle
+                // budget, not by ResponseHeaderTimeout (which starts only once
+                // the request body is fully written). `finish_state` wakes this
                 // wait, so an early response or reset is observed as well.
-                if (head_budget && !state->headers_done) {
-                    const auto now = std::chrono::steady_clock::now();
-                    const auto timeout_error = make_client_error(ClientErrc::response_head_timeout);
-                    if (now >= head_deadline) {
-                        finish_state(*state, timeout_error);
-                        (void)co_await send_rst_stream(state->id);
-                        co_return Result<ClientResponse>{timeout_error, {}};
-                    }
-                    auto [wait_ec] = co_await corosio::timeout(state->window.wait(), head_deadline - now);
+                if (options.idle_timeout.count() > 0) {
+                    auto [wait_ec] = co_await corosio::timeout(state->window.wait(), options.idle_timeout);
                     if (wait_ec == capy::cond::timeout) {
-                        finish_state(*state, timeout_error);
+                        const auto idle_error = make_client_error(ClientErrc::body_idle_timeout);
+                        finish_state(*state, idle_error);
                         (void)co_await send_rst_stream(state->id);
-                        co_return Result<ClientResponse>{timeout_error, {}};
+                        co_return Result<ClientResponse>{idle_error, {}};
                     }
                     if (wait_ec) {
                         schedule_cancel_reset(*state);
@@ -3652,6 +3643,13 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             }
             offset += chunk;
         }
+
+        // The request body is fully written; the response-header budget starts
+        // now, matching Go's Transport.ResponseHeaderTimeout and the one-shot
+        // h2_exchange path.
+        const bool head_budget = options.head_timeout.count() > 0;
+        const auto head_deadline_opt = detail::deadline_after(options.head_timeout);
+        const auto head_deadline = head_deadline_opt.value_or(std::chrono::steady_clock::time_point::max());
 
         // The final HEADERS are still outstanding; bound them with the same
         // head budget the one-shot path honors.

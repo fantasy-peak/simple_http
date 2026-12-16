@@ -84,8 +84,14 @@ inline capy::task<void> forward_http_request(Request &req, Response &res, const 
     }
     std::string xff;
     if (target.preserve_inbound_forwarding) {
-        if (const auto inbound = req.header(field::x_forwarded_for); inbound && !inbound->empty()) {
-            xff.assign(*inbound);
+        for (const auto inbound : req.headers().get_all(field::x_forwarded_for)) {
+            if (inbound.empty()) {
+                continue;
+            }
+            if (!xff.empty()) {
+                xff.append(", ");
+            }
+            xff.append(inbound);
         }
     }
     xff = xff.empty() ? std::string(req.peer_address()) : xff + ", " + std::string(req.peer_address());

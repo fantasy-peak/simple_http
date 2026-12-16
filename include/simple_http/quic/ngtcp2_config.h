@@ -64,9 +64,11 @@ struct QuicConnectionConfig {
     // The endpoint routes migrated datagrams to the owning worker and the
     // connection sends on the path ngtcp2 selects, so this is supported.
     bool disable_active_migration{false};
-    // Accept TLS 1.3 early data, matching quic-go's http3.Server default. There
-    // is no replay protection: only requests the application marks idempotent
-    // (GET/HEAD) should opt in, and handlers can inspect used_zero_rtt().
+    // Accept TLS 1.3 early data, matching quic-go's http3.Server default. The
+    // HTTP/3 layer rejects early requests other than GET/HEAD with 425 Too
+    // Early before dispatch. There is still no replay protection for accepted
+    // safe requests; handlers should inspect used_zero_rtt() and avoid
+    // non-idempotent side effects for them.
     bool enable_zero_rtt{true};
 };
 

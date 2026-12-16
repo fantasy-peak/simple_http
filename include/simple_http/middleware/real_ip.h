@@ -59,13 +59,14 @@ inline Middleware real_ip(std::vector<std::string> trusted_proxies = {}) {
                 }
             }
             if (!have_real) {
-                if (const auto xff = req.header(field::x_forwarded_for)) {
-                    std::vector<std::string_view> hops;
+                std::vector<std::string_view> hops;
+                const auto xff_values = req.headers().get_all(field::x_forwarded_for);
+                for (const std::string_view xff : xff_values) {
                     std::size_t pos = 0;
-                    while (pos <= xff->size()) {
-                        const std::size_t comma = xff->find(',', pos);
+                    while (pos <= xff.size()) {
+                        const std::size_t comma = xff.find(',', pos);
                         std::string_view hop =
-                            xff->substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos);
+                            xff.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos);
                         hop = trim_ows(hop);
                         if (!hop.empty()) {
                             hops.push_back(hop);
@@ -75,19 +76,19 @@ inline Middleware real_ip(std::vector<std::string> trusted_proxies = {}) {
                         }
                         pos = comma + 1;
                     }
-                    if (!hops.empty()) {
-                        // Walk right to left over trusted hops; the first
-                        // untrusted one is the client the proxy chain saw.
-                        std::string_view chosen = hops.front();
-                        for (auto it = hops.rbegin(); it != hops.rend(); ++it) {
-                            if (!detail::peer_is_trusted(*it, trusted)) {
-                                chosen = *it;
-                                break;
-                            }
+                }
+                if (!hops.empty()) {
+                    // Walk right to left over trusted hops; the first
+                    // untrusted one is the client the proxy chain saw.
+                    std::string_view chosen = hops.front();
+                    for (auto it = hops.rbegin(); it != hops.rend(); ++it) {
+                        if (!detail::peer_is_trusted(*it, trusted)) {
+                            chosen = *it;
+                            break;
                         }
-                        if (simple_http::detail::parse_ip(chosen)) {
-                            req.set_peer(std::string{chosen});
-                        }
+                    }
+                    if (simple_http::detail::parse_ip(chosen)) {
+                        req.set_peer(std::string{chosen});
                     }
                 }
             }
