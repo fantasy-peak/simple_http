@@ -53,7 +53,8 @@
 using namespace simple_http;
 using namespace simple_http::coro_test;
 
-namespace {
+// Glaze reflection needs external linkage for the reflected aggregate type.
+namespace p2_test {
 
 struct P2CustomHash {
     std::size_t operator()(const std::string &value) const noexcept { return std::hash<std::string>{}(value); }
@@ -64,6 +65,10 @@ struct P2CustomEq {
 struct P2MapHolder {
     std::unordered_map<std::string, int, P2CustomHash, P2CustomEq> counts;
 };
+
+} // namespace p2_test
+
+namespace {
 
 struct AccessCapture final : LogSink {
     struct Rec {
@@ -108,7 +113,7 @@ TEST_CASE("p2 core: HTTP dates validate weekday, status and empty details_json",
 }
 
 TEST_CASE("p2 openapi: map schema covers custom hash/equality/allocator", "[p2][openapi]") {
-    const std::string schema = openapi::schema_json<P2MapHolder>();
+    const std::string schema = openapi::schema_json<p2_test::P2MapHolder>();
     CHECK(schema.find("\"type\":\"object\"") != std::string::npos);
     CHECK(schema.find("\"additionalProperties\"") != std::string::npos);
 }
