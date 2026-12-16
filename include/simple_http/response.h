@@ -251,7 +251,11 @@ class Response {
         if (!sink().finish_body_needed()) {
             co_return Error{};
         }
-        co_return co_await sink().finish_body({}, std::move(trailers));
+        if (auto ec = co_await sink().finish_body({}, std::move(trailers))) {
+            sink().close_after();
+            co_return ec;
+        }
+        co_return Error{};
     }
 
     // Sends a HEAD response head with an explicit Content-Length.
@@ -260,6 +264,9 @@ class Response {
             co_return make_error_code(std::errc::invalid_argument);
         }
         m_started = true;
+        if (m_status == 204 || (m_status >= 100 && m_status < 200)) {
+            content_length.reset();
+        }
         if (auto ec = co_await sink().send_head(m_status, std::move(m_headers), content_length, true, Headers{})) {
             co_return ec;
         }
@@ -295,7 +302,11 @@ class Response {
             co_return Error{};
         m_finished = true;
         const bool bodyless = m_head_request || m_status == 204 || m_status == 304;
-        co_return co_await sink().finish_body(last, bodyless ? Headers{} : std::move(m_trailers));
+        if (auto ec = co_await sink().finish_body(last, bodyless ? Headers{} : std::move(m_trailers))) {
+            sink().close_after();
+            co_return ec;
+        }
+        co_return Error{};
     }
 
   private:

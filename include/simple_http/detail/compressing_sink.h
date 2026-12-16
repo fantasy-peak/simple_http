@@ -95,8 +95,7 @@ class CompressingSink final : public ResponseSink {
     // body-derived validator match GET.
     capy::task<Error> send_head_and_body(int status, Headers headers, std::optional<std::size_t> content_length,
                                          bool bodyless, const Headers &trailers, std::string body) override {
-        if (!bodyless || !m_inner.head_request() || status != status::ok || !content_length.has_value() ||
-            body.empty()) {
+        if (!bodyless || !m_inner.head_request() || !content_length.has_value() || body.empty()) {
             co_return co_await ResponseSink::send_head_and_body(status, std::move(headers), content_length, bodyless,
                                                                 trailers, std::move(body));
         }

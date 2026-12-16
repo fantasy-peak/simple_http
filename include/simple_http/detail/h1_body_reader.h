@@ -151,6 +151,9 @@ class H1BodyReader {
                         co_return Result<Chunk>{make_error_code(std::errc::protocol_error), {}};
                     }
                 }
+                if (line_end > max_line_bytes) {
+                    co_return Result<Chunk>{make_error_code(std::errc::protocol_error), {}};
+                }
                 const std::string_view line{m_raw.data(), line_end};
                 const std::string_view size_text = line.substr(0, line.find(';'));
                 std::size_t size = 0;
@@ -203,9 +206,13 @@ class H1BodyReader {
                         co_return Result<Chunk>{make_error_code(std::errc::protocol_error), {}};
                     }
                 }
+                if (line_end > max_line_bytes) {
+                    co_return Result<Chunk>{make_error_code(std::errc::protocol_error), {}};
+                }
                 const bool empty = line_end == 0;
-                if (!empty && trailers != nullptr) {
-                    if (max_trailer_bytes != 0 && m_trailer_bytes + line_end + 2 > max_trailer_bytes) {
+                if (!empty) {
+                    if (trailers != nullptr && max_trailer_bytes != 0 &&
+                        m_trailer_bytes + line_end + 2 > max_trailer_bytes) {
                         co_return Result<Chunk>{make_error_code(std::errc::message_size), {}};
                     }
                     m_trailer_bytes += line_end + 2;
@@ -216,10 +223,13 @@ class H1BodyReader {
                     }
                     const std::string_view name = line.substr(0, colon);
                     const std::string_view value = trim_ows(line.substr(colon + 1));
-                    if (!is_http_token(name) || contains_invalid_field_value(value)) {
+                    if (!is_http_token(name) || contains_invalid_field_value(value) ||
+                        is_forbidden_trailer_field(name)) {
                         co_return Result<Chunk>{make_error_code(std::errc::protocol_error), {}};
                     }
-                    trailers->add(std::string{name}, std::string{value});
+                    if (trailers != nullptr) {
+                        trailers->add(std::string{name}, std::string{value});
+                    }
                 }
                 m_raw.erase(0, line_end + 2);
                 if (empty) {

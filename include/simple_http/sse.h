@@ -153,11 +153,16 @@ class SseParser {
                 m_id.assign(value);
             }
         } else if (field == "retry") {
-            int parsed = 0;
-            const auto *first = value.data();
-            const auto *last = value.data() + value.size();
-            if (!value.empty() && std::from_chars(first, last, parsed).ec == std::errc{}) {
-                m_retry = parsed;
+            const bool digits =
+                !value.empty() && std::all_of(value.begin(), value.end(), [](char c) { return c >= '0' && c <= '9'; });
+            if (digits) {
+                int parsed = 0;
+                const auto *first = value.data();
+                const auto *last = value.data() + value.size();
+                const auto [ptr, ec] = std::from_chars(first, last, parsed);
+                if (ec == std::errc{} && ptr == last) {
+                    m_retry = parsed;
+                }
             }
         }
     }
@@ -199,9 +204,7 @@ class SseStream {
     SseStream(capy::any_stream stream, Mode mode, std::uint64_t length, int status, Headers headers,
               std::string initial, std::chrono::milliseconds request_timeout = {})
         : m_stream(std::move(stream)), m_status(status), m_headers(std::move(headers)),
-          m_request_deadline(request_timeout.count() > 0 ? std::optional<std::chrono::steady_clock::time_point>(
-                                                               std::chrono::steady_clock::now() + request_timeout)
-                                                         : std::nullopt) {
+          m_request_deadline(detail::deadline_after(request_timeout)) {
         m_body.configure(mode, length, std::move(initial));
     }
 

@@ -44,7 +44,9 @@ class ByteQueue {
     }
 
     void fail(Error error) {
-        m_error = error;
+        if (!m_error.has_value()) {
+            m_error = error;
+        }
         m_closed = true;
         m_ready.set();
     }

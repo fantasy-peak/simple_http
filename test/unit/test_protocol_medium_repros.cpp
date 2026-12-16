@@ -218,9 +218,8 @@ TEST_CASE("repro M-204a: END_STREAM HEADERS with a nonzero content-length is mal
     run_session_watched(context, std::chrono::milliseconds{300},
                         h2::session(std::move(stream), router, limits, "peer", context));
 
-    CHECK(handled.load());
-    CHECK(body_ec == std::errc::protocol_error);
-    CHECK_FALSE(has_rst(*out, 1, h2::H2_PROTOCOL_ERROR)); // Go surfaces a body error
+    CHECK_FALSE(handled.load());
+    CHECK(has_rst(*out, 1, h2::H2_PROTOCOL_ERROR));
 }
 
 TEST_CASE("repro M-204b: trailers END_STREAM with a short body is malformed", "[repro][h2][medium]") {
@@ -254,7 +253,7 @@ TEST_CASE("repro M-204b: trailers END_STREAM with a short body is malformed", "[
                         h2::session(std::move(stream), router, limits, "peer", context));
 
     CHECK(body_ec == std::errc::protocol_error);
-    CHECK_FALSE(has_rst(*out, 1, h2::H2_PROTOCOL_ERROR));
+    CHECK(has_rst(*out, 1, h2::H2_PROTOCOL_ERROR));
 }
 
 TEST_CASE("repro M-205: a complete response resets the stream with NO_ERROR", "[repro][h2][medium]") {

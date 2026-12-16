@@ -240,6 +240,13 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
     if (const auto inbound_key = req.header(field::sec_websocket_key); inbound_key.has_value()) {
         key.assign(*inbound_key);
     }
+    if (key.empty()) {
+        key = websocket_tunnel_client_key();
+        if (key.empty()) {
+            out.ec = make_error_code(std::errc::io_error);
+            co_return out;
+        }
+    }
 
     auto [resolve_ec, endpoints] =
         co_await resolve_endpoints(context, target.resolve, target.host, websocket_tunnel_port(target));
@@ -329,6 +336,21 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
     std::string after{parser.remainder()};
 
     if (out.status == status::switching_protocols) {
+        const auto accept = out.headers.get(field::sec_websocket_accept);
+        const auto expected_accept = websocket_accept_key(key);
+        bool connection_upgrade = false;
+        out.headers.for_each(field::connection, [&connection_upgrade](std::string_view value) {
+            connection_upgrade = connection_upgrade || value_has_token(value, "upgrade");
+        });
+        bool upgrade_websocket = false;
+        out.headers.for_each(field::upgrade, [&upgrade_websocket](std::string_view value) {
+            upgrade_websocket = upgrade_websocket || value_has_token(value, "websocket");
+        });
+        if (!accept.has_value() || !expected_accept.has_value() || *accept != *expected_accept || !connection_upgrade ||
+            !upgrade_websocket) {
+            out.ec = make_error_code(std::errc::protocol_error);
+            co_return out;
+        }
         out.initial = std::move(after);
         out.backend = std::move(backend);
         co_return out;

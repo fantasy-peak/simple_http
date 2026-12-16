@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "simple_http/core/async_types.h"
+#include "simple_http/core/base64.h"
 #include "simple_http/core/http_date.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_status.h"
@@ -900,6 +901,9 @@ template <ByteStream Stream> class H1BodyPump {
         for (;;) {
             const std::size_t pos = m_input.find("\r\n", m_pos);
             if (pos != std::string::npos) {
+                if (pos - m_pos > body_read_buffer_size) {
+                    co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
+                }
                 std::string line = m_input.substr(m_pos, pos - m_pos);
                 drop_consumed(pos - m_pos + 2);
                 co_return Result<std::string>{Error{}, std::move(line)};
@@ -926,10 +930,8 @@ template <ByteStream Stream> class H1BodyPump {
         if (name.empty() || !is_http_token(name)) {
             return false;
         }
-        for (const unsigned char c : value) {
-            if (c == '\r' || c == '\n' || c == 0) {
-                return false;
-            }
+        if (contains_invalid_field_value(value)) {
+            return false;
         }
         if (m_trailers != nullptr && !is_forbidden_trailer_field(name)) {
             m_trailers->add(std::string{name}, std::string{value});
@@ -1485,7 +1487,11 @@ template <ByteStream Stream> class H1UpgradeCapability final : public UpgradeCap
             co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::not_websocket), nullptr};
         }
         const auto key = req.header(field::sec_websocket_key);
-        if (!key.has_value() || key->size() != 24) {
+        if (!key.has_value() || req.headers().count(field::sec_websocket_key) != 1 || key->size() != 24) {
+            co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::missing_key), nullptr};
+        }
+        const auto decoded_key = base64_decode_strict(*key);
+        if (!decoded_key.has_value() || decoded_key->size() != 16) {
             co_return Result<std::unique_ptr<PreparedUpgrade>>{make_error_code(WebSocketErrc::missing_key), nullptr};
         }
         auto negotiation = ::simple_http::detail::websocket_negotiate(

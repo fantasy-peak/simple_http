@@ -146,9 +146,7 @@ class ClientStream {
         : m_stream(std::move(stream)), m_method(method), m_request_chunked(request_chunked), m_expect(expect_continue),
           m_auto_decompress(auto_decompress), m_max_body_bytes(max_body_bytes), m_max_header_bytes(max_header_bytes),
           m_head_timeout(head_timeout), m_expect_continue_timeout(expect_continue_timeout),
-          m_request_deadline(request_timeout.count() > 0 ? std::optional<std::chrono::steady_clock::time_point>(
-                                                               std::chrono::steady_clock::now() + request_timeout)
-                                                         : std::nullopt) {}
+          m_request_deadline(detail::deadline_after(request_timeout)) {}
 
     // The transport-backed stream takes the same decoding/framing settings as
     // the HTTP/1.1 constructor; Client::open_stream fills them from the
@@ -187,6 +185,9 @@ class ClientStream {
         }
         if (m_request_finished) {
             co_return make_error_code(std::errc::operation_not_permitted);
+        }
+        if (data.empty()) {
+            co_return Error{};
         }
         if (m_expect && !m_continue_done) {
             if (auto ec = co_await await_continue()) {
@@ -232,7 +233,6 @@ class ClientStream {
                 co_return ec;
             }
         }
-        m_request_finished = true;
         std::string frame = "0\r\n";
         for (const auto &field : fields.fields()) {
             if (is_forbidden_trailer_field(field.first) || !is_http_token(field.first) ||
@@ -245,6 +245,7 @@ class ClientStream {
             frame += "\r\n";
         }
         frame += "\r\n";
+        m_request_finished = true;
         co_return co_await write_all(frame);
     }
 
@@ -306,12 +307,13 @@ class ClientStream {
     // On success m_head_read is set, so read()/read_head() use it directly.
     Error apply_head(const h1::ParsedResponseHead &head) {
         m_head = StreamHead{head.status, head.version, head.headers};
-        const bool no_body = m_method == Method::Head || head.status == 204 || head.status == 304;
+        const bool no_body = m_method == Method::Head || head.status == 204 || head.status == 304 ||
+                             (head.status >= 100 && head.status < 200);
         Mode mode = Mode::eof;
         std::uint64_t length = 0;
         if (no_body) {
             mode = Mode::none;
-        } else if (head.headers.contains(field::transfer_encoding)) {
+        } else if (head.version == Version::Http11 && head.headers.contains(field::transfer_encoding)) {
             const auto te = head.headers.get(field::transfer_encoding);
             // Two framings or a coding this client cannot decode make the body
             // boundary ambiguous; refuse rather than guess.
@@ -368,9 +370,9 @@ class ClientStream {
             m_continue_done = true;
             co_return Error{};
         }
-        const auto deadline = std::chrono::steady_clock::now() + m_expect_continue_timeout;
+        const detail::Deadline deadline = detail::deadline_after(m_expect_continue_timeout);
         for (;;) {
-            if (std::chrono::steady_clock::now() >= deadline) {
+            if (!deadline.has_value() || std::chrono::steady_clock::now() >= *deadline) {
                 m_continue_done = true;
                 co_return Error{};
             }
@@ -381,7 +383,7 @@ class ClientStream {
             // own cancellation and let the request body go out, exactly like
             // Go's waitForContinue.
             auto [ec, head] = co_await corosio::timeout(
-                read_one_head(ReadErrorPolicy::preserve, /*apply_response_head_timeout=*/false), deadline);
+                read_one_head(ReadErrorPolicy::preserve, /*apply_response_head_timeout=*/false), *deadline);
             if (ec == capy::cond::timeout) {
                 // The peer may still send 100 later; per Go the body is sent
                 // anyway and the interim response is ignored.
@@ -459,6 +461,11 @@ class ClientStream {
                 co_return Result<ReadResult>{decode_ec, {}};
             }
             chunk.data = std::move(decoded);
+        } else if (m_max_body_bytes != 0 && !chunk.data.empty()) {
+            if (m_decoded_bytes > m_max_body_bytes || chunk.data.size() > m_max_body_bytes - m_decoded_bytes) {
+                co_return Result<ReadResult>{make_error_code(std::errc::message_size), {}};
+            }
+            m_decoded_bytes += chunk.data.size();
         }
         if (!chunk.data.empty()) {
             co_return Result<ReadResult>{Error{}, ReadResult::chunk(std::move(chunk.data))};

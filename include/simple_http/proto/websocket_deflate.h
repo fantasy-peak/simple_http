@@ -25,6 +25,7 @@
 
 #include "simple_http/core/http_field.h" // trim_ows
 #include "simple_http/core/types.h"      // iequals_ci
+#include "simple_http/proto/headers.h"
 
 namespace simple_http {
 
@@ -203,6 +204,71 @@ inline WebSocketDeflateClientNegotiation websocket_client_deflate_negotiation(st
 }
 
 // Sec-WebSocket-Extensions response value, empty when nothing was negotiated.
+namespace detail {
+inline WebSocketDeflateClientNegotiation websocket_client_deflate_negotiation_headers(const Headers &headers,
+                                                                                      bool requested) {
+    const auto values = headers.get_all(field::sec_websocket_extensions);
+    if (values.empty()) {
+        return WebSocketDeflateClientNegotiation::none;
+    }
+    if (!requested) {
+        return WebSocketDeflateClientNegotiation::invalid;
+    }
+    bool accepted = false;
+    for (const auto value : values) {
+        std::size_t pos = 0;
+        while (pos <= value.size()) {
+            const std::size_t comma = value.find(',', pos);
+            const std::string_view part =
+                trim_ows(value.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos));
+            pos = comma == std::string_view::npos ? value.size() + 1 : comma + 1;
+            if (part.empty()) {
+                continue;
+            }
+            const std::size_t semi = part.find(';');
+            if (!iequals_ci(trim_ows(part.substr(0, semi)), "permessage-deflate")) {
+                return WebSocketDeflateClientNegotiation::invalid;
+            }
+            bool server_no_takeover = false;
+            bool client_no_takeover = false;
+            if (semi != std::string_view::npos) {
+                std::size_t p = semi + 1;
+                while (p <= part.size()) {
+                    const std::size_t next = part.find(';', p);
+                    const std::string_view token =
+                        trim_ows(part.substr(p, next == std::string_view::npos ? std::string_view::npos : next - p));
+                    p = next == std::string_view::npos ? part.size() + 1 : next + 1;
+                    if (token.empty()) {
+                        continue;
+                    }
+                    if (token.find('=') != std::string_view::npos) {
+                        return WebSocketDeflateClientNegotiation::invalid;
+                    }
+                    if (iequals_ci(token, "server_no_context_takeover")) {
+                        if (server_no_takeover) {
+                            return WebSocketDeflateClientNegotiation::invalid;
+                        }
+                        server_no_takeover = true;
+                    } else if (iequals_ci(token, "client_no_context_takeover")) {
+                        if (client_no_takeover) {
+                            return WebSocketDeflateClientNegotiation::invalid;
+                        }
+                        client_no_takeover = true;
+                    } else {
+                        return WebSocketDeflateClientNegotiation::invalid;
+                    }
+                }
+            }
+            if (!server_no_takeover || !client_no_takeover || accepted) {
+                return WebSocketDeflateClientNegotiation::invalid;
+            }
+            accepted = true;
+        }
+    }
+    return accepted ? WebSocketDeflateClientNegotiation::accepted : WebSocketDeflateClientNegotiation::none;
+}
+} // namespace detail
+
 [[nodiscard]] inline std::string websocket_deflate_response_value(const WebSocketDeflateConfig &cfg) {
     if (!cfg.enabled) {
         return {};
@@ -351,7 +417,7 @@ class WebSocketInflater {
                 return WebSocketInflateStatus::Error;
             }
             const std::size_t produced = tmp.size() - m_strm.avail_out;
-            if (produced > budget - out.size()) {
+            if (out.size() > budget || produced > budget - out.size()) {
                 return WebSocketInflateStatus::Overflow; // zip bomb: bounded
             }
             out.append(tmp.data(), produced);

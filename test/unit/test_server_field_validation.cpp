@@ -73,10 +73,12 @@ TEST_CASE("h2: non-http schemes are accepted when syntactically valid", "[review
     CHECK(h2_accepted(request_block("http+unix", true, true)));
 }
 
-TEST_CASE("h2: duplicate Host and empty :authority follow Go", "[review][h2][field]") {
-    // Go's net/http h2 server accepts both; RFC 9113 does not require rejecting them.
+TEST_CASE("h2: duplicate Host is rejected per RFC 9113 while missing :authority is accepted", "[review][h2][field]") {
+    // RFC 9110 §7.2 / RFC 9113 §8.3.1 require a single valid Host value; the
+    // missing :authority case remains accepted as RFC 9113 §8.3.1 does not make
+    // it unconditionally mandatory.
     std::string duplicate = request_block("http", true, true);
     h2::hpack_append_literal(duplicate, "host", "other.example");
-    CHECK(h2_accepted(std::move(duplicate)));
+    CHECK_FALSE(h2_accepted(std::move(duplicate)));
     CHECK(h2_accepted(request_block("http", false, false)));
 }

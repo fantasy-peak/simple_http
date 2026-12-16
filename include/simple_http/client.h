@@ -323,6 +323,9 @@ read_body(Stream &stream, std::string initial, std::size_t content_length, bool 
             }
             line_end = out.find("\r\n", pos);
         }
+        if (line_end - pos > max_chunk_line_bytes) {
+            co_return Result<std::string>{make_error_code(std::errc::protocol_error), {}};
+        }
         const std::string_view line = std::string_view{out}.substr(pos, line_end - pos);
         const std::size_t semi = line.find(';');
         const std::string_view size_text = trim_ows(line.substr(0, semi));
@@ -359,6 +362,9 @@ read_body(Stream &stream, std::string initial, std::size_t content_length, bool 
                     if (trailer_end == std::string::npos && out.size() - pos > max_chunk_line_bytes) {
                         co_return Result<std::string>{make_error_code(std::errc::protocol_error), {}};
                     }
+                }
+                if (trailer_end - pos > max_chunk_line_bytes) {
+                    co_return Result<std::string>{make_error_code(std::errc::protocol_error), {}};
                 }
                 const bool empty = trailer_end == pos;
                 trailer_bytes += trailer_end - pos + 2;
@@ -407,7 +413,8 @@ capy::task<Result<ClientResponse>> finish_h1_response(Stream &stream, const h1::
     response.version = head.version;
     response.headers = head.headers;
 
-    const bool no_body = method == Method::Head || response.status == 204 || response.status == 304;
+    const bool no_body = method == Method::Head || response.status == 204 || response.status == 304 ||
+                         (response.status >= 100 && response.status < 200);
     if (no_body) {
         co_return Result<ClientResponse>{Error{}, std::move(response)};
     }
@@ -476,6 +483,13 @@ capy::task<Result<ClientResponse>> finish_h1_response(Stream &stream, const h1::
     co_return Result<ClientResponse>{Error{}, std::move(response)};
 }
 
+// RFC 3986 authority for a request Host override: no userinfo, path, query,
+// fragment, control or whitespace.
+inline bool valid_request_authority(std::string_view value) {
+    return !value.empty() && !contains_invalid_url_byte(value) && !has_leading_or_trailing_ws(value) &&
+           value.find_first_of("/@?#") == std::string_view::npos;
+}
+
 // Builds the HTTP/1.1 request head. Shared by the one-shot exchange and the
 // persistent connection's writer; the body is written separately.
 inline Error build_h1_request(std::string &request, Method method, std::string_view path_query,
@@ -492,13 +506,25 @@ inline Error build_h1_request(std::string &request, Method method, std::string_v
     request += ' ';
     request += absolute_target.empty() ? path_query : absolute_target;
     request += " HTTP/1.1\r\n";
-    if (!headers.contains(field::host)) {
-        request += "host: ";
-        request += authority;
-        request += "\r\n";
+    std::string_view host_value = authority;
+    if (headers.contains(field::host)) {
+        if (headers.count(field::host) != 1) {
+            return make_error_code(std::errc::invalid_argument);
+        }
+        const auto host = *headers.get(field::host);
+        if (!host.empty()) {
+            if (!valid_request_authority(host)) {
+                return make_error_code(std::errc::invalid_argument);
+            }
+            host_value = host;
+        }
     }
+    request += "host: ";
+    request += host_value;
+    request += "\r\n";
     const auto skip = [](std::string_view name) {
-        return is_hop_by_hop_field(name) || name == field::content_length || name == field::transfer_encoding;
+        return is_hop_by_hop_field(name) || name == field::host || name == field::content_length ||
+               name == field::transfer_encoding;
     };
     if (!append_serialized_headers(request, headers, skip)) {
         return make_error_code(std::errc::invalid_argument);
@@ -518,13 +544,6 @@ inline Error build_h1_request(std::string &request, Method method, std::string_v
     }
     request += "\r\n";
     return Error{};
-}
-
-// RFC 3986 authority for a request Host override: no userinfo, path, query,
-// fragment, control or whitespace.
-inline bool valid_request_authority(std::string_view value) {
-    return !value.empty() && !contains_invalid_url_byte(value) && !has_leading_or_trailing_ws(value) &&
-           value.find_first_of("/@?#") == std::string_view::npos;
 }
 
 // HTTP/2 :authority follows Go's Request.Host override: an explicit host header
@@ -1206,48 +1225,81 @@ class H2ResponseReader {
         }
         m_header_block.clear();
         if (m_headers_done) {
-            // Trailing HEADERS carries END_STREAM; ignoring it hangs the read.
-            if ((frame.flags & h2::H2_FLAG_END_STREAM) != 0) {
-                if (const auto err = h2_body_length_error(m_response.body.size(), m_content_length, true, m_method,
-                                                          m_response.status)) {
-                    m_error = *err;
-                    return -1;
-                }
-                m_complete = true;
-                return 1;
+            // Trailing HEADERS MUST carry END_STREAM and contain regular fields only.
+            if ((frame.flags & h2::H2_FLAG_END_STREAM) == 0) {
+                m_error = make_error_code(std::errc::protocol_error);
+                return -1;
             }
-            return 0;
-        }
-        std::optional<int> block_status;
-        for (const auto &field : fields) {
-            if (field.name == ":status") {
-                block_status = parse_int(field.value);
-                if (!block_status.has_value()) {
+            for (const auto &field : fields) {
+                if (field.name.empty() || field.name.front() == ':' || !is_http_token(field.name) ||
+                    contains_invalid_field_value(field.value) || is_connection_specific_field(field.name) ||
+                    field.name == field::te || std::any_of(field.name.begin(), field.name.end(), [](unsigned char c) {
+                        return c >= 'A' && c <= 'Z';
+                    })) {
                     m_error = make_error_code(std::errc::protocol_error);
                     return -1;
                 }
             }
+            if (const auto err =
+                    h2_body_length_error(m_response.body.size(), m_content_length, true, m_method, m_response.status)) {
+                m_error = *err;
+                return -1;
+            }
+            m_complete = true;
+            return 1;
         }
-        if (!block_status.has_value()) {
-            m_error = make_error_code(std::errc::protocol_error);
-            return -1;
-        }
-        // 1xx (Early Hints, Continue, ...) is informational: discard it and
-        // keep waiting for the final head. 101 is treated as final here; the
-        // WebSocket path has its own handshake.
-        if (*block_status < 200 && *block_status != 101) {
-            return 0;
-        }
-        m_response.status = *block_status;
+        int status = -1;
+        bool status_seen = false;
+        bool regular_seen = false;
         for (const auto &field : fields) {
-            if (field.name.empty() || field.name.front() == ':') {
+            if (field.name.empty()) {
+                m_error = make_error_code(std::errc::protocol_error);
+                return -1;
+            }
+            if (field.name.front() == ':') {
+                if (regular_seen || field.name != ":status" || status_seen) {
+                    m_error = make_error_code(std::errc::protocol_error);
+                    return -1;
+                }
+                const auto parsed = parse_int(field.value);
+                if (!parsed.has_value() || *parsed < 100 || *parsed > 999) {
+                    m_error = make_error_code(std::errc::protocol_error);
+                    return -1;
+                }
+                status = *parsed;
+                status_seen = true;
                 continue;
             }
+            regular_seen = true;
             if (!is_http_token(field.name) || contains_invalid_field_value(field.value) ||
+                is_connection_specific_field(field.name) || field.name == field::te ||
                 std::any_of(field.name.begin(), field.name.end(),
                             [](unsigned char c) { return c >= 'A' && c <= 'Z'; })) {
                 m_error = make_error_code(std::errc::protocol_error);
                 return -1;
+            }
+        }
+        if (!status_seen) {
+            m_error = make_error_code(std::errc::protocol_error);
+            return -1;
+        }
+        // 101 is not a valid HTTP/2 response status (RFC 9113 §8.1).
+        if (status == 101) {
+            m_error = make_error_code(std::errc::protocol_error);
+            return -1;
+        }
+        // 1xx is informational, but END_STREAM on it is malformed.
+        if (status < 200) {
+            if ((frame.flags & h2::H2_FLAG_END_STREAM) != 0) {
+                m_error = make_error_code(std::errc::protocol_error);
+                return -1;
+            }
+            return 0;
+        }
+        m_response.status = status;
+        for (const auto &field : fields) {
+            if (!field.name.empty() && field.name.front() == ':') {
+                continue;
             }
             m_response.headers.add(field.name, field.value);
         }
@@ -1269,6 +1321,14 @@ class H2ResponseReader {
     int on_data(const h2::H2FrameHeader &frame, std::string_view payload) {
         if (frame.stream_id != 1) {
             return 0;
+        }
+        if (!m_response_headers) {
+            m_error = make_error_code(std::errc::protocol_error);
+            return -1;
+        }
+        if (!h2_response_has_body(m_method, m_response.status)) {
+            m_error = make_error_code(std::errc::protocol_error);
+            return -1;
         }
         std::string_view data = payload;
         if ((frame.flags & h2::H2_FLAG_PADDED) != 0) {
@@ -2557,7 +2617,7 @@ h2c_upgrade_exchange(Stream &stream, Method method, const ParsedUrl &url, Header
         request += "\r\n";
     }
     request += "connection: Upgrade, HTTP2-Settings\r\nupgrade: h2c\r\nhttp2-settings: ";
-    request += base64_url_encode(std::string_view{});
+    request += base64_url_encode(detail::h2_client_settings());
     request += "\r\n\r\n";
     if (!co_await detail::write_all(stream, request)) {
         co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
@@ -2568,8 +2628,10 @@ h2c_upgrade_exchange(Stream &stream, Method method, const ParsedUrl &url, Header
 
     const auto head_budget = options.head_timeout.count() > 0 ? options.head_timeout : config.response_header_timeout;
     h1::H1ResponseParser parser{true};
-    const H1HeadReadOptions head_options{
-        .max_header_bytes = config.max_header_bytes, .head_timeout = head_budget, .reset_on_read_error = true};
+    const H1HeadReadOptions head_options{.max_header_bytes = config.max_header_bytes,
+                                         .head_timeout = head_budget,
+                                         .skip_informational = true,
+                                         .reset_on_read_error = true};
     if (const auto head_ec = co_await read_h1_response_head(stream, parser, head_options)) {
         co_return Result<ClientResponse>{head_ec, {}};
     }
@@ -2637,7 +2699,8 @@ inline std::string accept_encoding_value(const ClientConfig &config) {
 // codings are left alone (the caller sees the raw bytes), matching Go's
 // transport: it only decodes what it negotiated.
 inline Error decode_response_body(ClientResponse &response, Method method, std::size_t max_body_bytes) {
-    if (method == Method::Head || response.status == 204 || response.status == 304) {
+    if (method == Method::Head || response.status == 204 || response.status == 304 ||
+        (response.status >= 100 && response.status < 200)) {
         return {};
     }
     const auto encoding = response.headers.get(field::content_encoding);
@@ -3090,15 +3153,51 @@ capy::task<Error> socks5_tunnel(Stream &stream, const ParsedUrl &url, const Prox
     co_return Error{};
 }
 
+// RFC 6455 §4.1: the server may select at most one of the client's offered
+// subprotocols. A missing response field means "none selected"; a field with
+// an unoffered/multiple token or more than one field line is a handshake error.
+inline Error websocket_response_subprotocol(const Headers &offer, const Headers &response, std::string &selected) {
+    selected.clear();
+    const auto values = response.get_all(field::sec_websocket_protocol);
+    if (values.empty()) {
+        return Error{};
+    }
+    if (values.size() != 1) {
+        return make_error_code(std::errc::protocol_error);
+    }
+    const std::string_view token = trim_ows(values.front());
+    if (token.empty() || !is_http_token(token)) {
+        return make_error_code(std::errc::protocol_error);
+    }
+    bool offered = false;
+    offer.for_each(field::sec_websocket_protocol, [&](std::string_view value) {
+        std::size_t pos = 0;
+        while (pos <= value.size()) {
+            const std::size_t comma = value.find(',', pos);
+            const std::string_view item =
+                trim_ows(value.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos));
+            if (item == token) {
+                offered = true;
+            }
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            pos = comma + 1;
+        }
+    });
+    if (!offered) {
+        return make_error_code(std::errc::protocol_error);
+    }
+    selected.assign(token);
+    return Error{};
+}
+
 template <ByteStream Stream>
 capy::task<Result<std::unique_ptr<WebSocket>>>
 websocket_handshake(Stream stream, const ParsedUrl &url, WebSocketOptions options, Headers headers,
                     std::size_t max_header_bytes = 64 * 1024, std::chrono::milliseconds handshake_timeout = {}) {
     // The budget starts after dial/TLS, mirroring gorilla's Dialer.
-    const std::optional<std::chrono::steady_clock::time_point> handshake_deadline =
-        handshake_timeout.count() > 0
-            ? std::optional<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now() + handshake_timeout)
-            : std::nullopt;
+    const detail::Deadline handshake_deadline = detail::deadline_after(handshake_timeout);
 
     std::array<unsigned char, 16> nonce{};
     if (RAND_bytes(nonce.data(), static_cast<int>(nonce.size())) != 1) {
@@ -3121,8 +3220,8 @@ websocket_handshake(Stream stream, const ParsedUrl &url, WebSocketOptions option
                    "client_no_context_takeover\r\n";
     }
     const auto skip = [](std::string_view name) {
-        return name == field::host || name == field::upgrade || name == field::connection ||
-               name == field::sec_websocket_key || name == field::sec_websocket_version ||
+        return is_hop_by_hop_field(name) || name == field::host || name == field::upgrade ||
+               name == field::connection || name == field::sec_websocket_key || name == field::sec_websocket_version ||
                name == field::sec_websocket_extensions;
     };
     if (!append_serialized_headers(request, headers, skip)) {
@@ -3187,23 +3286,26 @@ websocket_handshake(Stream stream, const ParsedUrl &url, WebSocketOptions option
         co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::protocol_error), nullptr};
     }
 
-    if (options.deflate.enabled) {
-        const auto extensions = parser.head().headers.get(field::sec_websocket_extensions);
-        const auto negotiation = extensions.has_value() ? websocket_client_deflate_negotiation(*extensions)
-                                                        : WebSocketDeflateClientNegotiation::none;
+    {
+        const auto negotiation =
+            detail::websocket_client_deflate_negotiation_headers(parser.head().headers, options.deflate.enabled);
         if (negotiation == WebSocketDeflateClientNegotiation::invalid) {
             co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::protocol_error), nullptr};
         }
         if (negotiation == WebSocketDeflateClientNegotiation::accepted) {
             // The class names fields from the server's view: server_* drives
             // our encoder, client_* our decoder. Both modes were negotiated.
+            options.deflate.enabled = true;
             options.deflate.server_no_context_takeover = true;
             options.deflate.client_no_context_takeover = true;
         } else {
             options.deflate.enabled = false;
         }
-    } else {
-        options.deflate.enabled = false;
+    }
+
+    std::string selected_protocol;
+    if (const auto sub_ec = websocket_response_subprotocol(headers, parser.head().headers, selected_protocol)) {
+        co_return Result<std::unique_ptr<WebSocket>>{sub_ec, nullptr};
     }
 
     std::string initial(parser.remainder());
@@ -3211,7 +3313,8 @@ websocket_handshake(Stream stream, const ParsedUrl &url, WebSocketOptions option
     options.mask_frames = true;
     auto owned = capy::any_stream(std::move(stream));
     co_return Result<std::unique_ptr<WebSocket>>{
-        Error{}, std::make_unique<WebSocket>(std::move(owned), options, std::move(initial))};
+        Error{},
+        std::make_unique<WebSocket>(std::move(owned), options, std::move(initial), std::move(selected_protocol))};
 }
 
 template <ByteStream Stream>
@@ -3235,7 +3338,8 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
         request += "\r\n";
     }
     const auto skip = [](std::string_view name) {
-        return name == field::host || name == field::accept || name == field::cache_control || name == "last-event-id";
+        return is_hop_by_hop_field(name) || name == field::host || name == field::accept ||
+               name == field::cache_control || name == "last-event-id";
     };
     if (!append_serialized_headers(request, options.headers, skip)) {
         co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::invalid_argument), nullptr};
@@ -3249,10 +3353,7 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
     // One absolute budget covers the head and body, like http.Client.Timeout.
     // Start it before the request write so a peer that stops reading cannot
     // park the handshake (the timer only covers the read side).
-    const auto request_deadline = options.request_timeout.count() > 0
-                                      ? std::optional<std::chrono::steady_clock::time_point>(
-                                            std::chrono::steady_clock::now() + options.request_timeout)
-                                      : std::nullopt;
+    const detail::Deadline request_deadline = detail::deadline_after(options.request_timeout);
     if (request_deadline.has_value()) {
         if (remaining_budget(request_deadline).count() <= 0) {
             co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::timed_out), nullptr};
@@ -3299,9 +3400,12 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
         co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::protocol_error), nullptr};
     }
     const auto content_type = head.headers.get(field::content_type);
-    if (options.require_event_stream &&
-        (!content_type.has_value() || content_type->find("text/event-stream") == std::string_view::npos)) {
-        co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::protocol_error), nullptr};
+    if (options.require_event_stream) {
+        const std::string_view media_type =
+            content_type.has_value() ? trim_ows(content_type->substr(0, content_type->find(';'))) : std::string_view{};
+        if (!iequals_ci(media_type, "text/event-stream")) {
+            co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::protocol_error), nullptr};
+        }
     }
 
     SseStream::Mode mode = SseStream::Mode::eof;
@@ -3314,6 +3418,9 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
         }
         mode = SseStream::Mode::chunked;
     } else if (cl.has_value()) {
+        if (head.headers.count(field::content_length) != 1) {
+            co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::protocol_error), nullptr};
+        }
         std::uint64_t parsed = 0;
         const auto [ptr, ec] = std::from_chars(cl->data(), cl->data() + cl->size(), parsed);
         if (ec != std::errc{} || ptr != cl->data() + cl->size()) {
@@ -3361,6 +3468,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         m_started = true;
         const auto token = m_stop.get_token();
         capy::run_async(m_context.get_executor(), token)(write_preface(shared_from_this()));
+        capy::run_async(m_context.get_executor(), token)(control_writer(shared_from_this()));
         capy::run_async(m_context.get_executor(), token)(read_loop(shared_from_this()));
         capy::run_async(m_context.get_executor(), token)(timer_loop(shared_from_this()));
     }
@@ -3375,6 +3483,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         if (!m_closed) {
             m_closed = true;
             m_stop.request_stop();
+            m_control_ready.set();
             // Wake every stream waiter (slot, flow-control, head, done).
             fail_all(make_error_code(std::errc::connection_reset));
         }
@@ -3413,6 +3522,9 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         ++m_active;
         m_last_used = std::chrono::steady_clock::now();
 
+        if (m_next_stream_id == 0 || m_next_stream_id > 0x7fffffffu - 2) {
+            co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
+        }
         auto state = std::make_shared<StreamState>();
         state->id = m_next_stream_id;
         state->method = method;
@@ -3450,7 +3562,8 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         state->headers_sent = true;
 
         const bool head_budget = options.head_timeout.count() > 0;
-        const auto head_deadline = std::chrono::steady_clock::now() + options.head_timeout;
+        const auto head_deadline_opt = detail::deadline_after(options.head_timeout);
+        const auto head_deadline = head_deadline_opt.value_or(std::chrono::steady_clock::time_point::max());
 
         std::size_t offset = 0;
         while (offset < body.size()) {
@@ -3563,7 +3676,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         }
         if (state->finished) {
             if (state->error) {
-                co_return Result<ClientResponse>{state->error, {}};
+                co_return Result<ClientResponse>{state->error, std::move(state->response)};
             }
             co_return Result<ClientResponse>{Error{}, std::move(state->response)};
         }
@@ -3643,6 +3756,66 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             co_return make_error_code(std::errc::connection_reset);
         }
         co_return Error{};
+    }
+
+    struct ControlFrame {
+        h2::H2FrameType type;
+        std::uint8_t flags;
+        std::uint32_t id;
+        std::string payload;
+    };
+
+    void enqueue_control(h2::H2FrameType type, std::uint8_t flags, std::uint32_t id, std::string_view payload) {
+        if (m_closed) {
+            return;
+        }
+        m_control_frames.push_back(ControlFrame{type, flags, id, std::string(payload)});
+        m_control_ready.set();
+    }
+
+    capy::task<void> control_writer(std::shared_ptr<H2ClientSession> self) {
+        for (;;) {
+            if (m_control_frames.empty()) {
+                if (m_closed) {
+                    co_return;
+                }
+                m_control_ready.clear();
+                if (!m_control_frames.empty()) {
+                    continue;
+                }
+                if (m_closed) {
+                    co_return;
+                }
+                auto [ec] = co_await m_control_ready.wait();
+                if (ec) {
+                    co_return;
+                }
+                continue;
+            }
+            ControlFrame frame = std::move(m_control_frames.front());
+            m_control_frames.pop_front();
+            Error lock_ec;
+            bool written = false;
+            {
+                auto [ec, guard] = co_await m_write.scoped_lock();
+                lock_ec = ec;
+                if (!ec) {
+                    written = co_await write_frame_progress(*m_stream, frame.type, frame.flags, frame.id, frame.payload,
+                                                            m_config.write_byte_timeout);
+                }
+            }
+            if (lock_ec) {
+                if (lock_ec == capy::cond::canceled) {
+                    co_return;
+                }
+                continue;
+            }
+            if (!written) {
+                close();
+                co_return;
+            }
+        }
+        (void)self;
     }
 
     capy::task<void> write_preface(std::shared_ptr<H2ClientSession> self) {
@@ -3815,7 +3988,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                 co_return make_error_code(std::errc::protocol_error);
             }
             if ((frame.flags & h2::H2_FLAG_ACK) == 0) {
-                co_return co_await send_control(h2::H2FrameType::Ping, h2::H2_FLAG_ACK, 0, payload);
+                enqueue_control(h2::H2FrameType::Ping, h2::H2_FLAG_ACK, 0, payload);
             }
             co_return Error{};
         case h2::H2FrameType::WindowUpdate:
@@ -3876,7 +4049,8 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             m_peer_max_concurrent = *settings->max_concurrent_streams;
             m_slot_event.set();
         }
-        co_return co_await send_control(h2::H2FrameType::Settings, h2::H2_FLAG_ACK, 0, {});
+        enqueue_control(h2::H2FrameType::Settings, h2::H2_FLAG_ACK, 0, {});
+        co_return Error{};
     }
 
     Error on_window_update(const h2::H2FrameHeader &frame, std::string_view payload) {
@@ -3960,6 +4134,16 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         // connection-scoped, so skipping a block would desynchronise HPACK.
         std::vector<h2::HpackHeader> fields;
         if (!m_decoder.decode(block_bytes, fields)) {
+            if (m_decoder.header_list_too_large()) {
+                // The block was fully consumed, so the HPACK table stays in
+                // sync; fail only this stream (RFC 9113 §6.5.2).
+                const auto failed = m_streams.find(stream_id);
+                if (failed != m_streams.end() && !failed->second->finished) {
+                    finish_state(*failed->second, make_error_code(std::errc::message_size));
+                    (void)co_await send_rst_stream(stream_id, 0xb /* ENHANCE_YOUR_CALM */);
+                }
+                co_return Error{};
+            }
             co_return make_error_code(std::errc::protocol_error);
         }
         const auto it = m_streams.find(stream_id);
@@ -3969,33 +4153,54 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         auto &state = *it->second;
         if (!state.headers_done) {
             int status = -1;
+            bool status_seen = false;
+            bool regular_seen = false;
             for (const auto &field : fields) {
-                if (field.name == ":status") {
+                if (field.name.empty()) {
+                    co_return make_error_code(std::errc::protocol_error);
+                }
+                if (field.name.front() == ':') {
+                    if (regular_seen || field.name != ":status" || status_seen) {
+                        co_return make_error_code(std::errc::protocol_error);
+                    }
+                    // Like the h1 parser, accept any three-digit status: Go's net/http
+                    // and the reference server surface codes outside 100..599 (600).
                     const auto parsed = parse_int(field.value);
-                    status = parsed.has_value() ? *parsed : -1;
+                    if (!parsed.has_value() || *parsed < 100 || *parsed > 999) {
+                        co_return make_error_code(std::errc::protocol_error);
+                    }
+                    status = *parsed;
+                    status_seen = true;
+                    continue;
+                }
+                regular_seen = true;
+                // RFC 9113 §8.2.1, the same rules the one-shot reader and the
+                // h2/h3 engines apply. Storing a CR/LF value here would let an
+                // application forward it into its own HTTP/1.1 response.
+                if (!is_http_token(field.name) || contains_invalid_field_value(field.value) ||
+                    is_connection_specific_field(field.name) || field.name == field::te ||
+                    std::any_of(field.name.begin(), field.name.end(),
+                                [](unsigned char c) { return c >= 'A' && c <= 'Z'; })) {
+                    co_return make_error_code(std::errc::protocol_error);
                 }
             }
-            // Like the h1 parser, accept any three-digit status: Go's net/http
-            // and the reference server surface codes outside 100..599 (600).
-            if (status < 100 || status > 999) {
+            if (!status_seen) {
+                co_return make_error_code(std::errc::protocol_error);
+            }
+            if (status == 101) {
                 co_return make_error_code(std::errc::protocol_error);
             }
             if (status < 200) {
+                if ((frame.flags & h2::H2_FLAG_END_STREAM) != 0) {
+                    co_return make_error_code(std::errc::protocol_error);
+                }
                 co_return Error{}; // 1xx informational; the final head follows
             }
             state.response.status = status;
             state.response.version = Version::Http2;
             for (const auto &field : fields) {
-                if (field.name.empty() || field.name.front() == ':') {
+                if (!field.name.empty() && field.name.front() == ':') {
                     continue;
-                }
-                // RFC 9113 §8.2.1, the same rules the one-shot reader and the
-                // h2/h3 engines apply. Storing a CR/LF value here would let an
-                // application forward it into its own HTTP/1.1 response.
-                if (!is_http_token(field.name) || contains_invalid_field_value(field.value) ||
-                    std::any_of(field.name.begin(), field.name.end(),
-                                [](unsigned char c) { return c >= 'A' && c <= 'Z'; })) {
-                    co_return make_error_code(std::errc::protocol_error);
                 }
                 state.response.headers.add(field.name, field.value);
             }
@@ -4003,6 +4208,20 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             state.content_length = h2_response_content_length(state.response.headers);
             state.headers_done = true;
             state.head_ready.set();
+        } else {
+            // Trailing HEADERS: must end the stream and carry regular fields only.
+            if ((frame.flags & h2::H2_FLAG_END_STREAM) == 0) {
+                co_return make_error_code(std::errc::protocol_error);
+            }
+            for (const auto &field : fields) {
+                if (field.name.empty() || field.name.front() == ':' || !is_http_token(field.name) ||
+                    contains_invalid_field_value(field.value) || is_connection_specific_field(field.name) ||
+                    field.name == field::te || std::any_of(field.name.begin(), field.name.end(), [](unsigned char c) {
+                        return c >= 'A' && c <= 'Z';
+                    })) {
+                    co_return make_error_code(std::errc::protocol_error);
+                }
+            }
         }
         if ((frame.flags & h2::H2_FLAG_END_STREAM) != 0) {
             if (const auto err = h2_body_length_error(state.response.body.size(), state.content_length, true,
@@ -4037,7 +4256,10 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             if (!state.headers_done) {
                 co_return make_error_code(std::errc::protocol_error);
             }
-            if (!data.empty()) {
+            if (!h2_response_has_body(state.method, state.response.status)) {
+                finish_state(state, make_error_code(std::errc::protocol_error));
+                (void)co_await send_rst_stream(state.id);
+            } else if (!data.empty()) {
                 state.last_activity = std::chrono::steady_clock::now();
                 if (state.max_body != 0 && state.response.body.size() + data.size() > state.max_body) {
                     finish_state(state, make_error_code(std::errc::message_size));
@@ -4070,19 +4292,13 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             }
         }
         // Flow control counts the whole DATA payload, padding included. Credit
-        // the connection even for a stream we no longer track.
+        // the connection even for a stream we no longer track. Queueing keeps
+        // the read loop free while a DATA upload holds the write lock.
         if (!payload.empty()) {
-            if (const auto ec =
-                    co_await send_control(h2::H2FrameType::WindowUpdate, 0, 0, make_window_increment(payload.size()))) {
-                co_return ec;
-            }
-            // Re-find: send_rst_stream above may have erased the stream while
-            // this frame was suspended.
+            enqueue_control(h2::H2FrameType::WindowUpdate, 0, 0, make_window_increment(payload.size()));
             if (m_streams.find(frame.stream_id) != m_streams.end()) {
-                if (const auto ec = co_await send_control(h2::H2FrameType::WindowUpdate, 0, frame.stream_id,
-                                                          make_window_increment(payload.size()))) {
-                    co_return ec;
-                }
+                enqueue_control(h2::H2FrameType::WindowUpdate, 0, frame.stream_id,
+                                make_window_increment(payload.size()));
             }
         }
         co_return Error{};
@@ -4283,7 +4499,8 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
     capy::task<Error> send_rst_stream(std::uint32_t id, std::uint32_t code = kRstCancel) {
         std::string payload;
         h2::append_u32(payload, code);
-        co_return co_await send_control(h2::H2FrameType::RstStream, 0, id, payload);
+        enqueue_control(h2::H2FrameType::RstStream, 0, id, payload);
+        co_return Error{};
     }
 
     corosio::io_context &m_context;
@@ -4294,6 +4511,8 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
 
     h2::HpackDecoder m_decoder;
     capy::async_mutex m_write;
+    std::deque<ControlFrame> m_control_frames;
+    capy::async_event m_control_ready;
     capy::async_event m_ready;
     capy::async_event m_slot_event;
 
@@ -5514,6 +5733,9 @@ class Client {
                 // QUIC carries its own TLS 1.3; there is no plaintext form.
                 co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
             }
+            if (m_config.proxy.kind != ProxyKind::None && !detail::proxy_bypassed(m_config, url)) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::operation_not_supported), {}};
+            }
             h3::H3Request request;
             request.method = method;
             request.path_query = url.path_query;
@@ -5587,6 +5809,9 @@ class Client {
             co_return co_await detail::h2c_upgrade_exchange(upgrade_socket, method, url, std::move(headers), body,
                                                             m_config, options);
         }
+        if (policy == HttpVersionPolicy::Http2 && h2_h1_only) {
+            co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+        }
 
         // Persistent HTTP/2 session: one connection carries concurrent streams.
         // keep_alive=false keeps the old one-shot h2_exchange below.
@@ -5600,6 +5825,9 @@ class Client {
                     co_return Result<ClientResponse>{ec, {}};
                 }
                 if (!session) {
+                    if (policy == HttpVersionPolicy::Http2 && url.tls) {
+                        co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+                    }
                     // ALPN chose http/1.1. Reuse (and pool) the connection that
                     // was just negotiated instead of dialing a second one.
                     if (h1_stream) {
@@ -5625,7 +5853,8 @@ class Client {
                 auto [request_ec, response] = co_await session->request(method, url.path_query, headers, body, options);
                 // A dead/draining session or a reset stream: idempotent requests
                 // may be replayed; acquire_h2_session rebuilds when necessary.
-                if (request_ec && attempt == 0 && is_idempotent(method) &&
+                if (request_ec && attempt == 0 &&
+                    (is_idempotent(method) || request_ec == std::errc::connection_refused) &&
                     detail::is_retryable_transport_error(request_ec)) {
                     continue;
                 }
@@ -5700,6 +5929,9 @@ class Client {
         }
         if (h2 && (!url.tls || alpn_h2)) {
             co_return co_await detail::h2_exchange(*stream, method, url, std::move(headers), body, m_config, options);
+        }
+        if (policy == HttpVersionPolicy::Http2 && url.tls) {
+            co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
         }
         std::string target;
         std::string authorization;

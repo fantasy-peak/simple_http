@@ -91,6 +91,10 @@ class ScriptedStream {
     std::shared_ptr<std::size_t> write_gate_after_calls;
     // When set, writes fail with connection_reset.
     std::shared_ptr<std::atomic<bool>> write_fail;
+    // When non-zero, a DATA frame for this stream id parks before writing
+    // (holding the HTTP/2 client's write lock in the calling coroutine).
+    std::shared_ptr<std::atomic<std::uint32_t>> block_data_stream_id =
+        std::make_shared<std::atomic<std::uint32_t>>(0);
     // Bytes appended here are picked up by the next read, so a test can feed a
     // second request after the session has taken ownership of the stream.
     std::shared_ptr<std::string> feed = std::make_shared<std::string>();
@@ -216,6 +220,24 @@ class ScriptedStream {
         }
         if (write_fail && write_fail->load()) {
             co_return std::tuple<std::error_code, std::size_t>{make_error_code(std::errc::connection_reset), 0};
+        }
+        if (block_data_stream_id) {
+            const std::uint32_t blocked = block_data_stream_id->load();
+            if (blocked != 0 && !bufs.empty() && bufs[0].size() >= 9) {
+                const auto *p = static_cast<const unsigned char *>(bufs[0].data());
+                const std::uint32_t id = (static_cast<std::uint32_t>(p[5] & 0x7fU) << 24) |
+                                         (static_cast<std::uint32_t>(p[6]) << 16) |
+                                         (static_cast<std::uint32_t>(p[7]) << 8) | p[8];
+                if (p[3] == 0 && id == blocked) {
+                    while (block_data_stream_id->load() == blocked) {
+                        if (cancel_requested->load() || (co_await capy::this_coro::stop_token).stop_requested()) {
+                            co_return std::tuple<std::error_code, std::size_t>{
+                                make_error_code(std::errc::operation_canceled), 0};
+                        }
+                        co_await corosio::delay(std::chrono::milliseconds{1});
+                    }
+                }
+            }
         }
         if (write_delay.count() > 0) {
             co_await corosio::delay(write_delay);

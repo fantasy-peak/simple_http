@@ -89,8 +89,31 @@ struct SessionEntry {
 // replaying a ticket whose server state may have moved on.
 class SessionCache {
   public:
+    static constexpr std::size_t max_entries = 64;
+
     void put(std::string key, SessionEntry entry) {
         std::lock_guard<std::mutex> lock(m_mutex);
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = m_entries.begin(); it != m_entries.end();) {
+            if (it->second.expires <= now) {
+                it = m_entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (entry.expires <= now) {
+            return;
+        }
+        const auto existing = m_entries.find(key);
+        if (existing == m_entries.end() && m_entries.size() >= max_entries) {
+            auto victim = m_entries.begin();
+            for (auto it = std::next(m_entries.begin()); it != m_entries.end(); ++it) {
+                if (it->second.expires < victim->second.expires) {
+                    victim = it;
+                }
+            }
+            m_entries.erase(victim);
+        }
         m_entries.insert_or_assign(std::move(key), std::move(entry));
     }
 
@@ -149,6 +172,45 @@ namespace detail {
 
 // RFC 9114 §4.2: response field names are tokens and MUST be lowercase.
 inline bool h3_valid_response_field_name(std::string_view name) { return is_lowercase_http_token(name); }
+
+// RFC 9000 §16 varint maximum; nghttp3's owns default is also 2^62-1.
+inline std::uint64_t h3_max_field_section_size(std::size_t max_header_bytes) noexcept {
+    constexpr std::uint64_t kMaxVarint = (std::uint64_t{1} << 62) - 1;
+    if (max_header_bytes == 0) {
+        return kMaxVarint;
+    }
+    return std::min<std::uint64_t>(max_header_bytes, kMaxVarint);
+}
+
+inline bool h3_valid_authority(std::string_view value) noexcept {
+    return !value.empty() && !contains_invalid_url_byte(value) && !has_leading_or_trailing_ws(value) &&
+           value.find_first_of("/@?#") == std::string_view::npos;
+}
+
+// Host override rule shared by H2/H3: at most one Host field, an empty value
+// falls back to the URL authority, malformed values reject the request.
+inline std::optional<std::string> h3_request_authority(const Headers &headers, std::string_view fallback) {
+    if (headers.count(field::host) > 1) {
+        return std::nullopt;
+    }
+    const auto host = headers.get(field::host);
+    if (!host.has_value() || host->empty()) {
+        return std::string{fallback};
+    }
+    if (!h3_valid_authority(*host)) {
+        return std::nullopt;
+    }
+    return std::string{*host};
+}
+
+// nghttp3 shutdown callback: every client stream with id >= shutdown_id is
+// guaranteed unprocessed; the graceful notice sentinel is not a stream cutoff.
+inline bool h3_shutdown_excludes_stream(std::int64_t shutdown_id, bool /*is_client*/, std::int64_t stream_id) noexcept {
+    if (shutdown_id == NGHTTP3_SHUTDOWN_NOTICE_STREAM_ID) {
+        return false;
+    }
+    return stream_id >= shutdown_id;
+}
 
 // One exchange: the QUIC connection, the nghttp3 client connection and the
 // response state. Everything runs on the client's single-threaded io_context.
@@ -561,10 +623,14 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
 
     void on_peer_settings(const nghttp3_proto_settings & /*settings*/) noexcept override {}
 
-    void on_shutdown(std::int64_t /*push_id*/) noexcept override {
-        if (!m_completed) {
-            fail(make_error_code(std::errc::connection_reset));
+    void on_shutdown(std::int64_t shutdown_id) noexcept override {
+        if (m_completed || shutdown_id == NGHTTP3_SHUTDOWN_NOTICE_STREAM_ID) {
+            return;
         }
+        if (m_submitted && m_stream_id >= 0 && !h3_shutdown_excludes_stream(shutdown_id, true, m_stream_id)) {
+            return; // this request's stream may still complete
+        }
+        fail(make_error_code(std::errc::connection_reset));
     }
 
     nghttp3_ssize read_response_data(std::int64_t stream_id, nghttp3_vec *vec, std::size_t veccnt,
@@ -730,8 +796,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
 
         nghttp3_settings settings;
         nghttp3_settings_default(&settings);
-        settings.max_field_section_size =
-            m_config.max_header_bytes != 0 ? m_config.max_header_bytes : std::numeric_limits<std::uint64_t>::max();
+        settings.max_field_section_size = h3_max_field_section_size(m_config.max_header_bytes);
         settings.qpack_max_dtable_capacity = 4096;
         settings.qpack_blocked_streams = 16;
         settings.qpack_encoder_max_dtable_capacity = 0;
@@ -798,12 +863,11 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         owned.emplace_back("https");
         nva.push_back(make_nv(":scheme", owned.back()));
         {
-            const auto override = m_request.headers.get(field::host);
-            const std::string_view authority = override ? *override : std::string_view{m_request.authority};
-            if (contains_invalid_field_value(authority)) {
+            const auto authority = h3_request_authority(m_request.headers, m_request.authority);
+            if (!authority.has_value()) {
                 return make_error_code(std::errc::invalid_argument);
             }
-            owned.emplace_back(authority);
+            owned.emplace_back(*authority);
             nva.push_back(make_nv(":authority", owned.back()));
         }
         owned.emplace_back(m_request.path_query);

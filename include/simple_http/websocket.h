@@ -24,6 +24,7 @@
 #include <utility>
 
 #include "simple_http/core/async_types.h"
+#include "simple_http/detail/deadline.h"
 #include "simple_http/proto/websocket_deflate.h"
 #include "simple_http/proto/websocket_frame.h"
 
@@ -73,11 +74,12 @@ struct WebSocketMessage {
 class WebSocket {
   public:
     // `stream` must outlive this object (any_stream is a non-owning wrapper).
-    explicit WebSocket(capy::any_stream stream, WebSocketOptions options = {}, std::string initial = {})
+    explicit WebSocket(capy::any_stream stream, WebSocketOptions options = {}, std::string initial = {},
+                       std::string subprotocol = {})
         : m_stream(std::move(stream)),
           m_parser(options.max_message_bytes != 0 ? options.max_message_bytes : websocket_default_max_message_bytes,
                    options.expect_masked, options.deflate.enabled),
-          m_options(std::move(options)) {
+          m_options(std::move(options)), m_subprotocol(std::move(subprotocol)) {
         if (m_options.max_message_bytes == 0) {
             m_options.max_message_bytes = websocket_default_max_message_bytes;
         }
@@ -102,6 +104,7 @@ class WebSocket {
     WebSocket &operator=(WebSocket &&) = delete;
 
     [[nodiscard]] bool is_open() const noexcept { return !m_closed; }
+    [[nodiscard]] std::string_view subprotocol() const noexcept { return m_subprotocol; }
 
     // nullopt means the peer closed the connection. The overload's `timeout`
     // overrides WebSocketOptions::read_timeout for this call (per underlying
@@ -156,11 +159,17 @@ class WebSocket {
                 std::array<char, websocket_read_buffer_size> buffer{};
                 auto [ec, n] = co_await read_some(capy::mutable_buffer(buffer.data(), buffer.size()), timeout);
                 if (ec) {
+                    if (ec != make_error_code(std::errc::timed_out)) {
+                        m_pending_error = ec;
+                        m_closed = true;
+                    }
                     co_return Result<std::optional<WebSocketMessage>>{ec, std::nullopt};
                 }
                 if (n == 0) {
-                    co_return Result<std::optional<WebSocketMessage>>{make_error_code(std::errc::connection_reset),
-                                                                      std::nullopt};
+                    const Error reset = make_error_code(std::errc::connection_reset);
+                    m_pending_error = reset;
+                    m_closed = true;
+                    co_return Result<std::optional<WebSocketMessage>>{reset, std::nullopt};
                 }
                 m_parser.append(buffer.data(), n);
                 continue;
@@ -360,15 +369,50 @@ class WebSocket {
     }
 
     template <capy::ConstBufferSequence Buffers>
-    capy::task<std::tuple<Error, std::size_t>> write_some(Buffers buffers, std::chrono::milliseconds timeout) {
-        if (timeout.count() <= 0) {
+    capy::task<std::tuple<Error, std::size_t>> write_some(Buffers buffers, detail::Deadline deadline) {
+        if (!deadline.has_value()) {
             co_return co_await m_stream.write_some(buffers);
         }
-        auto [ec, n] = co_await corosio::timeout(m_stream.write_some(buffers), timeout);
+        if (detail::expired(deadline)) {
+            co_return std::tuple<Error, std::size_t>{make_error_code(std::errc::timed_out), 0};
+        }
+        auto [ec, n] = co_await corosio::timeout(m_stream.write_some(buffers), *deadline);
         if (ec == capy::cond::timeout) {
             co_return std::tuple<Error, std::size_t>{make_error_code(std::errc::timed_out), 0};
         }
         co_return std::tuple<Error, std::size_t>{ec, n};
+    }
+
+    Error poison_write(Error ec) noexcept {
+        m_pending_error = ec;
+        m_closed = true;
+        return ec;
+    }
+
+    capy::task<Error> write_locked(WebSocketOpcode opcode, std::string message, bool rsv1,
+                                   std::chrono::milliseconds timeout) {
+        if ((m_closed || m_close_sent) && opcode != WebSocketOpcode::Close) {
+            co_return make_error_code(std::errc::not_connected);
+        }
+        auto [lock_ec, guard] = co_await m_write_mutex.scoped_lock();
+        if (lock_ec) {
+            co_return lock_ec;
+        }
+        if ((m_closed || m_close_sent) && opcode != WebSocketOpcode::Close) {
+            co_return make_error_code(std::errc::not_connected);
+        }
+        bool rsv1_actual = rsv1;
+        if (m_compress_active && m_options.write_compression && opcode != WebSocketOpcode::Close) {
+            std::string compressed;
+            bool compressed_flag = false;
+            if (!m_deflater->compress(message, compressed, m_options.deflate.server_no_context_takeover,
+                                      compressed_flag)) {
+                co_return make_error_code(std::errc::invalid_argument);
+            }
+            message = std::move(compressed);
+            rsv1_actual = compressed_flag;
+        }
+        co_return co_await write_frame_locked(opcode, message, rsv1_actual, timeout);
     }
 
     static bool valid_utf8(std::string_view bytes) {
@@ -409,26 +453,26 @@ class WebSocket {
     }
 
     // Compresses a whole message when negotiated, setting RSV1 for a non-empty
-    // message, then writes it as one frame.
+    // message, then writes it as one frame. Compression runs under the write
+    // lock so deflate-context order matches wire frame order (RFC 7692 §7.2.1).
     capy::task<Error> write_message(WebSocketOpcode opcode, std::string message, std::chrono::milliseconds timeout) {
-        bool rsv1 = false;
-        if (m_compress_active && m_options.write_compression) {
-            std::string compressed;
-            bool compressed_flag = false;
-            if (!m_deflater->compress(message, compressed, m_options.deflate.server_no_context_takeover,
-                                      compressed_flag)) {
-                co_return make_error_code(std::errc::invalid_argument);
-            }
-            message = std::move(compressed);
-            rsv1 = compressed_flag;
-        }
-        co_return co_await write_frame(opcode, message, rsv1, timeout);
+        co_return co_await write_locked(opcode, std::move(message), false, timeout);
     }
 
     // Borrowing variant of write_message. The caller's bytes must outlive the
     // returned task; only the compression path allocates.
     capy::task<Error> write_message_view(WebSocketOpcode opcode, std::string_view message,
                                          std::chrono::milliseconds timeout) {
+        if ((m_closed || m_close_sent) && opcode != WebSocketOpcode::Close) {
+            co_return make_error_code(std::errc::not_connected);
+        }
+        auto [lock_ec, guard] = co_await m_write_mutex.scoped_lock();
+        if (lock_ec) {
+            co_return lock_ec;
+        }
+        if ((m_closed || m_close_sent) && opcode != WebSocketOpcode::Close) {
+            co_return make_error_code(std::errc::not_connected);
+        }
         if (m_compress_active && m_options.write_compression) {
             std::string compressed;
             bool compressed_flag = false;
@@ -436,20 +480,29 @@ class WebSocket {
                                       compressed_flag)) {
                 co_return make_error_code(std::errc::invalid_argument);
             }
-            co_return co_await write_frame_view(opcode, compressed, compressed_flag, timeout);
+            co_return co_await write_frame_buffers_view(opcode, compressed, compressed_flag, timeout);
         }
-        co_return co_await write_frame_view(opcode, message, false, timeout);
+        co_return co_await write_frame_view_locked(opcode, message, false, timeout);
     }
 
     capy::task<Error> write_frame(WebSocketOpcode opcode, std::string_view payload, bool rsv1,
                                   std::chrono::milliseconds timeout) {
-        if (m_closed && opcode != WebSocketOpcode::Close) {
+        if ((m_closed || m_close_sent) && opcode != WebSocketOpcode::Close) {
             co_return make_error_code(std::errc::not_connected);
         }
         auto [lock_ec, guard] = co_await m_write_mutex.scoped_lock();
         if (lock_ec) {
             co_return lock_ec;
         }
+        if ((m_closed || m_close_sent) && opcode != WebSocketOpcode::Close) {
+            co_return make_error_code(std::errc::not_connected);
+        }
+        co_return co_await write_frame_locked(opcode, payload, rsv1, timeout);
+    }
+
+    capy::task<Error> write_frame_locked(WebSocketOpcode opcode, std::string_view payload, bool rsv1,
+                                         std::chrono::milliseconds timeout) {
+        const detail::Deadline deadline = detail::deadline_after(timeout);
         std::string frame;
         frame.reserve(14 + payload.size());
         std::array<char, 10> header{};
@@ -471,12 +524,12 @@ class WebSocket {
 
         std::string_view bytes{frame};
         while (!bytes.empty()) {
-            auto [ec, written] = co_await write_some(capy::const_buffer(bytes.data(), bytes.size()), timeout);
+            auto [ec, written] = co_await write_some(capy::const_buffer(bytes.data(), bytes.size()), deadline);
             if (ec) {
-                co_return ec;
+                co_return poison_write(ec);
             }
             if (written == 0) {
-                co_return make_error_code(std::errc::broken_pipe);
+                co_return poison_write(make_error_code(std::errc::broken_pipe));
             }
             bytes.remove_prefix(written);
         }
@@ -489,14 +542,21 @@ class WebSocket {
     // returned task completes.
     capy::task<Error> write_frame_view(WebSocketOpcode opcode, std::string_view payload, bool rsv1,
                                        std::chrono::milliseconds timeout) {
-        if (m_closed && opcode != WebSocketOpcode::Close) {
+        if ((m_closed || m_close_sent) && opcode != WebSocketOpcode::Close) {
             co_return make_error_code(std::errc::not_connected);
         }
         auto [lock_ec, guard] = co_await m_write_mutex.scoped_lock();
         if (lock_ec) {
             co_return lock_ec;
         }
+        if ((m_closed || m_close_sent) && opcode != WebSocketOpcode::Close) {
+            co_return make_error_code(std::errc::not_connected);
+        }
+        co_return co_await write_frame_view_locked(opcode, payload, rsv1, timeout);
+    }
 
+    capy::task<Error> write_frame_view_locked(WebSocketOpcode opcode, std::string_view payload, bool rsv1,
+                                              std::chrono::milliseconds timeout) {
         // 10-byte frame header plus the 4-byte client mask key.
         std::array<char, 14> header{};
         std::size_t header_size = websocket_encode_header(header.data(), opcode, payload.size(), rsv1);
@@ -517,22 +577,29 @@ class WebSocket {
         co_return co_await write_frame_buffers(std::string_view(header.data(), header_size), body, timeout);
     }
 
+    // Borrowed compressed payload helper; holds the lock already.
+    capy::task<Error> write_frame_buffers_view(WebSocketOpcode opcode, std::string_view payload, bool rsv1,
+                                               std::chrono::milliseconds timeout) {
+        return write_frame_view_locked(opcode, payload, rsv1, timeout);
+    }
+
     // Writes header then payload as one logical frame, resuming after a short
     // write. The caller holds the write lock, so no other frame can interleave.
     capy::task<Error> write_frame_buffers(std::string_view header, std::string_view payload,
                                           std::chrono::milliseconds timeout) {
+        const detail::Deadline deadline = detail::deadline_after(timeout);
         std::size_t header_sent = 0;
         std::size_t payload_sent = 0;
         while (header_sent < header.size() || payload_sent < payload.size()) {
             const std::array<capy::const_buffer, 2> buffers{
                 capy::const_buffer(header.data() + header_sent, header.size() - header_sent),
                 capy::const_buffer(payload.data() + payload_sent, payload.size() - payload_sent)};
-            auto [ec, written] = co_await write_some(buffers, timeout);
+            auto [ec, written] = co_await write_some(buffers, deadline);
             if (ec) {
-                co_return ec;
+                co_return poison_write(ec);
             }
             if (written == 0) {
-                co_return make_error_code(std::errc::broken_pipe);
+                co_return poison_write(make_error_code(std::errc::broken_pipe));
             }
             const std::size_t header_left = header.size() - header_sent;
             const std::size_t from_header = std::min(written, header_left);
@@ -562,9 +629,7 @@ class WebSocket {
             }
             const std::string_view reason = payload.substr(2);
             if (!reason.empty() && !valid_utf8(reason)) {
-                (void)co_await send_close(websocket_close_payload(websocket_close::invalid_payload),
-                                          m_options.write_timeout);
-                m_closed = true;
+                co_await fail(websocket_close::invalid_payload, make_error_code(std::errc::invalid_argument));
                 co_return;
             }
         }
@@ -587,6 +652,7 @@ class WebSocket {
     capy::any_stream m_stream;
     WebSocketFrameParser m_parser;
     WebSocketOptions m_options;
+    std::string m_subprotocol;
     std::unique_ptr<WebSocketDeflater> m_deflater;
     std::unique_ptr<WebSocketInflater> m_inflater;
     bool m_compress_active = false;

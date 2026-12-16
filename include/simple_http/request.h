@@ -66,32 +66,37 @@ class Request {
     // nullopt. Values are returned as sent - no percent-decoding - like Go's
     // r.Cookie. A quoted value is returned without its quotes.
     [[nodiscard]] std::optional<std::string_view> cookie(std::string_view name) const {
-        const auto cookie_header = header(field::cookie);
-        if (!cookie_header) {
-            return std::nullopt;
-        }
-        std::size_t pos = 0;
-        for (;;) {
-            const std::size_t semi = cookie_header->find(';', pos);
-            std::string_view pair =
-                cookie_header->substr(pos, semi == std::string_view::npos ? std::string_view::npos : semi - pos);
-            while (!pair.empty() && pair.front() == ' ') {
-                pair.remove_prefix(1);
+        // RFC 9110 §5.3 / RFC 9113 §8.2.3: Cookie may arrive split across
+        // multiple field lines (h2 in particular); parse every occurrence.
+        for (const auto &field_line : m_headers.fields()) {
+            if (!iequals_ci(field_line.first, field::cookie)) {
+                continue;
             }
-            const std::size_t eq = pair.find('=');
-            if (eq != std::string_view::npos && pair.substr(0, eq) == name) {
-                std::string_view value = pair.substr(eq + 1);
-                if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
-                    value.remove_prefix(1);
-                    value.remove_suffix(1);
+            const std::string_view cookie_header = field_line.second;
+            std::size_t pos = 0;
+            for (;;) {
+                const std::size_t semi = cookie_header.find(';', pos);
+                std::string_view pair =
+                    cookie_header.substr(pos, semi == std::string_view::npos ? std::string_view::npos : semi - pos);
+                while (!pair.empty() && pair.front() == ' ') {
+                    pair.remove_prefix(1);
                 }
-                return value;
+                const std::size_t eq = pair.find('=');
+                if (eq != std::string_view::npos && pair.substr(0, eq) == name) {
+                    std::string_view value = pair.substr(eq + 1);
+                    if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+                        value.remove_prefix(1);
+                        value.remove_suffix(1);
+                    }
+                    return value;
+                }
+                if (semi == std::string_view::npos) {
+                    break;
+                }
+                pos = semi + 1;
             }
-            if (semi == std::string_view::npos) {
-                return std::nullopt;
-            }
-            pos = semi + 1;
         }
+        return std::nullopt;
     }
 
     [[nodiscard]] Body &body() noexcept { return m_body; }

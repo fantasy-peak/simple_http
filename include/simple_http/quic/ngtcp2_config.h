@@ -29,6 +29,8 @@ namespace simple_http::quic {
 // omission is written down next to its mapping, at the bottom of this file.
 struct QuicConnectionConfig {
     std::uint64_t max_idle_timeout_ms{30000};
+    // Bound half-open handshakes; 0 disables the ngtcp2 handshake timeout.
+    std::uint64_t handshake_timeout_ms{10000};
     std::uint64_t max_udp_payload_size{1472};
     std::uint64_t initial_max_data{1u << 20};
     std::uint64_t initial_max_stream_data_bidi_local{256u << 10};
@@ -101,6 +103,8 @@ inline Ngtcp2Params make_ngtcp2_params(const QuicConnectionConfig &cfg, ngtcp2_t
 
     ngtcp2_settings_default(&out.settings);
     out.settings.initial_ts = ts;
+    out.settings.handshake_timeout = cfg.handshake_timeout_ms == 0 ? std::numeric_limits<ngtcp2_duration>::max()
+                                                                   : millis_to_ngtcp2(cfg.handshake_timeout_ms);
     // 65527 is the RFC 9000 maximum; larger values trip ngtcp2's assertion.
     out.settings.max_tx_udp_payload_size = clamp_udp_payload(cfg.max_udp_payload_size);
     out.settings.ack_thresh = static_cast<std::size_t>(cfg.ack_thresh);
