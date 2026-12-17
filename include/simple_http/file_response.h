@@ -46,6 +46,9 @@ namespace detail {
 // response report no length); a file's length is known before the head.
 class FixedLengthSink final : public ForwardingSink {
   public:
+    using ForwardingSink::finish_body;
+    using ForwardingSink::send_head;
+
     FixedLengthSink(ResponseSink &inner, std::size_t length) noexcept : ForwardingSink(inner), m_length(length) {}
 
     capy::task<Error> send_head(int status, Headers headers, std::optional<std::size_t>, bool bodyless) override {

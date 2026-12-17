@@ -791,7 +791,7 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
     // Parks on the socket for the connection's whole life. It is never
     // cancelled to hand the stream to another request; only close() stops it,
     // so a TLS stream is never resumed after an abandoned read.
-    capy::task<void> read_loop(std::shared_ptr<H1ClientConnection> self) {
+    capy::task<void> read_loop([[maybe_unused]] std::shared_ptr<H1ClientConnection> self) {
         while (!m_closed) {
             std::array<char, io_buffer_size> buffer{};
             auto [ec, n] = co_await m_stream->read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
@@ -829,7 +829,7 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
         loop_exited();
     }
 
-    capy::task<void> write_loop(std::shared_ptr<H1ClientConnection> self) {
+    capy::task<void> write_loop([[maybe_unused]] std::shared_ptr<H1ClientConnection> self) {
         while (!m_closed) {
             m_job_ready.clear();
             if (!m_job) {
@@ -898,7 +898,7 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
 
     // Idle expiry only: keeping it out of the read loop means no socket read is
     // ever cancelled while the connection stays open.
-    capy::task<void> timer_loop(std::shared_ptr<H1ClientConnection> self) {
+    capy::task<void> timer_loop([[maybe_unused]] std::shared_ptr<H1ClientConnection> self) {
         while (!m_closed) {
             auto [ec] = co_await corosio::delay(kIdlePoll);
             if (ec || m_closed) {
@@ -1487,6 +1487,12 @@ handle_h2_response_frame(Stream &stream, Reader &reader, H2ResponseReader &respo
         }
         break;
     }
+    case h2::H2FrameType::Priority:
+    case h2::H2FrameType::Settings:
+    case h2::H2FrameType::PushPromise:
+    case h2::H2FrameType::Ping:
+    case h2::H2FrameType::WindowUpdate:
+        break;
     default:
         break;
     }
@@ -1529,6 +1535,9 @@ capy::task<Result<ClientResponse>> read_h2_stream1(Stream &stream, Reader &reade
             }
             break;
         }
+        case h2::H2FrameType::Priority:
+        case h2::H2FrameType::PushPromise:
+            break;
         default:
             break;
         }
@@ -1735,6 +1744,9 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
             }
             break;
         }
+        case h2::H2FrameType::Priority:
+        case h2::H2FrameType::PushPromise:
+            break;
         default:
             break;
         }
@@ -2214,6 +2226,11 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
             case h2::H2FrameType::PushPromise:
                 fail(make_error_code(std::errc::protocol_error));
                 co_return;
+            case h2::H2FrameType::Priority:
+            case h2::H2FrameType::Settings:
+            case h2::H2FrameType::Ping:
+            case h2::H2FrameType::WindowUpdate:
+                break;
             default:
                 break;
             }
@@ -2303,6 +2320,12 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
             if (frame.stream_id != 0 && frame.stream_id != kStreamId) {
                 co_return Result<Frame>{make_error_code(std::errc::protocol_error), {}};
             }
+            break;
+        case h2::H2FrameType::Priority:
+        case h2::H2FrameType::Settings:
+        case h2::H2FrameType::PushPromise:
+        case h2::H2FrameType::Ping:
+        case h2::H2FrameType::Goaway:
             break;
         default:
             break;
@@ -2430,6 +2453,13 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
                 co_return Result<bool>{make_error_code(std::errc::protocol_error), true};
             }
             co_return Result<bool>{Error{}, true};
+        case h2::H2FrameType::Data:
+        case h2::H2FrameType::Headers:
+        case h2::H2FrameType::Continuation:
+        case h2::H2FrameType::RstStream:
+        case h2::H2FrameType::Goaway:
+        case h2::H2FrameType::PushPromise:
+            co_return Result<bool>{Error{}, false};
         default:
             co_return Result<bool>{Error{}, false};
         }
@@ -4045,6 +4075,8 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             // Push is disabled in our SETTINGS, so a promised stream is a
             // protocol error.
             co_return make_error_code(std::errc::protocol_error);
+        case h2::H2FrameType::Priority:
+            co_return Error{};
         default:
             co_return Error{};
         }

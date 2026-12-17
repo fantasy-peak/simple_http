@@ -31,6 +31,9 @@ namespace simple_http {
 
 class CompressingSink final : public ResponseSink {
   public:
+    using ResponseSink::finish_body;
+    using ResponseSink::send_head;
+
     CompressingSink(ResponseSink &inner, CompressionConfig config, std::string encoding)
         : m_inner(inner), m_config(std::move(config)), m_encoding(std::move(encoding)) {}
 

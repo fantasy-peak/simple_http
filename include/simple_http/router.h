@@ -692,6 +692,12 @@ class Router {
                 return "TRACE";
             case Method::Connect:
                 return "CONNECT";
+            case Method::Get0RTT:
+                return "GET";
+            case Method::Head0RTT:
+                return "HEAD";
+            case Method::Unknown:
+                return {};
             default:
                 return {};
             }

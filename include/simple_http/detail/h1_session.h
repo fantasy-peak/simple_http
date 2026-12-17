@@ -288,6 +288,9 @@ template <ByteStream Stream> struct H1DeadlineState {
 
 template <ByteStream Stream> class H1Sink final : public ResponseSink {
   public:
+    using ResponseSink::finish_body;
+    using ResponseSink::send_head;
+
     H1Sink(Stream &stream, Version version, bool head_request, bool keep_alive,
            std::function<bool()> body_keep_alive = {}, std::stop_token cancelled = {}, std::string alt_svc = {},
            H1DeadlineState<Stream> *deadlines = nullptr, std::chrono::milliseconds write_byte_timeout = {},

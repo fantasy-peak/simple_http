@@ -2607,6 +2607,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 
 template <ByteStream Stream> class H2Sink final : public ResponseSink {
   public:
+    using ResponseSink::finish_body;
+    using ResponseSink::send_head;
+
     H2Sink(std::shared_ptr<H2Connection<Stream>> connection, std::shared_ptr<H2Stream> stream, bool head_request,
            std::stop_token cancelled = {}, std::string alt_svc = {})
         : m_connection(std::move(connection)), m_stream(std::move(stream)), m_head_request(head_request),

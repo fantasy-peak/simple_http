@@ -114,6 +114,9 @@ class ResponseSink {
 // routes the one-shot path through this sink's virtual send_head.
 class ForwardingSink : public ResponseSink {
   public:
+    using ResponseSink::finish_body;
+    using ResponseSink::send_head;
+
     explicit ForwardingSink(ResponseSink &inner) noexcept : m_inner(inner) {}
 
     capy::task<Error> send_head(int status, Headers headers, std::optional<std::size_t> content_length,

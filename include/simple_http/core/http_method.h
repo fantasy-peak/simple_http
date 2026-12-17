@@ -34,14 +34,13 @@ inline constexpr bool is_zero_rtt(Method m) noexcept { return m == Method::Get0R
 
 // The method that actually goes on the wire. Sentinels map to GET/HEAD.
 inline constexpr Method wire_method(Method m) noexcept {
-    switch (m) {
-    case Method::Get0RTT:
+    if (m == Method::Get0RTT) {
         return Method::Get;
-    case Method::Head0RTT:
-        return Method::Head;
-    default:
-        return m;
     }
+    if (m == Method::Head0RTT) {
+        return Method::Head;
+    }
+    return m;
 }
 
 // Case-sensitive match against the canonical uppercase method tokens (HTTP

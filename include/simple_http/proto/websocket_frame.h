@@ -224,7 +224,7 @@ class WebSocketFrameParser {
             if (size < pos + 8)
                 return Status::NeedMore;
             payload_len = 0;
-            for (int i = 0; i < 8; ++i) {
+            for (std::size_t i = 0; i < 8; ++i) {
                 payload_len = (payload_len << 8) | data[pos + i];
             }
             pos += 8;

@@ -56,6 +56,9 @@ inline std::uint32_t crc32_ieee(std::string_view data) noexcept {
 
 class EtagSink final : public ResponseSink {
   public:
+    using ResponseSink::finish_body;
+    using ResponseSink::send_head;
+
     EtagSink(ResponseSink &inner, const Request &req, EtagConfig config) : m_inner(inner), m_config(config) {
         // Copy the field: handlers and middleware may mutate the request header
         // map while this sink is alive, invalidating a stored view.

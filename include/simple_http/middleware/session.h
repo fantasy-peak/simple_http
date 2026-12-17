@@ -413,6 +413,9 @@ class SessionCommit {
 // client can see the response.
 class SessionSink final : public ForwardingSink {
   public:
+    using ForwardingSink::finish_body;
+    using ForwardingSink::send_head;
+
     SessionSink(ResponseSink &inner, SessionCommit &commit) : ForwardingSink(inner), m_commit(commit) {}
 
     capy::task<Error> send_head(int status, Headers headers, std::optional<std::size_t> content_length,

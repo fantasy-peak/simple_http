@@ -109,7 +109,7 @@ inline int raw_send_datagram(int fd, const SendItem &item) {
     iovec iov{const_cast<std::uint8_t *>(item.data.data()), item.data.size()};
     msghdr mh{};
     mh.msg_name = &ss;
-    mh.msg_namelen = item.to.size();
+    mh.msg_namelen = static_cast<socklen_t>(item.to.size());
     mh.msg_iov = &iov;
     mh.msg_iovlen = 1;
     // The UDP_SEGMENT control message, as a POD with the same layout as

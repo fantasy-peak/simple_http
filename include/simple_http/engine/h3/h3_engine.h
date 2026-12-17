@@ -100,6 +100,9 @@ class H3Engine;
 // destroyed nghttp3 connection. Model A: only used on the connection executor.
 class H3Sink final : public ResponseSink {
   public:
+    using ResponseSink::finish_body;
+    using ResponseSink::send_head;
+
     H3Sink(std::weak_ptr<H3Engine> engine, std::int64_t stream_id, bool head_request, std::stop_token cancelled = {})
         : m_engine(std::move(engine)), m_stream_id(stream_id), m_head_request(head_request),
           m_cancelled(std::move(cancelled)) {}
