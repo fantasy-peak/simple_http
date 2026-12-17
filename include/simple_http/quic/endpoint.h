@@ -84,6 +84,10 @@ inline constexpr ngtcp2_duration kRetryTokenTimeout = 30 * NGTCP2_SECONDS;
 // How many queued datagrams one send() call hands to sendmmsg. QuicUdp only
 // batches within one call; the deque stays the queue of record.
 inline constexpr std::size_t kSendBatch = 32;
+// Bound on queued outbound datagram bytes. A sender that stops reading or a
+// flood of stateless replies must not grow the queue without limit; dropped
+// datagrams are indistinguishable from network loss for QUIC.
+inline constexpr std::size_t kMaxSendQueueBytes = 4 * 1024 * 1024;
 
 // A Connection ID, for the endpoint's routing table.
 //
@@ -831,6 +835,10 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
     void queue_datagram(SendItem &&item) {
         if (m_closed)
             return;
+        const std::size_t bytes = item.data.size();
+        if (bytes > kMaxSendQueueBytes || m_send_queue_bytes > kMaxSendQueueBytes - bytes)
+            return;
+        m_send_queue_bytes += bytes;
         m_send_queue.emplace_back(std::move(item));
         m_send_wake.set();
     }
@@ -842,12 +850,15 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
     void flush_send_queue() {
         if (!m_socket) {
             m_send_queue.clear();
+            m_send_queue_bytes = 0;
             return;
         }
         const int fd = m_socket->native_handle();
         while (!m_send_queue.empty()) {
             SendItem item = std::move(m_send_queue.front());
+            const std::size_t bytes = item.data.size();
             m_send_queue.pop_front();
+            m_send_queue_bytes = m_send_queue_bytes > bytes ? m_send_queue_bytes - bytes : 0;
             (void)raw_send_datagram(fd, item);
         }
     }
@@ -867,8 +878,11 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
             if (!self->m_send_queue.empty()) {
                 inflight.clear();
                 while (!self->m_send_queue.empty() && inflight.size() < kSendBatch) {
-                    inflight.push_back(std::move(self->m_send_queue.front()));
+                    SendItem item = std::move(self->m_send_queue.front());
+                    const std::size_t bytes = item.data.size();
                     self->m_send_queue.pop_front();
+                    self->m_send_queue_bytes = self->m_send_queue_bytes > bytes ? self->m_send_queue_bytes - bytes : 0;
+                    inflight.push_back(std::move(item));
                 }
 
                 batch.resize(inflight.size());
@@ -889,6 +903,7 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
                     // part sendmmsg did not take and flush the rest. This is
                     // the last chance for the CONNECTION_CLOSE datagrams.
                     for (std::size_t i = inflight.size(); i > sent; --i) {
+                        self->m_send_queue_bytes += inflight[i - 1].data.size();
                         self->m_send_queue.push_front(std::move(inflight[i - 1]));
                     }
                     self->flush_send_queue();
@@ -903,6 +918,7 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
                 // sendmmsg may have accepted only a prefix; return the rest to
                 // the front, order preserved, and retry.
                 for (std::size_t i = inflight.size(); i > sent; --i) {
+                    self->m_send_queue_bytes += inflight[i - 1].data.size();
                     self->m_send_queue.push_front(std::move(inflight[i - 1]));
                 }
                 continue;
@@ -930,6 +946,7 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
     std::unordered_map<const Connection *, std::vector<CidKey>> m_cids_by_conn;
 
     std::deque<SendItem> m_send_queue;
+    std::size_t m_send_queue_bytes{0};
     capy::async_event m_send_wake;
     std::stop_source m_stop;
     // True while send_loop is parked inside QuicUdp::send(). close() must not

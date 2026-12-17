@@ -101,6 +101,19 @@ class Headers {
         return true;
     }
 
+    // Removes every occurrence of `name` (case-insensitively) whose value is
+    // exactly `value`, leaving other values of the same field intact.
+    bool erase_value(std::string_view name, std::string_view value) {
+        auto it = std::remove_if(m_fields.begin(), m_fields.end(), [&](const value_type &f) {
+            return iequals_ascii(f.first, name) && f.second == value;
+        });
+        if (it == m_fields.end()) {
+            return false;
+        }
+        m_fields.erase(it, m_fields.end());
+        return true;
+    }
+
     void clear() { m_fields.clear(); }
     bool empty() const { return m_fields.empty(); }
     std::size_t size() const { return m_fields.size(); }

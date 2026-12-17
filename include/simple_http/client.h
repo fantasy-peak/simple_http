@@ -1969,7 +1969,7 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
         std::string block;
         for (const auto &field : fields.fields()) {
             if (field.first.empty() || field.first.front() == ':' || !is_http_token(field.first) ||
-                contains_invalid_field_value(field.second)) {
+                is_forbidden_trailer_field(field.first) || contains_invalid_field_value(field.second)) {
                 co_return make_error_code(std::errc::invalid_argument);
             }
             h2::hpack_append_literal(block, field.first, field.second);
@@ -3286,8 +3286,10 @@ websocket_handshake(Stream stream, const ParsedUrl &url, WebSocketOptions option
         head_timeout = remaining_budget(handshake_deadline);
     }
     h1::H1ResponseParser parser;
-    const H1HeadReadOptions head_options{
-        .max_header_bytes = max_header_bytes, .head_timeout = head_timeout, .reset_on_read_error = true};
+    const H1HeadReadOptions head_options{.max_header_bytes = max_header_bytes,
+                                         .head_timeout = head_timeout,
+                                         .skip_informational = true,
+                                         .reset_on_read_error = true};
     if (const auto head_ec = co_await read_h1_response_head(stream, parser, head_options)) {
         if (handshake_deadline.has_value() && head_ec == make_client_error(ClientErrc::response_head_timeout)) {
             co_return Result<std::unique_ptr<WebSocket>>{make_client_error(ClientErrc::websocket_handshake_timeout),
@@ -3440,10 +3442,11 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
 
     SseStream::Mode mode = SseStream::Mode::eof;
     std::uint64_t length = 0;
-    const auto te = head.headers.get(field::transfer_encoding);
     const auto cl = head.headers.get(field::content_length);
-    if (te.has_value()) {
-        if (head.headers.count(field::transfer_encoding) != 1 || cl.has_value() || !transfer_encoding_is_chunked(*te)) {
+    if (head.version == Version::Http11 && head.headers.contains(field::transfer_encoding)) {
+        const auto te = head.headers.get(field::transfer_encoding);
+        if (head.headers.count(field::transfer_encoding) != 1 || cl.has_value() || !te.has_value() ||
+            !transfer_encoding_is_chunked(*te)) {
             co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::protocol_error), nullptr};
         }
         mode = SseStream::Mode::chunked;
@@ -4844,7 +4847,10 @@ class Client {
             }
             if (options.require_event_stream) {
                 const auto content_type = head.headers.get(field::content_type);
-                if (!content_type.has_value() || content_type->find("text/event-stream") == std::string_view::npos) {
+                const std::string_view media_type = content_type.has_value()
+                                                        ? trim_ows(content_type->substr(0, content_type->find(';')))
+                                                        : std::string_view{};
+                if (!content_type.has_value() || !iequals_ci(media_type, "text/event-stream")) {
                     transport->close();
                     co_return SseResult{make_error_code(std::errc::protocol_error), nullptr};
                 }

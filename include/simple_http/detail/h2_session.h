@@ -450,6 +450,12 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         const auto it = m_streams.find(id);
         if (it != m_streams.end()) {
             const auto stream = it->second;
+            // cancel_stream() keeps the stream in the table until its handler
+            // returns, but already queued RST_STREAM(CANCEL). Never append a
+            // second RST_STREAM for the same stream (RFC 9113 §5.1/§5.4.2).
+            if (stream->reset) {
+                return;
+            }
             stream->reset = true;
             // Unblock a handler parked in Body::read().
             if (stream->body) {
@@ -1185,15 +1191,16 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 co_await send_goaway(H2_PROTOCOL_ERROR);
                 co_return false;
             }
+            if (it->second->reset) {
+                // The RST is already queued; decode the block for HPACK and
+                // discard it, as Go does when st.resetQueued is set. Check
+                // before END_STREAM so a reset stream never sends a second RST.
+                co_return co_await begin_trailer_block(frame, block);
+            }
             if ((frame.flags & H2_FLAG_END_STREAM) == 0) {
                 // RFC 9113 §8.1: trailing HEADERS must end the stream. Decode
                 // the block first so HPACK stays in sync, then reset.
                 co_return co_await begin_trailer_block(frame, block, /*malformed=*/true);
-            }
-            if (it->second->reset) {
-                // The RST is already queued; decode the block for HPACK and
-                // discard it, as Go does when st.resetQueued is set.
-                co_return co_await begin_trailer_block(frame, block);
             }
             if (it->second->remote_end) {
                 // HPACK state is connection-wide: decode a block even when its
@@ -1272,16 +1279,16 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         m_header_block.clear();
         m_expect_continuation = false;
         m_header_is_trailer = false;
+        const auto it = m_streams.find(id);
+        if (it != m_streams.end() && it->second->reset) {
+            co_return true; // RST already queued; HPACK is now in sync
+        }
         if (malformed || priority_error) {
             (void)co_await reset_stream(id, H2_PROTOCOL_ERROR);
             co_return true;
         }
-        const auto it = m_streams.find(id);
         if (it == m_streams.end()) {
             co_return true;
-        }
-        if (it->second->reset) {
-            co_return true; // RST already queued; HPACK is now in sync
         }
         if (it->second->remote_end) {
             // RFC 9113 §5.1: HEADERS on half-closed(remote) is STREAM_CLOSED.
@@ -1619,7 +1626,13 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             co_return;
         }
         auto &stream = *it->second;
-        if (stream.reset || stream.remote_end) {
+        if (stream.reset) {
+            // A RST_STREAM is already queued (locally or by the peer); ignore
+            // in-flight DATA per RFC 9113 §5.1 rather than sending a second RST.
+            return_connection_credit(frame.length);
+            co_return;
+        }
+        if (stream.remote_end) {
             return_connection_credit(frame.length);
             (void)co_await reset_stream(stream.id, H2_STREAM_CLOSED);
             co_return;
@@ -1927,13 +1940,17 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         if (request.cancelled() && !stream->reset) {
             cancel_stream(stream->id);
         }
+        // A handler that read the short body has observed the protocol error;
+        // its reset code takes precedence over the incomplete-response fallback.
+        const bool short_body_protocol_error = stream->short_body_error && stream->body_read;
+        const auto incomplete_reset_code = short_body_protocol_error ? H2_PROTOCOL_ERROR : H2_INTERNAL_ERROR;
         // A cancelled stream was already reset; do not answer it.
         if (!response.started() && !stream->reset) {
             response.clear_bad_status();
             response.status(status::internal_server_error);
             co_await response.send("internal server error\n");
         } else if (threw && !response.finished() && !stream->reset) {
-            (void)co_await sink.reset(H2_INTERNAL_ERROR);
+            (void)co_await sink.reset(incomplete_reset_code);
         }
         if (!stream->remote_end && !stream->reset) {
             // The handler answered without reading the rest of the body. Those
@@ -1957,7 +1974,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         // A handler that began a response but returned without finishing it
         // must not leave the stream open forever.
         if (!stream->reset && !response.finished() && !stream->local_end) {
-            (void)co_await sink.reset(H2_INTERNAL_ERROR);
+            (void)co_await sink.reset(incomplete_reset_code);
         }
         // RFC 8441: a message-level WebSocket never calls finish(); terminate
         // the stream so a half-closed peer is not left waiting.
@@ -1966,7 +1983,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         }
         // A handler that read the short body has observed the protocol error;
         // reset the stream after its response, matching Go's stream error.
-        if (stream->short_body_error && stream->body_read && !stream->reset) {
+        if (short_body_protocol_error && !stream->reset) {
             (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
         }
     }

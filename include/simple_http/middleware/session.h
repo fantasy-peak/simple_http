@@ -39,6 +39,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -132,6 +133,7 @@ class MemorySessionStore final : public SessionStore {
             const auto it = m_sessions.find(id);
             if (it != m_sessions.end()) {
                 if (it->second.expires_unix != 0 && it->second.expires_unix <= now_unix()) {
+                    index_remove(it->first, it->second.expires_unix);
                     m_sessions.erase(it);
                 } else {
                     out = it->second;
@@ -146,14 +148,19 @@ class MemorySessionStore final : public SessionStore {
             std::lock_guard<std::mutex> lock(m_mutex);
             evict_expired();
             if (const auto it = m_sessions.find(id); it != m_sessions.end()) {
+                index_remove(it->first, it->second.expires_unix);
                 it->second = std::move(data);
+                index_add(it->first, it->second.expires_unix);
             } else {
                 if (m_max_sessions != 0 && m_sessions.size() >= m_max_sessions) {
                     // Bounded memory: drop any entry. A session store is not a
                     // cache; this is a safety valve, not an LRU.
-                    m_sessions.erase(m_sessions.begin());
+                    const auto victim = m_sessions.begin();
+                    index_remove(victim->first, victim->second.expires_unix);
+                    m_sessions.erase(victim);
                 }
-                m_sessions.emplace(std::string{id}, std::move(data));
+                const auto it_new = m_sessions.emplace(std::string{id}, std::move(data)).first;
+                index_add(it_new->first, it_new->second.expires_unix);
             }
         }
         co_return Error{};
@@ -163,6 +170,7 @@ class MemorySessionStore final : public SessionStore {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             if (const auto it = m_sessions.find(id); it != m_sessions.end()) {
+                index_remove(it->first, it->second.expires_unix);
                 m_sessions.erase(it);
             }
         }
@@ -173,7 +181,9 @@ class MemorySessionStore final : public SessionStore {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             if (const auto it = m_sessions.find(id); it != m_sessions.end()) {
+                index_remove(it->first, it->second.expires_unix);
                 it->second.expires_unix = expires_unix;
+                index_add(it->first, expires_unix);
             }
         }
         co_return Error{};
@@ -185,19 +195,40 @@ class MemorySessionStore final : public SessionStore {
     }
 
   private:
+    using ExpiryEntry = std::pair<std::int64_t, std::string>;
+
+    void index_remove(std::string_view id, std::int64_t expires) {
+        if (expires != 0) {
+            m_expiry.erase(ExpiryEntry{expires, std::string{id}});
+        }
+    }
+
+    void index_add(std::string_view id, std::int64_t expires) {
+        if (expires != 0) {
+            m_expiry.emplace(expires, std::string{id});
+        }
+    }
+
     void evict_expired() {
         const std::int64_t now = now_unix();
-        for (auto it = m_sessions.begin(); it != m_sessions.end();) {
-            if (it->second.expires_unix != 0 && it->second.expires_unix <= now) {
-                it = m_sessions.erase(it);
-            } else {
-                ++it;
+        while (!m_expiry.empty()) {
+            const auto oldest = m_expiry.begin();
+            if (oldest->first > now) {
+                break;
+            }
+            const std::int64_t expires = oldest->first;
+            std::string id = oldest->second;
+            m_expiry.erase(oldest);
+            const auto it = m_sessions.find(id);
+            if (it != m_sessions.end() && it->second.expires_unix == expires) {
+                m_sessions.erase(it);
             }
         }
     }
 
     mutable std::mutex m_mutex;
     std::unordered_map<std::string, SessionData, StringHash, std::equal_to<>> m_sessions;
+    std::set<ExpiryEntry> m_expiry;
     std::size_t m_max_sessions{100000};
 };
 
@@ -454,10 +485,19 @@ inline Middleware session(std::shared_ptr<SessionStore> store, SessionConfig con
         const bool loaded_existing = !fresh;
         const std::int64_t expires = config.max_age.count() > 0 ? now_unix() + config.max_age.count() : 0;
 
-        auto set_cookie = [&res, &config](std::string_view value) {
+        std::string emitted_cookie;
+        auto set_cookie = [&res, &config, &emitted_cookie](std::string_view value) {
             if (auto field_value =
                     simple_http::detail::format_cookie(config.cookie_name, value, config.max_age, config.path,
                                                        config.secure, config.http_only, config.same_site)) {
+                // Rolling writes the session cookie before the handler runs;
+                // regenerate_id() may replace it before the head is sent.
+                // Replace only this session cookie, keeping other Set-Cookie
+                // fields intact.
+                if (!emitted_cookie.empty()) {
+                    res.remove_header(field::set_cookie, emitted_cookie);
+                }
+                emitted_cookie = *field_value;
                 res.header(std::string{field::set_cookie}, std::move(*field_value));
             }
         };

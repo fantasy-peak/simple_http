@@ -471,19 +471,24 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
         co_return out;
     }
     if (!out.headers.contains(field::content_length)) {
-        for (;;) {
-            if (out.body.size() >= kMaxWebSocketTunnelRefusalBody) {
-                break;
-            }
+        while (out.body.size() < kMaxWebSocketTunnelRefusalBody) {
             std::array<char, 4096> buffer{};
             auto [read_ec, n] = co_await tunnel_read_some_deadline(*backend, buffer.data(), buffer.size(),
                                                                    handshake_deadline, target.connect_timeout);
-            if (read_ec || n == 0) {
-                break;
+            if (read_ec == capy::cond::eof) {
+                co_return out;
+            }
+            if (read_ec) {
+                out.ec = read_ec;
+                co_return out;
+            }
+            if (n == 0) {
+                co_return out;
             }
             const std::size_t room = kMaxWebSocketTunnelRefusalBody - out.body.size();
             out.body.append(buffer.data(), std::min(n, room));
         }
+        out.ec = make_error_code(std::errc::message_size);
         co_return out;
     }
     std::size_t want = 0;
@@ -495,8 +500,8 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
             }
             want = want * 10 + static_cast<std::size_t>(c - '0');
             if (want > kMaxWebSocketTunnelRefusalBody) {
-                want = kMaxWebSocketTunnelRefusalBody;
-                break;
+                out.ec = make_error_code(std::errc::message_size);
+                co_return out;
             }
         }
     }
@@ -507,8 +512,17 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
         std::array<char, 4096> buffer{};
         auto [read_ec, n] = co_await tunnel_read_some_deadline(*backend, buffer.data(), buffer.size(),
                                                                handshake_deadline, target.connect_timeout);
-        if (read_ec || n == 0) {
-            break;
+        if (read_ec == capy::cond::eof) {
+            out.ec = make_error_code(std::errc::connection_reset);
+            co_return out;
+        }
+        if (read_ec) {
+            out.ec = read_ec;
+            co_return out;
+        }
+        if (n == 0) {
+            out.ec = make_error_code(std::errc::connection_reset);
+            co_return out;
         }
         const std::size_t room = want - out.body.size();
         out.body.append(buffer.data(), std::min(n, room));

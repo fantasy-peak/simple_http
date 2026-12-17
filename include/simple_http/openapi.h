@@ -555,6 +555,13 @@ struct BodyReadError {
     std::string message;
 };
 
+namespace detail {
+struct StrictBodyOpts : glz::opts {
+    bool validate_trailing_whitespace = true;
+    constexpr StrictBodyOpts() : glz::opts{.error_on_missing_keys = true} {}
+};
+} // namespace detail
+
 // Reads and validates the body against the declared Req type. Returns nullopt
 // and fills `err` on failure; the handler chooses the error response shape.
 template <typename TReq> capy::task<std::optional<TReq>> async_read_body(Request &req, BodyReadError &err) {
@@ -563,12 +570,14 @@ template <typename TReq> capy::task<std::optional<TReq>> async_read_body(Request
         err = {ec == std::errc::message_size ? 413 : 400, "request body unreadable"};
         co_return std::nullopt;
     }
+    constexpr detail::StrictBodyOpts strict_body{};
     TReq out{};
-    if (auto read_ec = glz::read<glz::opts{.error_on_missing_keys = true}>(out, raw); !read_ec) {
+    if (auto read_ec = glz::read<strict_body>(out, raw); !read_ec) {
         co_return std::optional<TReq>(std::move(out));
     }
+    constexpr simple_http::detail::StrictJsonOpts lenient_opts{};
     TReq lenient{};
-    if (auto lax = glz::read<glz::opts{}>(lenient, raw); !lax) {
+    if (auto lax = glz::read<lenient_opts>(lenient, raw); !lax) {
         err = {422, "request body violates the declared required fields"};
     } else {
         err = {400, "request body is malformed for the declared type"};

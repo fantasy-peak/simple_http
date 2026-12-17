@@ -167,14 +167,15 @@ template <typename T> struct Extractor<Json<T>> {
             co_return ExtractionResult<T>{
                 ExtractError{body_error_status(ec), "invalid_json", "malformed JSON request body", ec.message()}, T{}};
         }
-        auto value = glz::read_json<T>(raw);
-        if (!value) {
+        constexpr simple_http::detail::StrictJsonOpts strict_json{};
+        T value{};
+        if (glz::read<strict_json>(value, raw)) {
             const Error parse_error = make_error_code(std::errc::invalid_argument);
             co_return ExtractionResult<T>{
                 ExtractError{status::bad_request, "invalid_json", "malformed JSON request body", parse_error.message()},
                 T{}};
         }
-        co_return ExtractionResult<T>{detail::extract_ok(), std::move(*value)};
+        co_return ExtractionResult<T>{detail::extract_ok(), std::move(value)};
     }
 };
 
@@ -224,8 +225,9 @@ template <typename T> std::optional<T> parse_scalar(std::string_view value) {
         return std::string{value};
     } else {
 #if SIMPLE_HTTP_HAS_GLAZE
+        constexpr simple_http::detail::StrictJsonOpts strict_json{};
         T out{};
-        if (glz::read_json(out, value)) {
+        if (glz::read<strict_json>(out, value)) {
             return std::nullopt;
         }
         return out;

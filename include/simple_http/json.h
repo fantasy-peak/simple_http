@@ -44,11 +44,12 @@ template <typename T> capy::task<Result<T>> async_read_json_body(Request &reques
     if (ec) {
         co_return Result<T>{ec, T{}};
     }
-    auto value = glz::read_json<T>(raw);
-    if (!value) {
+    constexpr simple_http::detail::StrictJsonOpts strict_json{};
+    T value{};
+    if (glz::read<strict_json>(value, raw)) {
         co_return Result<T>{make_error_code(std::errc::invalid_argument), T{}};
     }
-    co_return Result<T>{Error{}, std::move(*value)};
+    co_return Result<T>{Error{}, std::move(value)};
 }
 
 // Serializes `value` (glaze reflection) and sends it as a one-shot JSON

@@ -536,7 +536,8 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         // The one limit nghttp3 declines to enforce. A false return is a
         // connection error, which is what nghttp3's own SETTINGS check does too;
         // keeping this check reports H3_EXCESSIVE_LOAD rather than INTERNAL_ERROR.
-        if (nghttp3_conn_get_frame_payload_left2(m_h3, stream_id) > m_limits.max_header_bytes) {
+        if (m_limits.max_header_bytes != 0 &&
+            nghttp3_conn_get_frame_payload_left2(m_h3, stream_id) > m_limits.max_header_bytes) {
             m_oversize_stream = stream_id;
             return false;
         }
@@ -550,7 +551,8 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         // A trailer section is its own field section: reset the decoded-list
         // budget so it cannot inherit (or bypass) the initial header budget.
         it->second->decoded_field_bytes = 0;
-        if (nghttp3_conn_get_frame_payload_left2(m_h3, stream_id) > m_limits.max_header_bytes) {
+        if (m_limits.max_header_bytes != 0 &&
+            nghttp3_conn_get_frame_payload_left2(m_h3, stream_id) > m_limits.max_header_bytes) {
             m_oversize_stream = stream_id;
             return false;
         }
@@ -1019,6 +1021,9 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
     [[nodiscard]] bool account_decoded_field(Stream &stream, std::string_view name, std::string_view value) noexcept {
         constexpr std::size_t kFieldOverhead = 32;
         const std::size_t limit = m_limits.max_header_bytes;
+        if (limit == 0) {
+            return true; // 0 means no extra limit, matching H1/H3 client paths
+        }
         const std::size_t field_cost = name.size() + value.size() + kFieldOverhead;
         if (stream.decoded_field_bytes > limit || field_cost > limit - stream.decoded_field_bytes) {
             return false;

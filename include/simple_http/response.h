@@ -194,6 +194,10 @@ class Response {
         m_headers.erase(name);
         return *this;
     }
+    Response &remove_header(std::string_view name, std::string_view value) {
+        m_headers.erase_value(name, value);
+        return *this;
+    }
 
     [[nodiscard]] int status_code() const noexcept { return m_status; }
     [[nodiscard]] bool started() const noexcept { return m_started; }

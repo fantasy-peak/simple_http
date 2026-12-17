@@ -1015,9 +1015,13 @@ class Router {
         }
 
         const auto modified = static_cast<std::int64_t>(original.st_mtime);
+        std::vector<std::string> prior_last_modified;
+        for (const auto value : res.headers().get_all(field::last_modified)) {
+            prior_last_modified.emplace_back(value);
+        }
 
         // Go's ServeContent sets Last-Modified before evaluating preconditions.
-        res.header(std::string{field::last_modified}, http_date(modified));
+        res.replace_header(field::last_modified, http_date(modified));
 
         // RFC 9110 §13.1.1/§13.1.4: If-Match takes precedence, and
         // If-Unmodified-Since is evaluated only when If-Match is absent. A
@@ -1102,6 +1106,10 @@ class Router {
         // Content-Range, and streams the body from corosio's file backend.
         const auto send_ec = co_await async_send_file(res, file_text, content_type, range);
         if (send_ec && !res.started()) {
+            res.remove_header(field::last_modified);
+            for (const auto &value : prior_last_modified) {
+                res.header(field::last_modified, value);
+            }
             if (encoding_chosen) {
                 res.remove_header(field::content_encoding);
                 if (!had_vary) {

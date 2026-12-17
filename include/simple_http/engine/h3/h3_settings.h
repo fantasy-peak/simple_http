@@ -29,6 +29,7 @@ namespace simple_http::h3 {
 // so the live SETTINGS frame and the ticket snapshot cannot drift.
 inline constexpr std::uint64_t kQpackMaxTableCapacity = 4096;
 inline constexpr std::uint64_t kQpackBlockedStreams = 16;
+inline constexpr std::uint64_t kMaxFieldSectionSize = (std::uint64_t{1} << 62) - 1;
 
 // One decoded SETTINGS frame, limited to the values that affect 0-RTT.
 struct Settings {
@@ -41,7 +42,7 @@ struct Settings {
 
 inline Settings make_settings(const H3Limits &limits) {
     Settings settings;
-    settings.max_field_section_size = limits.max_header_bytes;
+    settings.max_field_section_size = limits.max_header_bytes == 0 ? kMaxFieldSectionSize : limits.max_header_bytes;
     settings.qpack_max_dtable_capacity = kQpackMaxTableCapacity;
     settings.qpack_blocked_streams = kQpackBlockedStreams;
     return settings;

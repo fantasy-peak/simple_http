@@ -1191,10 +1191,10 @@ inline Result<BodyMode> request_mode(const ParsedHead &head, const H1Limits &lim
 
 template <ByteStream Stream>
 capy::task<void> send_plain(Stream &stream, int status_code, std::string_view body, Deadline write_deadline = {},
-                            std::chrono::milliseconds write_byte_timeout = {}) {
+                            std::chrono::milliseconds write_byte_timeout = {}, bool head_request = false) {
     H1DeadlineState<Stream> deadlines{Deadline{}, write_deadline};
-    H1Sink<Stream> sink(stream, Version::Http11, false, false, {}, {}, {}, &deadlines, write_byte_timeout);
-    Response response(sink, false);
+    H1Sink<Stream> sink(stream, Version::Http11, head_request, false, {}, {}, {}, &deadlines, write_byte_timeout);
+    Response response(sink, head_request);
     response.status(status_code).content_type("text/plain; charset=utf-8");
     co_await response.send(std::string(body));
 }
@@ -1684,7 +1684,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         if (hosts > 1 || (version == Version::Http11 && hosts == 0)) {
             co_await detail::send_plain(stream, status::bad_request, "bad host\n",
                                         detail::deadline_after(limits.effective_write_timeout()),
-                                        std::chrono::milliseconds{0});
+                                        std::chrono::milliseconds{0}, head_request);
             lingering_close =
                 head.headers.contains(field::content_length) || head.headers.contains(field::transfer_encoding);
             break;
@@ -1692,7 +1692,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         if (const auto host = head.headers.get(field::host); host.has_value() && !detail::valid_host_bytes(*host)) {
             co_await detail::send_plain(stream, status::bad_request, "bad host\n",
                                         detail::deadline_after(limits.effective_write_timeout()),
-                                        std::chrono::milliseconds{0});
+                                        std::chrono::milliseconds{0}, head_request);
             lingering_close =
                 head.headers.contains(field::content_length) || head.headers.contains(field::transfer_encoding);
             break;
@@ -1706,7 +1706,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                                                                    : status::bad_request;
             co_await detail::send_plain(stream, code, "bad request\n",
                                         detail::deadline_after(limits.effective_write_timeout()),
-                                        std::chrono::milliseconds{0});
+                                        std::chrono::milliseconds{0}, head_request);
             bool expects_continue = false;
             if (version == Version::Http11) {
                 head.headers.for_each(field::expect, [&expects_continue](std::string_view value) {
@@ -1753,7 +1753,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             if (!upgrade_settings.has_value()) {
                 co_await detail::send_plain(stream, status::bad_request, "invalid http2-settings\n",
                                             detail::deadline_after(limits.effective_write_timeout()),
-                                            std::chrono::milliseconds{0});
+                                            std::chrono::milliseconds{0}, head_request);
                 break;
             }
             h2::H2UpgradeRequest replay;

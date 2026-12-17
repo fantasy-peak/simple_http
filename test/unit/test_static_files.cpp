@@ -585,3 +585,21 @@ TEST_CASE("static: a file that vanishes after load is a miss, not an empty 200",
 
     std::filesystem::rename(moved, root.path);
 }
+
+TEST_CASE("static: Last-Modified replaces an earlier value instead of appending", "[static]") {
+    TempRoot root;
+    root.write("app.js", "console.log('app');");
+
+    Router router;
+    router.use([](Request &, Response &res, Next next) -> capy::task<void> {
+        res.header(std::string{field::last_modified}, "Thu, 01 Jan 1970 00:00:00 GMT");
+        co_await next();
+    });
+    router.static_files("/", root.path);
+
+    auto writer = dispatch(router, "/app.js");
+    REQUIRE(writer->last_status == status::ok);
+    const auto values = writer->last_headers.get_all(field::last_modified);
+    REQUIRE(values.size() == 1);
+    CHECK(values.front() != "Thu, 01 Jan 1970 00:00:00 GMT");
+}

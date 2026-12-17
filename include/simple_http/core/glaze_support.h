@@ -21,4 +21,16 @@
 
 #if SIMPLE_HTTP_HAS_GLAZE
 #include <glaze/glaze.hpp>
+
+namespace simple_http::detail {
+
+// Default glaze parsing stops at the end of the first JSON value and accepts
+// trailing garbage. Request/header/query scalar parsing must require a
+// complete JSON text (RFC 8259); keep glaze's default unknown-key policy.
+struct StrictJsonOpts : glz::opts {
+    bool validate_trailing_whitespace = true;
+    constexpr StrictJsonOpts() : glz::opts{} {}
+};
+
+} // namespace simple_http::detail
 #endif

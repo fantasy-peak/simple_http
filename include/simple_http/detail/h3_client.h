@@ -1150,6 +1150,7 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
         };
     }
 
+    const auto timeout = config.timeout;
     auto engine = std::make_shared<detail::Exchange>(context, std::move(config), std::move(request));
     engine->attach_udp(udp);
     auto conn =
@@ -1163,9 +1164,8 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
     conn->set_protocol(engine);
     engine->begin();
 
-    const Result<H3Response> waited = config.timeout.count() > 0
-                                          ? co_await corosio::timeout(engine->wait(), config.timeout)
-                                          : co_await engine->wait();
+    const Result<H3Response> waited =
+        timeout.count() > 0 ? co_await corosio::timeout(engine->wait(), timeout) : co_await engine->wait();
     auto [wait_ec, response] = std::move(waited);
     const Error engine_error = engine->error();
     if (session_cache) {

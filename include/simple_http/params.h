@@ -142,7 +142,8 @@ template <typename T, typename Getter> bool params_from(T &out, const Getter &ge
         } else {
             // Numbers and booleans arrive bare on the wire, which is valid JSON
             // scalar input; any read error marks the parse incomplete.
-            if (glz::read_json(field, *value)) {
+            constexpr simple_http::detail::StrictJsonOpts strict_json{};
+            if (glz::read<strict_json>(field, *value)) {
                 complete = false;
             }
         }

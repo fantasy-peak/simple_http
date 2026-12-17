@@ -141,8 +141,9 @@ class WebSocket {
                 // their octets are not UTF-8 and must not be inspected here.
                 if (!m_parser.pending_rsv1() && !m_fragment_compressed) {
                     const auto opcode = m_parser.pending_opcode();
-                    if (opcode.has_value() && (*opcode == WebSocketOpcode::Text ||
-                                               (*opcode == WebSocketOpcode::Continuation && m_fragment_text))) {
+                    if (opcode.has_value() &&
+                        (*opcode == WebSocketOpcode::Text ||
+                         (*opcode == WebSocketOpcode::Continuation && m_fragment_active && m_fragment_text))) {
                         auto partial = m_parser.take_partial_payload();
                         if (!partial.bytes.empty()) {
                             if (*opcode == WebSocketOpcode::Text && partial.first) {
@@ -297,6 +298,7 @@ class WebSocket {
                 m_fragment.clear();
                 m_fragment_active = false;
                 m_fragment_compressed = false;
+                m_fragment_text = false;
                 co_return Result<std::optional<WebSocketMessage>>{Error{}, std::move(message)};
             }
             }
