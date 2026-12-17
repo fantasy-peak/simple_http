@@ -2,7 +2,6 @@
 // Each test encodes expected behavior and fails before the corresponding fix.
 
 #ifndef _WIN32
-#include <unistd.h>
 #endif
 
 #include <catch2/catch_test_macros.hpp>
@@ -14,7 +13,6 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
-#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -23,7 +21,6 @@
 
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/ex/run_async.hpp>
-#include <boost/capy/io/write.hpp>
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/ipv4_address.hpp>

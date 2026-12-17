@@ -23,7 +23,6 @@
 #include <boost/capy/ex/async_event.hpp>
 
 #include "simple_http/core/http_method.h"
-#include "simple_http/core/types.h"
 #include "simple_http/detail/async_queue.h"
 #include "simple_http/detail/deadline.h"
 #include "simple_http/proto/headers.h"

@@ -27,7 +27,6 @@
 
 #include <array>
 #include <cstddef>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -39,9 +38,7 @@
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/glaze_support.h"
 #include "simple_http/core/http_status.h"
-#include "simple_http/core/types.h"
 #include "simple_http/error_body.h"
-#include "simple_http/json.h"
 #include "simple_http/json_handler.h"
 #include "simple_http/params.h"
 #include "simple_http/request.h"

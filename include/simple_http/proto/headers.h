@@ -4,7 +4,6 @@
 // case-insensitive lookup. Field names are stored lowercased.
 
 #include <algorithm>
-#include <cctype>
 #include <concepts>
 #include <optional>
 #include <string>

@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -26,7 +25,6 @@
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/limits.h"
-#include "simple_http/core/logging.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/version.h"
 #include "simple_http/detail/deadline.h"

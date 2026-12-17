@@ -9,7 +9,7 @@ package("corosio")
     set_license("BSL-1.0")
 
     add_urls("https://github.com/cppalliance/corosio.git")
-    add_versions("2026.12.09", "835606d8e41809b3f5797d41b92eb5beb9e6ea3c")
+    add_versions("2026.12.16", "8f277359774f59f066f2e650f5ac2b7179c9be91")
 
     add_deps("cmake", "capy")
 

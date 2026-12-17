@@ -13,7 +13,6 @@
 #include <string_view>
 
 #include <boost/capy/ex/run_async.hpp>
-#include <boost/corosio.hpp>
 
 #include <simple_http/engine/h2/h2_frame.h>
 #include <simple_http/response.h>

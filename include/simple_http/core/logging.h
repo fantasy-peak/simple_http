@@ -17,10 +17,7 @@
 // Logging can be compiled out entirely with SIMPLE_HTTP_ENABLE_LOG=0, or
 // compiled down to a minimum level with SIMPLE_HTTP_LOG_ACTIVE_LEVEL.
 
-#include <array>
 #include <atomic>
-#include <chrono>
-#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -35,7 +32,6 @@
 #include "simple_http/core/format.h"
 #include "simple_http/core/source_location.h"
 #include "simple_http/core/span.h"
-#include "simple_http/core/types.h"
 
 namespace simple_http {
 

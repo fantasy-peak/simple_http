@@ -18,7 +18,6 @@
 #include <simple_http/multipart.h>
 #include <simple_http/multipart_stream.h>
 #include <simple_http/params.h>
-#include <simple_http/request.h>
 
 #include "coro_test_support.h"
 

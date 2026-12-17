@@ -7,8 +7,6 @@
 #include <cstdint>
 #include <string>
 
-#include "simple_http/core/compression.h"
-
 namespace simple_http {
 
 // HTTP/1.x connection limits.

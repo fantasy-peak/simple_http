@@ -50,7 +50,6 @@
 #include "simple_http/core/types.h"
 #include "simple_http/quic/connection.h"
 #include "simple_http/quic/endpoint_type.h"
-#include "simple_http/quic/tls.h"
 #include "simple_http/quic/udp.h"
 #include <boost/capy/cond.hpp>
 
@@ -72,7 +71,6 @@
 #include <utility>
 #include <vector>
 
-#include <netinet/in.h>
 #include <sys/socket.h> // setsockopt, sockaddr_storage
 
 namespace simple_http::quic {

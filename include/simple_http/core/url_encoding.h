@@ -6,7 +6,6 @@
 // or client builds onto a wire (a search box string into `?q=...`, a filename
 // into a path segment) goes through here.
 
-#include <cstddef>
 #include <string>
 #include <string_view>
 

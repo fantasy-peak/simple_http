@@ -45,8 +45,20 @@
 
 #include "review_test_support.h"
 
+namespace p2_review_fixtures {
+struct ParamsFixture {
+    int page{0};
+};
+
+struct BodyFixture {
+    int id{0};
+};
+} // namespace p2_review_fixtures
+
 namespace {
 
+using p2_review_fixtures::BodyFixture;
+using p2_review_fixtures::ParamsFixture;
 using namespace std::chrono_literals;
 using simple_http::Error;
 using simple_http::Headers;
@@ -113,14 +125,6 @@ simple_http::Body body_from_string(std::string text) {
                                                                    simple_http::ReadResult::chunk(state->text)};
         }});
 }
-
-struct ParamsFixture {
-    int page{0};
-};
-
-struct BodyFixture {
-    int id{0};
-};
 
 simple_http::capy::task<Error> read_two_ws_messages(simple_http::review_test::ScriptedStream stream) {
     simple_http::WebSocketOptions options;

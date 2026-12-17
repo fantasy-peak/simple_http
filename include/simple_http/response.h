@@ -3,7 +3,6 @@
 // Coroutine-native response facade. Protocol framing lives in the concrete
 // sink (HTTP/1.x here); the facade only tracks status, headers and state.
 
-#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <optional>

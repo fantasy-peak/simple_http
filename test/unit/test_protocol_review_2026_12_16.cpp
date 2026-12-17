@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -22,7 +21,6 @@
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
-#include <boost/corosio/timeout.hpp>
 
 #include <simple_http/client.h>
 #include <simple_http/client_stream.h>

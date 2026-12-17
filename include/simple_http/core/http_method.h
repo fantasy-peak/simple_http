@@ -6,7 +6,6 @@
 // HTTP/2 :method pseudo-header) rather than going through boost.beast's verb,
 // so this small type replaces http::verb across the request path.
 
-#include <cstddef>
 #include <cstdint>
 #include <string_view>
 

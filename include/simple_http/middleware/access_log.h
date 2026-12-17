@@ -6,11 +6,9 @@
 #include <exception>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include "simple_http/core/async_types.h"
-#include "simple_http/core/http_field.h"
 #include "simple_http/core/logging.h"
 #include "simple_http/core/source_location.h"
 #include "simple_http/core/span.h"

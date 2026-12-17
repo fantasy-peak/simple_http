@@ -10,7 +10,6 @@
 #include <utility>
 
 #include <simple_http/core/async_types.h>
-#include <simple_http/core/http_field.h>
 #include <simple_http/core/http_status.h>
 #include <simple_http/extract.h>
 #include <simple_http/openapi.h>

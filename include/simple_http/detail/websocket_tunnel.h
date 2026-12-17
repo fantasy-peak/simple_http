@@ -35,7 +35,6 @@
 #include <boost/capy/io/any_stream.hpp>
 #include <boost/capy/when_any.hpp>
 #include <boost/corosio/connect.hpp>
-#include <boost/corosio/ip_address.hpp>
 #include <boost/corosio/openssl_stream.hpp>
 #include <boost/corosio/socket_option.hpp>
 #include <boost/corosio/tcp_socket.hpp>

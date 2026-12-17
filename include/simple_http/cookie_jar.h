@@ -32,7 +32,6 @@
 #include "simple_http/core/types.h"     // iequals_ci (Domain matching)
 #include "simple_http/core/url_parse.h" // parse_url
 #include "simple_http/proto/headers.h"
-#include <netinet/in.h>
 
 namespace simple_http {
 namespace detail {

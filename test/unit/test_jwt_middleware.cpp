@@ -6,7 +6,6 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <openssl/bn.h>
-#include <openssl/buffer.h>
 #include <openssl/core_names.h>
 #include <openssl/ec.h>
 #include <openssl/ecdsa.h>

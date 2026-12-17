@@ -6,14 +6,12 @@
 
 #include <atomic>
 #include <chrono>
-#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
-#include <vector>
 
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>

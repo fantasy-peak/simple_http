@@ -34,7 +34,6 @@
 
 #if SIMPLE_HTTP_HAS_GLAZE
 
-#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>

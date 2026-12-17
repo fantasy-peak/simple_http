@@ -34,7 +34,6 @@
 #include "simple_http/detail/async_queue.h"
 #include "simple_http/detail/deadline.h"
 #include "simple_http/detail/deadline_queue.h"
-#include "simple_http/detail/stream_util.h"
 #include "simple_http/engine/h2/h2_frame.h"
 #include "simple_http/engine/h2/hpack_decode.h"
 #include "simple_http/engine/h2/hpack_encoder.h"

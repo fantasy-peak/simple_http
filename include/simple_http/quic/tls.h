@@ -16,10 +16,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
-#include "simple_http/core/logging.h"
-#include "simple_http/core/types.h"
 #include "simple_http/quic/ngtcp2_crypto.h"
 
 namespace simple_http::quic {

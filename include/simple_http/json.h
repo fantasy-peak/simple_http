@@ -22,14 +22,12 @@
 #if SIMPLE_HTTP_HAS_GLAZE
 
 #include <cstddef>
-#include <string>
 #include <utility>
 
 #include "simple_http/body.h"
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/mime.h"
-#include "simple_http/core/types.h"
 #include "simple_http/request.h"
 #include "simple_http/response.h"
 
