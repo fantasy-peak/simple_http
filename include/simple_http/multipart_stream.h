@@ -111,29 +111,26 @@ class MultipartStreamParser {
     }
 
     bool pump_start() {
+        std::size_t delim_at = std::string::npos;
+        if (!m_preamble_trimmed && m_buf.size() >= m_delim.size() && m_buf.compare(0, m_delim.size(), m_delim) == 0) {
+            delim_at = 0;
+        }
+        std::size_t scan = 0;
         for (;;) {
-            std::size_t delim_at = std::string::npos;
-            bool at_very_start = false;
-            if (!m_preamble_trimmed && m_buf.size() >= m_delim.size() &&
-                m_buf.compare(0, m_delim.size(), m_delim) == 0) {
-                delim_at = 0;
-                at_very_start = true;
-            }
-            if (!at_very_start) {
-                const std::size_t brk = m_buf.find(m_break);
-                if (brk != std::string::npos) {
-                    delim_at = brk + 2;
-                }
-            }
             if (delim_at == std::string::npos) {
-                // Discard preamble while retaining the tail that could still
-                // complete a split "\r\n--boundary".
-                const std::size_t keep = m_break.size();
-                if (m_buf.size() > keep) {
-                    m_buf.erase(0, m_buf.size() - keep);
-                    m_preamble_trimmed = true;
+                const std::size_t brk = m_buf.find(m_break, scan);
+                if (brk == std::string::npos) {
+                    // Discard preamble while retaining the tail that could
+                    // still complete a split "\r\n--boundary".
+                    const std::size_t keep = m_break.size();
+                    if (m_buf.size() > keep) {
+                        m_buf.erase(0, m_buf.size() - keep);
+                        m_preamble_trimmed = true;
+                    }
+                    return false;
                 }
-                return false;
+                delim_at = brk + 2; // m_break = "\r\n" + m_delim
+                scan = brk + 1;
             }
             const std::size_t marker_begin = delim_at + m_delim.size();
             std::size_t marker = marker_begin;
@@ -145,8 +142,12 @@ class MultipartStreamParser {
                 return false;
             }
             if (m_buf.size() - marker < 2) {
-                if (delim_at >= 2) {
-                    m_buf.erase(0, delim_at - 2);
+                // Need more bytes to classify this candidate. Keep from its
+                // break prefix (or the start delimiter) so a split feed can
+                // resume from the same candidate.
+                const std::size_t cut = delim_at >= 2 ? delim_at - 2 : 0;
+                if (cut > 0) {
+                    m_buf.erase(0, cut);
                     m_preamble_trimmed = true;
                 }
                 return false;
@@ -158,9 +159,11 @@ class MultipartStreamParser {
                 m_phase = Phase::AfterBody; // shared delimiter-tail handling
                 return true;
             }
-            // Not a real delimiter: treat it as part of the ignored preamble.
-            m_buf.erase(0, delim_at + 1);
+            // Not a real delimiter: it belongs to the ignored preamble. Keep
+            // scanning in place; erasing per candidate would make a repeated
+            // preamble quadratic.
             m_preamble_trimmed = true;
+            delim_at = std::string::npos;
         }
     }
 

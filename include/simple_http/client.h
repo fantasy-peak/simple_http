@@ -1473,9 +1473,21 @@ handle_h2_response_frame(Stream &stream, Reader &reader, H2ResponseReader &respo
                 Result<ClientResponse>{make_error_code(std::errc::connection_reset), response.take()});
         }
         break;
-    case h2::H2FrameType::Goaway:
-        co_return std::make_optional(
-            Result<ClientResponse>{make_error_code(std::errc::connection_reset), response.take()});
+    case h2::H2FrameType::Goaway: {
+        // RFC 9113 §6.8: a GOAWAY with last-stream-id >= 1 (this exchange's
+        // only stream) leaves the stream eligible to complete; only a smaller
+        // last-stream-id means stream 1 was not processed. Malformed GOAWAY is
+        // a protocol error.
+        if (frame.stream_id != 0 || payload.size() < 8) {
+            co_return std::make_optional(
+                Result<ClientResponse>{make_error_code(std::errc::protocol_error), response.take()});
+        }
+        if ((h2::read_u32(payload, 0) & 0x7fffffffu) < 1) {
+            co_return std::make_optional(
+                Result<ClientResponse>{make_error_code(std::errc::connection_reset), response.take()});
+        }
+        break;
+    }
     default:
         break;
     }

@@ -79,9 +79,30 @@ struct H2UpgradeRequest {
     std::string method_token;
     std::string target;
     Headers headers;
+    // Decoded HTTP2-Settings payload (RFC 9113 §3.2.1). Applied before stream
+    // 1 is created so its initial send window uses the client's declared
+    // SETTINGS_INITIAL_WINDOW_SIZE even before the preface SETTINGS arrives.
+    H2SettingsValues initial_settings;
+    bool has_initial_settings = false;
 };
 
 namespace detail {
+
+// Validate the peer-side settings carried by an h2c Upgrade. Both the upgrade
+// header and a later SETTINGS frame must reject the same out-of-range values.
+inline bool h2_upgrade_settings_valid(const H2SettingsValues &settings) noexcept {
+    if (settings.enable_push && *settings.enable_push > 1) {
+        return false;
+    }
+    if (settings.initial_window_size && *settings.initial_window_size > h2_max_window) {
+        return false;
+    }
+    if (settings.max_frame_size &&
+        (*settings.max_frame_size < h2_default_max_frame_size || *settings.max_frame_size > h2_max_frame_size_limit)) {
+        return false;
+    }
+    return true;
+}
 
 // Go's http2.Server.WriteByteTimeout: the deadline restarts whenever bytes are
 // written, so a slow but progressing peer is not cut off. `on_written` is
@@ -276,6 +297,18 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         // make SETTINGS_MAX_HEADER_LIST_SIZE the single source of truth.
         m_decoder.set_max_list_size(m_limits.max_header_list_size);
         m_decoder.set_max_table_size(m_limits.effective_max_decoder_header_table_size());
+        // An h2c upgrade's HTTP2-Settings takes effect before stream 1 is
+        // dispatched (RFC 9113 §3.2.1). The client's first SETTINGS frame still
+        // arrives normally and adjusts existing streams via its delta.
+        if (m_upgrade.has_value() && m_upgrade->has_initial_settings) {
+            const auto &settings = m_upgrade->initial_settings;
+            if (settings.initial_window_size) {
+                m_peer_initial_window = *settings.initial_window_size;
+            }
+            if (settings.max_frame_size) {
+                m_peer_max_frame_size = *settings.max_frame_size;
+            }
+        }
     }
 
     H2Connection(const H2Connection &) = delete;

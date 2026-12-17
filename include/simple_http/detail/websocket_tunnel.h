@@ -90,14 +90,17 @@ inline std::string websocket_tunnel_client_key() {
 
 inline std::optional<std::string> websocket_tunnel_request_target(const Request &req,
                                                                   const WebSocketReverseProxyTarget &target) {
+    // Default: forward the original encoded request-target, like HTTP reverse
+    // proxy does. `req.path()` is the normalized/decoded form and would turn
+    // %20 into a raw space (400) or %3F into a query delimiter.
     std::string out = target.rewrite_target
                           ? target.rewrite_target(req)
-                          : (target.rewrite_path.empty() ? std::string(req.path()) : target.rewrite_path);
+                          : (target.rewrite_path.empty() ? std::string(req.target()) : target.rewrite_path);
     if (out.empty()) {
         out = "/";
     }
-    if (target.rewrite_target == nullptr && target.rewrite_path.empty() &&
-        req.target().find('?') != std::string_view::npos) {
+    if (target.rewrite_target == nullptr && !target.rewrite_path.empty() && out.find('?') == std::string::npos &&
+        !req.query().empty()) {
         out.push_back('?');
         out.append(req.query());
     }
@@ -183,10 +186,13 @@ inline std::string build_websocket_tunnel_head(const Request &req, const WebSock
         }
     }
     if (!req.peer_address().empty()) {
-        if (!xff.empty()) {
-            xff.append(", ");
+        const std::string_view peer_host = split_host_port(req.peer_address()).host;
+        if (!peer_host.empty()) {
+            if (!xff.empty()) {
+                xff.append(", ");
+            }
+            xff.append(peer_host);
         }
-        xff.append(req.peer_address());
     }
     if (!xff.empty()) {
         out.append("x-forwarded-for: ");

@@ -94,8 +94,18 @@ inline capy::task<void> forward_http_request(Request &req, Response &res, const 
             xff.append(inbound);
         }
     }
-    xff = xff.empty() ? std::string(req.peer_address()) : xff + ", " + std::string(req.peer_address());
-    out_headers.add_lower(field::x_forwarded_for, std::move(xff));
+    if (!req.peer_address().empty()) {
+        const std::string_view peer_host = detail::split_host_port(req.peer_address()).host;
+        if (!peer_host.empty()) {
+            if (!xff.empty()) {
+                xff.append(", ");
+            }
+            xff.append(peer_host);
+        }
+    }
+    if (!xff.empty()) {
+        out_headers.add_lower(field::x_forwarded_for, std::move(xff));
+    }
     out_headers.add_lower(field::x_forwarded_proto, req.secure() ? "https" : "http");
     if (const auto host = req.header(field::host)) {
         out_headers.add_lower(field::x_forwarded_host, std::string(*host));

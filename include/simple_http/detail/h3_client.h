@@ -363,10 +363,11 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
             return;
         }
         const bool fin = (flags & quic::kStreamDataFin) != 0;
-        m_pending_credit = 0;
+        m_pending_stream_credit.clear();
         const nghttp3_ssize consumed =
             nghttp3_conn_read_stream2(h3(), stream_id, data.data(), data.size(), fin ? 1 : 0, m_conn->now());
         if (consumed < 0) {
+            m_pending_stream_credit.clear();
             SIMPLE_HTTP_ERROR_LOG("h3 client: read_stream2 failed: {} (stream={})",
                                   nghttp3_strerror(static_cast<int>(consumed)), stream_id);
             m_h3_dead = true;
@@ -376,12 +377,24 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
             }
             return;
         }
-        const auto credit = static_cast<std::uint64_t>(consumed) + m_pending_credit;
-        m_pending_credit = 0;
-        if (credit != 0) {
-            m_conn->extend_stream_offset(stream_id, credit);
-            m_conn->extend_connection_offset(credit);
+        const auto consumed_bytes = static_cast<std::uint64_t>(consumed);
+        if (consumed_bytes != 0) {
+            m_conn->extend_stream_offset(stream_id, consumed_bytes);
+            m_conn->extend_connection_offset(consumed_bytes);
         }
+        // nghttp3 can deliver DATA on another stream while reading the QPACK
+        // encoder stream (a blocked response is released synchronously). The
+        // callback recorded each stream id, so credit the right stream rather
+        // than the stream_id whose read_stream2 call happened to return.
+        for (const auto &[credit_stream_id, credit_bytes] : m_pending_stream_credit) {
+            if (credit_bytes == 0) {
+                continue;
+            }
+            const auto bytes = static_cast<std::uint64_t>(credit_bytes);
+            m_conn->extend_stream_offset(credit_stream_id, bytes);
+            m_conn->extend_connection_offset(bytes);
+        }
+        m_pending_stream_credit.clear();
     }
 
     void on_acked_stream_data(std::int64_t stream_id, std::uint64_t datalen) noexcept override {
@@ -591,7 +604,13 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
             return;
         }
         m_response.body.append(reinterpret_cast<const char *>(data.data()), data.size());
-        m_pending_credit += data.size();
+        if (!data.empty()) {
+            if (!m_pending_stream_credit.empty() && m_pending_stream_credit.back().first == stream_id) {
+                m_pending_stream_credit.back().second += data.size();
+            } else {
+                m_pending_stream_credit.emplace_back(stream_id, data.size());
+            }
+        }
     }
 
     void on_end_stream(std::int64_t stream_id) noexcept override {
@@ -959,7 +978,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     std::size_t m_body_off{0};
     std::array<quic::ByteVec, 8> m_vec{};
     std::size_t m_vec_count{0};
-    std::uint64_t m_pending_credit{0};
+    std::vector<std::pair<std::int64_t, std::size_t>> m_pending_stream_credit;
 
     // Stream data that arrived before nghttp3 existed; replayed by ensure_h3().
     struct PendingStreamData {

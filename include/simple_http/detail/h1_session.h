@@ -1737,11 +1737,32 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         // must have been sent before the 101, and this server does not replay
         // bodies across the switch.
         if (h2c.has_value() && h2c->context != nullptr && no_request_body && detail::is_h2c_upgrade(head)) {
+            // RFC 9113 §3.2.1: HTTP2-Settings is the base64url encoding of the
+            // SETTINGS payload; decode and validate it before switching.
+            std::optional<h2::H2SettingsValues> upgrade_settings;
+            if (head.headers.count(field::http2_settings) == 1) {
+                if (const auto raw_settings = head.headers.get(field::http2_settings); raw_settings.has_value()) {
+                    if (const auto decoded = base64_url_decode_strict(*raw_settings); decoded.has_value()) {
+                        if (auto parsed = h2::parse_settings(*decoded);
+                            parsed.has_value() && h2::detail::h2_upgrade_settings_valid(*parsed)) {
+                            upgrade_settings = std::move(*parsed);
+                        }
+                    }
+                }
+            }
+            if (!upgrade_settings.has_value()) {
+                co_await detail::send_plain(stream, status::bad_request, "invalid http2-settings\n",
+                                            detail::deadline_after(limits.effective_write_timeout()),
+                                            std::chrono::milliseconds{0});
+                break;
+            }
             h2::H2UpgradeRequest replay;
             replay.method = method;
             replay.method_token = head.method_token;
             replay.target = head.target;
             replay.headers = head.headers;
+            replay.initial_settings = std::move(*upgrade_settings);
+            replay.has_initial_settings = true;
             replay.headers.erase(field::connection);
             replay.headers.erase(field::upgrade);
             replay.headers.erase(field::http2_settings);

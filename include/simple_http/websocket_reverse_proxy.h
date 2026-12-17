@@ -98,9 +98,11 @@ inline Handler make_websocket_reverse_proxy(WebSocketReverseProxyTarget target) 
             co_return;
         }
 
-        TunnelOptions tunnel_options;
-        tunnel_options.idle_timeout = target.idle_timeout;
-        auto [accept_ec, front] = co_await prepared->accept_tunnel(tunnel.headers, tunnel_options);
+        // The tunnel-level watchdog in splice_websocket_tunnel owns
+        // idle_timeout (any traffic in either direction refreshes it); a
+        // per-direction read timeout on the frontend TunnelStream would tear
+        // down a one-way-active tunnel.
+        auto [accept_ec, front] = co_await prepared->accept_tunnel(tunnel.headers, TunnelOptions{});
         if (accept_ec) {
             co_return;
         }
