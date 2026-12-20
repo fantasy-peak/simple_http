@@ -49,6 +49,7 @@
 #include "simple_http/core/resolve.h"
 #include "simple_http/core/span.h"
 #include "simple_http/core/types.h"
+#include "simple_http/detail/deadline.h"
 #include "simple_http/engine/h3/h3_callbacks.h"
 #include "simple_http/proto/headers.h"
 #include "simple_http/quic/connection.h"
@@ -155,8 +156,15 @@ struct H3ClientConfig {
     std::string session_key;
     // Offer the cached ticket as 0-RTT early data (GET/HEAD only).
     bool allow_zero_rtt{false};
-    // Whole-exchange deadline; 0 = rely on the caller's timeout.
-    std::chrono::milliseconds timeout{30000};
+    // Total exchange deadline (ClientConfig::request_timeout); 0 disables.
+    std::chrono::milliseconds timeout{0};
+    // Response-header budget (starts after the QUIC handshake); 0 disables.
+    std::chrono::milliseconds head_timeout{0};
+    // Per-gap body idle budget after the head; 0 disables.
+    std::chrono::milliseconds idle_timeout{0};
+    // QUIC handshake/connect budget; 0 disables.
+    std::chrono::milliseconds connect_timeout{0};
+    std::chrono::milliseconds tls_handshake_timeout{0};
 };
 
 struct H3Response {
@@ -251,15 +259,79 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         m_conn->run();
     }
 
-    // Completes when the response head+body (or an error) is available.
+    // Completes when the response head+body (or an error or a configured
+    // budget) is available. Head and idle budgets are separate from the outer
+    // whole-exchange timeout.
     capy::task<Result<H3Response>> wait() {
-        auto [ec] = co_await m_done_event.wait();
+        const auto setup_budget =
+            simple_http::detail::min_positive(m_config.connect_timeout, m_config.tls_handshake_timeout);
+        const simple_http::detail::Deadline setup_deadline = simple_http::detail::deadline_after(setup_budget);
+        simple_http::detail::Deadline head_deadline;
+        bool head_timer_armed = false;
+        auto last_activity = std::chrono::steady_clock::now();
+        for (;;) {
+            if (m_completed) {
+                break;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (!m_handshake_complete) {
+                if (setup_deadline && *setup_deadline <= now) {
+                    fail(make_error_code(std::errc::timed_out));
+                    break;
+                }
+            } else {
+                if (!m_head_seen && !head_timer_armed) {
+                    head_deadline = m_config.head_timeout.count() > 0
+                                        ? simple_http::detail::deadline_after(m_config.head_timeout)
+                                        : simple_http::detail::Deadline{};
+                    head_timer_armed = true;
+                    last_activity = now;
+                }
+                if (!m_head_seen && head_deadline && *head_deadline <= now) {
+                    fail(make_client_error(ClientErrc::response_head_timeout));
+                    break;
+                }
+                if (m_head_seen && m_config.idle_timeout.count() > 0 && now - last_activity >= m_config.idle_timeout) {
+                    fail(make_client_error(ClientErrc::body_idle_timeout));
+                    break;
+                }
+            }
+
+            simple_http::detail::Deadline wait_deadline;
+            if (!m_handshake_complete) {
+                wait_deadline = setup_deadline;
+            } else if (!m_head_seen) {
+                wait_deadline = head_deadline;
+            } else if (m_config.idle_timeout.count() > 0) {
+                const auto max = std::chrono::steady_clock::time_point::max();
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(max - last_activity);
+                wait_deadline = m_config.idle_timeout > left ? max : last_activity + m_config.idle_timeout;
+            }
+            m_progress_event.clear();
+            if (m_completed) {
+                break;
+            }
+            if (wait_deadline) {
+                auto [ec] = co_await corosio::timeout(m_progress_event.wait(), *wait_deadline);
+                if (ec == capy::cond::timeout) {
+                    continue;
+                }
+                if (ec) {
+                    co_return Result<H3Response>{ec, std::move(m_response)};
+                }
+            } else {
+                auto [ec] = co_await m_progress_event.wait();
+                if (ec) {
+                    co_return Result<H3Response>{ec, std::move(m_response)};
+                }
+            }
+            if (m_head_seen) {
+                last_activity = std::chrono::steady_clock::now();
+            }
+        }
         // Only an early submission the peer accepted counts; a server that
         // rejects early data never reaches a response.
         m_response.used_zero_rtt = m_sent_early && !m_early_rejected && m_conn != nullptr && m_conn->used_zero_rtt();
-        if (ec) {
-            co_return Result<H3Response>{ec, std::move(m_response)};
-        }
         if (!m_completed) {
             co_return Result<H3Response>{make_error_code(std::errc::connection_reset), std::move(m_response)};
         }
@@ -484,6 +556,8 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     }
 
     void on_handshake_complete() noexcept override {
+        m_handshake_complete = true;
+        m_progress_event.set();
         if (m_conn->alpn_selected() != quic::kHttp3Alpn) {
             SIMPLE_HTTP_ERROR_LOG("h3 client: peer selected ALPN '{}', not 'h3'", m_conn->alpn_selected());
             fail(make_error_code(std::errc::protocol_error));
@@ -584,6 +658,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         }
         m_header_tmp.clear();
         m_head_seen = true;
+        m_progress_event.set();
         if (fin) {
             m_end = true;
         }
@@ -602,6 +677,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
             return;
         }
         m_response.body.append(reinterpret_cast<const char *>(data.data()), data.size());
+        m_progress_event.set();
         if (!data.empty()) {
             if (!m_pending_stream_credit.empty() && m_pending_stream_credit.back().first == stream_id) {
                 m_pending_stream_credit.back().second += data.size();
@@ -770,6 +846,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         m_error = ec;
         drop_pending_stream_data();
         m_done_event.set();
+        m_progress_event.set();
     }
 
     void credit_stream_data(std::int64_t stream_id, std::size_t bytes) noexcept {
@@ -793,6 +870,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         }
         m_completed = true;
         m_done_event.set();
+        m_progress_event.set();
     }
 
     bool field_within_budget(std::string_view name, std::string_view value) noexcept {
@@ -969,6 +1047,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     std::deque<quic::SendItem> m_out;
     capy::async_event m_send_wake;
     capy::async_event m_done_event;
+    capy::async_event m_progress_event;
     std::stop_source m_stop;
     nghttp3_conn *m_h3{nullptr};
     bool m_h3_dead{false};
@@ -990,6 +1069,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     H3Response m_response;
     Error m_error{};
     bool m_completed{false};
+    bool m_handshake_complete{false};
     bool m_head_seen{false};
     bool m_end{false};
     bool m_submitted{false};
@@ -1173,7 +1253,7 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
     }
     engine->shutdown();
     if (wait_ec == capy::cond::timeout) {
-        co_return Result<H3Response>{make_error_code(std::errc::timed_out), H3Response{}};
+        co_return Result<H3Response>{make_error_code(std::errc::timed_out), std::move(response)};
     }
     if (wait_ec) {
         co_return Result<H3Response>{wait_ec, std::move(response)};

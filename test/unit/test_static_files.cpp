@@ -29,6 +29,7 @@
 #include <simple_http/core/http_field.h>
 #include <simple_http/core/http_status.h>
 #include <simple_http/core/types.h>
+#include <simple_http/middleware/compression.h>
 #include <simple_http/request.h>
 #include <simple_http/response.h>
 #include <simple_http/router.h>
@@ -272,6 +273,28 @@ TEST_CASE("static: HEAD carries a GET's length and no body", "[static]") {
     CHECK(writer->header("content-length") == std::to_string(std::string{"console.log('app');"}.size()));
 }
 
+TEST_CASE("static: compressed HEAD above the head cap matches GET", "[static][compression]") {
+    TempRoot root;
+    root.write("big.js", std::string(2 * 1024 * 1024, 'a'));
+
+    Router router;
+    router.use(middleware::compression());
+    router.static_files("/", root.path);
+
+    const std::vector<std::pair<std::string, std::string>> accept{{"accept-encoding", "gzip"}};
+    auto get = dispatch(router, "/big.js", Method::Get, accept);
+    auto head = dispatch(router, "/big.js", Method::Head, accept);
+
+    CHECK(get->last_status == status::ok);
+    CHECK(head->last_status == status::ok);
+    CHECK(get->header("content-encoding") == "gzip");
+    CHECK(head->header("content-encoding") == get->header("content-encoding"));
+    CHECK(head->has_header("content-length") == get->has_header("content-length"));
+    CHECK(head->header("vary") == get->header("vary"));
+    CHECK(head->last_body.empty());
+    CHECK_FALSE(get->last_body.empty());
+}
+
 TEST_CASE("static: an empty file gets an explicit zero length", "[static]") {
     TempRoot root;
     root.write("empty.txt", "");
@@ -424,9 +447,9 @@ TEST_CASE("static: a malformed path is answered here, not served", "[static]") {
     for (const char *raw : {"/%2e%2e/etc/passwd", "/a%2fb", "/a\\b"}) {
         INFO("raw: " << raw);
         auto writer = dispatch(router, raw);
-        // The malformed path is declined by the static stage and answered by
-        // the router's 404; the old table answered 400 itself.
-        CHECK(writer->last_status == status::not_found);
+        // Router rejects malformed/traversal targets before middleware or
+        // static lookup can run.
+        CHECK(writer->last_status == status::bad_request);
         CHECK_FALSE(writer->has_header("cache-control"));
     }
 }

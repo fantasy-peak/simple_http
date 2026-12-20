@@ -561,6 +561,31 @@ inline std::optional<std::string> h2_request_authority(const Headers &headers, s
     return std::string{*host};
 }
 
+// Whether `initial` already contains a complete final response head (possibly
+// after skipped 1xx heads). The persistent connection's read loop uses this to
+// answer an early final response while the request body is still being written,
+// without starting the response-header timeout early for an incomplete 1xx head.
+inline bool h1_initial_has_complete_head(std::string_view initial, std::size_t max_header_bytes) {
+    h1::H1ResponseParser parser{true};
+    parser.feed(initial);
+    for (;;) {
+        const auto state = parser.parse_head();
+        if (state == h1::H1ResponseParser::State::Error) {
+            return true;
+        }
+        if (state == h1::H1ResponseParser::State::NeedMore) {
+            return false;
+        }
+        if (max_header_bytes != 0 && parser.consumed() > max_header_bytes) {
+            return true;
+        }
+        if (parser.head().status >= 200 || parser.head().status == 101) {
+            return true;
+        }
+        parser.reset_after_head();
+    }
+}
+
 // Reads and parses one HTTP/1.1 response. `initial` carries bytes already read
 // by a persistent connection's idle read loop.
 template <ByteStream Stream>
@@ -738,6 +763,11 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
         // head budget covers only the wait for this event; the body has its own
         // per-read idle budget.
         capy::async_event response_started;
+        // Wakes the reader when the writer has finished this job's write
+        // attempt (success or failure) so an early 1xx head does not start the
+        // response-header timeout before the request body is fully written.
+        capy::async_event write_done;
+        bool write_finished = false;
         // Absolute ResponseHeaderTimeout for the whole head phase. The writer
         // arms it while waiting for the first byte; the reader hands it to the
         // head parser so the budget is not restarted midway.
@@ -808,11 +838,31 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
                 break;
             }
             auto job = m_job;
+            std::string initial(buffer.data(), n);
+            if (!job->fully_written && !job->write_finished &&
+                !detail::h1_initial_has_complete_head(initial, m_config.max_header_bytes)) {
+                // The first bytes arrived while the request body was still
+                // being written (typically 103 Early Hints). Wait for the
+                // writer to finish before applying the response-header budget,
+                // matching Go's ResponseHeaderTimeout starting after write.
+                while (!job->write_finished && m_job == job && !m_closed) {
+                    job->write_done.clear();
+                    if (job->write_finished || m_job != job || m_closed) {
+                        break;
+                    }
+                    auto [wait_ec] = co_await job->write_done.wait();
+                    if (wait_ec) {
+                        break;
+                    }
+                }
+                if (m_job != job || m_closed) {
+                    break;
+                }
+            }
             job->response_started.set();
             bool reusable = false;
-            auto [response_ec, response] =
-                co_await read_h1_response(*m_stream, job->method, m_config, job->options, std::string(buffer.data(), n),
-                                          &reusable, job->head_deadline);
+            auto [response_ec, response] = co_await read_h1_response(*m_stream, job->method, m_config, job->options,
+                                                                     std::move(initial), &reusable, job->head_deadline);
             job->response = std::move(response);
             m_awaiting_response = false;
             m_last_used = std::chrono::steady_clock::now();
@@ -851,6 +901,8 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
                 if (const auto build_ec = build_h1_request(request, job->method, job->path_query, m_authority,
                                                            job->headers, job->body.size(), true, target,
                                                            m_proxy_authorization, job->options.method_token)) {
+                    job->write_finished = true;
+                    job->write_done.set();
                     complete_job(build_ec);
                     continue;
                 }
@@ -858,15 +910,21 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
                 // soon as the request hits the wire.
                 m_awaiting_response = true;
                 if (!co_await write_all_counted(*m_stream, request, job->written)) {
+                    job->write_finished = true;
+                    job->write_done.set();
                     co_await fail_write(job);
                     break;
                 }
                 if (!job->body.empty() && !co_await write_all_counted(*m_stream, job->body, job->written)) {
+                    job->write_finished = true;
+                    job->write_done.set();
                     co_await fail_write(job);
                     break;
                 }
             }
             job->fully_written = true;
+            job->write_finished = true;
+            job->write_done.set();
             // The head budget only covers the wait for the first response
             // bytes; `read_h1_response` applies it to the rest of the head and
             // `idle_timeout` to the body. The per-request override falls back
@@ -1910,6 +1968,11 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
                     // The peer ended its side before the upload finished.
                     co_return make_error_code(std::errc::broken_pipe);
                 }
+                if (m_head_ready && m_head.status >= 300) {
+                    // Non-2xx response arrived early; stop uploading while the
+                    // caller can still read the response body.
+                    co_return make_error_code(std::errc::broken_pipe);
+                }
                 allowed =
                     std::min({m_conn_send_window, m_stream_send_window, static_cast<std::int64_t>(m_peer_max_frame)});
                 if (allowed > 0) {
@@ -1921,6 +1984,9 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
                     co_return m_error;
                 }
                 if (m_finished) {
+                    co_return make_error_code(std::errc::broken_pipe);
+                }
+                if (m_head_ready && m_head.status >= 300) {
                     co_return make_error_code(std::errc::broken_pipe);
                 }
                 allowed =
@@ -1954,6 +2020,9 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
     }
 
     capy::task<Error> finish() override {
+        if (m_error) {
+            co_return m_error;
+        }
         if (m_request_ended) {
             co_return Error{};
         }
@@ -1974,6 +2043,9 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
     }
 
     capy::task<Error> finish_trailers(Headers fields) override {
+        if (m_error) {
+            co_return m_error;
+        }
         if (m_request_ended) {
             co_return Error{};
         }
@@ -2554,6 +2626,9 @@ class H2StreamTransport final : public StreamingTransport, public std::enable_sh
             }
             m_head_ready = true;
             m_ready.set();
+            if (m_head.status >= 300) {
+                m_window.set();
+            }
             m_body_allowed = h2_response_has_body(m_options.method, m_head.status);
             m_content_length = h2_response_content_length(m_head.headers);
             if (m_head.headers.contains(field::content_length) && !m_content_length.has_value()) {
@@ -3080,19 +3155,30 @@ capy::task<Error> http_connect_tunnel(Stream &stream, std::string_view authority
         co_return proxy_failure(ec);
     }
     std::string head;
-    while (head.find("\r\n\r\n") == std::string::npos) {
+    // Read the CONNECT response head one byte at a time: anything after
+    // CRLFCRLF already belongs to the tunnel (for example an h2c server's
+    // SETTINGS coalesced with the proxy's 200), and the generic stream has no
+    // pushback buffer to return an over-read.
+    std::size_t head_match = 0;
+    while (head_match < 4) {
         if (head.size() >= 16 * 1024) {
             co_return make_client_error(ClientErrc::proxy_error);
         }
-        std::array<char, 512> buffer{};
-        auto [ec, n] = co_await stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+        char byte = 0;
+        auto [ec, n] = co_await stream.read_some(capy::mutable_buffer(&byte, 1));
         if (ec) {
             co_return proxy_failure(ec);
         }
         if (n == 0) {
             co_return make_client_error(ClientErrc::proxy_error);
         }
-        head.append(buffer.data(), n);
+        head.push_back(byte);
+        static constexpr std::string_view kHeadEnd = "\r\n\r\n";
+        if (byte == kHeadEnd[head_match]) {
+            ++head_match;
+        } else {
+            head_match = byte == '\r' ? 1 : 0;
+        }
     }
     const auto line_end = head.find("\r\n");
     const std::string_view status_line{head.data(), line_end == std::string::npos ? head.size() : line_end};
@@ -3163,9 +3249,13 @@ capy::task<Error> socks5_tunnel(Stream &stream, const ParsedUrl &url, const Prox
     request.push_back(0x01); // CONNECT
     request.push_back(0x00); // reserved
     in_addr v4{};
+    in6_addr v6{};
     if (::inet_pton(AF_INET, url.host.c_str(), &v4) == 1) {
         request.push_back(0x01);
         request.append(reinterpret_cast<const char *>(&v4), 4);
+    } else if (::inet_pton(AF_INET6, url.host.c_str(), &v6) == 1) {
+        request.push_back(0x04);
+        request.append(reinterpret_cast<const char *>(&v6), 16);
     } else {
         request.push_back(0x03);
         request.push_back(static_cast<char>(url.host.size()));
@@ -3510,6 +3600,45 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
                                                                                       std::move(initial), body_budget)};
 }
 
+// Set-Cookie field name (the first "name=value" pair), or empty when malformed.
+inline std::string set_cookie_field_name(std::string_view header) {
+    const std::size_t semi = header.find(';');
+    const std::string_view first = trim_ows(header.substr(0, semi));
+    const std::size_t eq = first.find('=');
+    if (eq == std::string_view::npos) {
+        return {};
+    }
+    const std::string_view name = trim_ows(first.substr(0, eq));
+    return is_http_token(name) ? std::string{name} : std::string{};
+}
+
+// Removes a caller-supplied Cookie header entry by name after a redirect
+// response sets the same cookie (Go net/http issue 17494).
+inline void erase_manual_cookie(std::string &cookie_header, std::string_view name) {
+    std::string out;
+    std::size_t pos = 0;
+    for (;;) {
+        const std::size_t semi = cookie_header.find(';', pos);
+        const std::string_view item =
+            trim_ows(cookie_header.substr(pos, semi == std::string::npos ? std::string::npos : semi - pos));
+        if (!item.empty()) {
+            const std::size_t eq = item.find('=');
+            const std::string_view item_name = trim_ows(item.substr(0, eq));
+            if (!iequals_ci(item_name, name)) {
+                if (!out.empty()) {
+                    out += "; ";
+                }
+                out.append(item);
+            }
+        }
+        if (semi == std::string::npos) {
+            break;
+        }
+        pos = semi + 1;
+    }
+    cookie_header = std::move(out);
+}
+
 // Persistent HTTP/2 connection: one socket, many concurrent streams. The read
 // loop dispatches frames and owns the connection-scoped HPACK table; writes are
 // serialized by an async mutex. Modelled on Go's http2 ClientConn. The read loop
@@ -3625,7 +3754,8 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         state->headers_sent = true;
 
         std::size_t offset = 0;
-        while (offset < body.size()) {
+        bool upload_aborted = false;
+        while (offset < body.size() && !upload_aborted) {
             for (;;) {
                 // The peer may have answered (and reset or ended the stream)
                 // while we were uploading. `finish_state` wakes the window
@@ -3642,6 +3772,12 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                         }
                         co_return Result<ClientResponse>{Error{}, std::move(state->response)};
                     }
+                }
+                // A non-2xx final response head stops the upload even while
+                // the response body is still in flight (no END_STREAM yet).
+                if (state->headers_done && state->response.status >= 300) {
+                    upload_aborted = true;
+                    break;
                 }
                 if (m_closed) {
                     co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
@@ -3683,6 +3819,9 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                         co_return Result<ClientResponse>{ec, {}};
                     }
                 }
+            }
+            if (upload_aborted) {
+                break;
             }
             const auto allowed =
                 std::min({m_conn_send_window, state->send_window, static_cast<std::int64_t>(m_peer_max_frame)});
@@ -3772,6 +3911,11 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                 schedule_cancel_reset(*state);
                 co_return Result<ClientResponse>{done_ec, {}};
             }
+        }
+        if (upload_aborted && !state->reset_after_finish) {
+            // The request body was left incomplete; once the full response is
+            // in hand, tell the peer to close the stream cleanly.
+            schedule_reset(state->id, kRstNoError);
         }
         if (state->error) {
             co_return Result<ClientResponse>{state->error, std::move(state->response)};
@@ -4279,6 +4423,11 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             state.content_length = h2_response_content_length(state.response.headers);
             state.headers_done = true;
             state.head_ready.set();
+            if (state.response.status >= 300) {
+                // An early non-2xx response aborts an upload parked on flow
+                // control even before the response END_STREAM arrives.
+                state.window.set();
+            }
         } else {
             // Trailing HEADERS: must end the stream and carry regular fields only.
             if ((frame.flags & h2::H2_FLAG_END_STREAM) == 0) {
@@ -5737,6 +5886,17 @@ class Client {
             }
             if (m_config.cookies) {
                 m_cookies.store(url, response.headers);
+                if (copy_manual_cookie && !manual_cookie.empty()) {
+                    for (const auto &[name, value] : response.headers) {
+                        if (name != field::set_cookie) {
+                            continue;
+                        }
+                        const auto cookie_name = detail::set_cookie_field_name(value);
+                        if (!cookie_name.empty()) {
+                            detail::erase_manual_cookie(manual_cookie, cookie_name);
+                        }
+                    }
+                }
             }
             const bool redirect_status = response.status == 301 || response.status == 302 || response.status == 303 ||
                                          response.status == 307 || response.status == 308;
@@ -5789,12 +5949,13 @@ class Client {
                 headers.erase(field::proxy_authorization);
                 copy_manual_cookie = false;
             }
-            // Go turns every non-GET/HEAD 301/302/303 into a GET and drops the
-            // body-related fields (net/http client.go redirectBehavior).
-            if ((response.status == 301 || response.status == 302 || response.status == 303) && method != Method::Get &&
-                method != Method::Head) {
-                method = Method::Get;
-                options.method_token.clear();
+            // Go's redirectBehavior: 301/302/303 always drop the body and its
+            // representation headers; a non-GET/HEAD method also becomes GET.
+            if (response.status == 301 || response.status == 302 || response.status == 303) {
+                if (method != Method::Get && method != Method::Head) {
+                    method = Method::Get;
+                    options.method_token.clear();
+                }
                 body.clear();
                 headers.erase(field::content_type);
                 headers.erase(field::content_length);
@@ -5838,10 +5999,12 @@ class Client {
             h3_config.session_cache = m_h3_sessions;
             h3_config.session_key = "https://" + url.authority;
             h3_config.allow_zero_rtt = options.allow_zero_rtt && m_config.h3_enable_zero_rtt;
-            h3_config.timeout =
-                options.head_timeout.count() > 0
-                    ? options.head_timeout
-                    : (m_config.request_timeout.count() > 0 ? m_config.request_timeout : std::chrono::seconds{30});
+            h3_config.timeout = m_config.request_timeout;
+            h3_config.head_timeout =
+                options.head_timeout.count() > 0 ? options.head_timeout : m_config.response_header_timeout;
+            h3_config.idle_timeout = options.idle_timeout;
+            h3_config.connect_timeout = m_config.connect_timeout;
+            h3_config.tls_handshake_timeout = m_config.tls_handshake_timeout;
             auto [h3_ec, h3_response] =
                 co_await h3::exchange(m_context, url.host, url.port, std::move(request), std::move(h3_config));
             // Like h1/h2, keep the parsed head when the failure happened after

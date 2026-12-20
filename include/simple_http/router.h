@@ -353,8 +353,19 @@ class Router {
         // which resource a target names (e.g. /%73ecret.txt vs /secret.txt).
         if (!path_is_normalized(req.path())) {
             PathError path_error = PathError::None;
-            if (auto normalized = decode_and_normalize(req.path(), path_error);
-                normalized.has_value() && *normalized != req.path()) {
+            auto normalized = decode_and_normalize(req.path(), path_error);
+            if (!normalized.has_value()) {
+                // CONNECT authority-form targets ("host:port") are not origin-form
+                // paths; leave them for method routing instead of decoding.
+                const bool connect_authority =
+                    req.method() == Method::Connect && !req.path().empty() && req.path().front() != '/';
+                if (!connect_authority) {
+                    const bool too_long = path_error == PathError::TooLong;
+                    res.status(too_long ? status::uri_too_long : status::bad_request).content_type("text/plain");
+                    co_await res.send(too_long ? "uri too long\n" : "bad request\n");
+                    co_return;
+                }
+            } else if (*normalized != req.path()) {
                 // decode_and_normalize drops a trailing slash; routing middleware
                 // (redirect_slashes) and regex patterns observe the original shape.
                 if (req.path().ends_with('/') && !normalized->ends_with('/')) {
@@ -862,13 +873,11 @@ class Router {
         if (!m_static.has_value()) {
             return false;
         }
-        PathError error = PathError::None;
-        const auto normalized = decode_and_normalize(path, error);
-        if (!normalized.has_value() || !under_prefix(*normalized, m_static->prefix)) {
-            return false;
+        std::string_view key = path;
+        if (key.size() > 1 && key.back() == '/') {
+            key.remove_suffix(1);
         }
-        return *normalized == path ||
-               (path.size() == normalized->size() + 1 && path.back() == '/' && path.starts_with(*normalized));
+        return under_prefix(key, m_static->prefix);
     }
 
     capy::task<bool> serve_static(Request &req, Response &res) {
@@ -878,25 +887,26 @@ class Router {
         if (req.method() != Method::Get && req.method() != Method::Head) {
             co_return false;
         }
-        PathError error = PathError::None;
-        auto normalized = decode_and_normalize(req.path(), error);
-        if (!normalized.has_value() || !under_prefix(*normalized, m_static->prefix)) {
+        // Router::dispatch already decoded and normalized req.path(); the only
+        // remaining canonicalization is the optional mount-root trailing slash.
+        const std::string_view raw_path = req.path();
+        std::string_view key = raw_path;
+        if (key.size() > 1 && key.back() == '/') {
+            key.remove_suffix(1);
+        }
+        if (!under_prefix(key, m_static->prefix)) {
             co_return false;
         }
-        // decode_and_normalize drops a trailing slash. The mount root may be
-        // requested with one ("/assets/" -> index.html); any other spelling
-        // must already be the canonical path so static lookup cannot disagree
-        // with route matching about which resource a path names.
         const bool mount_root_slash =
-            *normalized == m_static->prefix && req.path().size() == normalized->size() + 1 && req.path().back() == '/';
-        if (*normalized != req.path() && !mount_root_slash) {
+            key == m_static->prefix && raw_path.size() == key.size() + 1 && raw_path.back() == '/';
+        if (key != raw_path && !mount_root_slash) {
             co_return false;
         }
         if (m_static->middleware.empty()) {
-            co_return co_await serve_static_inner(req, res, *normalized);
+            co_return co_await serve_static_inner(req, res, key);
         }
         bool served = false;
-        const std::string path = *normalized;
+        const std::string path{key};
         Handler handler = [this, &served, &path](Request &inner_req, Response &inner_res) -> capy::task<void> {
             served = co_await serve_static_inner(inner_req, inner_res, path);
         };
@@ -973,7 +983,9 @@ class Router {
         // Content-Encoding for a body that never carried that representation.
         const auto accept_values = req.headers().get_all(field::accept_encoding);
         std::string selected_encoding;
+        bool refuse_identity = false;
         if (!accept_values.empty()) {
+            refuse_identity = identity_q(parse_accept_encoding(accept_values)) == 0.0;
             const auto try_sibling = [&](std::string_view suffix, std::string_view coding) {
                 std::string sibling_text = file_text;
                 sibling_text.append(suffix);
@@ -1009,6 +1021,11 @@ class Router {
             }
         }
         const bool encoding_chosen = !selected_encoding.empty();
+        if (!encoding_chosen && refuse_identity) {
+            res.status(status::not_acceptable).content_type("text/plain; charset=utf-8");
+            co_await res.send("Not Acceptable\n");
+            co_return true;
+        }
         const auto add_vary = [&] {
             if (encoding_chosen) {
                 res.header(std::string{field::vary}, "Accept-Encoding");

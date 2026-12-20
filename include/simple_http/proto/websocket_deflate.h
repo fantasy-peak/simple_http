@@ -388,6 +388,14 @@ class WebSocketInflater {
     }
 
     WebSocketInflateStatus finish(std::string &out, std::size_t budget, bool reset) {
+        if (m_stream_ended) {
+            // A BFINAL=1 message already terminated its DEFLATE stream; the
+            // stripped sync-flush tail is not part of that stream. Start the
+            // next message with a fresh context.
+            m_stream_ended = false;
+            ::inflateReset(&m_strm);
+            return WebSocketInflateStatus::Ok;
+        }
         static constexpr char kTail[4] = {0x00, 0x00, static_cast<char>(0xFF), static_cast<char>(0xFF)};
         const WebSocketInflateStatus st = pump(std::string_view{kTail, sizeof(kTail)}, Z_SYNC_FLUSH, out, budget);
         if (st == WebSocketInflateStatus::Ok && reset) {
@@ -401,6 +409,9 @@ class WebSocketInflater {
         if (!m_ok) {
             return WebSocketInflateStatus::Error;
         }
+        if (m_stream_ended) {
+            return in.empty() ? WebSocketInflateStatus::Ok : WebSocketInflateStatus::Error;
+        }
         if (in.size() > std::numeric_limits<uInt>::max()) {
             m_ok = false;
             return WebSocketInflateStatus::Error;
@@ -412,14 +423,29 @@ class WebSocketInflater {
             m_strm.next_out = reinterpret_cast<Bytef *>(tmp.data());
             m_strm.avail_out = static_cast<uInt>(tmp.size());
             const int rc = ::inflate(&m_strm, flush);
-            if (rc != Z_OK && rc != Z_BUF_ERROR) {
-                return WebSocketInflateStatus::Error;
-            }
             const std::size_t produced = tmp.size() - m_strm.avail_out;
             if (out.size() > budget || produced > budget - out.size()) {
                 return WebSocketInflateStatus::Overflow; // zip bomb: bounded
             }
             out.append(tmp.data(), produced);
+            if (rc == Z_STREAM_END) {
+                // RFC 7692 §7.2.1/§7.2.3.4: a message may end with a BFINAL
+                // block; Z_STREAM_END is a successful message end, not an error.
+                // The final block ends the DEFLATE stream. Some encoders leave
+                // zero padding octets after it; any non-zero octet is trailing
+                // garbage and must not be silently dropped.
+                const auto *rest = m_strm.next_in;
+                for (uInt i = 0; i < m_strm.avail_in; ++i) {
+                    if (rest[i] != 0) {
+                        return WebSocketInflateStatus::Error;
+                    }
+                }
+                m_stream_ended = true;
+                return WebSocketInflateStatus::Ok;
+            }
+            if (rc != Z_OK && rc != Z_BUF_ERROR) {
+                return WebSocketInflateStatus::Error;
+            }
             if (m_strm.avail_out != 0) {
                 break;
             }
@@ -429,6 +455,7 @@ class WebSocketInflater {
 
     z_stream m_strm{};
     bool m_ok = false;
+    bool m_stream_ended = false;
 };
 
 } // namespace simple_http

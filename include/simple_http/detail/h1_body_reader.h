@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -18,6 +17,7 @@
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/http_field.h" // trim_ows
 #include "simple_http/core/types.h"      // is_http_token, contains_invalid_field_value
+#include "simple_http/detail/chunked_line.h"
 #include "simple_http/proto/headers.h"
 
 namespace simple_http {
@@ -154,10 +154,8 @@ class H1BodyReader {
                     co_return Result<Chunk>{make_error_code(std::errc::protocol_error), {}};
                 }
                 const std::string_view line{m_raw.data(), line_end};
-                const std::string_view size_text = line.substr(0, line.find(';'));
-                std::size_t size = 0;
-                const auto [ptr, ec] = std::from_chars(size_text.data(), size_text.data() + size_text.size(), size, 16);
-                if (ec != std::errc{} || ptr != size_text.data() + size_text.size()) {
+                std::uint64_t size = 0;
+                if (!parse_chunk_size_line(line, size)) {
                     co_return Result<Chunk>{make_error_code(std::errc::protocol_error), {}};
                 }
                 m_raw.erase(0, line_end + 2);

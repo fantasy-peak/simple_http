@@ -180,6 +180,9 @@ class ClientStream {
         if (m_transport) {
             co_return co_await m_transport->write(data);
         }
+        if (m_request_error) {
+            co_return m_request_error;
+        }
         if (!m_request_chunked) {
             co_return make_error_code(std::errc::operation_not_permitted);
         }
@@ -200,12 +203,19 @@ class ClientStream {
         frame.append("\r\n");
         frame.append(data);
         frame.append("\r\n");
-        co_return co_await write_all(frame);
+        const Error ec = co_await write_all(frame);
+        if (ec) {
+            m_request_error = ec;
+        }
+        co_return ec;
     }
 
     capy::task<Error> finish() {
         if (m_transport) {
             co_return co_await m_transport->finish();
+        }
+        if (m_request_error) {
+            co_return m_request_error;
         }
         if (!m_request_chunked || m_request_finished) {
             co_return Error{};
@@ -215,8 +225,13 @@ class ClientStream {
                 co_return ec;
             }
         }
+        const Error ec = co_await write_all("0\r\n\r\n");
+        if (ec) {
+            m_request_error = ec;
+            co_return ec;
+        }
         m_request_finished = true;
-        co_return co_await write_all("0\r\n\r\n");
+        co_return Error{};
     }
 
     // Terminates the chunked request with a trailer section:
@@ -224,6 +239,9 @@ class ClientStream {
     capy::task<Error> finish_trailers(Headers fields) {
         if (m_transport) {
             co_return co_await m_transport->finish_trailers(std::move(fields));
+        }
+        if (m_request_error) {
+            co_return m_request_error;
         }
         if (!m_request_chunked || m_request_finished) {
             co_return Error{};
@@ -245,8 +263,13 @@ class ClientStream {
             frame += "\r\n";
         }
         frame += "\r\n";
+        const Error ec = co_await write_all(frame);
+        if (ec) {
+            m_request_error = ec;
+            co_return ec;
+        }
         m_request_finished = true;
-        co_return co_await write_all(frame);
+        co_return Error{};
     }
 
     // Parses one response head from the stream, seeding the parser with any
@@ -589,6 +612,7 @@ class ClientStream {
     StreamHead m_head;
     bool m_request_chunked = true;
     bool m_request_finished = false;
+    Error m_request_error{};
     bool m_head_read = false;
     bool m_done = false;
     bool m_expect = false;

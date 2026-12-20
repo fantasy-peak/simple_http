@@ -148,10 +148,42 @@ inline Middleware csrf(CsrfConfig config = {}) {
             // A path that cannot be normalized (traversal, bad escape) is never
             // exempt: falling back to the raw path would let `/hook/../admin`
             // inherit the `/hook/` exemption.
+            const std::string_view raw_path = req.path();
             PathError path_error = PathError::None;
-            if (const auto normalized = decode_and_normalize(req.path(), path_error)) {
+            auto normalized = decode_and_normalize(raw_path, path_error);
+            if (!normalized.has_value() && path_error == PathError::Malformed && !raw_path.empty() &&
+                raw_path.front() == '/') {
+                // Router has already decoded req.path(); decoded spaces or '%'
+                // make re-decoding Malformed. Accept that canonical shape only
+                // if it carries no dot-segment traversal.
+                bool traversal = false;
+                std::size_t pos = 1;
+                for (;;) {
+                    const std::size_t slash = raw_path.find('/', pos);
+                    const std::string_view segment =
+                        raw_path.substr(pos, slash == std::string_view::npos ? std::string_view::npos : slash - pos);
+                    if (segment == "." || segment == "..") {
+                        traversal = true;
+                        break;
+                    }
+                    if (slash == std::string_view::npos) {
+                        break;
+                    }
+                    pos = slash + 1;
+                }
+                if (!traversal) {
+                    normalized = std::string{raw_path};
+                }
+            }
+            if (normalized.has_value()) {
                 for (const auto &prefix : config.exempt_paths) {
-                    if (*normalized == prefix || (prefix.ends_with('/') && normalized->starts_with(prefix))) {
+                    std::string_view boundary{prefix};
+                    while (boundary.size() > 1 && boundary.back() == '/') {
+                        boundary.remove_suffix(1);
+                    }
+                    if (boundary == "/" || *normalized == boundary ||
+                        (normalized->size() > boundary.size() && normalized->starts_with(boundary) &&
+                         (*normalized)[boundary.size()] == '/')) {
                         exempt = true;
                         break;
                     }

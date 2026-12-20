@@ -30,6 +30,17 @@ inline Middleware timeout(std::chrono::milliseconds deadline) {
             co_return;
         }
         res.remove_header(field::content_type);
+        res.remove_header(field::content_encoding);
+        res.remove_header(field::content_length);
+        res.remove_header(field::content_range);
+        res.remove_header(field::content_language);
+        res.remove_header(field::content_disposition);
+        res.remove_header(field::location);
+        res.remove_header(field::etag);
+        res.remove_header(field::last_modified);
+        res.remove_header(field::trailer);
+        res.clear_trailers();
+        res.clear_bad_status();
         res.status(status::gateway_timeout).content_type("text/plain");
         co_await res.send("Gateway Timeout");
     };

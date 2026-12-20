@@ -12,6 +12,7 @@
 // spends an afternoon looking for where they went.
 
 #include <ngtcp2/ngtcp2.h>
+#include <openssl/rand.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -107,6 +108,13 @@ inline Ngtcp2Params make_ngtcp2_params(const QuicConnectionConfig &cfg, ngtcp2_t
     out.settings.initial_ts = ts;
     out.settings.handshake_timeout = cfg.handshake_timeout_ms == 0 ? std::numeric_limits<ngtcp2_duration>::max()
                                                                    : millis_to_ngtcp2(cfg.handshake_timeout_ms);
+    // RFC 9000 §5.3: initial packet numbers should be randomized; ngtcp2
+    // requires the value to fit a positive 31-bit integer.
+    std::uint32_t initial_pkt_num = 0;
+    if (RAND_bytes(reinterpret_cast<unsigned char *>(&initial_pkt_num), static_cast<int>(sizeof(initial_pkt_num))) ==
+        1) {
+        out.settings.initial_pkt_num = initial_pkt_num & 0x7FFFFFFFU;
+    }
     // 65527 is the RFC 9000 maximum; larger values trip ngtcp2's assertion.
     out.settings.max_tx_udp_payload_size = clamp_udp_payload(cfg.max_udp_payload_size);
     out.settings.ack_thresh = static_cast<std::size_t>(cfg.ack_thresh);
@@ -127,19 +135,24 @@ inline Ngtcp2Params make_ngtcp2_params(const QuicConnectionConfig &cfg, ngtcp2_t
     // connection, and the connection sets it after this call from the endpoint's
     // configuration.
 
+    const auto clamp_varint = [](std::uint64_t value) noexcept {
+        return std::min<std::uint64_t>(value, NGTCP2_MAX_VARINT);
+    };
     ngtcp2_transport_params_default(&out.transport);
-    out.transport.initial_max_stream_data_bidi_local = cfg.initial_max_stream_data_bidi_local;
-    out.transport.initial_max_stream_data_bidi_remote = cfg.initial_max_stream_data_bidi_remote;
-    out.transport.initial_max_stream_data_uni = cfg.initial_max_stream_data_uni;
-    out.transport.initial_max_data = cfg.initial_max_data;
-    out.transport.initial_max_streams_bidi = cfg.initial_max_streams_bidi;
-    out.transport.initial_max_streams_uni = cfg.initial_max_streams_uni;
-    out.transport.max_idle_timeout = millis_to_ngtcp2(cfg.max_idle_timeout_ms);
+    out.transport.initial_max_stream_data_bidi_local = clamp_varint(cfg.initial_max_stream_data_bidi_local);
+    out.transport.initial_max_stream_data_bidi_remote = clamp_varint(cfg.initial_max_stream_data_bidi_remote);
+    out.transport.initial_max_stream_data_uni = clamp_varint(cfg.initial_max_stream_data_uni);
+    out.transport.initial_max_data = clamp_varint(cfg.initial_max_data);
+    out.transport.initial_max_streams_bidi = clamp_varint(cfg.initial_max_streams_bidi);
+    out.transport.initial_max_streams_uni = clamp_varint(cfg.initial_max_streams_uni);
+    out.transport.max_idle_timeout = millis_to_ngtcp2(clamp_varint(cfg.max_idle_timeout_ms));
     out.transport.max_udp_payload_size = clamp_udp_payload(cfg.max_udp_payload_size);
-    // RFC 9000 §18.2: active_connection_id_limit must be at least 2.
-    out.transport.active_connection_id_limit = std::max<std::uint64_t>(2, cfg.active_connection_id_limit);
+    // RFC 9000 §18.2: active_connection_id_limit is 2..8 in ngtcp2 (the
+    // internal unused-DCID table cap is 8).
+    out.transport.active_connection_id_limit = std::clamp<std::uint64_t>(cfg.active_connection_id_limit, 2, 8);
     out.transport.ack_delay_exponent = std::min<std::uint64_t>(20, cfg.ack_delay_exponent);
-    out.transport.max_ack_delay = millis_to_ngtcp2(cfg.max_ack_delay_ms);
+    // RFC 9000 §18.2: max_ack_delay is strictly less than 2^14 ms.
+    out.transport.max_ack_delay = millis_to_ngtcp2(std::min<std::uint64_t>(cfg.max_ack_delay_ms, 16383));
     // Connection migration: the endpoint forwards datagrams for a known CID to
     // the owning worker even when they hash to another SO_REUSEPORT socket, and
     // writes go to the path ngtcp2 selects (including the PATH_CHALLENGE probe

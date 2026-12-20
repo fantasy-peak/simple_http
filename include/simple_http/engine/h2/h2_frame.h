@@ -117,7 +117,8 @@ inline void append_u32(std::string &out, uint32_t v) {
 }
 
 // Well-known SETTINGS values from one SETTINGS payload. Unknown identifiers are
-// ignored (RFC 9113 §6.5.2); duplicate identifiers keep the last value.
+// ignored (RFC 9113 §6.5.2); duplicate known identifiers and out-of-range
+// values are rejected by parse_settings below.
 struct H2SettingsValues {
     std::optional<uint32_t> header_table_size;
     std::optional<uint32_t> enable_push;
@@ -128,12 +129,28 @@ struct H2SettingsValues {
     std::optional<uint32_t> enable_connect_protocol;
 };
 
-// Parses a SETTINGS payload. Returns nullopt when its length is not a multiple
-// of six; the caller decides which values are legal for its role.
-[[nodiscard]] inline std::optional<H2SettingsValues> parse_settings(std::string_view payload) {
+// Error category for a SETTINGS payload that cannot be applied. The HTTP/2
+// connection error codes differ per setting: a truncated payload is
+// FRAME_SIZE_ERROR, an out-of-range non-flow setting is PROTOCOL_ERROR, and an
+// oversized SETTINGS_INITIAL_WINDOW_SIZE is FLOW_CONTROL_ERROR.
+enum class H2SettingsError { None, FrameSize, Protocol, FlowControl };
+
+struct H2SettingsParseResult {
+    std::optional<H2SettingsValues> values;
+    H2SettingsError error{H2SettingsError::None};
+};
+
+// Parses a SETTINGS payload in wire order. Later values for a repeated
+// identifier replace earlier ones (RFC 9113 §6.5.2), while an invalid value is
+// rejected at the position it appears. Validation happens before assignment so
+// a later legal duplicate cannot mask an earlier illegal value.
+[[nodiscard]] inline H2SettingsParseResult parse_settings_result(std::string_view payload) {
     if (payload.size() % 6 != 0) {
-        return std::nullopt;
+        return {std::nullopt, H2SettingsError::FrameSize};
     }
+    constexpr uint32_t kMaxWindow = 0x7FFFFFFFU;
+    constexpr uint32_t kDefaultMaxFrame = 16384;
+    constexpr uint32_t kMaxFrameLimit = 16777215;
     H2SettingsValues out;
     for (std::size_t pos = 0; pos < payload.size(); pos += 6) {
         const auto id = static_cast<uint16_t>((static_cast<unsigned char>(payload[pos]) << 8) |
@@ -144,28 +161,44 @@ struct H2SettingsValues {
             out.header_table_size = value;
             break;
         case H2_SETTINGS_ENABLE_PUSH:
+            if (value > 1) {
+                return {std::nullopt, H2SettingsError::Protocol};
+            }
             out.enable_push = value;
             break;
         case H2_SETTINGS_MAX_CONCURRENT_STREAMS:
             out.max_concurrent_streams = value;
             break;
         case H2_SETTINGS_INITIAL_WINDOW_SIZE:
+            if (value > kMaxWindow) {
+                return {std::nullopt, H2SettingsError::FlowControl};
+            }
             out.initial_window_size = value;
             break;
         case H2_SETTINGS_MAX_FRAME_SIZE:
+            if (value < kDefaultMaxFrame || value > kMaxFrameLimit) {
+                return {std::nullopt, H2SettingsError::Protocol};
+            }
             out.max_frame_size = value;
             break;
         case H2_SETTINGS_MAX_HEADER_LIST_SIZE:
             out.max_header_list_size = value;
             break;
         case H2_SETTINGS_ENABLE_CONNECT_PROTOCOL:
+            if (value > 1) {
+                return {std::nullopt, H2SettingsError::Protocol};
+            }
             out.enable_connect_protocol = value;
             break;
         default:
             break;
         }
     }
-    return out;
+    return {out, H2SettingsError::None};
+}
+
+[[nodiscard]] inline std::optional<H2SettingsValues> parse_settings(std::string_view payload) {
+    return parse_settings_result(payload).values;
 }
 
 } // namespace simple_http::h2

@@ -179,6 +179,9 @@ inline bool h2_valid_header_value(std::string_view value) {
 // same lenient byte set as the HTTP/1 parser (zone ids, sub-delims) but reject
 // SP, CTL, slashes and other delimiters.
 inline bool h2_valid_host_value(std::string_view value) {
+    if (value.empty()) {
+        return false;
+    }
     for (const unsigned char c : value) {
         const bool alnum = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
         if (alnum) {
@@ -456,6 +459,14 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 return;
             }
             stream->reset = true;
+            // Stop an active handler (or mark a queued stream so it never runs
+            // the handler), matching the peer-RST path.
+            if (stream->active_request != nullptr) {
+                stream->active_request->clear_cancel_handler();
+                stream->active_request->cancel();
+            } else {
+                stream->cancel_before_dispatch = true;
+            }
             // Unblock a handler parked in Body::read().
             if (stream->body) {
                 stream->body->fail(make_error_code(std::errc::operation_canceled));
@@ -735,7 +746,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                     if (out_buffered() <= h2_outbound_low_water) {
                         break;
                     }
-                    (void)co_await m_out_drained.wait();
+                    auto [ec] = co_await m_out_drained.wait();
+                    if (ec) {
+                        m_closing = true;
+                        break;
+                    }
                 }
                 if (m_closing) {
                     break;
@@ -1202,19 +1217,10 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 co_return co_await begin_trailer_block(frame, block, /*malformed=*/true);
             }
             if (it->second->remote_end) {
-                // HPACK state is connection-wide: decode a block even when its
-                // stream is closed, or later indexes decode against a stale table.
-                std::vector<h2::HpackHeader> discarded;
-                if (!m_decoder.decode(block, discarded)) {
-                    if (m_decoder.header_list_too_large()) {
-                        (void)co_await reset_stream(frame.stream_id, H2_ENHANCE_YOUR_CALM);
-                        co_return true;
-                    }
-                    co_await send_goaway(H2_COMPRESSION_ERROR);
-                    co_return false;
-                }
-                (void)co_await reset_stream(frame.stream_id, H2_STREAM_CLOSED);
-                co_return true;
+                // RFC 9113 §8.1: consume the whole header block (including any
+                // CONTINUATION frames) so HPACK stays in sync, then reset only
+                // this stream as STREAM_CLOSED.
+                co_return co_await begin_trailer_block(frame, block);
             }
             co_return co_await begin_trailer_block(frame, block);
         }
@@ -1462,6 +1468,12 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                     co_return true;
                 }
                 stream->websocket = iequals_ci(protocol, "websocket");
+                // RFC 8441 §5: a WebSocket extended CONNECT target scheme is
+                // http (ws) or https (wss).
+                if (stream->websocket && !iequals_ci(scheme, "http") && !iequals_ci(scheme, "https")) {
+                    (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
+                    co_return true;
+                }
             } else {
                 // Plain CONNECT is authority-form: :scheme/:path are forbidden
                 // (§8.3.1) and :authority is required.
@@ -1490,11 +1502,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
             co_return true;
         }
+        if (has_authority && !detail::h2_valid_host_value(authority)) {
+            (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
+            co_return true;
+        }
         if (!authority.empty()) {
-            if (has_authority && contains_invalid_url_byte(authority)) {
-                (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
-                co_return true;
-            }
             // Go's NewServerRequest rejects userinfo in :authority for
             // http/https targets (RFC 9113 §8.3.1).
             if ((iequals_ci(scheme, "http") || iequals_ci(scheme, "https")) &&
@@ -1716,32 +1728,23 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         if ((frame.flags & H2_FLAG_ACK) != 0) {
             co_return true;
         }
-        const auto settings = parse_settings(payload);
-        if (!settings) {
+        if (payload.size() % 6 != 0) {
             co_await send_goaway(H2_FRAME_SIZE_ERROR);
             co_return false;
         }
-        const std::int64_t old_initial = static_cast<std::int64_t>(m_peer_initial_window);
-        // A server may receive the client's ENABLE_PUSH 0/1; other values are
-        // errors. MAX_CONCURRENT_STREAMS is not used by this server.
-        if (settings->enable_push && *settings->enable_push > 1) {
-            co_await send_goaway(H2_PROTOCOL_ERROR);
+        const auto parsed = parse_settings_result(payload);
+        if (!parsed.values) {
+            co_await send_goaway(parsed.error == H2SettingsError::FlowControl ? H2_FLOW_CONTROL_ERROR
+                                                                              : H2_PROTOCOL_ERROR);
             co_return false;
         }
-        if (settings->initial_window_size) {
-            if (*settings->initial_window_size > h2_max_window) {
-                co_await send_goaway(H2_FLOW_CONTROL_ERROR);
-                co_return false;
-            }
-            m_peer_initial_window = *settings->initial_window_size;
+        const auto &settings = *parsed.values;
+        const std::int64_t old_initial = static_cast<std::int64_t>(m_peer_initial_window);
+        if (settings.initial_window_size) {
+            m_peer_initial_window = *settings.initial_window_size;
         }
-        if (settings->max_frame_size) {
-            if (*settings->max_frame_size < h2_default_max_frame_size ||
-                *settings->max_frame_size > h2_max_frame_size_limit) {
-                co_await send_goaway(H2_PROTOCOL_ERROR);
-                co_return false;
-            }
-            m_peer_max_frame_size = *settings->max_frame_size;
+        if (settings.max_frame_size) {
+            m_peer_max_frame_size = *settings.max_frame_size;
         }
         const std::int64_t delta = static_cast<std::int64_t>(m_peer_initial_window) - old_initial;
         if (delta != 0) {
@@ -1961,9 +1964,19 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 m_recv_window += static_cast<std::int64_t>(restore);
                 append_frame(0, H2FrameType::WindowUpdate, 0, encode_u32(static_cast<std::uint32_t>(restore)));
             }
-            // RFC 9113 §8.1: a complete response is followed by NO_ERROR.
-            const bool complete = response.finished() || stream->local_end;
-            (void)co_await sink.reset(complete ? H2_NO_ERROR : H2_CANCEL);
+            // RFC 8441 §5: a normally completed WebSocket is closed with
+            // DATA(END_STREAM) by the branch below, not RST_STREAM. Abnormal
+            // termination (exception / cancellation) resets with CANCEL.
+            const bool websocket_normal_close =
+                stream->websocket && !stream->local_end && response.finished() && !threw && !request.cancelled();
+            if (!websocket_normal_close) {
+                // RFC 9113 §8.1: a complete response is followed by NO_ERROR.
+                bool complete = response.finished() || stream->local_end;
+                if (stream->websocket && (threw || request.cancelled())) {
+                    complete = false;
+                }
+                (void)co_await sink.reset(complete ? H2_NO_ERROR : H2_CANCEL);
+            }
         } else if (stream->recv_unconsumed != 0) {
             const std::size_t restore = static_cast<std::size_t>(stream->recv_unconsumed);
             stream->recv_unconsumed = 0;

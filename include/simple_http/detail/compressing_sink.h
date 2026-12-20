@@ -12,6 +12,7 @@
 //     streams, because its length is only known at the end.
 
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -34,18 +35,43 @@ class CompressingSink final : public ResponseSink {
     using ResponseSink::finish_body;
     using ResponseSink::send_head;
 
-    CompressingSink(ResponseSink &inner, CompressionConfig config, std::string encoding)
-        : m_inner(inner), m_config(std::move(config)), m_encoding(std::move(encoding)) {}
+    CompressingSink(ResponseSink &inner, CompressionConfig config, std::string encoding, bool require_encoding = false)
+        : m_inner(inner), m_config(std::move(config)), m_encoding(std::move(encoding)),
+          m_require_encoding(require_encoding) {}
 
     capy::task<Error> send_head(int status, Headers headers, std::optional<std::size_t> content_length, bool bodyless,
                                 const Headers &trailers) override {
         if (bodyless) {
+            // A HEAD response has no body to decide on, but when GET would
+            // stream-compress by known length (or has no length at all) the
+            // headers do not depend on the body. Match that decision; the
+            // buffered case is handled by head_representation_body_limit()
+            // and the one-shot send_head_and_body() path.
+            bool streamed_compress = false;
+            if (eligible(status, headers)) {
+                if (!content_length.has_value()) {
+                    streamed_compress = m_config.compress_streamed || m_require_encoding;
+                } else {
+                    streamed_compress =
+                        (m_config.max_buffer_bytes != 0 && *content_length > m_config.max_buffer_bytes) &&
+                        (*content_length >= m_config.min_bytes || m_require_encoding) &&
+                        (m_config.compress_streamed || m_require_encoding);
+                }
+            }
             m_mode = Mode::Passthrough;
+            if (streamed_compress && make_encoder(m_encoding, m_config) != nullptr) {
+                // The encoder is only a capability probe here: HEAD has no body
+                // to stream, and the framing sink drops any later writes.
+
+                decorate(headers);
+                headers.erase(field::content_length);
+                co_return co_await m_inner.send_head(status, std::move(headers), std::nullopt, bodyless, trailers);
+            }
             co_return co_await m_inner.send_head(status, std::move(headers), content_length, bodyless, trailers);
         }
 
         if (!content_length.has_value()) {
-            if (m_config.compress_streamed && eligible(status, headers)) {
+            if ((m_config.compress_streamed || m_require_encoding) && eligible(status, headers)) {
                 if (auto encoder = make_encoder(m_encoding, m_config)) {
                     m_encoder = std::move(encoder);
                     m_mode = Mode::Compressing;
@@ -58,7 +84,7 @@ class CompressingSink final : public ResponseSink {
             co_return co_await m_inner.send_head(status, std::move(headers), content_length, bodyless, trailers);
         }
 
-        if (*content_length < m_config.min_bytes || !eligible(status, headers)) {
+        if ((*content_length < m_config.min_bytes && !m_require_encoding) || !eligible(status, headers)) {
             m_mode = Mode::Passthrough;
             co_return co_await m_inner.send_head(status, std::move(headers), content_length, bodyless, trailers);
         }
@@ -67,7 +93,7 @@ class CompressingSink final : public ResponseSink {
         // whole; stream it compressed, or pass it through when streaming
         // compression is disabled.
         if (m_config.max_buffer_bytes != 0 && *content_length > m_config.max_buffer_bytes) {
-            if (m_config.compress_streamed) {
+            if (m_config.compress_streamed || m_require_encoding) {
                 if (auto encoder = make_encoder(m_encoding, m_config)) {
                     m_encoder = std::move(encoder);
                     m_mode = Mode::Compressing;
@@ -105,14 +131,15 @@ class CompressingSink final : public ResponseSink {
 
         const std::size_t length = *content_length;
         const bool streamed = m_config.max_buffer_bytes != 0 && length > m_config.max_buffer_bytes;
-        if (!eligible(status, headers) || (streamed ? !m_config.compress_streamed : length < m_config.min_bytes)) {
+        if (!eligible(status, headers) || (streamed ? (!m_config.compress_streamed && !m_require_encoding)
+                                                    : (length < m_config.min_bytes && !m_require_encoding))) {
             co_return co_await m_inner.send_head_and_body(status, std::move(headers), content_length, true, trailers,
                                                           std::move(body));
         }
         if (auto encoder = make_encoder(m_encoding, m_config)) {
             std::string packed = encoder->write(body);
             packed += encoder->finish();
-            if (encoder->ok() && (streamed || packed.size() < body.size())) {
+            if (encoder->ok() && (streamed || packed.size() < body.size() || m_require_encoding)) {
                 decorate(headers);
                 if (streamed) {
                     headers.erase(field::content_length); // GET's streaming path sends none
@@ -179,6 +206,15 @@ class CompressingSink final : public ResponseSink {
 
     [[nodiscard]] bool supports_trailers() const noexcept override { return m_inner.supports_trailers(); }
     [[nodiscard]] bool head_request() const noexcept override { return m_inner.head_request(); }
+    [[nodiscard]] std::optional<std::size_t> head_representation_body_limit() const noexcept override {
+        auto inner = m_inner.head_representation_body_limit();
+        const std::size_t own =
+            m_config.max_buffer_bytes == 0 ? std::numeric_limits<std::size_t>::max() : m_config.max_buffer_bytes;
+        if (!inner.has_value() || *inner < own) {
+            return own;
+        }
+        return inner;
+    }
     [[nodiscard]] bool keep_alive() const noexcept override { return m_inner.keep_alive(); }
     void close_after() noexcept override { m_inner.close_after(); }
     [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_inner.upgrade_capability(); }
@@ -208,11 +244,11 @@ class CompressingSink final : public ResponseSink {
 
     capy::task<Error> finish_buffered(std::string_view last, Headers trailers) {
         m_buffer.append(last);
-        if (m_buffer.size() >= m_config.min_bytes) {
+        if (m_buffer.size() >= m_config.min_bytes || m_require_encoding) {
             if (auto encoder = make_encoder(m_encoding, m_config)) {
                 std::string packed = encoder->write(m_buffer);
                 packed += encoder->finish();
-                if (encoder->ok() && packed.size() < m_buffer.size()) {
+                if (encoder->ok() && (packed.size() < m_buffer.size() || m_require_encoding)) {
                     decorate(m_headers);
                     if (auto ec = co_await m_inner.send_head(m_status, std::move(m_headers), packed.size(), false,
                                                              m_trailers)) {
@@ -295,6 +331,7 @@ class CompressingSink final : public ResponseSink {
     ResponseSink &m_inner;
     CompressionConfig m_config;
     std::string m_encoding;
+    bool m_require_encoding{false};
     Mode m_mode{Mode::Passthrough};
 
     // Buffering state (fixed-length response held until finish_body).

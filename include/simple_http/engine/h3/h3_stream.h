@@ -62,6 +62,7 @@ struct H3Stream {
     std::uint64_t reject_code{0};
     bool headers_done{false};
     bool dispatched{false};
+    bool handler_done{false};
     bool queued{false};
     bool request_complete{false};
     // The request's header section (or body) arrived in QUIC 0-RTT data.

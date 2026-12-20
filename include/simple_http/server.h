@@ -148,6 +148,7 @@ template <ByteStream Stream>
 capy::task<> plain_session(Stream stream, Router &router, const TcpListenerConfig &config, std::string peer,
                            corosio::io_context &context) {
     Result<std::string> head;
+    const auto sniff_start = std::chrono::steady_clock::now();
     // The preface sniff is the first request's header phase, not a keep-alive
     // idle wait: bound it with ReadHeaderTimeout, as net/http does.
     if (const auto sniff_timeout = config.h1_limits.effective_read_header_timeout(); sniff_timeout.count() > 0) {
@@ -163,7 +164,7 @@ capy::task<> plain_session(Stream stream, Router &router, const TcpListenerConfi
         co_await h2::session(std::move(stream), router, config.h2_limits, std::move(peer), context, std::move(initial));
     } else {
         co_await h1::session(std::move(stream), router, config.h1_limits, std::move(peer), std::move(initial), false,
-                             h1::H2cUpgradeConfig{config.h2_limits, &context}, &context);
+                             h1::H2cUpgradeConfig{config.h2_limits, &context}, &context, sniff_start);
     }
 }
 
@@ -755,9 +756,15 @@ class Server {
             endpoint_config.shared_secret = m_quic.secret;
             endpoint_config.use_shared_secret = true;
             m_quic.active = std::make_shared<std::atomic<std::size_t>>(0);
-            m_quic.global_active = std::make_shared<std::atomic<std::size_t>>(0);
+            // Share the global counter with TCP's active_connections so the
+            // server-wide budget, stop() drain and active_connections() include
+            // QUIC connections. The aliasing shared_ptr does not own the atomic.
+            m_quic.global_active = std::shared_ptr<std::atomic<std::size_t>>(&m_runtime.active_connections,
+                                                                             [](std::atomic<std::size_t> *) {});
             endpoint_config.active = m_quic.active;
             endpoint_config.global_active = m_quic.global_active;
+            endpoint_config.max_connections = m_config.quic.endpoint.max_connections;
+            endpoint_config.global_max_connections = m_config.max_connections;
             m_quic.cids = std::make_shared<quic::SharedCidRegistry<quic::QuicConnection>>();
 
             const auto serve = [this](std::shared_ptr<quic::QuicConnection> connection, std::function<void()> done) {

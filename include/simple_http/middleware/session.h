@@ -517,12 +517,14 @@ inline Middleware session(std::shared_ptr<SessionStore> store, SessionConfig con
         simple_http::detail::SessionCommit commit{
             store, current, loaded_existing ? std::string{current->id()} : std::string{}, expires};
         {
-            simple_http::detail::SessionSink sink{res.sink(), commit};
+            ResponseSink &previous_sink = res.sink();
+            simple_http::detail::SessionSink sink{previous_sink, commit};
             res.set_sink(sink);
             struct Restore {
                 Response &res;
-                ~Restore() { res.reset_sink(); }
-            } restore{res};
+                ResponseSink &previous;
+                ~Restore() { res.set_sink(previous); }
+            } restore{res, previous_sink};
             co_await next();
         }
         // Covers a handler that never sent, or changed the session after the

@@ -48,12 +48,14 @@ inline Middleware compression(CompressionConfig config = {}, std::function<bool(
         // runs the same representation decision (and hashes the would-be body
         // for validators) but sends only the head, so HEAD advertises the same
         // Content-Encoding/Content-Length/ETag as GET.
-        CompressingSink sink{res.sink(), config, std::move(*encoding)};
+        ResponseSink &previous_sink = res.sink();
+        CompressingSink sink{previous_sink, config, std::move(*encoding), has_accept && identity_q(ae) == 0.0};
         res.set_sink(sink);
         struct Restore {
             Response &res;
-            ~Restore() { res.reset_sink(); }
-        } restore{res};
+            ResponseSink &previous;
+            ~Restore() { res.set_sink(previous); }
+        } restore{res, previous_sink};
         co_await next();
     };
 }

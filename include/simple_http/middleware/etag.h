@@ -94,7 +94,8 @@ class EtagSink final : public ResponseSink {
     capy::task<Error> send_head_and_body(int status_code, Headers headers, std::optional<std::size_t> content_length,
                                          bool bodyless, const Headers &trailers, std::string body) override {
         if (!bodyless || !m_inner.head_request() || status_code != status::ok || body.empty() ||
-            body.size() > m_config.max_bytes || headers.contains(field::etag)) {
+            !content_length.has_value() || *content_length > m_config.max_bytes || body.size() > m_config.max_bytes ||
+            headers.contains(field::etag)) {
             co_return co_await ResponseSink::send_head_and_body(status_code, std::move(headers), content_length,
                                                                 bodyless, trailers, std::move(body));
         }
@@ -177,6 +178,13 @@ class EtagSink final : public ResponseSink {
 
     [[nodiscard]] bool supports_trailers() const noexcept override { return m_inner.supports_trailers(); }
     [[nodiscard]] bool head_request() const noexcept override { return m_inner.head_request(); }
+    [[nodiscard]] std::optional<std::size_t> head_representation_body_limit() const noexcept override {
+        auto inner = m_inner.head_representation_body_limit();
+        if (!inner.has_value() || *inner < m_config.max_bytes) {
+            return m_config.max_bytes;
+        }
+        return inner;
+    }
     [[nodiscard]] bool keep_alive() const noexcept override { return m_inner.keep_alive(); }
     void close_after() noexcept override { m_inner.close_after(); }
     [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_inner.upgrade_capability(); }
@@ -223,12 +231,14 @@ inline Middleware etag(EtagConfig config = {}) {
             co_await next();
             co_return;
         }
-        detail::EtagSink sink(res.sink(), req, config);
+        ResponseSink &previous_sink = res.sink();
+        detail::EtagSink sink(previous_sink, req, config);
         res.set_sink(sink);
         struct Restore {
             Response &res;
-            ~Restore() { res.reset_sink(); }
-        } restore{res};
+            ResponseSink &previous;
+            ~Restore() { res.set_sink(previous); }
+        } restore{res, previous_sink};
         co_await next();
     };
 }

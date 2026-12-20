@@ -128,7 +128,8 @@ int main() {
 
     const std::string traversal =
         exchange(port, "GET /assets/../simple_http_secret.txt HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
-    check(traversal.find("HTTP/1.1 404") == 0 && traversal.find("secret") == std::string::npos, "traversal rejected");
+    // Router rejects malformed/traversal targets before static lookup.
+    check(traversal.find("HTTP/1.1 400") == 0 && traversal.find("secret") == std::string::npos, "traversal rejected");
 
     const std::string head =
         exchange(port, "HEAD /assets/hello.txt HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");

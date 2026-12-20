@@ -7,12 +7,14 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -27,6 +29,7 @@
 #include "simple_http/core/limits.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/version.h"
+#include "simple_http/detail/chunked_line.h"
 #include "simple_http/detail/deadline.h"
 #include "simple_http/detail/h2_session.h"
 #include "simple_http/detail/stream_util.h"
@@ -38,6 +41,7 @@
 #include "simple_http/websocket_upgrade.h"
 #include <boost/capy/cond.hpp>
 #include <boost/capy/ex/async_event.hpp>
+#include <boost/capy/ex/await_context.hpp>
 #include <boost/capy/io/any_stream.hpp>
 #include <boost/capy/io/write.hpp>
 #include <boost/corosio/delay.hpp>
@@ -52,6 +56,7 @@ namespace simple_http::h1 {
 
 using simple_http::detail::Deadline;
 using simple_http::detail::deadline_after;
+using simple_http::detail::deadline_from;
 using simple_http::detail::earliest;
 using simple_http::detail::expired;
 using simple_http::detail::operation_deadline;
@@ -65,6 +70,7 @@ namespace detail {
 // Re-exported so `detail::`-qualified uses inside simple_http::h1 resolve.
 using simple_http::detail::Deadline;
 using simple_http::detail::deadline_after;
+using simple_http::detail::deadline_from;
 using simple_http::detail::earliest;
 using simple_http::detail::expired;
 using simple_http::detail::operation_deadline;
@@ -87,6 +93,56 @@ capy::task<Result<std::size_t>> h1_read_some(Stream &stream, capy::mutable_buffe
     }
     co_return Result<std::size_t>{ec, n};
 }
+
+// Awaits one transport operation under the caller-owned stop_source exposed to
+// H1Timer. The source lives in the awaiting coroutine's frame, so requesting
+// stop aborts only this direction while a concurrent operation keeps running.
+template <class Awaiter> class scoped_stop_operation {
+  public:
+    scoped_stop_operation(Awaiter &&awaiter, std::stop_source &source)
+        : m_source(&source), m_inner(std::move(awaiter)) {}
+    scoped_stop_operation(const scoped_stop_operation &) = delete;
+    scoped_stop_operation &operator=(const scoped_stop_operation &) = delete;
+    scoped_stop_operation(scoped_stop_operation &&other) noexcept(std::is_nothrow_move_constructible_v<Awaiter>)
+        : m_source(other.m_source), m_inner_env(other.m_inner_env), m_inner(std::move(other.m_inner)) {}
+    scoped_stop_operation &operator=(scoped_stop_operation &&) = delete;
+    ~scoped_stop_operation() { destroy_parent_callback(); }
+
+    [[nodiscard]] bool await_ready() { return m_inner.await_ready(); }
+
+    auto await_suspend(std::coroutine_handle<> handle, capy::await_context const *env) {
+        new (m_cb_storage) parent_callback(env->stop_token, parent_forwarder{m_source});
+        m_cb_active = true;
+        m_inner_env = {env->executor, m_source->get_token(), env->frame_allocator, env->chain};
+        return m_inner.await_suspend(handle, &m_inner_env);
+    }
+
+    decltype(auto) await_resume() {
+        decltype(auto) result = m_inner.await_resume();
+        destroy_parent_callback();
+        return result;
+    }
+
+  private:
+    struct parent_forwarder {
+        std::stop_source *source;
+        void operator()() const noexcept { source->request_stop(); }
+    };
+    using parent_callback = std::stop_callback<parent_forwarder>;
+
+    void destroy_parent_callback() noexcept {
+        if (m_cb_active) {
+            std::launder(reinterpret_cast<parent_callback *>(m_cb_storage))->~parent_callback();
+            m_cb_active = false;
+        }
+    }
+
+    std::stop_source *m_source;
+    capy::await_context m_inner_env{};
+    Awaiter m_inner;
+    alignas(parent_callback) unsigned char m_cb_storage[sizeof(parent_callback)];
+    bool m_cb_active = false;
+};
 
 } // namespace detail
 
@@ -112,6 +168,7 @@ template <ByteStream Stream> class H1Timer {
     struct Slot {
         Deadline deadline;
         std::uint64_t generation = 0;
+        std::stop_source *cancel_source = nullptr;
         bool parked = false;
         bool aborted = false;
     };
@@ -129,9 +186,13 @@ template <ByteStream Stream> class H1Timer {
 
     void stop() noexcept { m_state->stop(); }
 
-    std::uint64_t park_read(Deadline deadline) { return m_state->park(m_state->read, deadline); }
+    std::uint64_t park_read(Deadline deadline, std::stop_source *cancel_source = nullptr) {
+        return m_state->park(m_state->read, deadline, cancel_source);
+    }
     void unpark_read() noexcept { m_state->unpark(m_state->read); }
-    std::uint64_t park_write(Deadline deadline) { return m_state->park(m_state->write, deadline); }
+    std::uint64_t park_write(Deadline deadline, std::stop_source *cancel_source = nullptr) {
+        return m_state->park(m_state->write, deadline, cancel_source);
+    }
     void unpark_write() noexcept { m_state->unpark(m_state->write); }
 
     void update_read_deadline(Deadline deadline) { m_state->update(m_state->read, deadline); }
@@ -170,14 +231,18 @@ template <ByteStream Stream> class H1Timer {
         }
 
         void abort_due(std::chrono::steady_clock::time_point now) noexcept {
-            bool any = false;
+            bool fallback_cancel = false;
             for (Slot *slot : {&read, &write}) {
                 if (slot->parked && slot->deadline.has_value() && !slot->aborted && *slot->deadline <= now) {
                     slot->aborted = true;
-                    any = true;
+                    if (slot->cancel_source != nullptr) {
+                        slot->cancel_source->request_stop();
+                    } else {
+                        fallback_cancel = true;
+                    }
                 }
             }
-            if (any) {
+            if (fallback_cancel) {
                 cancel_stream();
             }
         }
@@ -200,10 +265,11 @@ template <ByteStream Stream> class H1Timer {
             }
         }
 
-        std::uint64_t park(Slot &slot, Deadline deadline) {
+        std::uint64_t park(Slot &slot, Deadline deadline, std::stop_source *cancel_source) {
             slot.deadline = deadline;
             slot.parked = true;
             slot.aborted = false;
+            slot.cancel_source = cancel_source;
             const std::uint64_t generation = ++slot.generation;
             request_update();
             return generation;
@@ -211,7 +277,9 @@ template <ByteStream Stream> class H1Timer {
 
         void unpark(Slot &slot) noexcept {
             slot.parked = false;
-            slot.aborted = false;
+            slot.cancel_source = nullptr;
+            // Leave `aborted` readable by the caller's generation check; the
+            // next park resets it.
         }
 
         void update(Slot &slot, Deadline deadline) {
@@ -223,7 +291,11 @@ template <ByteStream Stream> class H1Timer {
             }
             if (expired(deadline)) {
                 slot.aborted = true;
-                cancel_stream();
+                if (slot.cancel_source != nullptr) {
+                    slot.cancel_source->request_stop();
+                } else {
+                    cancel_stream();
+                }
                 return;
             }
             request_update();
@@ -418,14 +490,18 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
             }
         }
 
+        const bool wants_upgrade = status_code == status::upgrade_required && headers.contains(field::upgrade);
         if (!m_keep_alive) {
-            append_header(out, field::connection, "close");
+            append_header(out, field::connection, wants_upgrade ? "close, upgrade" : "close");
+        } else if (wants_upgrade) {
+            append_header(out, field::connection, field::upgrade);
         } else if (m_version == Version::Http1) {
             append_header(out, field::connection, "keep-alive");
         }
 
         for (const auto &header : headers.fields()) {
-            if (is_hop_by_hop_field(header.first) || header.first == field::content_length ||
+            const bool allow_upgrade_426 = wants_upgrade && header.first == field::upgrade;
+            if ((is_hop_by_hop_field(header.first) && !allow_upgrade_426) || header.first == field::content_length ||
                 header.first == field::transfer_encoding) {
                 continue;
             }
@@ -626,12 +702,13 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
             }
             m_deadlines->write_byte_deadline = deadline_after(m_write_byte_timeout);
             const Deadline parked_deadline = earliest(m_deadlines->write, m_deadlines->write_byte_deadline);
-            const std::uint64_t generation = timer->park_write(parked_deadline);
+            std::stop_source op_source;
+            const std::uint64_t generation = timer->park_write(parked_deadline, &op_source);
             if (expired(parked_deadline)) {
                 timer->unpark_write();
                 co_return std::tuple<Error, std::size_t>{make_error_code(std::errc::timed_out), 0};
             }
-            auto [ec, written] = co_await m_stream.write_some(buffers);
+            auto [ec, written] = co_await detail::scoped_stop_operation{m_stream.write_some(buffers), op_source};
             timer->unpark_write();
             if (!ec) {
                 co_return std::tuple<Error, std::size_t>{ec, written};
@@ -755,6 +832,12 @@ template <ByteStream Stream> class H1BodyPump {
                     std::string chunk = m_input.substr(m_pos, take);
                     drop_consumed(take);
                     m_remaining -= take;
+                    if (m_remaining == 0) {
+                        // The wire body is fully consumed even before the
+                        // caller's next read observes EOF; handler return can
+                        // treat it as drained for Connection: close.
+                        m_done = true;
+                    }
                     co_return Result<ReadResult>{Error{}, ReadResult::chunk(std::move(chunk))};
                 }
 
@@ -764,7 +847,7 @@ template <ByteStream Stream> class H1BodyPump {
                     if (ec) {
                         co_return failed(ec);
                     }
-                    if (!parse_chunk_size(line, m_remaining)) {
+                    if (!simple_http::detail::parse_chunk_size_line(line, m_remaining)) {
                         co_return failed(make_error_code(std::errc::protocol_error));
                     }
                     m_phase = m_remaining == 0 ? Phase::trailers : Phase::data;
@@ -850,8 +933,10 @@ template <ByteStream Stream> class H1BodyPump {
                 ec = read_ec;
                 n = read_n;
             } else {
-                const std::uint64_t generation = timer->park_read(deadline);
-                auto [read_ec, read_n] = co_await m_stream.read_some(capy::mutable_buffer(m_scratch, m_scratch_size));
+                std::stop_source op_source;
+                const std::uint64_t generation = timer->park_read(deadline, &op_source);
+                auto [read_ec, read_n] = co_await detail::scoped_stop_operation{
+                    m_stream.read_some(capy::mutable_buffer(m_scratch, m_scratch_size)), op_source};
                 timer->unpark_read();
                 if (read_ec) {
                     if (expired(m_deadlines->read) || timer->read_aborted(generation)) {
@@ -937,36 +1022,6 @@ template <ByteStream Stream> class H1BodyPump {
         if (m_trailers != nullptr && !is_forbidden_trailer_field(name)) {
             m_trailers->add(std::string{name}, std::string{value});
         }
-        return true;
-    }
-
-    static bool parse_chunk_size(std::string_view line, std::uint64_t &size) {
-        std::uint64_t value = 0;
-        bool any = false;
-        for (const char c : line) {
-            if (c == ';' || c == ' ' || c == '\t') {
-                break;
-            }
-            unsigned digit = 0;
-            if (c >= '0' && c <= '9') {
-                digit = static_cast<unsigned>(c - '0');
-            } else if (c >= 'a' && c <= 'f') {
-                digit = static_cast<unsigned>(c - 'a') + 10;
-            } else if (c >= 'A' && c <= 'F') {
-                digit = static_cast<unsigned>(c - 'A') + 10;
-            } else {
-                return false;
-            }
-            if (value > (std::numeric_limits<std::uint64_t>::max() - digit) / 16) {
-                return false;
-            }
-            value = value * 16 + digit;
-            any = true;
-        }
-        if (!any) {
-            return false;
-        }
-        size = value;
         return true;
     }
 
@@ -1533,7 +1588,8 @@ template <ByteStream Stream> class H1UpgradeCapability final : public UpgradeCap
 template <ByteStream Stream>
 capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::string peer, std::string initial = {},
                          bool secure = false, std::optional<H2cUpgradeConfig> h2c = std::nullopt,
-                         corosio::io_context *context = nullptr) {
+                         corosio::io_context *context = nullptr,
+                         std::optional<std::chrono::steady_clock::time_point> first_request_epoch = std::nullopt) {
     std::string input = std::move(initial);
     std::array<char, body_read_buffer_size> read_scratch{};
     std::string response_head_buffer;
@@ -1577,8 +1633,9 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         const auto start_header = [&] {
             if (!header_started) {
                 header_started = true;
-                request_start = std::chrono::steady_clock::now();
-                header_deadline = detail::deadline_after(limits.effective_read_header_timeout());
+                request_start = first_request && first_request_epoch.has_value() ? *first_request_epoch
+                                                                                 : std::chrono::steady_clock::now();
+                header_deadline = detail::deadline_from(request_start, limits.effective_read_header_timeout());
             }
         };
         // A fresh connection, or a pipelined request already buffered, has no
@@ -1623,9 +1680,10 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             } else if (detail::expired(deadline)) {
                 ec = make_error_code(std::errc::timed_out);
             } else {
-                const std::uint64_t generation = deadline_timer->park_read(deadline);
-                auto [read_ec, read_n] =
-                    co_await stream.read_some(capy::mutable_buffer(read_scratch.data(), head_want));
+                std::stop_source op_source;
+                const std::uint64_t generation = deadline_timer->park_read(deadline, &op_source);
+                auto [read_ec, read_n] = co_await detail::scoped_stop_operation{
+                    stream.read_some(capy::mutable_buffer(read_scratch.data(), head_want)), op_source};
                 deadline_timer->unpark_read();
                 if (read_ec && !detail::expired(deadline) && !deadline_timer->read_aborted(generation)) {
                     if (read_ec == std::errc::operation_canceled && deadline_timer->read_generation() != generation) {
@@ -1673,14 +1731,9 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         const bool head_request = method == Method::Head;
         const bool keep_alive = detail::request_keep_alive(head);
 
-        // RFC 9112 §3.2.2: absolute-form overrides the Host field.
-        if (head.absolute_form) {
-            head.headers.erase(field::host);
-            head.headers.add_lower(field::host, head.authority);
-        }
-
         // RFC 9112 §3.2: HTTP/1.1 requires exactly one Host; duplicates are a
-        // smuggling vector on every version.
+        // smuggling vector on every version. Validate the original Host field
+        // before an absolute-form target overrides it (Go does the same).
         const std::size_t hosts = head.headers.count(field::host);
         if (hosts > 1 || (version == Version::Http11 && hosts == 0)) {
             co_await detail::send_plain(stream, status::bad_request, "bad host\n",
@@ -1697,6 +1750,20 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             lingering_close =
                 head.headers.contains(field::content_length) || head.headers.contains(field::transfer_encoding);
             break;
+        }
+
+        // RFC 9112 §3.2.2: absolute-form overrides the Host field.
+        if (head.absolute_form) {
+            if (!detail::valid_host_bytes(head.authority)) {
+                co_await detail::send_plain(stream, status::bad_request, "bad host\n",
+                                            detail::deadline_after(limits.effective_write_timeout()),
+                                            std::chrono::milliseconds{0}, head_request);
+                lingering_close =
+                    head.headers.contains(field::content_length) || head.headers.contains(field::transfer_encoding);
+                break;
+            }
+            head.headers.erase(field::host);
+            head.headers.add_lower(field::host, head.authority);
         }
 
         std::uint64_t body_length = 0;
@@ -1793,7 +1860,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         // Go's ReadTimeout is absolute from the start of the request; the
         // header phase consumes the same budget.
         const auto read_budget = limits.effective_read_timeout();
-        const Deadline body_deadline = read_budget.count() > 0 ? Deadline{request_start + read_budget} : Deadline{};
+        const Deadline body_deadline = detail::deadline_from(request_start, read_budget);
         H1DeadlineState<Stream> deadlines{body_deadline, Deadline{}, Deadline{}, deadline_timer};
         H1BodyPump<Stream> pump(input, stream, mode, body_length, limits, trailers.get(), &deadlines,
                                 read_scratch.data(), read_scratch.size());

@@ -7,6 +7,7 @@
 #include <simple_http/client.h>
 #include <simple_http/server.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +19,10 @@ namespace capy = boost::capy;
 namespace corosio = boost::corosio;
 
 namespace {
+
+std::atomic<bool> g_late_done{false};
+std::atomic<bool> g_late_ec_ok{false};
+std::atomic<std::size_t> g_late_body_size{0};
 
 constexpr const char *kCertChain = "test/tls_certificates/server_cert.pem";
 constexpr const char *kPrivateKey = "test/tls_certificates/server_key.pem";
@@ -55,6 +60,17 @@ void add_routes(http::Server &server) {
     server.router().get("/early", [](http::Request &req, http::Response &res) -> capy::task<void> {
         res.status(200).content_type("text/plain");
         co_await res.send(req.used_zero_rtt() ? "early" : "normal");
+    });
+    // Read the request body after the response/stream has completed: the
+    // buffered body must survive the QUIC stream closing.
+    server.router().post("/late", [](http::Request &req, http::Response &res) -> capy::task<void> {
+        res.status(200).content_type("text/plain");
+        co_await res.send("ok");
+        co_await corosio::delay(std::chrono::milliseconds{200});
+        auto [ec, body] = co_await req.body().read_all();
+        g_late_ec_ok.store(!ec);
+        g_late_body_size.store(body.size());
+        g_late_done.store(true);
     });
 }
 
@@ -109,6 +125,21 @@ capy::task<> run_client(http::Client &client, const std::string &base, int &fail
     if (post_ec || post_response.status != 200 || post_response.body != "over h3") {
         std::fprintf(stderr, "POST failed: %s status=%d body=%s\n", post_ec.message().c_str(), post_response.status,
                      post_response.body.c_str());
+        ++failures;
+    }
+
+    auto [late_ec, late_response] = co_await client.post(base + "/late").body(std::string(1024, 'x')).send();
+    if (late_ec || late_response.status != 200 || late_response.body != "ok") {
+        std::fprintf(stderr, "POST /late failed: %s status=%d body=%s\n", late_ec.message().c_str(),
+                     late_response.status, late_response.body.c_str());
+        ++failures;
+    }
+    for (int i = 0; i < 100 && !g_late_done.load(); ++i) {
+        co_await corosio::delay(std::chrono::milliseconds{10});
+    }
+    if (!g_late_done.load() || !g_late_ec_ok.load() || g_late_body_size.load() != 1024) {
+        std::fprintf(stderr, "late request body after response was lost: done=%d ec_ok=%d size=%zu\n",
+                     g_late_done.load() ? 1 : 0, g_late_ec_ok.load() ? 1 : 0, g_late_body_size.load());
         ++failures;
     }
 

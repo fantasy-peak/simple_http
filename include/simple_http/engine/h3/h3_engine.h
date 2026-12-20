@@ -125,6 +125,12 @@ class H3Sink final : public ResponseSink {
     std::stop_token m_cancelled;
 };
 
+inline std::string h3_peer_string(const corosio::endpoint &peer) {
+    const std::string address = peer.address().to_string();
+    const bool v6 = address.find(':') != std::string::npos;
+    return (v6 ? "[" + address + "]" : address) + ":" + std::to_string(peer.port());
+}
+
 class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Protocol, public H3CallbackSink {
     friend class H3Sink;
 
@@ -134,8 +140,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
 
     H3Engine(std::shared_ptr<quic::QuicConnection> connection, H3Limits limits = {})
         : m_conn(std::move(connection)), m_context(m_conn->get_executor()), m_limits(std::move(limits)) {
-        const corosio::endpoint peer = m_conn->peer().to_corosio();
-        m_peer = peer.address().to_string();
+        m_peer = h3_peer_string(m_conn->peer().to_corosio());
         m_deadlines = std::make_shared<DeadlineQueue>(m_context);
         m_deadlines->start();
     }
@@ -199,7 +204,8 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         for (const auto &[name, value] : headers.fields()) {
             if (is_connection_specific_field(name) || is_hop_by_hop_field(name))
                 continue;
-            if (contains_ctl(name) || contains_ctl(value) || !is_http_token(name))
+            if (contains_ctl(name) || contains_invalid_field_value(value) || has_leading_or_trailing_ws(value) ||
+                !is_http_token(name))
                 continue;
             nva.push_back(make_nv(name, value));
         }
@@ -317,7 +323,8 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
             if (is_forbidden_trailer_field(name) || is_connection_specific_field(name) || is_hop_by_hop_field(name)) {
                 continue;
             }
-            if (contains_ctl(name) || contains_ctl(value) || !is_http_token(name)) {
+            if (contains_ctl(name) || contains_invalid_field_value(value) || has_leading_or_trailing_ws(value) ||
+                !is_http_token(name)) {
                 continue;
             }
             nva.push_back(make_nv(name, value));
@@ -1114,6 +1121,11 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
             // delivered-but-unread bytes now; waiting for the stream to close
             // leaves later requests blocked once the connection window is spent.
             release_unread_body(stream);
+            stream.handler_done = true;
+            if (stream.body) {
+                stream.body->clear();
+            }
+            stream.paused_frames.clear();
             if (!stream.request_complete && !stream.read_stopped) {
                 stream.read_stopped = true;
                 m_conn->shutdown_stream_read(stream_id, kH3RequestCancelled);
@@ -1273,8 +1285,11 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         // A locally generated reset must wake a handler parked in Body::read()
         // or on outbound backpressure, exactly like cancel_stream() and the
         // peer-initiated paths do.
-        if (stream.body)
+        if (stream.body) {
             stream.body->fail(make_error_code(std::errc::operation_canceled));
+            stream.body->clear();
+        }
+        stream.paused_frames.clear();
         stream.out_space.set();
         m_conn->reset_stream(stream_id, app_error_code);
     }
@@ -1361,6 +1376,12 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         release_unread_body(*stream);
         stream->out_aborted = true;
         stream->out_space.set();
+        if (stream->handler_done) {
+            if (stream->body) {
+                stream->body->clear();
+            }
+            stream->paused_frames.clear();
+        }
         // `finish_pending` means END_STREAM arrived while DATA frames were still
         // parked: failing the queue is what unblocks a parked reader.
         if (stream->body && (!stream->request_complete || stream->finish_pending))
@@ -1504,8 +1525,8 @@ inline capy::task<> H3Engine::run_handler(std::shared_ptr<H3Engine> self, std::i
     auto queue = stream->body;
     Body body([queue]() -> capy::task<Result<ReadResult>> { co_return co_await queue->pop(); });
     Request request(stream->method, std::move(stream->method_token), Version::Http3, std::move(stream->target),
-                    std::move(stream->headers), std::move(body), self->m_peer, /*keep_alive=*/true,
-                    /*secure=*/true, &self->m_context, self->m_router->state_ptr());
+                    std::move(stream->headers), std::move(body), h3_peer_string(self->m_conn->peer().to_corosio()),
+                    /*keep_alive=*/true, /*secure=*/true, &self->m_context, self->m_router->state_ptr());
     // ngtcp2 sets the 0-RTT flag when stream data is delivered before the
     // handshake completes, not when the packet was originally sent. A 0-RTT
     // request whose first packet was lost and retransmitted in 1-RTT can
@@ -1531,12 +1552,12 @@ inline capy::task<> H3Engine::run_handler(std::shared_ptr<H3Engine> self, std::i
         SIMPLE_HTTP_ERROR_LOG("h3 handler(stream={}) threw unknown exception", stream_id);
     }
 
-    if (threw && !request.cancelled()) {
+    if (!request.cancelled()) {
         if (!response.started()) {
             response.clear_bad_status();
             response.status(status::internal_server_error);
             (void)co_await response.send("internal server error\n");
-        } else if (!response.finished()) {
+        } else if (threw && !response.finished()) {
             self->reset_stream(stream_id, kH3InternalError);
         }
     }

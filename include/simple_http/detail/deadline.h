@@ -10,17 +10,20 @@ namespace simple_http::detail {
 
 using Deadline = std::optional<std::chrono::steady_clock::time_point>;
 
-inline Deadline deadline_after(std::chrono::milliseconds budget) noexcept {
+inline Deadline deadline_from(std::chrono::steady_clock::time_point start, std::chrono::milliseconds budget) noexcept {
     if (budget.count() <= 0) {
         return std::nullopt;
     }
-    const auto now = std::chrono::steady_clock::now();
     // A very large configured budget must not overflow the time point.
     const auto max = std::chrono::steady_clock::time_point::max();
-    if (budget > std::chrono::duration_cast<std::chrono::milliseconds>(max - now)) {
+    if (budget > std::chrono::duration_cast<std::chrono::milliseconds>(max - start)) {
         return max;
     }
-    return now + budget;
+    return start + budget;
+}
+
+inline Deadline deadline_after(std::chrono::milliseconds budget) noexcept {
+    return deadline_from(std::chrono::steady_clock::now(), budget);
 }
 
 inline bool expired(Deadline deadline) noexcept {

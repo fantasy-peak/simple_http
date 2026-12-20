@@ -139,6 +139,23 @@ class WebSocket {
                 // the in-flight frame; validate text incrementally. Compressed
                 // payloads (RSV1, or a continuation of one) stay deflated, so
                 // their octets are not UTF-8 and must not be inspected here.
+                {
+                    const auto opcode = m_parser.pending_opcode();
+                    if (opcode.has_value()) {
+                        // RFC 6455 §5.4: a new data frame while a fragmented
+                        // message is active, or a continuation without one, is
+                        // an opcode-sequence protocol error -- report 1002
+                        // before inspecting any payload bytes as UTF-8.
+                        const bool new_data_during_fragment =
+                            (*opcode == WebSocketOpcode::Text || *opcode == WebSocketOpcode::Binary) &&
+                            m_fragment_active;
+                        const bool stray_continuation = *opcode == WebSocketOpcode::Continuation && !m_fragment_active;
+                        if (new_data_during_fragment || stray_continuation) {
+                            co_await fail(websocket_close::protocol_error, make_error_code(std::errc::protocol_error));
+                            continue;
+                        }
+                    }
+                }
                 if (!m_parser.pending_rsv1() && !m_fragment_compressed) {
                     const auto opcode = m_parser.pending_opcode();
                     if (opcode.has_value() &&

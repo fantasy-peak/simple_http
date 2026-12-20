@@ -470,7 +470,7 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
         co_return out;
     }
     if (!out.headers.contains(field::content_length)) {
-        while (out.body.size() < kMaxWebSocketTunnelRefusalBody) {
+        for (;;) {
             std::array<char, 4096> buffer{};
             auto [read_ec, n] = co_await tunnel_read_some_deadline(*backend, buffer.data(), buffer.size(),
                                                                    handshake_deadline, target.connect_timeout);
@@ -485,10 +485,12 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
                 co_return out;
             }
             const std::size_t room = kMaxWebSocketTunnelRefusalBody - out.body.size();
-            out.body.append(buffer.data(), std::min(n, room));
+            if (n > room) {
+                out.ec = make_error_code(std::errc::message_size);
+                co_return out;
+            }
+            out.body.append(buffer.data(), n);
         }
-        out.ec = make_error_code(std::errc::message_size);
-        co_return out;
     }
     std::size_t want = 0;
     if (const auto length = parser.head().headers.get(field::content_length); length.has_value()) {

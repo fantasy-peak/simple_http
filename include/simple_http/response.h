@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "simple_http/core/async_types.h"
+#include "simple_http/core/mime.h"
 #include "simple_http/detail/deadline.h"
 #include "simple_http/proto/headers.h"
 
@@ -89,6 +90,13 @@ class ResponseSink {
     // the trailing finish_body() call can be skipped.
     [[nodiscard]] virtual bool finish_body_needed() const noexcept { return true; }
     [[nodiscard]] virtual bool head_request() const noexcept = 0;
+    // How large a known-length HEAD body this decorator must see to compute the
+    // same headers GET would produce (for example a buffered compressed length
+    // or a body-derived ETag). nullopt means no body is needed. A decorator
+    // forwards or widens its inner decorators' requirement.
+    [[nodiscard]] virtual std::optional<std::size_t> head_representation_body_limit() const noexcept {
+        return std::nullopt;
+    }
     [[nodiscard]] virtual bool keep_alive() const noexcept = 0;
     virtual void close_after() noexcept = 0;
 
@@ -134,6 +142,9 @@ class ForwardingSink : public ResponseSink {
     }
     [[nodiscard]] bool supports_trailers() const noexcept override { return m_inner.supports_trailers(); }
     [[nodiscard]] bool head_request() const noexcept override { return m_inner.head_request(); }
+    [[nodiscard]] std::optional<std::size_t> head_representation_body_limit() const noexcept override {
+        return m_inner.head_representation_body_limit();
+    }
     [[nodiscard]] bool keep_alive() const noexcept override { return m_inner.keep_alive(); }
     void close_after() noexcept override { m_inner.close_after(); }
     [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_inner.upgrade_capability(); }
@@ -182,6 +193,9 @@ class Response {
         m_trailers.add(std::move(name), std::move(value));
         return *this;
     }
+    // Drops any trailer fields a handler queued before a middleware replaces
+    // the response (e.g. a timeout 504).
+    void clear_trailers() noexcept { m_trailers.clear(); }
     // Replaces every existing occurrence, so the wire sees one field.
     Response &replace_header(std::string name, std::string value) {
         m_headers.erase(name);
@@ -240,6 +254,14 @@ class Response {
             co_return make_error_code(std::errc::invalid_argument);
         m_started = true;
         const bool bodyless = m_head_request || m_status == 204 || m_status == 304;
+        // Go's Response.Write sniffs the first 512 bytes when Content-Type was
+        // not supplied and no Content-Encoding/Transfer-Encoding fixes the
+        // representation. HEAD still reports the type a GET would.
+        if (m_status != 204 && m_status != 304 && !body.empty() && !m_headers.contains(field::content_type) &&
+            !m_headers.contains(field::content_encoding) && !m_headers.contains(field::transfer_encoding)) {
+            m_headers.add_lower(field::content_type,
+                                std::string(mime::detect_content_type(std::string_view{body}.substr(0, 512))));
+        }
         // A bodyless message cannot carry trailers; drop them instead of
         // handing sinks a section they cannot frame.
         Headers trailers = bodyless ? Headers{} : m_trailers;

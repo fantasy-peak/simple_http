@@ -131,7 +131,15 @@ class CookieJar {
                 continue;
             }
             const bool deleting = expired(incoming);
-            const bool replacing = std::any_of(m_cookies.begin(), m_cookies.end(), same_key);
+            std::uint64_t creation = ++m_next_creation;
+            bool replacing = false;
+            for (const auto &existing : m_cookies) {
+                if (same_key(existing)) {
+                    creation = existing.creation;
+                    replacing = true;
+                    break;
+                }
+            }
             const std::size_t cookie_bytes =
                 incoming.name.size() + incoming.value.size() + incoming.domain.size() + incoming.path.size();
             // Validate a new cookie before touching an existing entry: an
@@ -143,6 +151,7 @@ class CookieJar {
             }
             m_cookies.erase(std::remove_if(m_cookies.begin(), m_cookies.end(), same_key), m_cookies.end());
             if (store_ok) {
+                cookie->creation = creation;
                 m_cookies.push_back(std::move(*cookie));
             }
         }
@@ -150,23 +159,33 @@ class CookieJar {
     }
 
     // The Cookie header value for `url` ("a=b; c=d"), or empty when nothing
-    // matches. Cookies are joined without regard to duplicate names.
+    // matches. RFC 6265 §5.4.2 orders longer paths first, then older cookies.
     std::string cookie_header(std::string_view url) const {
         std::lock_guard<std::mutex> lock(m_mutex);
         const detail::CookieUrl parsed = detail::cookie_url(url);
-        std::string out;
+        std::vector<const Cookie *> matches_list;
         for (const auto &cookie : m_cookies) {
             // A jar may outlive the cookie's Max-Age/Expires; RFC 6265 §5.4
             // requires filtering at send time, not only when storing.
             if (expired(cookie) || !matches(cookie, parsed)) {
                 continue;
             }
+            matches_list.push_back(&cookie);
+        }
+        std::stable_sort(matches_list.begin(), matches_list.end(), [](const Cookie *left, const Cookie *right) {
+            if (left->path.size() != right->path.size()) {
+                return left->path.size() > right->path.size();
+            }
+            return left->creation < right->creation;
+        });
+        std::string out;
+        for (const Cookie *cookie : matches_list) {
             if (!out.empty()) {
                 out += "; ";
             }
-            out += cookie.name;
+            out += cookie->name;
             out += '=';
-            out += cookie.value;
+            out += cookie->value;
         }
         return out;
     }
@@ -191,6 +210,9 @@ class CookieJar {
         bool secure{false};
         // Unix seconds; std::nullopt = session cookie (never ages out here).
         std::optional<std::int64_t> expires{};
+        // RFC 6265 §5.4.2 creation order; preserved when a same-key cookie is
+        // replaced.
+        std::uint64_t creation{0};
     };
 
     static bool expired(const Cookie &cookie) { return cookie.expires.has_value() && now_unix() >= *cookie.expires; }
@@ -588,6 +610,7 @@ class CookieJar {
     mutable std::mutex m_mutex;
     PublicSuffixFn m_public_suffix;
     std::vector<Cookie> m_cookies;
+    std::uint64_t m_next_creation{0};
 };
 
 } // namespace simple_http

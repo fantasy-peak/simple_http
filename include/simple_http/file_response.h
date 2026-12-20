@@ -167,6 +167,30 @@ inline capy::task<Error> async_send_file(Response &response, std::string path, s
         response.header(std::string{field::content_range}, detail::content_range_value(first, range->last, total));
     }
 
+    // HEAD must advertise the same middleware representation (compression,
+    // body-derived ETag) as GET. For buffered-size files, feed the bytes
+    // through the one-shot path so decorators make the identical decision; the
+    // engine drops the body because the request is HEAD.
+    constexpr std::uint64_t kHeadBufferLimit = 1024 * 1024;
+    const auto head_body_limit = response.sink().head_representation_body_limit();
+    const bool head_needs_body = head_body_limit.has_value() && remaining <= *head_body_limit;
+    if (response.sink().head_request() && (remaining <= kHeadBufferLimit || head_needs_body)) {
+        std::string body(static_cast<std::size_t>(remaining), '\0');
+        std::size_t have = 0;
+        while (have < body.size()) {
+            const auto [read_ec, count] =
+                co_await file.read_some(capy::mutable_buffer(body.data() + have, body.size() - have));
+            if (read_ec) {
+                co_return read_ec;
+            }
+            if (count == 0) {
+                co_return make_error_code(std::errc::io_error);
+            }
+            have += count;
+        }
+        co_return co_await response.send(std::move(body));
+    }
+
     ResponseSink &inner = response.sink();
     detail::FixedLengthSink fixed(inner, static_cast<std::size_t>(remaining));
     detail::SinkRestore restore(response, fixed);

@@ -57,6 +57,7 @@ inline Handler make_websocket_reverse_proxy(WebSocketReverseProxyTarget target) 
                 code = status::forbidden;
             } else if (upgrade_ec == WebSocketErrc::unsupported_version) {
                 code = status::upgrade_required;
+                res.header(field::upgrade, "websocket");
                 res.header(field::sec_websocket_version, "13");
             } else if (upgrade_ec == WebSocketErrc::unsupported) {
                 code = status::not_implemented;

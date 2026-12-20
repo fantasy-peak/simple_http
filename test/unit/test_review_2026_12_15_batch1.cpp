@@ -106,7 +106,8 @@ TEST_CASE("batch1: CSRF exemption does not accept a traversal-shaped path", "[re
     for (const char *target : {"/webhooks/../admin", "/webhooks/%2e%2e/admin"}) {
         INFO("target: " << target);
         const auto writer = dispatch(router, make_request(target, Method::Post));
-        CHECK(writer->status == status::forbidden);
+        // Router rejects the malformed/traversal target before middleware runs.
+        CHECK(writer->status == status::bad_request);
         CHECK_FALSE(handler_ran);
     }
 }

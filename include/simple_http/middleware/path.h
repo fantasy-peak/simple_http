@@ -53,6 +53,9 @@ inline Middleware clean_path() {
 // its root. Only a whole-segment prefix matches. As with clean_path(), the
 // rewrite affects what the handler sees, not route selection.
 inline Middleware strip_prefix(std::string prefix) {
+    while (prefix.size() > 1 && prefix.back() == '/') {
+        prefix.pop_back();
+    }
     return [prefix = std::move(prefix)](Request &req, Response &, Next next) -> capy::task<void> {
         std::string target_path;
         const std::string_view path = req.path();

@@ -13,12 +13,13 @@
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/timeout.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <queue>
-#include <unordered_set>
+#include <optional>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -57,28 +58,34 @@ class DeadlineQueue : public std::enable_shared_from_this<DeadlineQueue> {
     // leaves a timer that can never be cancelled.
     [[nodiscard]] std::uint64_t schedule(std::chrono::steady_clock::time_point when, Callback fire) {
         const auto id = ++m_next;
-        m_live.insert(id);
-        m_heap.push(Entry{when, id, std::move(fire)});
+        const auto index = m_heap.size();
+        m_heap.push_back(Entry{when, id, std::move(fire)});
+        m_index.emplace(id, index);
+        sift_up(index);
         m_wake.set();
         return id;
     }
 
     // Cancelling an id that already fired (or was never scheduled) is a
-    // no-op; otherwise the cancelled set would grow without bound on long
-    // connections. A pending entry is also reclaimed immediately instead of
-    // lingering in the heap until its original deadline.
+    // no-op. Removing the heap entry in place keeps long connections with many
+    // short-lived streams bounded, even when the cancelled entry is not the
+    // current minimum.
     void cancel(std::uint64_t id) {
-        if (id == 0 || m_live.erase(id) == 0) {
+        if (id == 0) {
             return;
         }
-        m_cancelled.insert(id);
+        const auto it = m_index.find(id);
+        if (it == m_index.end()) {
+            return;
+        }
+        erase_at(it->second);
         m_wake.set();
     }
 
     // Test seams: the live heap size and the number of cancelled ids that are
     // still waiting to be popped.
     [[nodiscard]] std::size_t pending() const noexcept { return m_heap.size(); }
-    [[nodiscard]] std::size_t cancelled() const noexcept { return m_cancelled.size(); }
+    [[nodiscard]] std::size_t cancelled() const noexcept { return 0; }
 
   private:
     struct Entry {
@@ -86,16 +93,72 @@ class DeadlineQueue : public std::enable_shared_from_this<DeadlineQueue> {
         std::uint64_t id;
         Callback fire;
     };
-    struct Later {
-        bool operator()(const Entry &left, const Entry &right) const noexcept { return left.when > right.when; }
-    };
+
+    static bool earlier(const Entry &left, const Entry &right) noexcept {
+        return left.when != right.when ? left.when < right.when : left.id < right.id;
+    }
+
+    void swap_entries(std::size_t a, std::size_t b) noexcept {
+        std::swap(m_heap[a], m_heap[b]);
+        m_index[m_heap[a].id] = a;
+        m_index[m_heap[b].id] = b;
+    }
+
+    void sift_up(std::size_t index) noexcept {
+        while (index > 0) {
+            const std::size_t parent = (index - 1) / 2;
+            if (!earlier(m_heap[index], m_heap[parent])) {
+                break;
+            }
+            swap_entries(index, parent);
+            index = parent;
+        }
+    }
+
+    void sift_down(std::size_t index) noexcept {
+        const std::size_t size = m_heap.size();
+        for (;;) {
+            const std::size_t left = index * 2 + 1;
+            if (left >= size) {
+                break;
+            }
+            std::size_t best = left;
+            const std::size_t right = left + 1;
+            if (right < size && earlier(m_heap[right], m_heap[left])) {
+                best = right;
+            }
+            if (!earlier(m_heap[best], m_heap[index])) {
+                break;
+            }
+            swap_entries(index, best);
+            index = best;
+        }
+    }
+
+    void erase_at(std::size_t index) {
+        m_index.erase(m_heap[index].id);
+        if (index + 1 != m_heap.size()) {
+            m_heap[index] = std::move(m_heap.back());
+            m_index[m_heap[index].id] = index;
+        }
+        m_heap.pop_back();
+        if (index < m_heap.size()) {
+            if (index > 0 && earlier(m_heap[index], m_heap[(index - 1) / 2])) {
+                sift_up(index);
+            } else {
+                sift_down(index);
+            }
+        }
+    }
+
+    Entry pop_top() {
+        Entry due = std::move(m_heap.front());
+        erase_at(0);
+        return due;
+    }
 
     static capy::task<void> run(std::shared_ptr<DeadlineQueue> self) {
         while (!self->m_stopped) {
-            while (!self->m_heap.empty() && self->m_cancelled.contains(self->m_heap.top().id)) {
-                self->m_cancelled.erase(self->m_heap.top().id);
-                self->m_heap.pop();
-            }
             if (self->m_heap.empty()) {
                 self->m_wake.clear();
                 auto [ec] = co_await self->m_wake.wait();
@@ -106,22 +169,16 @@ class DeadlineQueue : public std::enable_shared_from_this<DeadlineQueue> {
             }
 
             const auto now = std::chrono::steady_clock::now();
-            if (self->m_heap.top().when > now) {
+            if (self->m_heap.front().when > now) {
                 self->m_wake.clear();
-                auto [ec] = co_await corosio::timeout(self->m_wake.wait(), self->m_heap.top().when);
+                auto [ec] = co_await corosio::timeout(self->m_wake.wait(), self->m_heap.front().when);
                 if (ec && ec != capy::cond::timeout) {
                     break;
                 }
                 continue;
             }
 
-            Entry due = self->m_heap.top();
-            self->m_heap.pop();
-            self->m_live.erase(due.id);
-            if (self->m_cancelled.contains(due.id)) {
-                self->m_cancelled.erase(due.id);
-                continue;
-            }
+            Entry due = self->pop_top();
             if (due.fire) {
                 due.fire();
             }
@@ -129,9 +186,8 @@ class DeadlineQueue : public std::enable_shared_from_this<DeadlineQueue> {
     }
 
     corosio::io_context *m_context;
-    std::priority_queue<Entry, std::vector<Entry>, Later> m_heap;
-    std::unordered_set<std::uint64_t> m_live;
-    std::unordered_set<std::uint64_t> m_cancelled;
+    std::vector<Entry> m_heap;
+    std::unordered_map<std::uint64_t, std::size_t> m_index;
     capy::async_event m_wake;
     std::uint64_t m_next = 0;
     bool m_started = false;
