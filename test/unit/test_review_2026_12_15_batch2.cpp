@@ -409,8 +409,15 @@ TEST_CASE("batch2: h2 stream control writes honor write_byte_timeout", "[review]
                 co_return;
             }
             auto [body_ec, chunk] = co_await transport->read_body();
-            (void)chunk;
             result = body_ec;
+            if (!result && chunk.data == "hello") {
+                // The stream's WINDOW_UPDATE is queued on the session's control
+                // writer; its write timeout closes the session and surfaces on
+                // the next read.
+                auto [next_ec, next] = co_await transport->read_body();
+                (void)next;
+                result = next_ec;
+            }
             done = true;
             transport->close();
             co_return;

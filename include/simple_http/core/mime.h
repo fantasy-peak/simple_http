@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string_view>
 
 namespace simple_http::mime {
@@ -314,8 +315,21 @@ inline std::string_view detect_content_type(std::string_view data) noexcept {
     }
 
     // Text or binary, matching Go's textSig: high bytes are allowed, only the
-    // listed control bytes force the binary fallback.
-    for (std::size_t i = first_non_ws; i < data.size(); ++i) {
+    // listed control bytes force the binary fallback. Most bodies are plain
+    // text; skip eight clean ASCII bytes at a time before the exact scan.
+    std::size_t i = first_non_ws;
+    for (; i + 8 <= data.size(); i += 8) {
+        std::uint64_t word = 0;
+        std::memcpy(&word, data.data() + i, sizeof(word));
+        // Flags any byte < 0x20; a false positive just falls back to the
+        // byte-wise check below, so no forbidden byte can be missed.
+        constexpr std::uint64_t kSpaces = 0x2020202020202020ULL;
+        constexpr std::uint64_t kHighBits = 0x8080808080808080ULL;
+        if (((word - kSpaces) & ~word & kHighBits) != 0) {
+            break;
+        }
+    }
+    for (; i < data.size(); ++i) {
         const unsigned char c = static_cast<unsigned char>(data[i]);
         if (c <= 0x08 || c == 0x0B || (c >= 0x0E && c <= 0x1A) || (c >= 0x1C && c <= 0x1F)) {
             return "application/octet-stream";

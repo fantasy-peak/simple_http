@@ -5,6 +5,7 @@
 // one executor thread.
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <charconv>
 #include <chrono>
@@ -70,6 +71,9 @@ inline constexpr std::size_t h2_max_data_chunk = std::size_t{64} * 1024;
 // Time a closing connection gives its writer to flush a queued GOAWAY before
 // the transport is cancelled.
 inline constexpr std::chrono::milliseconds h2_writer_drain_grace{500};
+// Keep the writer's two outbound buffers warm across batches; release them
+// when a burst left an unusually large buffer behind.
+inline constexpr std::size_t h2_max_retained_write_buffer = 256 * 1024;
 
 // RFC 8441 upstream request replayed as stream 1 after an HTTP/1.1 h2c upgrade
 // (RFC 9113 §3.2). The original request is not sent again over HTTP/2.
@@ -634,8 +638,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 
     capy::task<bool> fill_at_least(std::size_t need) {
         while (available() < need) {
-            // read_some fills only the first n bytes; avoid zeroing 64 KiB.
-            std::array<char, 65536> buffer;
+            // Persistent per-connection read buffer: a 64 KiB local array would
+            // become part of every fill_at_least() coroutine frame.
+            auto &buffer = m_read_buffer;
             if (m_awaiting_initial_settings && m_first_settings_deadline.has_value()) {
                 // net/http's fixed first-SETTINGS guard is the only bounded
                 // read; it is absolute and independent of streams.
@@ -1323,7 +1328,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     capy::task<bool> finish_headers() {
         const bool priority_error = m_header_priority_error;
         m_header_priority_error = false;
-        std::vector<h2::HpackHeader> decoded;
+        auto &decoded = m_decoded_headers;
+        decoded.clear();
         if (!m_decoder.decode(m_header_block, decoded)) {
             // A syntactically valid block that decodes to too large a list is a
             // stream error, not a compression error: the peer's dynamic table is
@@ -1345,10 +1351,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         stream->id = m_header_stream;
         stream->recv_window = static_cast<std::int64_t>(effective_initial_window());
         stream->send_window = static_cast<std::int64_t>(m_peer_initial_window);
+        stream->headers.reserve(decoded.size());
 
-        std::string scheme;
-        std::string authority;
-        std::string protocol;
+        std::string_view scheme;
+        std::string_view authority;
+        std::string_view protocol;
         bool has_method = false;
         bool has_path = false;
         bool has_scheme = false;
@@ -1366,11 +1373,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 bool *seen = nullptr;
                 if (name == ":method") {
                     seen = &has_method;
-                    stream->method_token = value;
                     stream->method = method_from_string(value);
+                    stream->method_token = std::move(field.value);
                 } else if (name == ":path") {
                     seen = &has_path;
-                    stream->target = value;
+                    stream->target = std::move(field.value);
                 } else if (name == ":scheme") {
                     seen = &has_scheme;
                     scheme = value;
@@ -1440,7 +1447,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                     co_return true;
                 }
             }
-            stream->headers.add(std::string(name), std::string(value));
+            stream->headers.add_lower(std::move(field.name), std::move(field.value));
         }
         const bool is_connect = iequals_ci(stream->method_token, "CONNECT");
         if (!has_method || stream->method_token.empty() || !is_http_token(stream->method_token)) {
@@ -1481,7 +1488,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                     (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
                     co_return true;
                 }
-                stream->target = authority;
+                stream->target = std::string{authority};
             }
         } else {
             if (has_protocol) {
@@ -1519,7 +1526,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 co_return true;
             }
             if (!stream->headers.contains(field::host)) {
-                stream->headers.add(field::host, authority);
+                stream->headers.add_lower(field::host, std::string{authority});
             }
         }
         stream->head_request = stream->method == Method::Head;
@@ -1869,8 +1876,13 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             flush_connection_credit();
         }
         if (it != m_streams.end()) {
+            // The stream receive window may be configured smaller than the
+            // default 16 KiB batching threshold; scale the threshold so a
+            // sender cannot stall waiting for credit we never advertise.
+            const std::size_t stream_threshold =
+                std::min(kWindowUpdateThreshold, std::max<std::size_t>(1, effective_initial_window() / 2));
             const auto sit = m_pending_stream_credit.find(id);
-            if (sit != m_pending_stream_credit.end() && sit->second >= kWindowUpdateThreshold) {
+            if (sit != m_pending_stream_credit.end() && sit->second >= stream_threshold) {
                 flush_stream_credit(id);
             }
         }
@@ -2393,7 +2405,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                         m_out_drained.set();
                     });
                 const Error ec = write_ec;
-                std::string().swap(m_writing);
+                if (m_writing.capacity() > h2_max_retained_write_buffer) {
+                    std::string().swap(m_writing);
+                } else {
+                    m_writing.clear();
+                }
                 m_out_drained.set();
                 if (out_buffered() <= h2_outbound_low_water) {
                     m_out_space.set();
@@ -2589,12 +2605,14 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     std::unordered_map<std::uint32_t, std::shared_ptr<H2Stream>> m_streams;
     std::string m_in;
     std::size_t m_in_off = 0;
+    std::array<char, 65536> m_read_buffer;
     std::deque<std::shared_ptr<H2Stream>> m_dispatch;
     // Streams past the executing-handler cap wait here (Rapid Reset defense).
     std::deque<std::shared_ptr<H2Stream>> m_waiting;
     std::optional<H2UpgradeRequest> m_upgrade;
     capy::async_event m_dispatch_ready;
     std::string m_header_block;
+    std::vector<h2::HpackHeader> m_decoded_headers;
     std::uint32_t m_header_stream = 0;
     std::uint8_t m_header_flags = 0;
     bool m_header_is_trailer = false;
@@ -2624,9 +2642,9 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
     using ResponseSink::send_head;
 
     H2Sink(std::shared_ptr<H2Connection<Stream>> connection, std::shared_ptr<H2Stream> stream, bool head_request,
-           std::stop_token cancelled = {}, std::string alt_svc = {})
+           std::stop_token cancelled = {}, std::string_view alt_svc = {})
         : m_connection(std::move(connection)), m_stream(std::move(stream)), m_head_request(head_request),
-          m_cancelled(std::move(cancelled)), m_alt_svc(std::move(alt_svc)) {}
+          m_cancelled(std::move(cancelled)), m_alt_svc(alt_svc) {}
 
     capy::task<Error> send_head(int status_code, Headers headers, std::optional<std::size_t> content_length,
                                 bool bodyless, const Headers &trailers) override {
@@ -2731,7 +2749,7 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
     std::shared_ptr<H2Stream> m_stream;
     bool m_head_request;
     std::stop_token m_cancelled;
-    std::string m_alt_svc;
+    std::string_view m_alt_svc;
     UpgradeCapability *m_upgrade = nullptr;
     bool m_finished = false;
 };

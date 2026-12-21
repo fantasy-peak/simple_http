@@ -378,3 +378,75 @@ TEST_CASE("review20261220: timeout 504 drops queued response trailers", "[review
     CHECK(out->find("x-secret") == std::string::npos);
     CHECK(out->find("x-secret: leak") == std::string::npos);
 }
+
+// 模块: h1/server；层级: 快速单测
+TEST_CASE("review20261220: h1 handler Connection close disables reuse", "[review][h1][keepalive]") {
+    ScriptedStream stream;
+    stream.in = "GET /x HTTP/1.1\r\nHost: x\r\n\r\nGET /x HTTP/1.1\r\nHost: x\r\n\r\n";
+    std::atomic<int> handled{0};
+    Router router;
+    router.get("/x", [&](Request &, Response &res) -> Task {
+        ++handled;
+        res.header("connection", "close");
+        co_await res.send("bye");
+    });
+    const auto out = stream.out;
+    simple_http::corosio::io_context ctx{1};
+    run_session_watched(ctx, 300ms, simple_http::h1::session(std::move(stream), router, H1Limits{}, "peer"));
+    CHECK(handled.load() == 1);
+    CHECK(out->find("connection: close") != std::string::npos);
+}
+
+// 模块: h2/server；层级: 协议集成测试（ScriptedStream）
+TEST_CASE("review20261220: small h2 initial window still flushes WINDOW_UPDATE", "[review][h2][flow]") {
+    std::string wire{simple_http::h2::kH2ClientPreface};
+    wire += simple_http::review_test::h2_frame(4, 0, 0, {}); // client SETTINGS
+    std::string head;
+    simple_http::h2::hpack_append_literal(head, ":method", "POST");
+    simple_http::h2::hpack_append_literal(head, ":scheme", "http");
+    simple_http::h2::hpack_append_literal(head, ":path", "/upload");
+    simple_http::h2::hpack_append_literal(head, ":authority", "x");
+    wire += simple_http::review_test::h2_frame(1, 0x4, 1, head); // END_HEADERS
+    wire += simple_http::review_test::h2_frame(0, 0, 1, std::string(1024, 'a'));
+
+    ScriptedStream stream;
+    stream.in = std::move(wire);
+    Router router;
+    router.post("/upload", [](Request &req, Response &) -> Task {
+        auto [ec, chunk] = co_await req.body().read();
+        if (ec || chunk.eof) {
+            co_return;
+        }
+        (void)co_await req.body().read(); // park until the session is stopped
+        co_return;
+    });
+    simple_http::H2Limits limits;
+    limits.initial_window = 1024;
+    limits.read_timeout = 0ms;
+    const auto out = stream.out;
+    simple_http::corosio::io_context ctx{1};
+    run_session_watched(ctx, 200ms, simple_http::h2::session(std::move(stream), router, limits, "peer", ctx));
+
+    bool stream_update = false;
+    for (std::size_t off = 0; off + 9 <= out->size();) {
+        const auto *p = reinterpret_cast<const unsigned char *>(out->data() + off);
+        const std::size_t length =
+            (static_cast<std::size_t>(p[0]) << 16) | (static_cast<std::size_t>(p[1]) << 8) | p[2];
+        if (off + 9 + length > out->size()) {
+            break;
+        }
+        if (p[3] == 8 && length >= 4) { // WINDOW_UPDATE
+            const std::uint32_t sid = (static_cast<std::uint32_t>(p[5]) << 24) |
+                                      (static_cast<std::uint32_t>(p[6]) << 16) |
+                                      (static_cast<std::uint32_t>(p[7]) << 8) | p[8];
+            const std::uint32_t inc = (static_cast<std::uint32_t>(p[9]) << 24) |
+                                      (static_cast<std::uint32_t>(p[10]) << 16) |
+                                      (static_cast<std::uint32_t>(p[11]) << 8) | p[12];
+            if (sid == 1 && (inc & 0x7fffffffU) > 0) {
+                stream_update = true;
+            }
+        }
+        off += 9 + length;
+    }
+    CHECK(stream_update);
+}

@@ -58,11 +58,16 @@ class DeadlineQueue : public std::enable_shared_from_this<DeadlineQueue> {
     // leaves a timer that can never be cancelled.
     [[nodiscard]] std::uint64_t schedule(std::chrono::steady_clock::time_point when, Callback fire) {
         const auto id = ++m_next;
+        const bool was_empty = m_heap.empty();
         const auto index = m_heap.size();
         m_heap.push_back(Entry{when, id, std::move(fire)});
         m_index.emplace(id, index);
         sift_up(index);
-        m_wake.set();
+        // Only a new earliest deadline changes when run() should wake; waking
+        // for later timers would cancel and restart the pending timeout.
+        if (was_empty || m_heap.front().id == id) {
+            m_wake.set();
+        }
         return id;
     }
 
@@ -78,8 +83,12 @@ class DeadlineQueue : public std::enable_shared_from_this<DeadlineQueue> {
         if (it == m_index.end()) {
             return;
         }
+        const bool was_front = it->second == 0;
         erase_at(it->second);
-        m_wake.set();
+        // Cancelling a non-minimum entry leaves run()'s wake target unchanged.
+        if (was_front) {
+            m_wake.set();
+        }
     }
 
     // Test seams: the live heap size and the number of cancelled ids that are

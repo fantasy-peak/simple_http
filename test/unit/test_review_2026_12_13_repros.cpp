@@ -572,6 +572,24 @@ TEST_CASE("detail: cancelling a far-future deadline reclaims it promptly", "[rep
     CHECK(cancelled == 0);
 }
 
+TEST_CASE("detail: cancelling non-top deadlines reclaims them in place", "[repro][deadline]") {
+    corosio::io_context context{1};
+    auto queue = std::make_shared<detail::DeadlineQueue>(context);
+    const auto now = std::chrono::steady_clock::now();
+    const auto far = queue->schedule(now + std::chrono::hours{1}, [] {});
+    const auto a = queue->schedule(now + std::chrono::minutes{10}, [] {});
+    const auto b = queue->schedule(now + std::chrono::minutes{20}, [] {});
+    (void)far;
+    (void)a;
+    (void)b;
+    queue->cancel(a);
+    queue->cancel(b);
+    CHECK(queue->pending() == 1);
+    CHECK(queue->cancelled() == 0);
+    queue->cancel(far);
+    CHECK(queue->pending() == 0);
+}
+
 TEST_CASE("detail: cancelling an already-fired deadline is a no-op", "[repro][deadline]") {
     corosio::io_context context{1};
     auto queue = std::make_shared<detail::DeadlineQueue>(context);

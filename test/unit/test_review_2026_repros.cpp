@@ -900,7 +900,8 @@ TEST_CASE("WS write_timeout=0 disables writes without falling back to read_timeo
     CHECK_FALSE(write_ec); // the write waited out the read_timeout and completed
 }
 
-TEST_CASE("H2-2.1 open_sse closes its transport on a non-200 response", "[review2026][h2-2.1]") {
+TEST_CASE("H2-2.1 open_sse closes its stream on a non-200 response and keeps the session pooled",
+          "[review2026][h2-2.1]") {
     http::ServerConfig config;
     config.listen = http::corosio::endpoint(http::corosio::ipv4_address::loopback(), 0);
     config.h2_only = true;
@@ -918,6 +919,7 @@ TEST_CASE("H2-2.1 open_sse closes its transport on a non-200 response", "[review
     http::corosio::io_context ioc(1);
     std::error_code sse_ec;
     std::size_t conns_after = 0;
+    std::size_t conns_after_shutdown = 0;
     auto task = [&]() -> http::Task {
         http::ClientConfig client_config;
         client_config.enable_http2 = true;
@@ -930,13 +932,701 @@ TEST_CASE("H2-2.1 open_sse closes its transport on a non-200 response", "[review
         (void)sse;
         co_await http::corosio::delay(std::chrono::milliseconds{200});
         conns_after = server.active_connections();
+        client.shutdown();
+        co_await http::corosio::delay(std::chrono::milliseconds{200});
+        conns_after_shutdown = server.active_connections();
         ioc.stop();
     };
     http::capy::run_async(ioc.get_executor())(task());
     ioc.run();
 
     CHECK(sse_ec);
-    CHECK(conns_after == 0); // without close(), the transport keeps the connection
+    CHECK(conns_after == 1); // the failed stream resets; the shared h2 session stays pooled
+    CHECK(conns_after_shutdown == 0);
+    server.stop();
+}
+
+TEST_CASE("client: open_stream and open_sse multiplex streams on one persistent HTTP/2 session",
+          "[review2026][h2][stream][multiplex]") {
+    http::ServerConfig config;
+    config.listen = http::corosio::endpoint(http::corosio::ipv4_address::loopback(), 0);
+    config.h2_only = true;
+    http::Server server(std::move(config));
+    server.router().post("/upload", [](http::Request &req, http::Response &res) -> http::Task {
+        auto [ec, body] = co_await req.body().read_all(1 << 20);
+        if (ec) {
+            res.status(400);
+            co_await res.send("bad");
+            co_return;
+        }
+        co_await res.send(std::to_string(body.size()));
+    });
+    server.router().get("/data",
+                        [](http::Request &, http::Response &res) -> http::Task { co_await res.send("data-body"); });
+    server.router().get("/events", [](http::Request &, http::Response &res) -> http::Task {
+        res.content_type("text/event-stream");
+        co_await res.send("event: tick\ndata: one\n\n");
+    });
+    server.router().get("/buffered",
+                        [](http::Request &, http::Response &res) -> http::Task { co_await res.send("buffered-body"); });
+    REQUIRE(!server.start());
+
+    http::corosio::io_context ioc(1);
+    http::Error error{};
+    std::string upload_reply;
+    std::string data_reply;
+    std::string sse_data;
+    std::string buffered_reply;
+    std::size_t conns = 0;
+    auto task = [&]() -> http::Task {
+        http::ClientConfig client_config;
+        client_config.enable_http2 = true;
+        http::Client client(ioc, client_config);
+        const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+
+        http::StreamOptions upload_options;
+        upload_options.method = http::Method::Post;
+        upload_options.version = http::HttpVersionPolicy::Http2;
+        auto [up_ec, upload] = co_await client.open_stream(base + "/upload", upload_options);
+        if (up_ec || !upload) {
+            error = up_ec;
+            ioc.stop();
+            co_return;
+        }
+        if (auto ec = co_await upload->write("ab"); ec) {
+            error = ec;
+            ioc.stop();
+            co_return;
+        }
+
+        // Open and consume a second stream while the upload stream is still
+        // open. With one session both share a single TCP connection.
+        http::StreamOptions get_options;
+        get_options.method = http::Method::Get;
+        get_options.version = http::HttpVersionPolicy::Http2;
+        auto [get_ec, get] = co_await client.open_stream(base + "/data", get_options);
+        if (get_ec || !get) {
+            error = get_ec;
+            ioc.stop();
+            co_return;
+        }
+        (void)co_await get->finish();
+        auto [data_ec, data] = co_await get->read_all(4096);
+        if (data_ec) {
+            error = data_ec;
+            ioc.stop();
+            co_return;
+        }
+        data_reply = std::move(data);
+
+        http::SseOptions sse_options;
+        sse_options.version = http::HttpVersionPolicy::Http2;
+        auto [sse_ec, sse] = co_await client.open_sse(base + "/events", sse_options);
+        if (sse_ec || !sse) {
+            error = sse_ec;
+            ioc.stop();
+            co_return;
+        }
+        auto [event_ec, event] = co_await sse->read();
+        if (event_ec || !event.has_value()) {
+            error = event_ec;
+            ioc.stop();
+            co_return;
+        }
+        sse_data = event->data;
+
+        auto [buffered_ec, buffered] =
+            co_await client.get(base + "/buffered").version(http::HttpVersionPolicy::Http2).send();
+        if (buffered_ec) {
+            error = buffered_ec;
+            ioc.stop();
+            co_return;
+        }
+        buffered_reply = std::move(buffered.body);
+
+        if (auto ec = co_await upload->write("c"); ec) {
+            error = ec;
+            ioc.stop();
+            co_return;
+        }
+        if (auto ec = co_await upload->finish(); ec) {
+            error = ec;
+            ioc.stop();
+            co_return;
+        }
+        auto [reply_ec, reply] = co_await upload->read_all(4096);
+        if (reply_ec) {
+            error = reply_ec;
+            ioc.stop();
+            co_return;
+        }
+        upload_reply = std::move(reply);
+        conns = server.active_connections();
+        ioc.stop();
+    };
+    http::capy::run_async(ioc.get_executor())(task());
+    ioc.run();
+
+    CHECK_FALSE(error);
+    CHECK(upload_reply == "3");
+    CHECK(data_reply == "data-body");
+    CHECK(sse_data == "one");
+    CHECK(buffered_reply == "buffered-body");
+    CHECK(conns == 1);
+    server.stop();
+}
+
+namespace {
+
+namespace corosio = boost::corosio;
+using simple_http::detail::H2ClientSession;
+using simple_http::detail::H2SessionStreamTransport;
+using simple_http::review_test::h2_frame;
+
+std::string mplex_status_block(int status) {
+    std::string block;
+    h2::hpack_append_literal(block, ":status", std::to_string(status));
+    return block;
+}
+
+std::string mplex_response_headers(std::uint32_t stream_id, int status, bool end_stream) {
+    std::string block = mplex_status_block(status);
+    return h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Headers),
+                    static_cast<std::uint8_t>(h2::H2_FLAG_END_HEADERS | (end_stream ? h2::H2_FLAG_END_STREAM : 0)),
+                    stream_id, block);
+}
+
+std::string mplex_response(std::uint32_t stream_id, int status, std::string_view body) {
+    std::string out = mplex_response_headers(stream_id, status, body.empty());
+    if (!body.empty()) {
+        out += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Data), h2::H2_FLAG_END_STREAM, stream_id, body);
+    }
+    return out;
+}
+
+bool wire_has_rst(const std::string &wire, std::uint32_t stream_id, std::uint32_t code) {
+    std::size_t off = h2::kH2ClientPreface.size();
+    h2::H2FrameHeader header{};
+    while (wire.size() - off >= h2::kH2FrameHeaderSize &&
+           h2::parse_frame_header(std::string_view{wire}.substr(off, h2::kH2FrameHeaderSize), header) &&
+           wire.size() - off >= h2::kH2FrameHeaderSize + header.length) {
+        const std::string_view payload{wire.data() + off + h2::kH2FrameHeaderSize, header.length};
+        if (static_cast<h2::H2FrameType>(header.type) == h2::H2FrameType::RstStream && header.stream_id == stream_id &&
+            header.length == 4 && h2::read_u32(payload, 0) == code) {
+            return true;
+        }
+        off += h2::kH2FrameHeaderSize + header.length;
+    }
+    return false;
+}
+
+bool wire_has_window_update(const std::string &wire, std::uint32_t stream_id, std::uint32_t increment) {
+    std::size_t off = h2::kH2ClientPreface.size();
+    h2::H2FrameHeader header{};
+    while (wire.size() - off >= h2::kH2FrameHeaderSize &&
+           h2::parse_frame_header(std::string_view{wire}.substr(off, h2::kH2FrameHeaderSize), header) &&
+           wire.size() - off >= h2::kH2FrameHeaderSize + header.length) {
+        const std::string_view payload{wire.data() + off + h2::kH2FrameHeaderSize, header.length};
+        if (static_cast<h2::H2FrameType>(header.type) == h2::H2FrameType::WindowUpdate &&
+            header.stream_id == stream_id && header.length == 4 && h2::read_u32(payload, 0) == increment) {
+            return true;
+        }
+        off += h2::kH2FrameHeaderSize + header.length;
+    }
+    return false;
+}
+
+http::capy::task<std::string>
+read_transport_all(const std::shared_ptr<simple_http::detail::H2SessionStreamTransport> &transport, http::Error &ec) {
+    std::string body;
+    for (;;) {
+        auto [chunk_ec, chunk] = co_await transport->read_body();
+        if (chunk_ec) {
+            ec = chunk_ec;
+            co_return body;
+        }
+        if (chunk.eof) {
+            co_return body;
+        }
+        body += chunk.data;
+    }
+}
+
+} // namespace
+
+TEST_CASE("client: a malformed h2 response resets only its stream", "[review2026][h2][stream][multiplex]") {
+    simple_http::review_test::ScriptedStream scripted;
+    scripted.hold_reads->store(true);
+    auto out = scripted.out;
+    auto feed = scripted.feed;
+
+    corosio::io_context context{1};
+    http::ClientConfig config;
+    auto session = std::make_shared<H2ClientSession>(
+        context, std::make_unique<http::capy::any_stream>(std::move(scripted)), config, "example.com", "http");
+    session->start();
+
+    http::Error bad_ec{};
+    http::Error good_ec{};
+    int good_status = 0;
+    std::string good_body;
+    auto task = [&]() -> http::Task {
+        auto bad = std::make_shared<H2SessionStreamTransport>(session, http::Method::Get, "/bad", http::StreamOptions{},
+                                                              config, true);
+        auto good = std::make_shared<H2SessionStreamTransport>(session, http::Method::Get, "/good",
+                                                               http::StreamOptions{}, config, true);
+        if (const auto ec = co_await bad->start(context)) {
+            bad_ec = ec;
+            context.stop();
+            co_return;
+        }
+        if (const auto ec = co_await good->start(context)) {
+            bad_ec = ec;
+            context.stop();
+            co_return;
+        }
+        std::string bad_block = mplex_status_block(200);
+        h2::hpack_append_literal(bad_block, "X-Bad", "v");
+        std::string frames = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+        frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Headers), h2::H2_FLAG_END_HEADERS, 1, bad_block);
+        frames += mplex_response(3, 200, "good");
+        *feed += frames;
+
+        bad_ec = co_await bad->read_head();
+        good_ec = co_await good->read_head();
+        if (!good_ec) {
+            good_status = good->head().status;
+            good_body = co_await read_transport_all(good, good_ec);
+        }
+        co_await corosio::delay(std::chrono::milliseconds{5});
+        bad->close();
+        good->close();
+        session->close();
+        context.stop();
+    };
+    http::capy::run_async(context.get_executor())(task());
+    context.run();
+
+    CHECK(bad_ec == std::make_error_code(std::errc::protocol_error));
+    CHECK(good_ec == http::Error{});
+    CHECK(good_status == 200);
+    CHECK(good_body == "good");
+    CHECK(wire_has_rst(*out, 1, h2::H2_PROTOCOL_ERROR));
+    CHECK_FALSE(wire_has_rst(*out, 3, h2::H2_PROTOCOL_ERROR));
+}
+
+TEST_CASE("client: one h2 stream's timeout does not affect its siblings", "[review2026][h2][stream][multiplex]") {
+    simple_http::review_test::ScriptedStream scripted;
+    scripted.hold_reads->store(true);
+    auto out = scripted.out;
+    auto feed = scripted.feed;
+
+    corosio::io_context context{1};
+    http::ClientConfig config;
+    auto session = std::make_shared<H2ClientSession>(
+        context, std::make_unique<http::capy::any_stream>(std::move(scripted)), config, "example.com", "http");
+    session->start();
+
+    http::Error bad_ec{};
+    http::Error good_ec{};
+    http::Error third_ec{};
+    std::string third_body;
+    auto task = [&]() -> http::Task {
+        http::StreamOptions timeout_options;
+        timeout_options.request_timeout = std::chrono::milliseconds{60};
+        auto bad = std::make_shared<H2SessionStreamTransport>(session, http::Method::Get, "/hang", timeout_options,
+                                                              config, true);
+        auto good = std::make_shared<H2SessionStreamTransport>(session, http::Method::Get, "/good",
+                                                               http::StreamOptions{}, config, true);
+        if (const auto ec = co_await bad->start(context)) {
+            bad_ec = ec;
+            context.stop();
+            co_return;
+        }
+        if (const auto ec = co_await good->start(context)) {
+            bad_ec = ec;
+            context.stop();
+            co_return;
+        }
+        *feed += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+        *feed += mplex_response(3, 200, "good");
+        good_ec = co_await good->read_head();
+        if (!good_ec) {
+            (void)co_await read_transport_all(good, good_ec);
+        }
+        bad_ec = co_await bad->read_head();
+        co_await corosio::delay(std::chrono::milliseconds{5});
+
+        // The session survives the timed-out stream: a fresh stream still works.
+        auto third = std::make_shared<H2SessionStreamTransport>(session, http::Method::Get, "/third",
+                                                                http::StreamOptions{}, config, true);
+        if (const auto ec = co_await third->start(context)) {
+            third_ec = ec;
+        } else {
+            *feed += mplex_response(5, 200, "third");
+            third_ec = co_await third->read_head();
+            if (!third_ec) {
+                third_body = co_await read_transport_all(third, third_ec);
+            }
+            third->close();
+        }
+        bad->close();
+        good->close();
+        co_await corosio::delay(std::chrono::milliseconds{5});
+        session->close();
+        context.stop();
+    };
+    http::capy::run_async(context.get_executor())(task());
+    context.run();
+
+    CHECK(bad_ec == std::make_error_code(std::errc::timed_out));
+    CHECK(good_ec == http::Error{});
+    CHECK(third_ec == http::Error{});
+    CHECK(third_body == "third");
+    CHECK(wire_has_rst(*out, 1, h2::H2_CANCEL));
+    CHECK_FALSE(wire_has_rst(*out, 3, h2::H2_CANCEL));
+}
+
+TEST_CASE("client: a slow h2 stream does not block siblings and returns stream credit on consume",
+          "[review2026][h2][stream][multiplex]") {
+    simple_http::review_test::ScriptedStream scripted;
+    scripted.hold_reads->store(true);
+    auto out = scripted.out;
+    auto feed = scripted.feed;
+
+    corosio::io_context context{1};
+    http::ClientConfig config;
+    auto session = std::make_shared<H2ClientSession>(
+        context, std::make_unique<http::capy::any_stream>(std::move(scripted)), config, "example.com", "http");
+    session->start();
+
+    http::Error slow_ec{};
+    http::Error fast_ec{};
+    std::string fast_body;
+    std::size_t first_chunk = 0;
+    bool connection_credit = false;
+    bool stream_credit_before_consume = true;
+    bool stream_credit_after_consume = false;
+    auto task = [&]() -> http::Task {
+        auto slow = std::make_shared<H2SessionStreamTransport>(session, http::Method::Get, "/slow",
+                                                               http::StreamOptions{}, config, true);
+        auto fast = std::make_shared<H2SessionStreamTransport>(session, http::Method::Get, "/fast",
+                                                               http::StreamOptions{}, config, true);
+        if (const auto ec = co_await slow->start(context)) {
+            slow_ec = ec;
+            context.stop();
+            co_return;
+        }
+        if (const auto ec = co_await fast->start(context)) {
+            slow_ec = ec;
+            context.stop();
+            co_return;
+        }
+        std::string frames = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+        frames += mplex_response_headers(1, 200, false);
+        constexpr std::size_t frame_size = 16384;
+        for (std::size_t sent = 0; sent < 65535; sent += frame_size) {
+            const std::size_t n = std::min(frame_size, std::size_t{65535} - sent);
+            frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Data), 0, 1, std::string(n, 's'));
+        }
+        frames += mplex_response(3, 200, "fast");
+        *feed += frames;
+
+        fast_ec = co_await fast->read_head();
+        if (!fast_ec) {
+            fast_body = co_await read_transport_all(fast, fast_ec);
+        }
+        co_await corosio::delay(std::chrono::milliseconds{5});
+        // Connection-level credit is returned on arrival; stream 1 credit waits
+        // for the application to consume the queued DATA.
+        connection_credit = wire_has_window_update(*out, 0, static_cast<std::uint32_t>(frame_size));
+        stream_credit_before_consume = wire_has_window_update(*out, 1, static_cast<std::uint32_t>(frame_size));
+
+        slow_ec = co_await slow->read_head();
+        if (!slow_ec) {
+            auto [chunk_ec, chunk] = co_await slow->read_body();
+            slow_ec = chunk_ec;
+            first_chunk = chunk.data.size();
+        }
+        co_await corosio::delay(std::chrono::milliseconds{5});
+        stream_credit_after_consume = wire_has_window_update(*out, 1, static_cast<std::uint32_t>(first_chunk));
+        slow->close();
+        fast->close();
+        session->close();
+        context.stop();
+    };
+    http::capy::run_async(context.get_executor())(task());
+    context.run();
+
+    CHECK(slow_ec == http::Error{});
+    CHECK(fast_ec == http::Error{});
+    CHECK(fast_body == "fast");
+    CHECK(first_chunk == 16384);
+    CHECK(connection_credit);
+    CHECK_FALSE(stream_credit_before_consume);
+    CHECK(stream_credit_after_consume);
+}
+
+TEST_CASE("client: GOAWAY fails only streams above last-stream-id", "[review2026][h2][stream][multiplex]") {
+    simple_http::review_test::ScriptedStream scripted;
+    scripted.hold_reads->store(true);
+    auto feed = scripted.feed;
+
+    corosio::io_context context{1};
+    http::ClientConfig config;
+    auto session = std::make_shared<H2ClientSession>(
+        context, std::make_unique<http::capy::any_stream>(std::move(scripted)), config, "example.com", "http");
+    session->start();
+
+    http::Error keep_ec{};
+    http::Error drop_ec{};
+    http::Error new_ec{};
+    std::string keep_body;
+    auto task = [&]() -> http::Task {
+        auto keep = std::make_shared<H2SessionStreamTransport>(session, http::Method::Get, "/keep",
+                                                               http::StreamOptions{}, config, true);
+        auto drop = std::make_shared<H2SessionStreamTransport>(session, http::Method::Get, "/drop",
+                                                               http::StreamOptions{}, config, true);
+        if (const auto ec = co_await keep->start(context)) {
+            keep_ec = ec;
+            context.stop();
+            co_return;
+        }
+        if (const auto ec = co_await drop->start(context)) {
+            keep_ec = ec;
+            context.stop();
+            co_return;
+        }
+        std::string goaway;
+        h2::append_u32(goaway, 1); // last-stream-id: stream 1 may finish, stream 3 is refused
+        h2::append_u32(goaway, h2::H2_NO_ERROR);
+        std::string frames = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+        frames += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Goaway), 0, 0, goaway);
+        frames += mplex_response(1, 200, "keep");
+        *feed += frames;
+
+        drop_ec = co_await drop->read_head();
+        keep_ec = co_await keep->read_head();
+        if (!keep_ec) {
+            keep_body = co_await read_transport_all(keep, keep_ec);
+        }
+        auto fresh = std::make_shared<H2SessionStreamTransport>(session, http::Method::Get, "/new",
+                                                                http::StreamOptions{}, config, true);
+        new_ec = co_await fresh->start(context);
+        keep->close();
+        drop->close();
+        fresh->close();
+        session->close();
+        context.stop();
+    };
+    http::capy::run_async(context.get_executor())(task());
+    context.run();
+
+    CHECK(keep_ec == http::Error{});
+    CHECK(keep_body == "keep");
+    CHECK(drop_ec == std::make_error_code(std::errc::connection_reset));
+    CHECK(new_ec == std::make_error_code(std::errc::connection_reset));
+}
+
+TEST_CASE("client: TLS ALPN h2 streaming multiplexes and keep_alive=false stays dedicated",
+          "[review2026][h2][stream][multiplex][tls]") {
+    http::ServerConfig config;
+    config.listen = corosio::endpoint(corosio::ipv4_address::loopback(), 0);
+    http::TlsConfig tls;
+    tls.certificate_chain_file = "test/tls_certificates/server_cert.pem";
+    tls.private_key_file = "test/tls_certificates/server_key.pem";
+    tls.alpn_http2 = true;
+    config.tls = std::move(tls);
+    http::Server server{std::move(config)};
+    server.router().get("/data",
+                        [](http::Request &, http::Response &res) -> http::Task { co_await res.send("data-body"); });
+    server.router().get("/events", [](http::Request &, http::Response &res) -> http::Task {
+        res.content_type("text/event-stream");
+        co_await res.send("data: one\n\n");
+    });
+    REQUIRE(!server.start());
+    const std::string base = "https://127.0.0.1:" + std::to_string(server.port());
+
+    http::corosio::io_context ioc(1);
+    http::Error shared_ec{};
+    http::Error dedicated_ec{};
+    std::string first_body;
+    std::string dedicated_first_body;
+    std::string second_body;
+    std::string sse_data;
+    std::size_t shared_conns = 0;
+    std::size_t dedicated_conns = 0;
+    auto task = [&]() -> http::Task {
+        http::ClientConfig client_config;
+        client_config.verify_peer = false;
+        client_config.enable_http2 = true;
+        http::Client client(ioc, client_config);
+        http::StreamOptions options;
+        options.version = http::HttpVersionPolicy::Http2;
+        auto [ec1, first] = co_await client.open_stream(base + "/data", options);
+        if (ec1 || !first) {
+            shared_ec = ec1;
+            ioc.stop();
+            co_return;
+        }
+        (void)co_await first->finish();
+        auto [b1_ec, b1] = co_await first->read_all(4096);
+        shared_ec = b1_ec;
+        first_body = std::move(b1);
+        http::SseOptions sse_options;
+        sse_options.version = http::HttpVersionPolicy::Http2;
+        auto [sse_ec, sse] = co_await client.open_sse(base + "/events", sse_options);
+        if (shared_ec || sse_ec || !sse) {
+            shared_ec = shared_ec ? shared_ec : sse_ec;
+            ioc.stop();
+            co_return;
+        }
+        auto [ev_ec, ev] = co_await sse->read();
+        if (ev_ec || !ev.has_value()) {
+            shared_ec = ev_ec;
+            ioc.stop();
+            co_return;
+        }
+        sse_data = ev->data;
+        shared_conns = server.active_connections();
+
+        http::ClientConfig dedicated_config;
+        dedicated_config.verify_peer = false;
+        dedicated_config.enable_http2 = true;
+        dedicated_config.keep_alive = false;
+        http::Client dedicated(ioc, dedicated_config);
+        auto [d1_ec, d1] = co_await dedicated.open_stream(base + "/data", options);
+        if (d1_ec || !d1) {
+            dedicated_ec = d1_ec;
+            ioc.stop();
+            co_return;
+        }
+        (void)co_await d1->finish();
+        auto [db1_ec, db1] = co_await d1->read_all(4096);
+        dedicated_ec = db1_ec;
+        dedicated_first_body = std::move(db1);
+        auto [d2_ec, d2] = co_await dedicated.open_stream(base + "/data", options);
+        if (dedicated_ec || d2_ec || !d2) {
+            dedicated_ec = dedicated_ec ? dedicated_ec : d2_ec;
+            ioc.stop();
+            co_return;
+        }
+        (void)co_await d2->finish();
+        auto [db2_ec, db2] = co_await d2->read_all(4096);
+        if (db2_ec) {
+            dedicated_ec = db2_ec;
+        } else {
+            second_body = std::move(db2);
+        }
+        dedicated_conns = server.active_connections();
+        ioc.stop();
+    };
+    http::capy::run_async(ioc.get_executor())(task());
+    ioc.run();
+
+    CHECK(shared_ec == http::Error{});
+    CHECK(dedicated_ec == http::Error{});
+    CHECK(first_body == "data-body");
+    CHECK(dedicated_first_body == "data-body");
+    CHECK(second_body == "data-body");
+    CHECK(sse_data == "one");
+    CHECK(shared_conns == 1);    // the multiplexed client holds one connection
+    CHECK(dedicated_conns == 3); // shared + the two dedicated streams
+    server.stop();
+}
+
+TEST_CASE("client: shutdown fails active multiplexed streams and closes the session",
+          "[review2026][h2][stream][multiplex][shutdown]") {
+    http::ServerConfig config;
+    config.listen = corosio::endpoint(corosio::ipv4_address::loopback(), 0);
+    config.h2_only = true;
+    config.shutdown_grace = std::chrono::milliseconds{200};
+    http::Server server{std::move(config)};
+    server.router().post("/upload", [](http::Request &req, http::Response &res) -> http::Task {
+        auto [ec, body] = co_await req.body().read_all(1 << 20);
+        (void)body;
+        if (!ec) {
+            (void)co_await res.send("done");
+        }
+    });
+    server.router().get("/events", [](http::Request &, http::Response &res) -> http::Task {
+        res.content_type("text/event-stream");
+        if (co_await res.begin()) {
+            co_return;
+        }
+        for (int i = 0; i < 1000; ++i) {
+            if (co_await res.write("data: tick\n\n")) {
+                co_return;
+            }
+            co_await corosio::delay(std::chrono::milliseconds{10});
+        }
+        (void)co_await res.finish();
+    });
+    REQUIRE(!server.start());
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+
+    http::corosio::io_context ioc(1);
+    http::Error setup_ec{};
+    http::Error upload_ec{};
+    http::Error sse_ec{};
+    std::size_t conns_after = 1;
+    auto task = [&]() -> http::Task {
+        http::ClientConfig client_config;
+        client_config.enable_http2 = true;
+        http::Client client(ioc, client_config);
+        http::StreamOptions upload_options;
+        upload_options.method = http::Method::Post;
+        upload_options.version = http::HttpVersionPolicy::Http2;
+        auto [up_ec, upload] = co_await client.open_stream(base + "/upload", upload_options);
+        if (up_ec || !upload) {
+            setup_ec = up_ec;
+            ioc.stop();
+            co_return;
+        }
+        if (const auto ec = co_await upload->write("abc"); ec) {
+            setup_ec = ec;
+            ioc.stop();
+            co_return;
+        }
+        http::SseOptions sse_options;
+        sse_options.version = http::HttpVersionPolicy::Http2;
+        auto [ev_ec, sse] = co_await client.open_sse(base + "/events", sse_options);
+        if (ev_ec || !sse) {
+            setup_ec = ev_ec;
+            ioc.stop();
+            co_return;
+        }
+        auto [first_ec, first] = co_await sse->read();
+        if (first_ec || !first.has_value()) {
+            setup_ec = first_ec;
+            ioc.stop();
+            co_return;
+        }
+
+        client.shutdown();
+        upload_ec = co_await upload->write("x");
+        for (int i = 0; i < 100; ++i) {
+            auto [ec, event] = co_await sse->read();
+            (void)event;
+            if (ec) {
+                sse_ec = ec;
+                break;
+            }
+        }
+        // The streams must be released for the closed session to drop its socket.
+        upload.reset();
+        sse.reset();
+        co_await corosio::delay(std::chrono::milliseconds{200});
+        conns_after = server.active_connections();
+        ioc.stop();
+    };
+    http::capy::run_async(ioc.get_executor())(task());
+    ioc.run();
+
+    CHECK(setup_ec == http::Error{});
+    CHECK(upload_ec != http::Error{});
+    CHECK(sse_ec != http::Error{});
+    CHECK(conns_after == 0);
     server.stop();
 }
 

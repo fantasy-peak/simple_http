@@ -165,10 +165,13 @@ enum class BodyMode { none, fixed, chunked };
 // interrupts the pending timer wait.
 template <ByteStream Stream> class H1Timer {
   public:
+    // Each operation direction owns one reusable stop_source. Normal
+    // completions hand the same state to the next operation; only a timeout
+    // (which leaves the token permanently stopped) allocates a fresh one.
     struct Slot {
         Deadline deadline;
         std::uint64_t generation = 0;
-        std::stop_source *cancel_source = nullptr;
+        std::stop_source source;
         bool parked = false;
         bool aborted = false;
     };
@@ -186,14 +189,12 @@ template <ByteStream Stream> class H1Timer {
 
     void stop() noexcept { m_state->stop(); }
 
-    std::uint64_t park_read(Deadline deadline, std::stop_source *cancel_source = nullptr) {
-        return m_state->park(m_state->read, deadline, cancel_source);
-    }
+    std::uint64_t park_read(Deadline deadline) { return m_state->park(m_state->read, deadline); }
     void unpark_read() noexcept { m_state->unpark(m_state->read); }
-    std::uint64_t park_write(Deadline deadline, std::stop_source *cancel_source = nullptr) {
-        return m_state->park(m_state->write, deadline, cancel_source);
-    }
+    std::stop_source &read_source() noexcept { return m_state->read.source; }
+    std::uint64_t park_write(Deadline deadline) { return m_state->park(m_state->write, deadline); }
     void unpark_write() noexcept { m_state->unpark(m_state->write); }
+    std::stop_source &write_source() noexcept { return m_state->write.source; }
 
     void update_read_deadline(Deadline deadline) { m_state->update(m_state->read, deadline); }
     void update_write_deadline(Deadline deadline) { m_state->update(m_state->write, deadline); }
@@ -224,26 +225,12 @@ template <ByteStream Stream> class H1Timer {
             return best;
         }
 
-        void cancel_stream() noexcept {
-            if constexpr (requires { stream->cancel(); }) {
-                stream->cancel();
-            }
-        }
-
         void abort_due(std::chrono::steady_clock::time_point now) noexcept {
-            bool fallback_cancel = false;
             for (Slot *slot : {&read, &write}) {
                 if (slot->parked && slot->deadline.has_value() && !slot->aborted && *slot->deadline <= now) {
                     slot->aborted = true;
-                    if (slot->cancel_source != nullptr) {
-                        slot->cancel_source->request_stop();
-                    } else {
-                        fallback_cancel = true;
-                    }
+                    slot->source.request_stop();
                 }
-            }
-            if (fallback_cancel) {
-                cancel_stream();
             }
         }
 
@@ -265,11 +252,13 @@ template <ByteStream Stream> class H1Timer {
             }
         }
 
-        std::uint64_t park(Slot &slot, Deadline deadline, std::stop_source *cancel_source) {
+        std::uint64_t park(Slot &slot, Deadline deadline) {
+            if (slot.source.stop_requested()) {
+                slot.source = std::stop_source{};
+            }
             slot.deadline = deadline;
             slot.parked = true;
             slot.aborted = false;
-            slot.cancel_source = cancel_source;
             const std::uint64_t generation = ++slot.generation;
             request_update();
             return generation;
@@ -277,7 +266,6 @@ template <ByteStream Stream> class H1Timer {
 
         void unpark(Slot &slot) noexcept {
             slot.parked = false;
-            slot.cancel_source = nullptr;
             // Leave `aborted` readable by the caller's generation check; the
             // next park resets it.
         }
@@ -291,11 +279,7 @@ template <ByteStream Stream> class H1Timer {
             }
             if (expired(deadline)) {
                 slot.aborted = true;
-                if (slot.cancel_source != nullptr) {
-                    slot.cancel_source->request_stop();
-                } else {
-                    cancel_stream();
-                }
+                slot.source.request_stop();
                 return;
             }
             request_update();
@@ -433,6 +417,12 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
         }
         headers.erase(field::content_length);
         headers.erase(field::transfer_encoding);
+        // A handler may explicitly ask for the connection to close; honour it
+        // before the hop-by-hop Connection field is stripped.
+        if (headers.any_value(field::connection,
+                              [](std::string_view value) { return value_has_token(value, "close"); })) {
+            m_keep_alive = false;
+        }
         headers.erase(field::connection);
 
         std::string &out = m_head_buffer != nullptr ? *m_head_buffer : m_local_head;
@@ -702,13 +692,13 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
             }
             m_deadlines->write_byte_deadline = deadline_after(m_write_byte_timeout);
             const Deadline parked_deadline = earliest(m_deadlines->write, m_deadlines->write_byte_deadline);
-            std::stop_source op_source;
-            const std::uint64_t generation = timer->park_write(parked_deadline, &op_source);
+            const std::uint64_t generation = timer->park_write(parked_deadline);
             if (expired(parked_deadline)) {
                 timer->unpark_write();
                 co_return std::tuple<Error, std::size_t>{make_error_code(std::errc::timed_out), 0};
             }
-            auto [ec, written] = co_await detail::scoped_stop_operation{m_stream.write_some(buffers), op_source};
+            auto [ec, written] =
+                co_await detail::scoped_stop_operation{m_stream.write_some(buffers), timer->write_source()};
             timer->unpark_write();
             if (!ec) {
                 co_return std::tuple<Error, std::size_t>{ec, written};
@@ -933,10 +923,9 @@ template <ByteStream Stream> class H1BodyPump {
                 ec = read_ec;
                 n = read_n;
             } else {
-                std::stop_source op_source;
-                const std::uint64_t generation = timer->park_read(deadline, &op_source);
+                const std::uint64_t generation = timer->park_read(deadline);
                 auto [read_ec, read_n] = co_await detail::scoped_stop_operation{
-                    m_stream.read_some(capy::mutable_buffer(m_scratch, m_scratch_size)), op_source};
+                    m_stream.read_some(capy::mutable_buffer(m_scratch, m_scratch_size)), timer->read_source()};
                 timer->unpark_read();
                 if (read_ec) {
                     if (expired(m_deadlines->read) || timer->read_aborted(generation)) {
@@ -1680,10 +1669,10 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             } else if (detail::expired(deadline)) {
                 ec = make_error_code(std::errc::timed_out);
             } else {
-                std::stop_source op_source;
-                const std::uint64_t generation = deadline_timer->park_read(deadline, &op_source);
+                const std::uint64_t generation = deadline_timer->park_read(deadline);
                 auto [read_ec, read_n] = co_await detail::scoped_stop_operation{
-                    stream.read_some(capy::mutable_buffer(read_scratch.data(), head_want)), op_source};
+                    stream.read_some(capy::mutable_buffer(read_scratch.data(), head_want)),
+                    deadline_timer->read_source()};
                 deadline_timer->unpark_read();
                 if (read_ec && !detail::expired(deadline) && !deadline_timer->read_aborted(generation)) {
                     if (read_ec == std::errc::operation_canceled && deadline_timer->read_generation() != generation) {
