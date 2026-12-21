@@ -1,0 +1,96 @@
+name: ci
+
+on:
+  push:
+    branches: ["main", "test", "dev"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The runners have fewer cores than the development box; keep xmake from
+  # oversubscribing and OOMing while the package graph compiles.
+  XMAKE_JOBS: "4"
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      # Reclaim the preinstalled toolchains the runner does not need. Building
+      # Boost.Corosio, OpenSSL 4, ngtcp2 and nghttp3 from source needs the
+      # space.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake git pkg-config autoconf automake \
+            libtool perl zip unzip
+
+      # The differential runners build their Go probes and reference servers
+      # from test/diff/go.mod.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: test/diff/go.mod
+          cache-dependency-path: test/diff/go.sum
+
+      # OpenAPI verification uses httpx/jsonschema/brotli; the HTTP/3 server
+      # e2e and the h3raw probe use aioquic. test/run.py picks up
+      # test/.venv/bin/python automatically when it exists.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: test/requirements.txt
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m venv test/.venv
+          test/.venv/bin/pip install --disable-pip-version-check \
+            -r test/requirements.txt
+
+      - name: Check header field literals
+        run: python3 test/lint_field_literals.py
+
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+
+      # xmake builds corosio/OpenSSL/ngtcp2/nghttp3 from source; the package
+      # cache is the difference between a 10-minute and a 40-minute job.
+      - name: Cache xmake packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.xmake
+            build
+          key: xmake-${{ runner.os }}-${{ hashFiles('xmake.lua', 'xmake-repo/packages/c/**') }}
+          restore-keys: |
+            xmake-${{ runner.os }}-
+
+      - name: Configure
+        run: xmake f -y -m release
+
+      # Core self-contained suites. openapi/client-diff/server-diff/0rtt/
+      # concurrency are available through test/run.sh but are run manually or
+      # in dedicated jobs; the external conformance/stress lanes need
+      # h2spec/h3spec/Autobahn/h2load-with-HTTP3.
+      - name: Core suites
+        run: test/run.sh --suites unit,e2e --jobs "$XMAKE_JOBS" --parallel 1
+
+      # Deterministic ASan/UBSan mutation smoke, not a coverage-guided
+      # libFuzzer campaign. The external conformance/stress lanes stay out.
+      - name: Parser fuzz smoke (ASan/UBSan)
+        run: test/fuzz/run.sh --jobs "$XMAKE_JOBS"

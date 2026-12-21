@@ -1,0 +1,1049 @@
+# AGENTS.md — simple_http 工程说明
+
+面向参与本工程的 AI / 协作者的工程说明。内容以当前源码、构建脚本和测试为准。
+头文件注释、README 或本文与代码冲突时以代码为准，并顺手修正文档。
+
+- 最后核对：2026-12-12
+- 版本：`0.9.2`（`include/simple_http/core/version.h`）
+
+---
+
+## 1. 工程真实形态
+
+| 项 | 当前值 |
+|---|---|
+| 版本 | `0.9.2` |
+| 形态 | 纯头文件；`include/` 下没有 `.cpp` |
+| 入口头 | `#include <simple_http.h>` |
+| 最低标准 | C++23 |
+| 异步模型 | 原生协程：`capy::task<T>`，没有 completion token |
+| I/O | Boost.Corosio reactor（`corosio::io_context` / `tcp_socket` / `openssl_stream`） |
+| 错误模型 | `std::error_code`（`simple_http::Error`）；`Result<T...> = capy::results<T...>` |
+| 依赖 | Boost.Corosio + Boost.Capy、OpenSSL、zlib、brotli；glaze（JSON/OpenAPI/JWT）；HTTP/3 需 ngtcp2 + nghttp3 |
+| 构建 | xmake（主构建，`simple_http` 为 static 目标）或 CMake（INTERFACE 目标） |
+| 许可 | MIT |
+
+历史背景：本工程曾是基于 Asio + completion token 的 C++17 实现。迁移已完成，
+旧头文件、旧单测和旧驱动都不在构建中；`test/unit.retired/` 仅供对照。
+**不要**再引入 Asio、`asio::awaitable`、`SIMPLE_HTTP_USE_STANDALONE_ASIO` 或
+token API。
+
+### 1.1 异步 API 约定
+
+- 每个异步操作返回 `capy::task<T>`，调用方用 `co_await`；没有回调/token 重载。
+- 失败用 `std::error_code` 表达。多返回值使用 `Result<T>` / `Result<T, U>`，
+  结构化绑定得到 `(ec, value...)`。
+- 组合操作直接写协程；不要自定义线程池或手写 `io_context::run` 桥接。
+- 库内部不以异常做控制流。handler 抛出 `std::exception` 时由分发层转成 500 /
+  关闭连接；客户端失败不抛异常。
+- 同步可失败 API 返回 `Error`；启动期配置错误（TLS 材料等）可能抛
+  `std::runtime_error`。
+
+### 1.2 协议矩阵
+
+| 能力 | 服务端 | 客户端 |
+|---|---|---|
+| HTTP/1.0 | 支持 | —（客户端只发 1.1） |
+| HTTP/1.1 | 支持 | 支持 |
+| HTTP/2 over TLS | 支持（ALPN） | 支持（ALPN） |
+| h2c Upgrade | 支持 | 支持（`HttpVersionPolicy::Http2Upgrade`，仅明文，请求体需预先就绪） |
+| h2c prior knowledge | 支持 | 支持（`HttpVersionPolicy::Http2`，明文） |
+| HTTP/3 over QUIC | 可选（`SIMPLE_HTTP_ENABLE_HTTP3`，Linux） | 可选，显式 `HttpVersionPolicy::Http3` |
+| HTTP/3 0-RTT | 支持 | 支持（`get_zero_rtt` / `head_zero_rtt` / `allow_zero_rtt`，仅 GET/HEAD） |
+| WebSocket over HTTP/1.1 | 支持 | 支持 |
+| WebSocket over HTTP/2（RFC 8441） | 支持 | 未实现 |
+| WebSocket over HTTP/3 | 未实现 | 未实现 |
+| SSE | `sse_writer.h` 服务端 helper | `SseStream`（h1/h2） |
+| HTTP/1.1 连接复用 | 支持（keep-alive；HTTP/1.1 默认） | 支持（默认开，空闲连接池） |
+| HTTP/2 持久多流会话 | 支持（单连接并发多流） | 支持（每 key 一个持久会话） |
+| UNIX domain socket | 未实现 | — |
+| HTTP/2 / HTTP/3 server push | 未实现 | 不支持（客户端禁用 push） |
+
+> `—` 表示该方向不适用；连接复用和多流是双向能力。
+
+### 1.3 当前不存在的能力与易误判点
+
+- 没有 `HttpClient` 类、`Client::async_*` 或 token API；客户端入口是
+  `client.get(url).send()` / `client.post(...)` / `client.open_websocket(...)`。
+- 没有 `router.ws` / `Server::ws_route` / `WsHandler`；WebSocket 升级是普通
+  路由 + `WebSocketUpgrade`（`websocket_upgrade.h`），反代用
+  `make_websocket_reverse_proxy` helper。
+- `Response` **没有** `redirect()`；重定向写成
+  `res.status(302).header("location", "/new")`。
+- `middleware::conditionals` **不是**中间件；条件请求由 handler 调用
+  `maybe_not_modified(req, res, etag, last_modified)` 处理。
+- `WebSocket` 没有 `enable_write_compression` / `set_compression_level`；
+  压缩由 `WebSocketOptions::deflate` 与握手协商决定。
+- 没有 HTTP/2 / HTTP/3 server push。
+- HTTP/3 服务端没有 WebSocket、请求 trailers、`Expect: 100-continue`；
+  客户端 h3 没有代理、请求 trailers、1xx。
+- 客户端复用连接：HTTP/1.1 每条连接由常驻 reader/writer/timer 协程驱动
+  （对标 Go `persistConn`），reader 始终停在 socket 读上。空闲连接按
+  `(scheme, authority, proxy)` 分桶（默认每桶 2 条空闲、90s 超时、全局
+  100 条 LRU），`Connection: close`、EOF 或非自描述 framing 时不再复用。
+  传输错误保留一次安全重试（幂等，或 0 字节写出）。HTTP/2 每个 key 一个持久
+  会话，一条连接并发多流；GOAWAY/EOF 后新请求重建会话。h3 只缓存会话票据
+  （按 origin、单次使用）。
+- 服务端没有 UNIX-domain listener。
+
+---
+
+## 2. 目录结构
+
+```
+include/
+  simple_http.h                     伞形头
+  simple_http/
+    server.h                        服务端门面 + ServerConfig/监听
+    client.h                        Client / RequestBuilder / ClientResponse
+    no_glaze.h                         无 glaze 聚合头（server + client + 路由/中间件）
+    proto.h                         core + proto 聚合头
+    body.h  request.h  response.h  websocket.h
+    router.h  extract.h  validation.h
+    client_errors.h  client_stream.h
+    websocket_upgrade.h  websocket_reverse_proxy.h  websocket_reverse_proxy_target.h
+    jwks.h  jwks_fetch.h  file_response.h  upload.h
+    multipart.h  multipart_stream.h  params.h  json.h  error_body.h  typed_handler.h  json_handler.h
+    openapi.h  openapi_doc.h  http_reverse_proxy.h  sse.h  sse_writer.h
+    app_state.h  core/async_types.h
+    middleware.h                    非 glaze 中间件聚合头 + maybe_not_modified
+    middleware/                     每个中间件一个头（access_log/request_id/session/…）
+    middleware/detail/              共享 helper（path/chain/context）
+    client/                         multipart_stream（客户端流式上传）
+    core/                           协议无关基础设施（limits/url_*/logging/压缩）
+    detail/                         内部实现（会话、h3 客户端、sink、字节队列）
+    proto/                          Headers、WebSocket 帧、deflate 等值类型
+    engine/h1/  engine/h2/  engine/h3/   解析器与协议引擎
+    quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（宏门控）
+test/
+  support/ws_test_support.h         测试用 router.ws 兼容包装
+  unit/                             Catch2 单测（681 个 TEST_CASE）
+  unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
+  e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/…）
+  manual/                           手工联网冒烟（真实站点客户端测试，不在 CI）
+  fixtures/conformance_server.cpp   外部合规/压力夹具
+  diff/client/  diff/server/  diff/openapi/   差分与 OAS 契约
+  external/conformance/  external/stress/      h2spec/h1spec/h3spec/Autobahn/h2load/k6
+  sanitizer/  fuzz/  tls_certificates/
+  run.py / run.sh / sanitize.py / coverage.sh
+```
+
+`build-*`、`.cache/`、`include.bak/`、`v2ray-cpp/`、`repro/`、`bench/`、`bin/`
+不是公共接口，不要据此写文档或改代码。
+
+`REVIEW_FINDINGS.md` 是审查发现与修复状态的跟踪表。**每修复一项，更新对应行
+的状态、修复记录和文末变更记录。**
+
+### 2.1 编译开销
+
+- 伞形头会拉入 glaze（JSON/OpenAPI/JWT）；不需要 typed JSON 时用 `no_glaze.h`，
+  只用一个方向时用 `server.h` / `client.h`。
+- `core/async_types.h` 只提供 capy/corosio 别名、`Task`、`Error`、`Result`、`ByteStream`，
+  不转出 corosio 伞形头；用到 `corosio::*` 的头必须显式包含具体的
+  `boost/corosio/...`。
+- 中间件在 `middleware/` 下按依赖簇独立成头。`middleware.h` 聚合全部非 glaze
+  中间件；glaze 门控的 JWT 单独放在 `middleware/jwt.h`，所以 `no_glaze.h` 包含
+  `middleware.h` 也不会拉入 glaze。`server.h` 只为 `Server::cors()` 依赖
+  `middleware/cors.h`，不再间接拉入 zlib/brotli 与其他中间件。
+- `proto.h` 不包含 `core/glaze_support.h`：该头会拉 `<glaze/glaze.hpp>`，而
+  proto 的值类型不需要它。需要 `SIMPLE_HTTP_HAS_GLAZE` 时显式包含。
+- `typed_handler.h` 不依赖 glaze；`JsonResult<T>` 与 `make_json_handler<T>` 在
+  `json_handler.h`，受 `SIMPLE_HTTP_HAS_GLAZE` 门控。`no_glaze.h` 只包含前者，
+  因此不会因 typed handler 拉入 glaze。
+- `detail/` 是内部实现，公共头可以包含，用户代码不应直接包含。
+
+---
+
+## 3. 架构与硬约束
+
+### 3.1 分层
+
+```
+server.h / client.h / router / middleware / extract
+        ↓ Request / Response / Body
+proto（版本无关模型）
+        ↓ ResponseSink
+engine（h1 / h2 / h3）
+        ↓ corosio 字节流（tcp_socket / openssl_stream / QUIC）
+```
+
+- 上层不得出现协议版本分支；版本差异放在 `engine/` 或具体的 `ResponseSink`。
+- 服务端只通过 `ByteStream` 概念读写字节；客户端同理。
+- handler、中间件、提取器对 HTTP 版本透明。
+- 协议内部实现用 `simple_http::h1` / `h2` / `h3`，QUIC 传输用
+  `simple_http::quic`。
+
+### 3.2 并发模型 A（必须遵守）
+
+- `ServerConfig::worker_threads` 个单线程 `corosio::io_context`，每个 worker
+  一个 acceptor，用 `SO_REUSEPORT` 共享端口；连接不会跨 worker 迁移。
+- 连接上的引擎、sink、handler、`Body`、`Response`、`WebSocket` 全部只在
+  该连接的 executor 上执行。
+- handler 中的对象都是 **owner-thread only**：`Request`、`Body`、`Response`、
+  `WebSocket`、中间件/提取/会话对象都不能跨线程调用；`Request::cancel()` 同样
+  只能在请求所属 executor 上调用。
+- 需要换线程时显式把工作投递到目标 executor（例如
+  `capy::run_async(target.get_executor())(task())`），完成后再回到连接 executor；
+  不要依赖库内 hop。
+- `Client(io_context&, ClientConfig)` 绑定该 context：所有请求与后续
+  `ClientStream` / `SseStream` / WebSocket 操作都必须在这一线程上调用。
+- `Client::shutdown()` 关闭池化连接和持久会话；调用时 io_context 应仍在运行，
+  以便常驻协程退出。`Client` 不拥有 `io_context`。
+- 刻意的跨连接共享只有 handler 层：`RateLimiter` 的分桶锁、日志 sink 的原子
+  替换、`Server` 的计数/lifecycle、`MemorySessionStore`/`CookieJar` 的内部锁。
+
+### 3.3 反压与上限
+
+- h1 请求体是 pull 模式：handler 不读，socket 就不读。
+- h2 请求体按流停放：某条流队列满只暂停该流；`END_STREAM` 记
+  `finish_pending`，排空后再结束 body。
+- h2 响应输出有本地出站高/低水位预算（生产者在高水位等待）、writer
+  `write_byte_timeout` 与 compaction；h3 用未 ACK 的 `out_bytes` 反压。
+- WebSocket 的入站数据在 h2 走按帧计数的有界 `ByteQueue`；h1 是 pull 读。
+- 所有入口都有上限：`H1Limits`/`H2Limits`/`H3Limits` 的 header/body、
+  SSE 行长、multipart part、WebSocket 消息大小。
+
+### 3.4 生命周期与所有权
+
+- 会话对象用 `shared_ptr` 持有；写循环/读循环与连接同生命周期。
+- `Server` 拥有 worker context 与 acceptor；`stop()` 先等待
+  `shutdown_grace` 内进入 handler 的请求，再关闭连接并停止 context。
+- `Server` 成员声明顺序是契约：`m_workers`（io_context）最后析构，`m_router`、
+  `m_listeners`、`m_runtime` 在 context 销毁期间仍存活（`server.h` 尾部注释）。
+- 异步任务捕获 `shared_ptr` 或 `this` 时，必须保证对象活到任务结束；
+  `Server`/`Client` 的拆解顺序由调用方保证。不要在 handler 线程上销毁
+  `Server`（见 `REVIEW_FINDINGS.md` 的 SRV-01）。
+- `capy::task` 的 lambda 协程闭包不能短于协程；需要跨挂起时用具名协程或持有
+  闭包对象。
+- `capy::any_stream` 按值构造会接管底层流；按指针构造只是引用，被指向的流
+  必须活得更久（`WebSocket`、`ClientStream`、`SseStream` 都按值接管）。
+
+### 3.5 错误处理
+
+- 同步可失败 API 返回 `Error`；异步失败通过 `Result<T>` 的 `ec`。
+- 协议错误按版本返回 400 / RST_STREAM / GOAWAY / h3 reset；过大请求头 431、
+  过大请求体 413。
+- handler 抛异常：未开始响应 → 500；已开始 → 关闭连接。
+- 客户端失败从不抛异常；连接/超时错误用 `std::errc` 或
+  `ClientErrc`（`is_client_error(ec, ...)`）。
+
+### 3.6 日志
+
+- `LogSink`（`enabled` + `log`）、`LogRecord`（level/category/source/message/attrs）。
+- `set_log_sink` 原子替换；`make_stdout_sink` / `make_stderr_sink`。
+- 编译开关：`SIMPLE_HTTP_ENABLE_LOG`（默认 1）、`SIMPLE_HTTP_LOG_ACTIVE_LEVEL`。
+- `middleware::access_log()` 输出结构化字段。
+
+---
+
+## 4. 公共 API 速查
+
+### 4.1 Server
+
+```cpp
+ServerConfig cfg;
+cfg.listen = corosio::endpoint(corosio::ipv4_address::any(), 7788);
+cfg.worker_threads = 4;
+cfg.io_backend = IoBackend::Epoll; // 或 IoBackend::Uring
+cfg.thread_pool_size = 1;          // 每 worker 的阻塞 I/O 线程池（文件/DNS）
+cfg.h2c = true;                    // 嗅探 h2 preface（明文）
+cfg.h2_only = false;               // true: 纯 h2 端口
+cfg.max_connections = 0;           // 0 = 不限
+cfg.shutdown_grace = std::chrono::milliseconds{5000};
+cfg.tls = TlsConfig{...};          // 可选
+cfg.listeners.push_back(TcpListenerConfig{...});  // 多监听
+
+Server server{cfg};
+server.router().get("/hello", handler);
+server.router().use(middleware);
+if (auto ec = server.start()) { /* ... */ }
+server.stop();
+```
+
+- `Server::start()` 自己启动 worker 线程；没有 `run()`/`join()`。
+- 观测：`port()`、`quic_port()`、`active_connections()`、`active_requests()`。
+- 多监听用 `cfg.listeners` 或 `server.listen(TcpListenerConfig{...})`；每个
+  listener 可带自己的 `H1Limits`/`H2Limits`/TLS/ALPN/`socket_setup`/
+  `listener_setup`。
+- `PlaintextProtocols::{Http1, Http2, Both, Http1WithH2cUpgrade}` 选择明文策略。
+- `cfg.io_backend` 选择 worker 的 corosio 后端：`IoBackend::Epoll`（默认）或
+  `IoBackend::Uring`。可用性直接使用 corosio 的 `BOOST_COROSIO_HAS_EPOLL` /
+  `BOOST_COROSIO_HAS_URING`；未编入时 `start()` 返回
+  `operation_not_supported`，运行时初始化失败则返回 `io_context` 的错误。
+- HTTP/3：`cfg.quic.enable = true; cfg.quic.port = p; cfg.quic.tls = ...;`
+  （仅 `SIMPLE_HTTP_ENABLE_HTTP3`，Linux）。
+- 路由配置应在 `start()` 前完成；启动后修改路由不受支持（见
+  `REVIEW_FINDINGS.md` 的 SRV-02）。
+
+### 4.2 Handler / Middleware / Router
+
+```cpp
+using Handler    = std::function<capy::task<void>(Request &, Response &)>;
+using Next       = std::function<capy::task<void>()>;
+using Middleware = std::function<capy::task<void>(Request &, Response &, Next)>;
+
+router.get("/x", [](Request &req, Response &res) -> capy::task<> {
+    res.status(200).content_type("text/plain");
+    co_await res.send("ok");
+});
+router.use(middleware::access_log());
+router.route(Method::Post, "/items", {middleware::jwt(cfg)}, handler);
+router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
+```
+
+- `route(method, pattern, handler[, doc])`、`route(method, pattern, {mw...}, handler)`、
+  `route({methods...}, pattern, handler)`；
+  `route_regex(method|{methods...}, pattern, [{mw...},] handler)`。正则路由在
+  exact/template 之后、http_reverse_proxy 之前按注册顺序匹配；非法正则在注册期抛
+  `std::runtime_error`。
+- 其他路由入口：`route_regex` / `http_reverse_proxy` / `http_reverse_proxy_regex` /
+  `static_files` / `fallback` / `host` / `group` / `use`。
+- `use()` 按注册顺序嵌套；`Next` 调用剩余链。
+- `{name}` 匹配非空段，末尾 `{*rest}` 捕获剩余路径；GET 隐含 HEAD；
+  方法不符（含 `OPTIONS`）返回 405 + `Allow`（与 net/http 一致，不自动
+  应答 OPTIONS）；`OPTIONS *` 作用于整个服务器，在路由和中间件之前直接返回 200。
+- 内置中间件（`simple_http::middleware`）：`access_log`、`request_id`、
+  `recovery`、`timeout`、`basic_auth`、`real_ip`、`clean_path`、
+  `strip_prefix`、`redirect_slashes`、`secure_headers`、`cors`
+  （或 `server.cors(cfg)`）、`compression`、`request_decompression`、`rate_limit`、
+  `session`、`csrf`、`etag`、`jwt`、`require_scope`、`require_role`。
+- `middleware::cors` 语义对齐 rs/cors：默认 `allow_methods={GET,POST,HEAD}`、
+  `allow_headers={accept,content-type,x-requested-with}`；preflight 对 Origin、
+  method、headers 全有或全无校验，回显请求的 method/headers；`allow_origin_fn`
+  替代 `allow_origins`；`expose_headers` 规范化大小写；`max_age<0` 发 `0`；
+  支持 `options_passthrough`/`options_success_status`/`allow_private_network`。
+  唯一保留的偏差：空 allowlist 或含 `*` 的 allowlist 与 credentials 同时使用
+  时一律 fail-closed（rs/cors 会发 `*` + credentials，浏览器不允许；镜像任意
+  Origin 则会放开所有站点的凭据请求）。
+- `middleware::csrf`：double-submit，另做 gorilla/csrf 式 Origin/Referer 校验
+  （`trusted_origins`）；明文请求跳过 Referer 要求；仍只读 header、不读表单。
+- `middleware::jwt`：按 RFC 6750 发 challenge——缺凭据/错误 scheme 只发
+  `Bearer`，无效 token 发 `error="invalid_token"`，权限不足 403 +
+  `error="insufficient_scope"`。
+- `middleware::session`：在响应头发出前落库，客户端看到响应时即可读到会话；
+  流式响应开始后再改会话只能尽力保存。
+- WS 升级是普通路由 + `WebSocketUpgrade`：h1 方法为 `Get`，h2 extended
+  CONNECT 为 `Connect`，两者都置 `req.is_websocket()`。路由应显式注册
+  `{Method::Get, Method::Connect}`；普通 GET 由 handler 自行回 426。
+- WS 升级和普通路由一样先运行 `use()` / group 中间件；中间件可以用普通
+  `Response` 短路拒绝（401/403/429），未短路才写 101/200。需要区分升级请求时
+  用 `req.is_websocket()`（h1/h2 通用）。
+- 成功升级的 101 / h2 200 头由引擎生成；中间件在成功路径上设置的普通响应头
+  不会合并进去（与 gorilla Upgrader 一致）。
+- Origin 校验用 `WebSocketUpgradeOptions::check_origin`（默认 gorilla 同源，
+  无 Origin 放行）；没有 `middleware::ws_origin`。
+- 条件响应：handler 调用 `maybe_not_modified(req, res, etag, last_modified)`
+  并在返回 true 时跳过 body。
+
+### 4.3 提取与校验
+
+```cpp
+server.router().route(Method::Post, "/users/{id}",
+    extract<Path<UserParams>, Valid<Json<CreateUser>>>(
+        [](const UserParams &p, CreateUser in, Request &, Response &res)
+            -> capy::task<> { ... }));
+```
+
+- 提取值按模板参数顺序排在 `Request &` / `Response &` 之前。
+- 同一次提取最多一个 body extractor（`Json` / `Form`）。
+- 提取器：`Path` / `Query` / `Json` / `Form` / `State` / `Header<T, "Name">` /
+  `Cookie<T, "name">` / `Valid<E>`。
+- `Path` / `Query` / `Json` / `Form` 需要 glaze（C++23）。`Path<T>` 的值来自
+  路由捕获的原始路径段，不做百分号解码；需要解码时应用自行处理。
+- `Validator<T>` 提供 `static ValidationResult validate(const T&)`；
+  `ValidationResult` 有 `.errors`、`has_value()`、`operator bool`。
+- `req.set_request_state<T>(...)` / `get_request_state<T>()` / `app_state<T>()`；state 用
+  `shared_ptr`，按类型键 last-set-wins。
+
+### 4.4 Request / Body / Response
+
+```cpp
+req.method(); method_token(); version(); target(); path(); query();
+req.header("host"); headers(); trailers(); cookie("sid"); peer();
+req.path_param("id"); path_params(); body(); io_context(); stop_token();
+req.cancel(); req.cancelled(); is_websocket(); used_zero_rtt(); app_state<T>();
+req.set_target(...); req.set_path(...); req.set_peer(...);
+```
+
+- `Body::read()` → `Result<ReadResult>`；`read_all()` → `Result<std::string>`。
+  `ReadResult{data, eof}` 区分 EOF 与空 chunk。
+- 取消：`Request::cancel()` 是幂等的，只能在请求所属 executor 上调用；它在
+  当前线程同步设置 stop token 并内联执行会话的 transport cancel action，跨线程
+  取消需先投递到该 executor。`stop_token()` 用于绑定内层操作。
+
+```cpp
+res.status(200).content_type("text/plain");
+co_await res.send("hello");          // 一次性
+co_await res.begin();                // 流式
+co_await res.write("chunk");
+co_await res.finish("last");
+res.header("x", "y"); res.trailer("grpc-status", "0");
+res.replace_header("etag", "\"v1\"");
+res.status(302).header("location", "/new");
+```
+
+- 一个响应只能发一次头；`status()` 只接受 100..599。
+- `send()` 自动补 Date/Server/Content-Type，并剥离 hop-by-hop。
+- trailer 需要流式 framing；HTTP/1.0 不支持时保持 Content-Length 并丢弃。
+- HEAD 用 `send_head_only(content_length)`；普通 `send()` 也会按 HEAD 语义
+  省略 body。
+- `res.set_read_deadline(...)` / `res.set_write_deadline(...)` /
+  `res.set_deadline(...)` 对应 Go `ResponseController`；参数是
+  `simple_http::Deadline`（`std::optional<steady_clock::time_point>`），
+  `std::nullopt` 清除。h1/h2/h3 sink 都实现；h1 的过去时间会通过 transport
+  `cancel()` 中止已阻塞的读写。
+- SSE 服务端 helper：`sse_writer.h` 的 `async_sse_begin` / `async_sse_event` /
+  `async_sse_comment` / `async_sse_finish`。
+
+### 4.5 WebSocket
+
+```cpp
+server.router().route({Method::Get, Method::Connect}, "/chat",
+    [](Request &req, Response &res) -> capy::task<> {
+        if (!req.is_websocket()) {
+            co_await res.status(426).header("upgrade", "websocket").send("expected websocket\n");
+            co_return;
+        }
+        auto [ec, ws] = co_await WebSocketUpgrade::accept(req, res);
+        if (ec) co_return;
+        for (;;) {
+            auto [read_ec, msg] = co_await ws->read();
+            if (read_ec || !msg) break;
+            if (co_await ws->write_text(msg->data)) break;
+        }
+    });
+```
+
+- `read()` → `Result<std::optional<WebSocketMessage>>`；自动重组分片、Ping→Pong、
+  文本增量 UTF-8 校验、Close 处理。同一 `WebSocket` 上并发 `read()` 不受支持。
+- `write_text` / `write_binary` 按值收 payload；`write_binary_view` 借用 payload
+  （调用方保证活到 task 完成），服务端无 mask/无压缩时用 header+payload 的
+  scatter-gather 写，不拷贝 payload；`close(code, reason)`。
+- `WebSocketOptions::read_timeout` / `write_timeout`（默认均为 30s，<= 0 禁用）
+  分别独立约束读/写，两者不回退。服务端分别从
+  `H1Limits/H2Limits::websocket_read_timeout` / `websocket_write_timeout`
+  注入；HTTP 的绝对 deadline 不会跨过升级泄漏到 WS。`read(timeout)`、
+  `write_text/write_binary/write_binary_view(..., timeout)` 可在单次调用覆盖
+  （<= 0 为该次禁用）；无参版本使用 options 默认。
+- 握手超时独立于帧超时。客户端 `WebSocketOptions::handshake_timeout`
+  默认 45s（对齐 gorilla `DefaultDialer`），覆盖写 upgrade 请求 + 读 101，
+  不含 dial/TLS；服务端用 `H1Limits/H2Limits::websocket_handshake_timeout`：
+  正值给升级响应一个**新的**绝对写 deadline（对齐 gorilla
+  `Upgrader.HandshakeTimeout`），0/负值表示无 deadline（net/http `Hijack`
+  会清空 HTTP deadline，gorilla 默认 0 不设 deadline）。101/200 写不受请求
+  `write_timeout` / `write_byte_timeout` 约束。升级成功后清除 HTTP deadline，
+  帧阶段只使用 `websocket_*_timeout`。
+- `WebSocketUpgrade::prepare` 只校验不写 wire（key/version/Origin/`:protocol`）；
+  `PreparedUpgrade::accept` 写 101/200 返回 `WebSocket`，`accept_tunnel` 返回
+  字节透明的 `TunnelStream`。反代用 `make_websocket_reverse_proxy(target)`（返回普通 `Handler`）。
+- 服务端支持 h1 Upgrade 与 h2 extended CONNECT；h3 不支持。
+- permessage-deflate 由 `H1Limits::websocket_compression` / `H2Limits::websocket_compression`
+  开启；客户端用 `open_websocket(url, WebSocketOptions{.deflate.enabled = true})` 协商。
+  与 gorilla 一致：offer 同时带 `server_no_context_takeover` 和
+  `client_no_context_takeover`；服务端回了 permessage-deflate 但缺少任一参数
+  则握手失败，未回该扩展则按未压缩继续。
+
+### 4.6 Client
+
+```cpp
+corosio::io_context ioc{1};
+ClientConfig cfg;
+cfg.default_version = HttpVersionPolicy::Http11;
+Client client{ioc, cfg};
+
+auto [ec, r] = co_await client.get(url).send();
+auto [ec2, r2] = co_await client.post(url).content_type("application/json")
+                                     .body(json).bearer_auth(token).send();
+auto [ws_ec, ws] = co_await client.open_websocket("wss://host/chat");
+WebSocketOptions ws_options;
+ws_options.deflate.enabled = true;
+auto [z_ec, zws] = co_await client.open_websocket("wss://host/chat", ws_options);
+auto [sse_ec, sse] = co_await client.open_sse(url);
+auto [st_ec, stream] = co_await client.open_stream(url, StreamOptions{});
+```
+
+- `ClientConfig`：`verify_peer`、`ca_file`、`certificate_chain_file`、
+  `private_key_file`、`max_redirects`、`enable_http2`、`default_version`、
+  `auto_decompress`、`accept_encodings`、`cookies`、`retry_statuses`、
+  `max_retries`、`retry_non_idempotent`、`retry_initial_backoff`、
+  `request_timeout`、`response_header_timeout`、`expect_continue_timeout`、
+  `read_idle_timeout`、`ping_timeout`、`write_byte_timeout`、
+  `connect_timeout`、`tls_handshake_timeout`、
+  `max_header_bytes`、`max_body_bytes`、`tcp_no_delay`、`tcp_keep_alive`、
+  `keep_alive`、`max_idle_connections_per_host`、`max_idle_connections`、
+  `max_connections_per_host`、`idle_connection_timeout`、`proxy`、`no_proxy`、
+  `resolve`、`quic_max_udp_payload_size`、`h3_enable_zero_rtt`。
+- 空闲连接按 `(scheme, authority, proxy)` 分桶，LIFO 取用、独占；超过
+  `max_connections_per_host` 时 FIFO 等待。HTTP/2 每个 key 一个持久会话，
+  请求在会话上并发开流。`Client` 绑定单个 executor，池与会话不做线程同步。
+- `RequestBuilder`：`header`、`content_type`、`basic_auth`、`bearer_auth`、
+  `body`、`max_body_bytes`、`max_redirects`、`timeout`、`version`、`allow_zero_rtt`、`send`。
+- `send()` 返回 `Result<ClientResponse>`；自动跟随重定向、Cookie、状态码重试、
+  自动解压（默认只 gzip）。没有 `.json(...)`。响应头已解析、body 读取失败时
+  `ec` 与 `ClientResponse` 同时返回（`status`/`headers` 有效，`body` 可能不完整，
+  与 Go 的 `resp` + `Body.Read` 错误一致）；`status == 0` 表示头未到达。
+- `ClientResponse`：`status`、`version`、`headers`、`body`、`uncompressed`、
+  `used_zero_rtt`、`ok()`、`header()`。
+- 流式入口：`open_stream` → `ClientStream`（`write` / `finish` /
+  `finish_trailers` / `read_head` / `read` / `read_all` / `trailers`）；
+  `open_sse` → `SseStream`（`read` → `SseEvent`）；`open_websocket`。
+- `open_stream` / `open_sse` 支持 HTTP/1.1 与 HTTP/2：`StreamOptions::version` /
+  `SseOptions::version`（`Http11` / `Http2` / `Auto`）。`Auto` 在 TLS 用 ALPN
+  （h2 失败回退 h1），明文在 `enable_http2` 时用 h2 prior knowledge。h2 流式
+  每个请求一条专用连接（不复用多流），请求体按 DATA 帧流控发送，响应
+  head/DATA/trailers 增量读取；`Http3` / `Http2Upgrade` 对流式返回
+  `operation_not_supported`。h2 流式的解压与上限语义和 h1 一致：
+  `ClientConfig::max_body_bytes` 不是流生命周期的累计上限，
+  `StreamOptions::max_body_bytes` 只约束解码后的 body，SSE 不设累计上限。
+  `response_header_timeout` 是响应头预算，h1 与 h2 流式都生效（对齐
+  `http.Transport.ResponseHeaderTimeout`）；`ClientConfig::request_timeout`
+  也作为响应头预算的一部分，两者取较小的正值。响应头预算从请求体写完起算，
+  不覆盖 `expect_continue_timeout` 的等待；连接与 TLS 仍由
+  `connect_timeout` / `tls_handshake_timeout` 约束。需要覆盖整个流（含 body）
+  时用 `StreamOptions::request_timeout` / `SseOptions::request_timeout`（0 关闭）。
+  h2 流式与 Go 的 `http2` client 同构：后台读泵持续处理所有帧，
+  `read()` 与 `write()` 可在同一流上并发（仍在同一 context 线程）；响应 DATA
+  进入流控窗口内的队列，WINDOW_UPDATE 在调用方消费时回补，因此缓冲受窗口
+  约束（默认 64 KiB），没有额外的缓冲上限或 `message_size`。RST_STREAM 的
+  `REFUSED_STREAM`/`CANCEL`/`ENHANCE_YOUR_CALM` 分别映射为
+  `connection_refused`/`operation_canceled`/`resource_unavailable_try_again`。
+- `open_stream` 在自动注入 `Accept-Encoding` 时会增量解压 gzip/br 并从响应头
+  剥离 `content-encoding`/`content-length`；调用方自己设置 `Accept-Encoding`
+  时按原始字节返回。
+- 取消：请求绑定调用方的 `std::stop_token`；被中止的连接不复用。
+- 重定向：`Referer` 按 net/http `refererForURL`（显式值逐跳保留，https→http 只抑制
+  自动推导值）；
+  `Authorization`/`Cookie`/`Proxy-Authorization` 按 Go 的 host/子域规则转发
+  （忽略 scheme 与端口）；301/302/303 的非 GET/HEAD 转 GET 并清除 body 头。
+- 代理：`ProxyConfig{kind=Http|Socks5,...}` + `no_proxy`（CIDR、IP、
+  `*.domain`/`.domain`、`host:port`）。明文 HTTP（含 SSE/stream）经 HTTP 代理
+  走 absolute-form；TLS、h2、WS 走 CONNECT。
+- `Client::shutdown()` 关闭池化连接与 h2 会话；调用时 context 应仍在运行。
+- h1 池化连接：请求体写失败时给常驻 reader 100ms 让已到达的响应（如早拒
+  413）先完成，再报 `broken_pipe`（对齐 Go `persistConn` 的 response/write 竞争）。
+
+### 4.7 OpenAPI / 数据 / 其他
+
+```cpp
+server.router().route(Method::Get, "/pets/{id}", handler,
+    openapi::doc().path_params<PetParams>().response<Pet>(200)
+        .summary("get a pet").operation_id("getPet"));
+server.openapi().title("petshop").version("1.0.0");
+server.serve_openapi("/openapi.json");
+server.serve_swagger_ui("/swagger", "/openapi.json");
+```
+
+- 只有带 `openapi::doc()` 的路由进入文档；`{name}` 必须与 `path_params<T>`
+  的字段名一致；regex 路由不能附带 descriptor。
+- 对象 schema 的 `required` 按 glaze 规则生成（非 nullable 字段必需，与
+  `error_on_missing_keys` 一致）；组件按 `glz::name_v<T>` 写入
+  `components.schemas`，`path<T>()` 强制 `required: true`。
+- 一个 descriptor 挂多个 method 时 operationId 自动加 `_<method>` 后缀；
+  `Method::Connect`（WebSocket 升级）不是合法的 OAS path-item key，不写入文档。
+- JSON 辅助：`json.h` 的 `async_read_json_body` / `async_write_json`；错误体：
+  `error_body.h` 的 `JsonError` / `ProblemDetails`；`HttpError` 是 handler 与
+  提取器共享的错误类型（`ExtractError` 为其别名），`render_http_error` 输出标准
+  错误体。`JsonError::details` 按 JSON 字符串转义；已序列化的数组/对象放
+  `details_json`，原样输出（校验错误用它）。
+- typed handler：`typed_handler.h` 的 `make_typed_handler(fn[, mapper])`
+  （无 glaze；handler 自己写成功响应，返回 `HttpError`）与 `json_handler.h` 的
+  `make_json_handler<T>(fn[, mapper][, status])`（glaze 门控，返回
+  `JsonResult<T>` 自动序列化）；两者都在响应已开始（`res.started()`）时只关闭
+  连接。handler 收到 `Response&`，可调用 `res.header(...)` 设置响应头；
+  `make_json_handler` 只在 handler 未设置 `Content-Type` 时补
+  `application/json`。`extract<...>` 的 handler 同样接受 `HttpError` /
+  `JsonResult<T>` 返回值。
+- multipart：
+  - 服务端整块：`MultipartForm` 解析（`multipart.h`）；
+  - 服务端增量：`MultipartStreamParser` / `read_multipart_stream`；
+  - 客户端流式上传：`client/multipart_stream.h` 的 `MultipartStreamWriter`。
+- 上传：`upload.h` 的 `async_read_body_to_file`（corosio 异步文件写入）。
+- 静态文件：`router.static_files(prefix, root, max_bytes)`；按块异步流式发送；支持
+  `index.html` SPA 回退与 `.br` / `.gz` 预压缩兄弟文件。静态挂载也参与 405
+  判定：非 GET/HEAD 命中挂载前缀时返回 405 + `Allow: GET, HEAD`（与 net/http
+  的方法模式一致），GET/HEAD 仍落到静态阶段。
+- 反代：HTTP 用 `make_http_reverse_proxy(HttpReverseProxyTarget{...})`（缓冲式，
+  响应 cap 64 MiB）；WebSocket 用
+  `make_websocket_reverse_proxy(WebSocketReverseProxyTarget{...})`，走字节透明
+  tunnel，带 `guard`、`rewrite_path`、`preserve_host`、
+  `preserve_inbound_forwarding`；`handshake_timeout` 约束拨号后的 TLS 握手、
+  upgrade 写、响应头和拒绝响应体读取，`idle_timeout` 是隧道双向活动刷新预算。
+- 会话/安全：`MemorySessionStore` + `middleware::session`；`middleware::csrf`；
+  `jwt` / `jwks` / `jwks_fetch`（HS256/RS256/ES256，JWKS 可选）；
+  `TokenBucket` / `RateLimiter` + `middleware::rate_limit`。
+- 应用状态：`server.state<T>(shared_ptr<T>)` 与 `req.app_state<T>()`；
+  `start()` 后冻结，运行期替换被忽略。
+
+---
+
+## 5. 协议实现要点
+
+### 5.1 HTTP/1.x
+
+- 手写解析器（`engine/h1/h1_parser.h`）；严格拒绝 CL+TE、重复/非法
+  Content-Length、HTTP/1.0 + TE、重复 chunked、混用 CRLF/LF；不支持的 coding
+  → 501。
+- 响应：一次性 Content-Length；HTTP/1.1 流式 chunked；HTTP/1.0 用
+  close-delimited。HTTP/1.0 带 trailer 时保留 Content-Length 并丢弃 trailer。
+- `Expect: 100-continue` 惰性发、最多一次。
+- handler 返回后 drain 未读 body 以复用连接，上限 256 KiB（与 Go 一致）。
+  一次性响应在写头前 drain 未读的 chunked body；超过上限时响应头直接带
+  `Connection: close`。流式响应仍在 handler 返回后决定。
+- 响应已发出但请求体未读完（早拒 413/400/431、handler 未读 body）时按 Go
+  `body.Close`/`closeWriteAndWait` 处理：声明剩余 ≤ `drain_limit_bytes` 先 drain；
+  否则 `shutdown_send` half-close 后等待 `rst_avoidance_delay`（默认 500ms）
+  再 close，避免 RST 丢弃响应。body 已读完的 `Connection: close` 不等待。
+- h1 的响应字节与 WebSocket 101 共用一个写协程串行化。
+- 响应头序列化会丢弃非法 name/value 与 hop-by-hop 字段。
+- 超时按 Go 的绝对 deadline 语义：新连接先受 `read_header_timeout`；keep-alive
+  先用 `idle_timeout` 等 `Peek(4)`，4 字节到达后再起算 `read_header_timeout`。
+  `read_timeout` 从请求开始（keep-alive 时为首字节到达）覆盖头+body；
+  `write_timeout` 从头读完起算，不是每次写重置。`write_byte_timeout` 是 handler
+  响应写的独立进度预算（Go 的 h1 没有对应字段，属本库扩展）；错误响应与
+  100-continue 只用绝对的 `write_timeout`（与 net/http 一致）。`idle_timeout` /
+  `read_header_timeout` 为 0 时分别回退 `read_timeout`（与 Go 一致），负值禁用。
+- 升级为 WebSocket 后 HTTP deadline 清除：101 写只受
+  `websocket_handshake_timeout`（>0）约束，帧阶段使用
+  `websocket_read_timeout` / `websocket_write_timeout`。
+- 升级连接在 handler 返回后半关闭发送方向并 drain 对端在途字节（预算
+  `rst_avoidance_delay`），避免立即 close 触发 RST 丢弃已写的帧或 Close。
+
+### 5.2 HTTP/2
+
+- 帧层与 HPACK 手写（`engine/h2/`），不依赖 nghttp2。
+- 请求在 END_HEADERS 后 dispatch；每流一个协程。
+- SETTINGS/PING/RST_STREAM/GOAWAY/WINDOW_UPDATE/CONTINUATION/padding；
+  PRIORITY 只作建议（自依赖除外：按 §5.3.1 回 `RST_STREAM(PROTOCOL_ERROR)`，
+  idle 流也回，与 Go `resetStream` 一致）；客户端 PUSH_PROMISE 是协议错误。
+- 请求字段校验按 RFC 9113 §8.2/§8.3；`host` 与 `:authority` 冲突是流错误。
+- 响应 trailers：trailing HEADERS + END_STREAM。
+- 超过 `H2Limits::max_body_bytes`：声明 Content-Length 超限在 header 阶段回
+  413 + END_STREAM，随后 `RST_STREAM(NO_ERROR)`；未声明且响应头未发送时对超限
+  DATA 同样处理；否则 `RST(ENHANCE_YOUR_CALM)`。该拒绝发生在 routing/middleware 之前。
+- Rapid Reset：并发 handler 上限 + 排队上限，溢出 GOAWAY(ENHANCE_YOUR_CALM)。
+- 收到对端 GOAWAY 时只停止新流，drain `last-stream-id` 以内的在途流后再关闭。
+- RFC 8441 extended CONNECT 默认开启；不做 server push。升级握手失败是流错误
+  （RFC 9113 §5.4.2）：只对该流发 `RST_STREAM`，不关闭连接、不清空其他流的
+  排队输出；若对端完全不读，由连接级 `write_byte_timeout` 收尾。
+- PING 等同步控制帧直接在 read loop 内联处理，并每 256 帧 yield 一次，避免
+  可读突发形成无界同步协程链。
+- 超时按 Go 的 per-stream 语义：`read_timeout` 从流创建起算，到点只让 body
+  读返回 `timed_out`，handler 继续运行；`write_timeout` 从流创建起算，到点
+  只对该流发 `RST_STREAM(INTERNAL_ERROR)`。`idle_timeout` 只在没有 open
+  stream 时计时，PING 不算活动，0 回退 H1 的 idle/read；最后一条流关闭时由
+  每连接的 `DeadlineQueue` 启动一次性定时器，稳态读不轮询。连接 writer 使用
+  `write_byte_timeout`（每次写出字节重新计时）。首个 SETTINGS 受
+  `first_settings_timeout`（默认 2s，net/http 固定值）约束；h2c upgrade 已经
+  打开 stream 1 时同样生效，直到收到首帧（必须是 SETTINGS）。
+
+### 5.3 HTTP/3
+
+- 整体在 `SIMPLE_HTTP_ENABLE_HTTP3` 下；帧层/QPACK/请求校验由 nghttp3，
+  QUIC 由 ngtcp2；本库只做适配层。
+- 服务端每 stream 一个 handler；请求体队列满时停放该流；读取后回补流控。
+- 服务端不支持 WebSocket、请求 trailers、100-continue、push；响应 trailers 支持。
+- 0-RTT：服务端默认接受；客户端显式 `get_zero_rtt`/`head_zero_rtt`/`allow_zero_rtt`，
+  仅 GET/HEAD；被拒绝返回 `ClientErrc::zero_rtt_rejected`，不自动重试。
+- 客户端在 nghttp3 创建前收到的流数据按 `kMaxPendingStreamBytes` 有界缓存，
+  `ensure_h3` 后按序回放；exchange 已结束时直接归还 stream/connection
+  flow-control credit，不静默丢窗口。
+- 服务端在 header 段完成、派发 handler 前用 `!handshake_completed()` 标记
+  `used_zero_rtt()`。
+- QUIC 收发缓冲按 `max_udp_payload_size` 定尺寸；缺
+  `quic_transport_parameters` 按 RFC 9001 §8.2 关闭。
+- 0-RTT 在 nghttp3 就绪前有 64 KiB 待处理缓冲；已知会误杀 64–256 KiB 的
+  合法 0-RTT 上传（`REVIEW_FINDINGS.md` H3-01）。
+
+### 5.4 WebSocket
+
+- 帧编解码手写（`proto/websocket_frame.h`），transport 无关。
+- h2 入站 DATA 经按帧计数的有界 `ByteQueue`；Close 顺序、UTF-8 校验、
+  mask key CSPRNG、64 位长度最高位为 0、部分帧 payload 只交付一次。
+- 压缩帧在解压前不做 UTF-8 增量校验；空消息不压缩。
+- 客户端帧必须 masked；服务端帧不 masked。mask key 来自 `RAND_bytes`。
+- 升级前运行 `use()` / group 中间件；中间件可用普通响应短路，未短路才切换协议。
+- 本地升级默认同源 Origin 校验（`WebSocketUpgradeOptions::check_origin`）；
+  WS 反代使用 `WebSocketReverseProxyTarget::guard`。
+
+### 5.5 TLS / ALPN
+
+- 服务端 TLS 默认最低 1.2（`TlsConfig::min_version`）；1.0/1.1 不允许。
+- 服务端握手超时：`TlsConfig::handshake_timeout` 为 0 时按 Go 取
+  `H1Limits` 中 `read_header_timeout` / `read_timeout` / `write_timeout`
+  的最小正值；显式正值覆盖，负值禁用。
+- TCP TLS ALPN 由 `TlsConfig::alpn_http2` 决定：开启时 `h2` + `http/1.1`，
+  默认只有 `http/1.1`；QUIC 固定 `h3`。
+- mTLS：`TlsConfig::mutual` + `ca_file`。
+- 启用 QUIC 时，Server 把实际绑定端口渲染成 Alt-Svc，并写入所有 TCP
+  listener 的 h1/h2 响应头。
+- OpenSSL 进程级初始化只做一次。
+
+### 5.6 上限默认值
+
+| 项 | 默认 |
+|---|---|
+| `H1Limits::idle_timeout` | 120 s（keep-alive 等首 4 字节；0 回退 `read_timeout`，负值禁用） |
+| `H1Limits::read_header_timeout` | 10 s（0 回退 `read_timeout`，负值禁用） |
+| `H1Limits::read_timeout` | 30 s（请求开始起算的绝对 deadline；≤ 0 禁用） |
+| `H1Limits::write_timeout` | 0（从头读完起算的绝对 deadline；≤ 0 禁用） |
+| `H1Limits::write_byte_timeout` | 30 s（单次写无进展预算；≤ 0 禁用） |
+| `H1Limits::websocket_read_timeout` | 30 s（升级后；≤ 0 禁用） |
+| `H1Limits::websocket_write_timeout` | 30 s（升级后；≤ 0 禁用） |
+| `H1Limits::websocket_handshake_timeout` | 0（无 deadline；正值给 101 写一个新的绝对 deadline；负值禁用） |
+| `H1Limits::max_header_bytes` | 64 KiB（431；与 Go `net/http` 一致，额外容忍 4096 字节 bufio 余量） |
+| `H1Limits::max_body_bytes` | 64 MiB（413）；0 = 不限 |
+| `H1Limits::drain_limit_bytes` | 256 KiB |
+| `H1Limits::rst_avoidance_delay` | 500 ms（未读 body 时 half-close 后的等待） |
+| `H1Limits::websocket_max_message_bytes` | 16 MiB |
+| `H2Limits::idle_timeout` | 120 s（仅无 open stream 时；PING 不算活动；0 回退 H1 idle/read，负值禁用） |
+| `H2Limits::read_timeout` | 30 s（每流从创建起算；到点 body 读 `timed_out`；≤ 0 禁用） |
+| `H2Limits::write_timeout` | 0（每流从创建起算；到点 `RST_STREAM(INTERNAL_ERROR)`；≤ 0 禁用） |
+| `H2Limits::write_byte_timeout` | 30 s（连接 writer 进度预算；≤ 0 禁用） |
+| `H2Limits::first_settings_timeout` | 2 s |
+| `H2Limits::websocket_read_timeout` | 30 s |
+| `H2Limits::websocket_write_timeout` | 30 s |
+| `H2Limits::websocket_handshake_timeout` | 0（无 deadline；正值给升级响应一个新的绝对 deadline；负值禁用） |
+| `H2Limits::max_concurrent_streams` | 200 |
+| `H2Limits::max_frame_size` | 16384 |
+| `H2Limits::max_decoder_header_table_size` | 4096（对外宣告的 `SETTINGS_HEADER_TABLE_SIZE`；0 回退 RFC 默认值） |
+| `H2Limits::initial_window` | 1 MiB（单流接收窗口；RFC 默认 65535） |
+| `H2Limits::initial_connection_window` | 1 MiB（连接级接收窗口，建连时用 WINDOW_UPDATE 扩大；下限 65535） |
+| `H2Limits::max_header_list_size` | 64 KiB |
+| `H2Limits::max_body_bytes` | 64 MiB |
+| `H2Limits::body_queue_frames` | 16 |
+| `H2Limits::websocket_compression` | false |
+| `H2Limits::websocket_max_message_bytes` | 16 MiB（0 使用默认值） |
+| `H3Limits::read_timeout` | 30 s（每流 body；≤ 0 禁用） |
+| `H3Limits::write_timeout` | 0（每流响应；≤ 0 禁用） |
+| `H3Limits::write_byte_timeout` | 30 s（无 ACK 进展预算；≤ 0 禁用） |
+| `H3Limits::max_header_bytes` | 64 KiB |
+| `H3Limits::max_body_bytes` | 64 MiB |
+| `H3Limits::max_concurrent_streams` | 200 |
+
+---
+
+## 6. 构建与运行
+
+### 6.1 xmake（主构建）
+
+```sh
+xmake f -m release
+xmake build -j 12
+
+xmake build test_unit
+xmake build fixture_conformance_server
+xmake build diff_server_cpp
+xmake build diff_openapi_server
+xmake run test_unit
+```
+
+- `set_languages("c++23")`；依赖来自本地 `xmake-repo` 与 `xmake-requires.lock`
+  （corosio/capy 固定 commit）。
+- `simple_http` 是 `static` 目标，仅提供 `include/` 与依赖；没有源文件。
+- 测试目标都是 `set_default(false)`；`set_rundir(".")`，TLS 路径相对仓库根。
+- 裸 `xmake build` 只构建库，不构建测试。
+- `SIMPLE_HTTP_ENABLE_HTTP3` 只加在需要它的目标（`test_unit`、e2e h3_*、
+  `fixture_conformance_server`、`diff_server_cpp`、`diff_client_h3`、
+  `diff_0rtt_*`）。
+
+### 6.2 CMake
+
+```cmake
+find_package(simple_http CONFIG REQUIRED)
+target_link_libraries(app PRIVATE simple_http::simple_http)
+```
+
+- `simple_http` 是 `INTERFACE` 目标，`cxx_std_23`。
+- 依赖：`boost_capy` / `boost_corosio`（导出 `Boost::corosio_openssl` 等）、
+  OpenSSL、Threads、ZLIB、Brotli、glaze。
+- `SIMPLE_HTTP_ENABLE_HTTP3=ON` 时额外找 ngtcp2/nghttp3 并定义宏。
+- CI 不构建 CMake；改动 CMake 时要本地验证或明确标注未验证。
+
+### 6.3 编译宏
+
+| 宏 | 默认 | 作用 |
+|---|---|---|
+| `SIMPLE_HTTP_ENABLE_HTTP3` | 未定义 | 编入 HTTP/3、QUIC 监听与 h3 客户端 |
+| `SIMPLE_HTTP_ENABLE_LOG` | 1 | 日志总开关 |
+| `SIMPLE_HTTP_LOG_ACTIVE_LEVEL` | 0 | 编译期最低日志级别 |
+| `SIMPLE_HTTP_HAS_GLAZE` | 自动检测 | JSON/OpenAPI/JWT/typed params |
+
+不再有 `SIMPLE_HTTP_USE_STANDALONE_ASIO`、`SIMPLE_HTTP_USE_BOOST_REGEX`、
+`SIMPLE_HTTP_HAS_CO_AWAIT`。
+
+---
+
+## 7. 测试与验证
+
+### 7.1 唯一入口
+
+```sh
+test/run.sh fast        # unit
+test/run.sh standard    # unit + e2e + openapi
+test/run.sh full        # 全部 suite（缺外部工具 → 退出码 3）
+test/run.sh list
+test/run.sh doctor
+test/run.sh <suite>
+test/run.sh unit '[h2]'
+```
+
+| suite | tier | 内容 |
+|---|---|---|
+| `unit` | fast | Catch2 单测（681 个 `TEST_CASE`） |
+| `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
+| `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
+| `client-diff` | full | C++ client ↔ Go `net/http` client |
+| `server-diff` | full | Go 探针 → C++ server ↔ Go server；含 h2raw/h3raw |
+| `0rtt` | full | C++/quic-go 双向 0-RTT 交叉验证 |
+| `concurrency` | full | 多客户端/多线程/teardown harness |
+| `conformance` | full | h2spec / h1spec / h3spec / Autobahn |
+| `stress` | full | h2load / k6 |
+
+`fast = unit`；`standard = fast + e2e + openapi`；`full = 全部`。
+
+运行器行为：
+
+- 默认位置参数是 `fast`；`--suites a,b` 直接指定；`--jobs` 默认 12；
+  `--parallel` 默认 3；构建阶段默认同时编译 5 个单 TU 目标
+  （`--build-parallel`）。
+- `conformance` 与 `stress` 共用 7788–7792，固定串行 lane。
+- `full` 缺外部工具 → 退出码 3；`--allow-skip` 放宽（`--strict-deps` 可强制）。
+- 报告在 `.cache/test-run/<timestamp>-<pid>/`；不产出聚合 JSON。
+
+### 7.2 差分测试
+
+- **client-diff**（`test/diff/client/`）：C++ 与 Go 客户端打同一个 Go 参考
+  服务端，差异只能来自客户端。组：`basic`、`body`、`policy`、`ws`、`h3`。
+- **server-diff**（`test/diff/server/`）：Go 探针分别打 C++ 与 Go 参考服务端。
+  组：`routing`、`body`、`semantics`、`middleware`、`framework`、`static`、
+  `ws`、`raw`、`h2raw`、`h3raw`。h3raw 用 aioquic 发畸形 h3 字段。
+  Go 参考端直接用 `net/http.ServeMux` 的方法+通配符模式与 `http.FileServer`，
+  不手写路由/405/Allow；中间件用 `rs/cors`、`unrolled/secure`、
+  `gorilla/sessions`、`gorilla/csrf`、`golang-jwt/jwt`、`x/time/rate`。
+  路由的 405/Allow 与 net/http 一致；错误体正文不逐字节比较，只比较状态与标准头。
+- **0rtt**（`test/diff/0rtt/`）：C++/quic-go 双向互打，覆盖双方开关 0-RTT、
+  拒绝与丢包回退。
+- 未登记的差异失败；合法差异登记在 `test/diff/known_diffs.json` 并写 RFC 依据。
+- 客户端差异默认比较 `version` 与 `framing`；错误按稳定 slug。
+- 准入：新增/修改 Go 参考实现也能表达的**外部可观测**行为（状态码、framing、
+  路由/中间件、WS 握手、客户端请求语义）至少加一个 diff case；纯内部重构、
+  性能、生命周期/并发用 unit/e2e/sanitizer，不为每个改动机械加 diff。
+
+### 7.3 外部一致性与压力
+
+夹具 `test/fixtures/conformance_server.cpp` 监听：
+
+- `7788`：嗅探 h1+h2c，WebSocket `/echo`、`/echo1k`，启用 permessage-deflate；
+- `7790`：纯 h2c；`7791`：纯 h1；`7792`：TCP + UDP HTTP/3。
+
+```sh
+test/external/conformance/run.sh
+test/external/conformance/run.sh h2spec
+test/external/stress/run.sh cpp h3 --no-conformance
+test/external/stress/run.sh both
+```
+
+门线：h2spec `failed == 0` 且 `passed >= 146`；h1spec 33/33；h3spec 49/49；
+Autobahn `FAILED == 0 && NON-STRICT == 0`；压力档位 0 failed/0 errored。
+
+端口是脚本契约：7788–7792 不要改；先确认没有遗留
+`fixture_conformance_server` 进程，否则 `SO_REUSEPORT` 会把 QUIC 连接表劈开。
+
+### 7.4 Sanitizer / Coverage / Fuzz
+
+```sh
+test/run.sh sanitize asan [suite...]
+test/run.sh sanitize tsan
+test/run.sh sanitize ubsan unit
+test/coverage.sh
+test/fuzz/run.sh
+test/fuzz/run.sh --libfuzzer --time 60
+```
+
+- sanitizer 默认 suites：asan `unit openapi client-diff server-diff 0rtt
+  concurrency`；tsan `unit concurrency server-diff`；ubsan `unit client-diff
+  server-diff 0rtt`。
+- ASan/LSan 优先 clang（本机 `/usr/lib/llvm-24`）：GCC 对部分 `capy::task`
+  协程帧可能报 LSan 假阳性。手工验证：
+  `xmake f -c -o build-asan-clang -m debug --toolchain=llvm --sdk=/usr/lib/llvm-24 --cxxflags="-fsanitize=address,undefined -g -O1" --ldflags="-fsanitize=address,undefined" -y`。
+- fuzz 目标：`fuzz_h1`、`fuzz_h2`、`fuzz_ws`、`fuzz_ws_deflate`、
+  `fuzz_multipart`（`fuzz_h1_body` 随旧 `Http1Engine` 退役）。
+- fuzz 目标必须确定性、无 I/O/网络。
+
+### 7.5 CI
+
+`.github/workflows/ci.yml`：`xmake f -y -m release`，然后
+`test/run.sh --suites unit,e2e --jobs "$XMAKE_JOBS" --parallel 1`，再跑
+`test/fuzz/run.sh`（默认 20k 次/目标的 ASan/UBSan 确定性变异 smoke，不是
+libFuzzer campaign）。`openapi` / `client-diff` / `server-diff` / `0rtt` /
+`concurrency` 不在 CI 中，需要用 `test/run.sh` 手工运行或放进专用 job。
+CI 另外运行 `python3 test/lint_field_literals.py`，禁止在
+`core/http_field.h` 之外重新引入 HTTP 字段名字面量。
+CI 不跑外部 conformance/stress、sanitizer 套件、coverage、libFuzzer、
+format check、clang-tidy、CMake 构建。
+
+---
+
+## 8. 修改指南
+
+- 改协议层/传输层：跑 `conformance` 与 `stress`；涉及 h2/h3/WS 再补
+  `unit`、`server-diff`。
+- 改客户端：跑 `client-diff`；h3 组需要 `diff_client_h3` 构建成功。
+- 改 handler/路由：跑 `unit`、`server-diff`、`e2e`。
+- 加新 API/行为：同步更新 `README.md`、`README.zh-CN.md` 与本文件；在
+  `test/unit/` 加纯逻辑覆盖，跨实现行为加到 `test/diff/`。
+- 新异步操作必须是 `capy::task`；不要在库内部引入 Asio/token/线程池。
+- 新差异必须登记 `test/diff/known_diffs.json` 并写 RFC 依据。
+- 头文件注释与代码不一致时以代码为准并修正。
+- 修复 `REVIEW_FINDINGS.md` 中的问题时，同步更新该表（状态、修复记录、变更
+  记录）；新发现按 `<模块>-<两位序号>` 追加。
+
+### 代码风格
+
+- `.clang-format`：LLVM + `IndentWidth: 4`、`ColumnLimit: 120`。
+- `./format.sh` 格式化 `include/` 与 `test/`；`./format.sh --check` 检查。
+- 遵循 C++ Core Guidelines：RAII、Rule of Zero/Five、`const` 默认、
+  `nullptr`、无裸 `new`/`delete`、可失败操作返回 `Error`/`Result`、
+  不用异常做控制流、模板加 concepts。
+- 新代码沿用现有命名与注释密度；协议行为写清「为什么」。
+- 注释要精简
+
+---
+
+## 9. 需要保持的回归点
+
+以下行为有专门测试；改动相关代码时必须保持。
+
+1. `Body` 的结束/失败不可丢；队列满时不得丢 `finish`/错误。
+2. h2 某条流暂停时只暂停该流，`END_STREAM` 记 `finish_pending`。
+3. h2 关闭流按 RFC 9113 §5.1 处理；split header block 仍喂 HPACK；
+   PRIORITY 自依赖（含 idle 流）回 `RST_STREAM(PROTOCOL_ERROR)`（h2spec 5.3.1/2）。
+4. h2 响应 trailers 在 body 排空后发送；早响应归还流控 credit。
+5. h1 framing 严格（CL/TE/重复 CL/HTTP/1.0）；空 chunk 是 no-op；
+   未完成的流式响应不复用连接。
+6. h1 handler 不读 body 时 drain 上限 256 KiB；决定 close 时不得复用，
+   且一次性响应的头必须带 `Connection: close`。
+7. WebSocket：h2 入站 DATA 的有界队列、Close 顺序、64 位长度最高位、
+   部分帧只交付一次、压缩帧解压前不做 UTF-8 校验、空消息不压缩、
+   mask key 来自 CSPRNG。
+8. 一个响应只发一个头；`status()` 只接受 100..599；bodyless 仅 HEAD/204/304。
+9. HTTP/1.0 带 trailer 时保持 Content-Length 并丢弃 trailer
+   （`ResponseSink::supports_trailers()`）。
+10. QUIC endpoint 必须路由客户端的初始 DCID；缺
+    `quic_transport_parameters` 用 0x016d，缺 `initial_source_connection_id`
+    用 0x08。
+11. h3 请求体通道满必须停放，不能 reset；单向流阻塞要通知 nghttp3。
+12. `CookieJar` 拒绝单标签 Domain 与 IP 字面量；CORS 空 allowlist +
+    credentials fail-closed；multipart 参数拒绝 CR/LF/NUL。
+13. 客户端请求头在序列化处统一校验；h1 响应头同样严格。
+14. `{param}` 不匹配空段；GET 隐含 HEAD；405/OPTIONS 的 `Allow` 规则。
+15. `Server` 成员析构顺序：io_context 先于 router/listeners/runtime 销毁。
+16. 客户端 `capy::any_stream` 按值接管流；按指针形式不得越过被指向对象。
+17. 超时是 Go 的绝对 deadline 语义：h1 keep-alive 先 `idle_timeout` 等 4 字节，
+    再 `read_header_timeout`；`read_timeout` 从请求开始覆盖头+body；
+    `write_timeout` 从头读完起算。h2 每流 read/write deadline 互不影响其他流；
+    h2 idle 只在无流时计时且 PING 不算活动。`write_byte_timeout` 是独立的
+    进度预算，不能退化为绝对 deadline。
+
+---
+
+## 10. 已知限制与风险
+
+- HTTP/3 服务端不支持 WebSocket、请求 trailers、100-continue、push；
+  客户端 h3 不支持代理、请求 trailers、1xx。
+- 0-RTT 无重放保护；被拒绝的早期请求不自动重试；服务端票据不跨进程重启。
+- `Request::used_zero_rtt()` 基于 ngtcp2 的交付时标志：数据在握手完成后才交付
+  （例如 0-RTT 首包丢失后以 1-RTT 重传）会报告 false。
+- HTTP/3 的畸形字段由 nghttp3 定夺，与 quic-go 的流级 reset 粒度不同；
+  `known_diffs.json` 的 `h3raw.*` 登记了这些差异。
+- 客户端 h2c Upgrade 需显式 `HttpVersionPolicy::Http2Upgrade`，仅明文，
+  且请求体必须在发请求前就绪。
+- 重定向默认跟随 10 次；客户端 h1 有闲置连接池、h2 有持久多流会话；h2 会话
+  在 GOAWAY 后不自动重放已发出的请求；只有状态码重试，没有自定义重试谓词。
+- `NO_PROXY` 支持 CIDR、`*.domain`/`.domain` 后缀和 `host:port`；`CookieJar`
+  不内置 PSL（可注入 `PublicSuffixFn`）。
+- 明文 HTTP（含 SSE/stream）经 HTTP 代理走 absolute-form；TLS、h2、WS 走
+  CONNECT。
+- CORS 不覆盖 WebSocket 升级；Host 路由只作用于 HTTP dispatch。
+- 客户端 `open_stream` / `open_sse` 支持 h1/h2；h2 流式是每流专用连接，不做
+  HTTP/2 多路复用（`send()` 仍共享持久会话）；h3 流式未实现，`Http2Upgrade`
+  不适用于流式；客户端 WebSocket 仅 h1（RFC 8441 客户端未实现）。
+- JWT 只验证 HS256/RS256/ES256，`aud` 单字符串，无自动 JWKS 刷新。
+- 请求解压默认关闭；只支持单个 gzip/br coding。客户端自动解压默认只 gzip。
+- 文件 helper、上传和 streaming multipart 通过 `corosio::stream_file` 异步读写
+  （POSIX 后端在 corosio 线程池执行 `preadv`/`pwritev`）；静态文件路由按块流式
+  发送，不再整文件读入。启动期 CA/证书读取仍是同步文件 I/O。
+- 反代是缓冲式（响应 cap 64 MiB）。
+- 不支持 UNIX-domain 服务端监听。
+- `Server::stop()` 会等待 `shutdown_grace` 内已进入 handler 的请求，然后用共享
+  stop token 取消仍存活的 keep-alive 会话；超过 grace 的 handler 仍可能被
+  `context.stop()` 强制停止。不要在 worker 线程上销毁 `Server`。
+- 启动后修改路由/中间件不受支持，且当前没有运行时拒绝（SRV-02）。
+- CMake 未纳入 CI；h3 需要显式 `SIMPLE_HTTP_ENABLE_HTTP3=ON`。
+- 超时默认值是本库的生产安全值，不是 Go 的默认值（Go 服务端默认全部为 0）。
+  需要逐字段对齐 Go 时使用 `H1Limits::go_defaults()` / `H2Limits::go_defaults()`。
+  注意 Go 的两个固定行为：h2 `idle_timeout == 0` 会继承 listener 的 H1
+  idle/read（`http2.ConfigureServer`，显式关闭用负值）；首个 SETTINGS 始终受
+  net/http 固定的 2s 约束，`go_defaults()` 不会关闭它。
+- h3 没有 Go `net/http` 的直接对应物，`H3Limits` 的 read/write 字段是
+  net/http per-stream 语义的映射，不是逐字段 parity。
+- 客户端 `response_header_timeout` 作用于 h1 与 h2（Go 的透明 h2 transport
+  通过 `http.Transport.ResponseHeaderTimeout` 生效），并约束流式
+  `open_stream` / `open_sse` 的响应头；它从请求体写完起算，不覆盖
+  `expect_continue_timeout` 的等待。流式整请求 timeout 用
+  `StreamOptions::request_timeout` / `SseOptions::request_timeout`：h1 在每次
+  I/O 上执行，h2 transport 用后台 timer 关闭，h3 流式未实现。
+- 超时是协作式的：Model A 单线程 executor 上，一个不 `co_await` 的
+  CPU-bound handler 会推迟 `DeadlineQueue` 的定时回调；h1 的写 deadline 仍在
+  写入口检查，不依赖定时器。
+- 详细的未决审查项与修复状态见 `REVIEW_FINDINGS.md`。
+
+---
+
+## 11. 常用命令速查
+
+```sh
+# 构建
+xmake f -m release
+xmake build -j 12
+xmake build test_unit
+xmake build fixture_conformance_server
+xmake build diff_server_cpp
+xmake build diff_openapi_server
+
+# 自测
+test/run.sh fast
+test/run.sh standard
+test/run.sh full
+test/run.sh list
+test/run.sh doctor
+test/run.sh unit '[h2]'
+test/run.sh e2e
+test/run.sh openapi
+test/run.sh client-diff
+test/run.sh server-diff
+test/run.sh 0rtt
+test/run.sh concurrency
+test/run.sh conformance
+test/run.sh stress
+
+# 直接跑差分
+test/.venv/bin/python test/diff/client/run.py --groups basic,body,policy,ws,h3
+test/.venv/bin/python test/diff/server/run.py --groups routing,body,semantics,middleware,framework,static,ws,raw,h2raw,h3raw
+test/.venv/bin/python test/diff/openapi/run.py
+
+# Sanitizer / coverage / fuzz / 外部
+test/run.sh sanitize asan
+test/run.sh sanitize tsan
+test/coverage.sh
+test/fuzz/run.sh
+test/external/conformance/run.sh
+test/external/stress/run.sh both
+
+# 格式
+./format.sh
+./format.sh --check
+
+# 字段字面量门禁
+python3 test/lint_field_literals.py
+```

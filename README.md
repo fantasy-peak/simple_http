@@ -1,323 +1,563 @@
-# simple_http 🚀
+# simple_http
 
-> **Lightweight, Modern, High-Performance C++20 HTTP/1.1 & HTTP/2 Framework.**
+[![CI](https://github.com/fantasy-peak/simple_http/actions/workflows/ci.yml/badge.svg)](https://github.com/fantasy-peak/simple_http/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[![gcc](https://github.com/fantasy-peak/simple_http/actions/workflows/gcc.yaml/badge.svg)](https://github.com/fantasy-peak/simple_http/actions/workflows/gcc.yaml)
-[![clang](https://github.com/fantasy-peak/simple_http/actions/workflows/clang.yaml/badge.svg)](https://github.com/fantasy-peak/simple_http/actions/workflows/clang.yaml)
-![C++ Standard](https://img.shields.io/badge/C%2B%2B-20%2F23%2F26-blue.svg)
-[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+A coroutine-native C++23 HTTP server and client library: HTTP/1.1, HTTP/2,
+HTTP/3, WebSocket, SSE, routing, middleware, OpenAPI, and more. Header-only,
+built on [Boost.Corosio](https://github.com/cppalliance/corosio) and the
+`capy::task` coroutine model.
 
-`simple_http` is a lightweight, asynchronous HTTP/1.1 & HTTP/2 framework for C++20/23/26. Built upon **Boost.Beast** and **nghttp2**, it leverages modern C++ coroutines to provide a clean, high-performance API for both servers and clients.
-
----
-
-## 📖 Table of Contents
-- [✨ Features](#-features)
-- [🚀 Quick Start](#-quick-start)
-- [📦 Requirements](#-requirements)
-- [🧪 C++20 Modules Support (Experimental)](#-c20-modules-support-experimental)
-- [🛠 Configuration Macros](#-configuration-macros)
-- [📂 More Examples](#-more-examples)
-- [📊 Performance](#-performance)
-- [🧪 Testing Guide](#-testing-guide)
-- [🤝 Contributing](#-contributing)
-
----
-
-## ✨ Features
-
-- **📦 Header-only**: Simple to integrate; just include and go.
-- **🛡️ Modern C++**: Built with C++20/23/26 coroutines for intuitive async logic.
-- **🔄 Dual Protocol**: Seamless HTTP/1.1 & HTTP/2 support with ALPN negotiation.
-- **🔄 Server & Client**: Symmetrical API design for both roles.
-- **🔒 Secure**: Robust HTTPS and mTLS (Mutual TLS) support.
-- **🔌 Advanced Transport**: Supports **IPv4/IPv6** and **UNIX Domain Sockets** for high-speed local IPC.
-- **🧩 Middleware**: Flexible `setBefore` interceptors for pre-processing.
-- **🌊 Full Streaming**: Bi-directional streaming for client and server.
-- **🌐 Proxy**: Built-in client-side HTTP proxy support.
-
----
-
-## 🚀 Quick Start
-
-### Simple Server Snippet
 ```cpp
-import simple_http;
-
-hs.setHttpHandler("/hello", [](auto req, auto writer) -> asio::awaitable<void> {
-    writer->writeHttpResponse(simple_http::makeHttpResponse(http::status::ok, "Hello World!"));
-    co_return;
+router.get("/hello", [](Request &, Response &res) -> Task {
+    res.content_type("text/plain");
+    co_await res.send("hello\n");
 });
 ```
 
-<details>
-<summary><b>Click to view Full Server Example</b></summary>
+Headers and compile time:
+
+- `#include <simple_http.h>` — the full API (server, client, OpenAPI, JWT).
+- `#include <simple_http/no_glaze.h>` — server, client, routing and middleware
+  without glaze.
+- `#include <simple_http/server.h>` or `client.h` — one direction only.
+- `#include <simple_http/proto.h>` — the version-agnostic model and helpers.
+
+## Highlights
+
+- **Native coroutines.** Every asynchronous operation returns `capy::task<T>`;
+  there are no completion tokens or callback overloads.
+- **Server:** HTTP/1.0 and 1.1, HTTP/2 over TLS/ALPN, h2c (prior knowledge and
+  Upgrade), optional HTTP/3 over QUIC, WebSocket over HTTP/1.1 and HTTP/2
+  (RFC 8441), SSE, static files, HTTP/WebSocket reverse proxy.
+- **Client:** HTTP/1.1 keep-alive pool, multiplexed persistent HTTP/2 sessions,
+  optional HTTP/3 with 0-RTT for GET/HEAD, redirects, cookies, status-code
+  retries, transparent gzip/brotli decoding, HTTP and SOCKS5 proxies.
+- **Web framework:** path templates, middleware chains, typed extractors,
+  validators, sessions, CSRF, JWT/JWKS, rate limiting, CORS, compression.
+- **OpenAPI:** per-route descriptors generate an OAS 3.1 document (typed
+  components named after their C++ types, `required` derived from nullable
+  fields, schema annotations for formats/bounds/examples); optional Swagger UI.
+- **Predictable errors:** `std::error_code` plus `Result<T...>`; the library
+  does not use exceptions for control flow.
+- **One thread per connection context.** No locks on the request path; objects
+  are owner-thread only and connections never migrate between workers.
+
+## Requirements
+
+- A C++23 compiler (GCC or Clang).
+- Linux/POSIX is the primary target. HTTP/3 is Linux-only.
+- [Boost.Corosio](https://github.com/cppalliance/corosio) and Boost.Capy
+  (pinned by this repository's xmake packages).
+- OpenSSL, zlib, Brotli.
+- [glaze](https://github.com/stephenberry/glaze) for JSON, OpenAPI, JWT and
+  typed parameters.
+- Optional: ngtcp2 + nghttp3 for HTTP/3.
+- xmake, or CMake ≥ 3.20 for consumers of an installed package.
+
+## Quick start
+
+### Server
 
 ```cpp
-import std;
-import simple_http;
+#include <simple_http.h>
 
-asio::awaitable<void> start() {
-    simple_http::Config cfg{
-        .ip = "0.0.0.0",
-        .port = 7788,
-        .worker_num = 8,
-        .concurrent_streams = 200,
-        .window_size = std::nullopt,
-        .max_frame_size = std::nullopt,
-        .ssl_crt = "./test/tls_certificates/server_cert.pem",
-        .ssl_key = "./test/tls_certificates/server_key.pem",
-        .ssl_mutual = true,
-        .ssl_ca = "./test/tls_certificates/ca_cert.pem",
-        .socket_setup_cb =
-            [](asio::ip::tcp::socket& socket) {
-                socket.set_option(asio::socket_base::keep_alive(true));
-            },
-        .enable_ipv6 = true,
-        .ipv6_addr = "::1",
-        .ipv6_port = 7788,
-        .unix_socket = std::nullopt,
-        .websocket_setup_cb = [](auto socket) { std::visit([](auto&& arg) { arg->compress(false); }, socket); },
-    };
-    simple_http::HttpServer hs(cfg);
-    simple_http::LOG_CB = [](simple_http::LogLevel level, auto file, auto line, std::string msg) {
-        std::println("{} {} {} {}", to_string(level), file, line, msg);
-    };
-    hs.setBefore([](const auto& reader, const auto& writer) -> asio::awaitable<bool> {
-        if (reader->target() != "/hello") {
-            auto res = simple_http::makeHttpResponse(http::status::bad_request);
-            writer->writeHttpResponse(res);
-            co_return false;
-        }
-        co_return true;
+int main() {
+    simple_http::ServerConfig config;
+    config.listen = simple_http::corosio::endpoint(
+        simple_http::corosio::ipv4_address::any(), 7788);
+    config.worker_threads = 4;
+    config.io_backend = simple_http::IoBackend::Epoll; // or Uring
+    config.thread_pool_size = 1;       // blocking file/DNS threads per worker
+    config.h2c = true;                 // accept h2c on plaintext
+    config.shutdown_grace = std::chrono::milliseconds{5000};
+
+    simple_http::Server server{config};
+
+    server.router().get("/hello", [](simple_http::Request &, simple_http::Response &res)
+                                     -> simple_http::Task {
+        res.content_type("text/plain");
+        co_await res.send("hello\n");
     });
-    hs.setHttpHandler("/hello",
-        [](auto req, auto writer) -> asio::awaitable<void> {
-            writer->writeStatus(200);
-            writer->writeHeader(http::field::content_type, simple_http::mime::text_plain);
-            writer->writeStreamHeaderEnd();
-            writer->writeStreamBody("hello world");
-            writer->writeStreamEnd();
-            co_return;
-        });
-    hs.setHttpHandler("/world",
-        [](auto req, auto writer) -> asio::awaitable<void> {
-            auto response = simple_http::makeHttpResponse(http::status::ok);
-            response->body() = "ok!";
-            writer->writeHttpResponse(response);
-            co_return;
-        });
-    co_await hs.start();
+
+    if (auto ec = server.start()) {
+        std::fprintf(stderr, "start failed: %s\n", ec.message().c_str());
+        return 1;
+    }
+    server.stop();   // also called by the destructor
+}
+```
+
+Routes are configured before `start()`. `start()` launches the worker threads;
+there is no `run()`/`join()`.
+
+#### Plaintext protocols and listeners
+
+```cpp
+config.h2c = true;       // sniff the HTTP/2 preface; fall back to HTTP/1.1
+config.h2_only = false;  // true: require the HTTP/2 preface on this port
+
+config.listeners.push_back(simple_http::TcpListenerConfig{
+    .name = "plain",
+    .listen = simple_http::corosio::endpoint(
+        simple_http::corosio::ipv4_address::any(), 8081),
+    .plaintext = simple_http::PlaintextProtocols::Http1,
+});
+```
+
+Each listener can carry its own `H1Limits`, `H2Limits`, TLS settings, ALPN and
+socket hooks.
+
+#### Timeouts
+
+Server deadlines follow Go `net/http`'s absolute-deadline model:
+
+```cpp
+simple_http::H1Limits h1;
+h1.idle_timeout = std::chrono::seconds{120};        // keep-alive wait for Peek(4)
+h1.read_header_timeout = std::chrono::seconds{10};  // head deadline only
+h1.read_timeout = std::chrono::seconds{30};         // whole request, head + body
+h1.write_timeout = std::chrono::milliseconds{0};    // absolute response deadline (off)
+h1.write_byte_timeout = std::chrono::seconds{30};   // no-progress write budget
+// 0 falls back to read_timeout for idle/header; negative disables.
+
+simple_http::H2Limits h2;
+h2.read_timeout = std::chrono::seconds{30};         // per stream, body reads fail
+h2.write_timeout = std::chrono::milliseconds{0};    // per stream, resets it on expiry
+h2.write_byte_timeout = std::chrono::seconds{30};   // connection writer progress
+h2.idle_timeout = std::chrono::seconds{120};        // only with no open stream
+```
+
+`H1Limits::go_defaults()` / `H2Limits::go_defaults()` match `net/http`'s zero
+values. Two behaviors are fixed by `net/http`: h2 `idle_timeout == 0` inherits
+the listener's H1 idle/read timeout (use a negative value to disable), and the
+first-SETTINGS guard is always 2s. The WebSocket upgrade uses
+`H1Limits/H2Limits::websocket_handshake_timeout`: a positive value applies a
+fresh absolute deadline to the upgrade response, while 0/negative means no
+deadline (gorilla's default; `net/http` clears the HTTP deadlines on hijack).
+`websocket_read_timeout` / `websocket_write_timeout` bound frames.
+`Response::set_read_deadline()` / `set_write_deadline()` mirror Go's
+`ResponseController`; `std::nullopt` clears the deadline.
+
+#### TLS and HTTP/3
+
+```cpp
+config.tls = simple_http::TlsConfig{
+    .certificate_chain_file = "server_cert.pem",
+    .private_key_file = "server_key.pem",
+    .handshake_timeout = std::chrono::seconds{10},
+};
+
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3)
+config.quic.enable = true;
+config.quic.port = 8443;
+config.quic.tls.certificate_chain_file = "server_cert.pem";
+config.quic.tls.private_key_file = "server_key.pem";
+#endif
+```
+
+### Client
+
+```cpp
+#include <simple_http.h>
+
+simple_http::Task fetch(simple_http::Client &client) {
+    auto [ec, response] = co_await client.get("https://example.com/").send();
+    if (ec) {
+        std::fprintf(stderr, "request failed: %s\n", ec.message().c_str());
+        co_return;
+    }
+    std::printf("%d, %zu bytes\n", response.status, response.body.size());
 }
 
 int main() {
-    simple_http::IoCtxPool pool{1};
-    pool.start();
-    asio::co_spawn(pool.getIoContext(), start(), asio::detached);
-    while (true)
-        sleep(1000);
-    return 0;
+    simple_http::corosio::io_context context{1};
+    simple_http::Client client{context};
+    simple_http::capy::run_async(context.get_executor())(fetch(client));
+    context.run();
 }
 ```
-</details>
 
-<details>
-<summary><b>Click to view Full Client Example</b></summary>
+`Client` binds to one `io_context`; all requests and subsequent stream/SSE/
+WebSocket operations must run on that thread. Call `client.shutdown()` while
+the context is still running to close pooled connections.
+
+When the response head was parsed but the body fails (size limit, framing
+error, early EOF, decompression), `send()` returns both `ec` and that
+response: `status`/`headers` are valid and `body` may be partial, mirroring
+Go's `resp` plus `Body.Read` error pair. A `status` of `0` means no head
+arrived; redirect-policy failures still return no response.
+
+Redirect handling mirrors Go: `Referer` is derived from the redirecting URL (an
+auto-derived value is suppressed on an HTTPS-to-HTTP downgrade, while an
+explicitly set one is carried across hops), and `Authorization`/`Cookie` are
+kept while the target host is the initial host or a subdomain of it — scheme
+and port are not compared. `RequestBuilder::max_redirects(0)` disables
+following redirects for one request, overriding `ClientConfig::max_redirects`
+(`async_fetch_jwks_json` uses this so an HTTPS JWKS URL cannot redirect to
+plaintext).
+
+Client timeouts map to Go: `ClientConfig::request_timeout` is
+`http.Client.Timeout` (the whole exchange, including the body),
+`response_header_timeout` is `Transport.ResponseHeaderTimeout` (HTTP/1 and
+transparent HTTP/2; also bounds the `open_stream` / `open_sse` response head;
+it starts after the request body is written and does not cover the
+`ExpectContinueTimeout` wait), `expect_continue_timeout` is
+`Transport.ExpectContinueTimeout`, and
+`connect_timeout` / `tls_handshake_timeout` / `idle_connection_timeout`
+correspond to the dialer, TLS and idle-pool budgets. Persistent HTTP/2 sessions
+add `read_idle_timeout` / `ping_timeout` (PING health check) and
+`write_byte_timeout` (writer progress). For streaming, `StreamOptions::request_timeout`
+and `SseOptions::request_timeout` bound the whole stream; the per-request
+`RequestBuilder::timeout(head, idle)` remains a finer-grained override.
+`WebSocketOptions::handshake_timeout` defaults to 45s and bounds the upgrade
+request plus the 101 response; frame deadlines are `read_timeout` /
+`write_timeout`.
+
+### WebSocket
 
 ```cpp
-import std;
-import simple_http;
-
-asio::awaitable<void> client(simple_http::IoCtxPool& pool) {
-    simple_http::HttpClientConfig cfg{
-        .host = "127.0.0.1",
-        .port = 7788,
-        .concurrent_streams = 200,
-        .use_tls = true,
-        .verify_peer = true,
-        .ssl_ca = "./test/tls_certificates/ca_cert.pem",
-        .ssl_crt = "./test/tls_certificates/client_cert.pem",
-        .ssl_key = "./test/tls_certificates/client_key.pem",
-        .ssl_context = nullptr,
-        .tlsext_host_name = "SimpleHttpServer",
-    };
-    auto client = std::make_shared<simple_http::Http2Client>(cfg, pool.getIoContextPtr());
-    auto [ret, err] = co_await client->asyncStart(std::chrono::seconds(5), asio::use_awaitable);
-    if (!ret) {
-        std::println("{}", err);
-        co_return;
-    }
-    std::vector<std::pair<std::string, std::string>> headers{{"test", "hello"}};
-    auto stream_spec = std::make_shared<simple_http::StreamSpec>(simple_http::http::verb::post, "/hello", headers);
-    auto opt = co_await client->openStream(stream_spec, asio::use_awaitable);
-    if (!opt) {
-        co_return;
-    }
-    auto& [w, r] = opt.value();
-    w->writerBody("hello", simple_http::WriteMode::More);
-    w->writerBody("client", simple_http::WriteMode::Last);
-    auto [ec, d] = co_await r->asyncReadDataFrame();
-    if (std::holds_alternative<simple_http::ParseHeaderDone>(d)) {
-        std::println("recv ParseHeaderDone");
-    }
-    for (;;) {
-        auto [ec, d] = co_await r->asyncReadDataFrame();
-        if (ec) {
-            std::println("read error: {}", ec.message());
-            break;
+server.router().route({simple_http::Method::Get, simple_http::Method::Connect}, "/chat",
+    [](simple_http::Request &req, simple_http::Response &res) -> simple_http::Task {
+        if (!req.is_websocket()) {
+            co_await res.status(426).header("upgrade", "websocket").send("expected websocket\n");
+            co_return;
         }
-        bool should_continue = std::visit(simple_http::overloaded{
-            [](std::string str) {
-                std::println("recv data: {}", str);
-                return true;
-            },
-            [](simple_http::Eof) { return false; },
-            [](simple_http::Disconnect) { return false; },
-            [](simple_http::ParseHeaderDone) { return false; }}
-        , std::move(d));
-        if (!should_continue) {
-            break;
-        }
-    }
-    co_return;
-}
-
-int main() {
-    simple_http::LOG_CB = [](simple_http::LogLevel level, auto file, auto line, std::string msg) {
-        std::println("{} {} {} {}", to_string(level), file, line, msg);
-    };
-    simple_http::IoCtxPool pool{1};
-    pool.start();
-    asio::co_spawn(pool.getIoContext(), client(pool), [](const std::exception_ptr& ep) {
-        try {
-            if (ep) std::rethrow_exception(ep);
-        } catch (const std::exception& e) {
-            SIMPLE_HTTP_ERROR_LOG("{}", e.what());
-        } catch (...) {
-            SIMPLE_HTTP_ERROR_LOG("unknown exception");
+        auto [ec, ws] = co_await simple_http::WebSocketUpgrade::accept(req, res);
+        if (ec) co_return;
+        for (;;) {
+            auto [read_ec, message] = co_await ws->read();
+            if (read_ec || !message) break;
+            if (co_await ws->write_text(message->data)) break;
         }
     });
-    while (true)
-        sleep(1000);
-    return 0;
+```
+
+Upgrade is a `Response` capability, not a route type: an h1 upgrade has method
+`Get`, an h2 RFC 8441 extended CONNECT has method `Connect`, and both set
+`is_websocket()`. `WebSocketUpgrade::prepare` validates without writing the
+wire; `PreparedUpgrade::accept_tunnel` returns a byte-transparent
+`TunnelStream` for reverse proxies. `make_websocket_reverse_proxy(target)` is an ordinary
+`Handler`; `WebSocketReverseProxyTarget::handshake_timeout` bounds the TLS
+handshake, upgrade request/response and refusal body after TCP connect, and
+`idle_timeout` is a tunnel-wide inactivity budget reset by traffic in either
+direction.
+
+Client side:
+
+```cpp
+auto [ec, ws] = co_await client.open_websocket("wss://example.com/chat");
+if (!ec) {
+    co_await ws->write_text("hi");
 }
 ```
-</details>
 
----
+permessage-deflate is negotiated with
+`WebSocketOptions{.deflate.enabled = true}` on the client, or
+`H1Limits::websocket_compression` / `H2Limits::websocket_compression` on the server.
 
-## 📦 Requirements
-- **C++20/23/26** (GCC 13+, Clang 20+)
-- **xmake** Used for building examples and dependency management.
-- **Dependencies**: Boost.Beast, nghttp2, OpenSSL
+Local upgrades validate `Origin` against `Host` by default (gorilla semantics:
+a missing `Origin` is allowed). Override `check_origin` in
+`WebSocketUpgradeOptions`; use `make_websocket_reverse_proxy(target)` for a reverse-proxied
+WebSocket. Like a normal Go HTTP handler, the upgrade runs the global and group
+middleware chain first; a middleware can reject with a plain response before
+the 101/200.
 
-## 🧪 C++20 Modules Support (Experimental)
-`simple_http` provides native C++20 Modules support via `include/simple_http.cppm`.
+### Routing and middleware
 
-> **Status**: Verified on Clang 20+. Support for GCC and MSVC is on the roadmap.
+The snippets below assume `using namespace simple_http;`.
 
-#### xmake Integration
+```cpp
+using Handler    = std::function<capy::task<void>(Request &, Response &)>;
+using Next       = std::function<capy::task<void>()>;
+using Middleware = std::function<capy::task<void>(Request &, Response &, Next)>;
 
-<details>
-<summary><b>Click to view detailed xmake.lua configuration</b></summary>
-
-The following example shows how to integrate `simple_http` as a C++20 module in your `xmake.lua` project:
-
-```lua
-add_requires("simple_http")
-
-set_policy("build.c++.modules", true)
-set_policy("build.c++.modules.std", true)
-
-target("server")
-    set_kind("binary")
-
-    add_cxflags("-fuse-ld=mold")
-    add_cxxflags("-stdlib=libc++")
-
-    on_load(function (target)
-        local pkg = target:pkg("simple_http")
-        if pkg then
-            local installdir = pkg:installdir()
-            local module_file = path.join(installdir, "include", "simple_http.cppm")
-            target:add("files", module_file)
-            print("Successfully linked C++20 module from: " .. module_file)
-        end
-    end)
-
-    add_files("src/main.cpp")
-    add_packages("simple_http")
-```
-</details>
-
----
-
-## 🛠 Configuration Macros
-
-| Macro | Description |
-| :--- | :--- |
-| `SIMPLE_HTTP_EXPERIMENT_WEBSOCKET` | Enables experimental WebSocket support. |
-| `SIMPLE_HTTP_EXPERIMENT_HTTP2CLIENT` | Enables experimental HTTP/2 client support. |
-| `SIMPLE_HTTP_USE_BOOST_REGEX` | Uses `boost::regex` instead of `std::regex` for better performance. |
-| `SIMPLE_HTTP_BIND_UNIX_SOCKET` | Enables support for binding to UNIX Domain Sockets (UDS). |
-
----
-
-### 📂 More Examples
-- **[server.cpp](test/server.cpp)**: A full-featured server example.
-- **[client.cpp](test/client.cpp)**: A client example with HTTP/2.
-
----
-
-## 📊 Performance
-
-Benchmark conducted using `h2load` on **Ubuntu 25.10 | i7-13620H (16 vCPUs) | 41Gi RAM**.
-
-| Metric | Result |
-| :--- | :--- |
-| **Throughput** | **~99,558 req/s** |
-| **Transfer Rate** | **~976.28 MB/s** |
-| **Success Rate** | 100% (1,000,000 requests) |
-
-**Detailed Results:**
-
-```text
-finished in 10.04s, 99558.82 req/s, 976.28MB/s
-requests: 1000000 total, 1000000 started, 1000000 done, 1000000 succeeded, 0 failed, 0 errored, 0 timeout
-status codes: 1000000 2xx, 0 3xx, 0 4xx, 0 5xx
-traffic: 9.58GB (10282450426) total, 2.89MB (3026000) headers (space savings 95.12%), 9.54GB (10243000000) data
-
-                     min         max         mean         sd        +/- sd
-time for request:     5.99ms       1.43s    342.76ms    137.20ms    77.08%
-time for connect:     5.65ms    151.01ms     62.93ms     37.19ms    67.60%
-time to 1st byte:    79.20ms       1.02s    537.90ms    308.48ms    51.80%
-req/s           :     100.72      124.03      105.92        4.56    71.10%
+server.router()
+    .use(middleware::access_log())
+    .use(middleware::secure_headers())
+    .get("/users/{id}", [](Request &req, Response &res) -> Task {
+        co_await res.send("user " + std::string(req.path_param("id")));
+    })
+    .route(Method::Post, "/admin", {middleware::basic_auth("svc", "s3cret")},
+           [](Request &, Response &res) -> Task {
+               co_await res.send("ok");
+           });
 ```
 
-> **Benchmark Command**:
-> `h2load -t 4 -n 1000000 -c 1000 -m 40 -H 'Content-Type: application/json' --data=b.txt http://localhost:7788/hello`
+- `{name}` matches one non-empty segment; a trailing `{*rest}` captures the
+  remainder. GET also serves HEAD. A known path with the wrong method
+  (including `OPTIONS`) answers 405 with `Allow`; `OPTIONS *` addresses the
+  whole server with a 200 response.
+- Route-level middleware: `route(method, pattern, {middleware...}, handler)`.
+  `group(prefix, middleware, registrar)` nests a prefix.
+- Built-in middleware: `access_log`, `request_id`, `recovery`, `timeout`,
+  `basic_auth`, `real_ip`, `clean_path`, `strip_prefix`, `redirect_slashes`,
+  `secure_headers`, `cors` (or `server.cors(cfg)`),
+  `compression`, `request_decompression`, `rate_limit`, `session`, `csrf`, `jwt`,
+  `require_scope`, `require_role`.
+- Conditional responses are not a middleware: call
+  `maybe_not_modified(req, res, etag, last_modified)` from the handler, which
+  sends 304 and returns `true` when the handler should skip the body.
+- `csrf` also performs gorilla-style Origin/Referer checks on unsafe methods
+  (configure `trusted_origins`); `jwt` emits RFC 6750 challenges; `session`
+  commits before the response head is sent.
 
----
+### Extraction and validation
 
-## 🧪 Testing Guide
+```cpp
+struct UserParams { std::string id; };
+struct CreateUser { std::string name; };
 
-```bash
-curl -N -v --http2-prior-knowledge http://localhost:7788/hello\?key1\=value1\&key2\=value2
-curl -N -v --http2-prior-knowledge http://localhost:7788/hello -d "abcd"
-curl -N -v --http2 http://localhost:7788/hello -d "abcd"
-
-nghttp --upgrade -v http://127.0.0.1:7788/hello
-nghttp --upgrade -v http://nghttp2.org
-h2load -n 60000 -c 1000 -m 200 -H 'Content-Type: application/json' --data=b.txt http://localhost:7788/hello
-
-need define SIMPLE_HTTP_BIND_UNIX_SOCKET macro
-curl --unix-socket /tmp/simple_http.sock https://SimpleHttpServer:7788/hello?123456 --cacert ca_cert.pem --cert client_cert.pem --key client_key.pem -X POST -d "123"
+server.router().route(Method::Post, "/users/{id}",
+    extract<Path<UserParams>, Valid<Json<CreateUser>>>(
+        [](const UserParams &params, CreateUser in, Request &, Response &res)
+            -> Task {
+            co_await res.send(params.id + ":" + in.name);
+        }));
 ```
 
----
+Extracted values come before `Request &` / `Response &`, in template order.
+At most one body extractor (`Json` / `Form`) is allowed per extraction.
+Available extractors: `Path`, `Query`, `Json`, `Form`, `State`,
+`Header<T, "Name">`, `Cookie<T, "name">`, and `Valid<E>`. `Path` / `Query` /
+`Json` / `Form` require glaze. A `Validator<T>` provides
+`static ValidationResult validate(const T &)`; `ValidationResult` exposes
+`.errors`, `has_value()` and `operator bool`.
 
-## 🤝 Contributing
-Contributions are welcome! Please check [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+### Typed handler results
 
-## 📄 License
-`simple_http` is licensed under the [MIT License](LICENSE).
+Handlers can return errors instead of writing every error response by hand.
+`HttpError` is shared with the extractors (`ExtractError` is an alias), so both
+render the same `JsonError` envelope:
+
+```cpp
+router.get("/users/{id}", make_json_handler<User>(
+    [&repo](Request &req, Response &) -> capy::task<JsonResult<User>> {
+        auto user = co_await repo.find(req.path_param("id"));
+        if (!user) co_return HttpError{404, "user_not_found", "no such user"};
+        co_return *user; // glaze -> 200 application/json
+    }));
+```
+
+`make_typed_handler(fn[, mapper])` is the glaze-free form where `fn` writes the
+success response and returns `HttpError{}` (or an error); `make_json_handler<T>`
+serializes `T` with glaze and is gated on `SIMPLE_HTTP_HAS_GLAZE`.
+`extract<...>(fn)` accepts the same return shapes (`void`, `HttpError`,
+`JsonResult<T>`, directly or as `capy::task`). Once `res.started()` is true, a
+returned error can only close the connection. A custom mapper can emit
+`ProblemDetails` or any other error body; the default renders `JsonError`.
+Handlers receive `Response&`, so they can set response headers with
+`res.header(...)` on both success and error; error headers such as
+`WWW-Authenticate` or `Retry-After` are preserved and the default renderer
+replaces `Content-Type` with `application/json`. `make_json_handler` defaults
+`Content-Type` to `application/json` on success only when the handler did not
+set one. `make_typed_handler`
+lives in `typed_handler.h` (no glaze); `JsonResult<T>` and `make_json_handler`
+live in `json_handler.h`.
+
+### Request, response and body
+
+```cpp
+req.method(); req.method_token(); req.version(); req.target();
+req.path(); req.query(); req.header("host"); req.headers(); req.trailers();
+req.cookie("sid"); req.path_param("id"); req.peer_address();
+req.used_zero_rtt(); req.cancel(); req.cancelled(); req.stop_token();
+
+auto [ec, body]  = co_await req.body().read_all();   // Result<std::string>
+auto [ec2, chunk] = co_await req.body().read();      // Result<ReadResult>
+```
+
+`req.cancel()` is idempotent and must be called on the request's executor; it
+signals the stop token and runs any installed transport cancel handler inline.
+To cancel from another thread, post the call to that executor first.
+
+```cpp
+res.status(200).content_type("text/plain");
+co_await res.send("hello");    // one-shot
+co_await res.begin();          // streaming
+co_await res.write("chunk");
+co_await res.finish("last");
+res.header("x-trace", "1").trailer("grpc-status", "0");
+res.status(302).header("location", "/new");
+```
+
+A response sends exactly one head; `status()` accepts 100..599. `send()` adds
+`Date`, `Server` and `Content-Type` and strips hop-by-hop fields. Trailers need
+streaming framing and are dropped for HTTP/1.0, which keeps Content-Length.
+
+### SSE
+
+Server:
+
+```cpp
+router.get("/events", [](Request &, Response &res) -> Task {
+    if (auto ec = co_await async_sse_begin(res)) co_return;
+    for (int i = 0; i < 10; ++i) {
+        if (co_await async_sse_event(res, "tick")) break;
+    }
+    co_await async_sse_finish(res);
+});
+```
+
+Client:
+
+```cpp
+auto [ec, sse] = co_await client.open_sse("https://example.com/events");
+auto [read_ec, event] = co_await sse->read();
+```
+
+`open_stream` / `open_sse` default to HTTP/1.1. Set `StreamOptions::version` or
+`SseOptions::version` to `HttpVersionPolicy::Http2` to stream over HTTP/2 (ALPN
+h2 over TLS, prior knowledge on plaintext); each h2 stream uses a dedicated
+connection. An h2 stream runs its own read pump, so `read()` and `write()` may
+run concurrently on the same stream (both on the client's context thread).
+
+### HTTP/3
+
+Build with `SIMPLE_HTTP_ENABLE_HTTP3` and ngtcp2/nghttp3 available:
+
+```cpp
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3)
+config.quic.enable = true;
+config.quic.port = 7789;
+config.quic.tls.certificate_chain_file = "cert.pem";
+config.quic.tls.private_key_file = "key.pem";
+#endif
+```
+
+Clients opt in explicitly with `HttpVersionPolicy::Http3`; 0-RTT is limited to
+GET/HEAD via `client.get_zero_rtt(url)` / `head_zero_rtt(url)` or
+`RequestBuilder::allow_zero_rtt()`:
+
+```cpp
+auto [ec, response] = co_await client.get_zero_rtt("https://example.com/").send();
+if (is_client_error(ec, ClientErrc::zero_rtt_rejected)) {
+    // The server refused the early data; the request is not retried.
+}
+```
+
+`Request::used_zero_rtt()` is true only when the header section was delivered
+before the handshake completed; data retransmitted at 1-RTT reports false.
+
+## Protocol support
+
+| Feature | Server | Client |
+|---|---|---|
+| HTTP/1.0 | yes | — (sends 1.1) |
+| HTTP/1.1 | yes | yes |
+| HTTP/2 over TLS (ALPN) | yes | yes |
+| h2c prior knowledge | yes | yes |
+| h2c Upgrade | yes | yes (`Http2Upgrade`) |
+| HTTP/3 over QUIC | optional | optional (explicit policy) |
+| HTTP/3 0-RTT | yes | yes (GET/HEAD) |
+| WebSocket over HTTP/1.1 | yes | yes |
+| WebSocket over HTTP/2 (RFC 8441) | yes | no |
+| WebSocket over HTTP/3 | no | no |
+| SSE | helper | `SseStream` |
+| UNIX domain sockets | no | no |
+| HTTP/2 or HTTP/3 push | no | — |
+
+## Building
+
+### xmake (primary)
+
+```sh
+xmake f -m release
+xmake build -j 12
+
+xmake build test_unit
+xmake run test_unit
+```
+
+Dependencies are resolved from the in-tree `xmake-repo` and pinned by
+`xmake-requires.lock`. The `simple_http` target is a header-only static target:
+it exposes `include/` and the dependency graph, with no sources.
+
+Test targets are `set_default(false)`; a bare `xmake build` builds only the
+library. Build `test_unit` (or run `test/run.sh`) to compile tests.
+
+### CMake
+
+```cmake
+find_package(simple_http CONFIG REQUIRED)
+target_link_libraries(app PRIVATE simple_http::simple_http)
+```
+
+`simple_http` is an `INTERFACE` target requiring C++23. Enable HTTP/3 with
+`-DSIMPLE_HTTP_ENABLE_HTTP3=ON`; ngtcp2 and nghttp3 must then be discoverable.
+
+## Testing
+
+`test/run.sh` is the only entry point:
+
+```sh
+test/run.sh fast        # Catch2 unit suite (509 cases, 59,509 assertions)
+test/run.sh standard    # unit + end-to-end + OpenAPI
+test/run.sh full        # + differential, 0-RTT, conformance, stress
+test/run.sh list
+test/run.sh doctor
+test/run.sh unit '[h2]'
+```
+
+| Suite | Covers |
+|---|---|
+| `unit` | Catch2 logic suite (509 cases, 59,509 assertions) |
+| `e2e` | HTTP/1, h2, WebSocket, TLS, client, h3, proxy, static, helpers |
+| `openapi` | OAS 3.1 document/route contract and Swagger UI |
+| `client-diff` / `server-diff` | Differential tests against Go `net/http` and a Go reference server |
+| `0rtt` | C++ ↔ quic-go 0-RTT cross-checks |
+| `concurrency` | Multi-client/thread teardown harness |
+| `conformance` | h2spec / h1spec / h3spec / Autobahn |
+| `stress` | h2load / k6 |
+
+- **Differential:** the C++ client is compared with Go `net/http`, and the C++
+  server with a Go reference server; 0-RTT is cross-tested against quic-go.
+- **External:** h2spec, h1spec, h3spec, Autobahn, h2load and k6.
+- **Sanitizers/coverage/fuzz:** `test/run.sh sanitize asan|tsan|ubsan`,
+  `test/coverage.sh`, `test/fuzz/run.sh`.
+
+See [test/README.md](test/README.md) for the suite matrix, ports and external
+tools.
+
+## Design notes
+
+- **Concurrency model.** `ServerConfig::worker_threads` single-threaded
+  `io_context`s share the listening port via `SO_REUSEPORT`. Each worker has
+  its own blocking-I/O thread pool (`ServerConfig::thread_pool_size`, default
+  1) for file reads and DNS resolution on POSIX. A connection, its engines,
+  `Request`, `Response`, `Body` and `WebSocket` stay on one executor for their
+  whole life. `Request::cancel()` may only be called on the request's executor.
+- **Errors.** Asynchronous operations return `Result<T>` whose first element is
+  `std::error_code`. Handler exceptions become 500 (or close the connection if
+  the response has started); client failures are values.
+- **Backpressure.** HTTP/1.1 request bodies are pull-based; HTTP/2 pauses only
+  the affected stream; HTTP/3 uses unacknowledged bytes; every parser has
+  explicit header/body/message limits.
+
+## Status and limitations
+
+Version `0.7.0`, pre-1.0: the API may still change. Known limitations include:
+
+- HTTP/3 server lacks WebSocket, request trailers, `Expect: 100-continue` and
+  push; the HTTP/3 client lacks proxies, request trailers and 1xx.
+- 0-RTT has no replay protection; rejected early requests are not retried.
+- No HTTP/2 or HTTP/3 server push; no UNIX-domain server listener.
+- CookieJar does not ship a public-suffix list (an optional hook is provided).
+- File helpers, uploads, multipart file parts and static-file serving use
+  corosio's asynchronous file backend; startup-time CA/certificate reads stay
+  synchronous.
+- CMake is not exercised by CI.
+- Outstanding review findings and their fix status are tracked in
+  [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md).
+
+## Documentation
+
+- [AGENTS.md](AGENTS.md) — architecture, build/test details, API quick
+  reference and invariants for contributors.
+- [test/README.md](test/README.md) — test suites, differential harness and
+  external tools.
+- [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md) — code review findings and status.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

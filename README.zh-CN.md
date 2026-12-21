@@ -1,0 +1,532 @@
+# simple_http
+
+[![CI](https://github.com/fantasy-peak/simple_http/actions/workflows/ci.yml/badge.svg)](https://github.com/fantasy-peak/simple_http/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+基于原生协程的 C++23 HTTP 服务端与客户端库：HTTP/1.1、HTTP/2、HTTP/3、
+WebSocket、SSE、路由、中间件、OpenAPI 等。纯头文件，构建在
+[Boost.Corosio](https://github.com/cppalliance/corosio) 与 `capy::task`
+协程模型之上。
+
+```cpp
+router.get("/hello", [](Request &, Response &res) -> Task {
+    res.content_type("text/plain");
+    co_await res.send("hello\n");
+});
+```
+
+头文件与编译开销：
+
+- `#include <simple_http.h>`：完整 API（服务端、客户端、OpenAPI、JWT）。
+- `#include <simple_http/no_glaze.h>`：server + client + 路由/中间件，不拉 glaze。
+- `#include <simple_http/server.h>` / `client.h`：只用一侧时选其一。
+- `#include <simple_http/proto.h>`：与版本无关的模型与辅助类型。
+
+## 特性
+
+- **原生协程**：每个异步操作都返回 `capy::task<T>`，没有 completion token
+  或回调重载。
+- **服务端**：HTTP/1.0 与 1.1、HTTP/2（TLS/ALPN）、h2c（prior knowledge 与
+  Upgrade）、可选 HTTP/3 over QUIC、WebSocket（HTTP/1.1 与 RFC 8441 HTTP/2）、
+  SSE、静态文件、HTTP/WebSocket 反向代理。
+- **客户端**：HTTP/1.1 空闲连接池、HTTP/2 持久多流会话、可选 HTTP/3
+  （GET/HEAD 0-RTT）、重定向、Cookie、状态码重试、自动 gzip/brotli 解压、
+  HTTP 与 SOCKS5 代理。
+- **Web 框架**：路径模板、中间件链、类型化提取器、校验器、会话、CSRF、
+  JWT/JWKS、限流、CORS、压缩。
+- **OpenAPI**：按路由声明生成 OAS 3.1 文档（组件按 C++ 类型名命名，
+  `required` 由 nullable 字段推导，schema 注解提供 format/边界/示例），
+  可选 Swagger UI。
+- **可预期的错误模型**：`std::error_code` + `Result<T...>`；库内部不以异常
+  做控制流。
+- **一个连接上下文一个线程**：请求路径无锁；对象仅限 owner 线程；
+  连接不会在 worker 之间迁移。
+
+## 环境要求
+
+- 支持 C++23 的编译器（GCC 或 Clang）。
+- 主要目标是 Linux/POSIX；HTTP/3 仅 Linux。
+- [Boost.Corosio](https://github.com/cppalliance/corosio) 与 Boost.Capy
+  （由本仓库的 xmake 包固定版本）。
+- OpenSSL、zlib、Brotli。
+- [glaze](https://github.com/stephenberry/glaze)：JSON、OpenAPI、JWT 与
+  类型化参数。
+- 可选：ngtcp2 + nghttp3（HTTP/3）。
+- xmake；或 CMake ≥ 3.20（使用已安装的包）。
+
+## 快速开始
+
+### 服务端
+
+```cpp
+#include <simple_http.h>
+
+int main() {
+    simple_http::ServerConfig config;
+    config.listen = simple_http::corosio::endpoint(
+        simple_http::corosio::ipv4_address::any(), 7788);
+    config.worker_threads = 4;
+    config.io_backend = simple_http::IoBackend::Epoll; // 或 Uring
+    config.thread_pool_size = 1;       // 每 worker 的阻塞文件/DNS 线程数
+    config.h2c = true;                 // 明文连接接受 h2c
+    config.shutdown_grace = std::chrono::milliseconds{5000};
+
+    simple_http::Server server{config};
+
+    server.router().get("/hello", [](simple_http::Request &, simple_http::Response &res)
+                                     -> simple_http::Task {
+        res.content_type("text/plain");
+        co_await res.send("hello\n");
+    });
+
+    if (auto ec = server.start()) {
+        std::fprintf(stderr, "启动失败: %s\n", ec.message().c_str());
+        return 1;
+    }
+    server.stop();   // 析构函数也会调用
+}
+```
+
+路由应在 `start()` 之前配置。`start()` 自己启动 worker 线程，没有
+`run()`/`join()`。
+
+#### 明文协议与多监听
+
+```cpp
+config.h2c = true;       // 嗅探 HTTP/2 preface，失败回退 HTTP/1.1
+config.h2_only = false;  // true：该端口只接受 HTTP/2
+
+config.listeners.push_back(simple_http::TcpListenerConfig{
+    .name = "plain",
+    .listen = simple_http::corosio::endpoint(
+        simple_http::corosio::ipv4_address::any(), 8081),
+    .plaintext = simple_http::PlaintextProtocols::Http1,
+});
+```
+
+每个 listener 可带自己的 `H1Limits`、`H2Limits`、TLS、ALPN 与 socket 钩子。
+
+#### 超时
+
+服务端 deadline 遵循 Go `net/http` 的绝对时间语义：
+
+```cpp
+simple_http::H1Limits h1;
+h1.idle_timeout = std::chrono::seconds{120};        // keep-alive 等 Peek(4)
+h1.read_header_timeout = std::chrono::seconds{10};  // 仅请求头
+h1.read_timeout = std::chrono::seconds{30};         // 整个请求（头 + body）
+h1.write_timeout = std::chrono::milliseconds{0};    // 响应绝对 deadline（关闭）
+h1.write_byte_timeout = std::chrono::seconds{30};   // 单次写无进展预算
+// idle/header 为 0 时回退 read_timeout；负值禁用。
+
+simple_http::H2Limits h2;
+h2.read_timeout = std::chrono::seconds{30};         // 每流 body 读
+h2.write_timeout = std::chrono::milliseconds{0};    // 每流响应，到点 reset
+h2.write_byte_timeout = std::chrono::seconds{30};   // 连接 writer 进度
+h2.idle_timeout = std::chrono::seconds{120};        // 仅无 open stream 时
+```
+
+`H1Limits::go_defaults()` / `H2Limits::go_defaults()` 对齐 `net/http` 的 0
+默认值。有两个由 `net/http` 固定的行为：h2 `idle_timeout == 0` 会继承
+listener 的 H1 idle/read timeout（显式关闭用负值），首个 SETTINGS 始终受
+2s 约束。WebSocket 升级用 `H1Limits/H2Limits::websocket_handshake_timeout`：
+正值给升级响应一个**新的**绝对 deadline；0/负值表示无 deadline（gorilla
+默认；`net/http` 在 hijack 时清空 HTTP deadline）。帧阶段用
+`websocket_read_timeout` / `websocket_write_timeout`。
+`Response::set_read_deadline()` / `set_write_deadline()` 对应 Go 的
+`ResponseController`；`std::nullopt` 清除 deadline。
+
+#### TLS 与 HTTP/3
+
+```cpp
+config.tls = simple_http::TlsConfig{
+    .certificate_chain_file = "server_cert.pem",
+    .private_key_file = "server_key.pem",
+    .handshake_timeout = std::chrono::seconds{10},
+};
+
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3)
+config.quic.enable = true;
+config.quic.port = 8443;
+config.quic.tls.certificate_chain_file = "server_cert.pem";
+config.quic.tls.private_key_file = "server_key.pem";
+#endif
+```
+
+### 客户端
+
+```cpp
+#include <simple_http.h>
+
+simple_http::Task fetch(simple_http::Client &client) {
+    auto [ec, response] = co_await client.get("https://example.com/").send();
+    if (ec) {
+        std::fprintf(stderr, "请求失败: %s\n", ec.message().c_str());
+        co_return;
+    }
+    std::printf("%d, %zu 字节\n", response.status, response.body.size());
+}
+
+int main() {
+    simple_http::corosio::io_context context{1};
+    simple_http::Client client{context};
+    simple_http::capy::run_async(context.get_executor())(fetch(client));
+    context.run();
+}
+```
+
+`Client` 绑定一个 `io_context`；所有请求以及后续的流式/SSE/WebSocket 操作都
+必须在该线程上调用。关闭池化连接时，请在 context 仍在运行时调用
+`client.shutdown()`。
+
+响应头已解析、但 body 读取失败（超限、帧错误、提前 EOF、解压失败）时，
+`send()` 同时返回 `ec` 和该响应：`status`/`headers` 有效，`body` 可能不完整，
+与 Go 的 `resp` + `Body.Read` 错误组合一致。`status == 0` 表示响应头尚未到达；
+重定向策略错误仍不返回响应。
+
+重定向与 Go 一致：`Referer` 取自跳转前的 URL（HTTPS→HTTP 仅抑制自动推导值，
+显式设置的值逐跳保留）；`Authorization`/`Cookie` 以初始请求主机为基准，在目标
+主机相同或为其子域时保留，不比较 scheme 与端口。`RequestBuilder::max_redirects(0)`
+可对单次请求禁用重定向，覆盖 `ClientConfig::max_redirects`（`async_fetch_jwks_json`
+借此防止 HTTPS JWKS URL 被重定向到明文）。
+
+客户端超时对齐 Go：`ClientConfig::request_timeout` 是
+`http.Client.Timeout`（整个交换，含 body），`response_header_timeout` 是
+`Transport.ResponseHeaderTimeout`（h1 与透明 h2 都生效，同时约束
+`open_stream` / `open_sse` 的响应头；从请求体写完起算，不覆盖
+`ExpectContinueTimeout` 的等待），`expect_continue_timeout` 是
+`Transport.ExpectContinueTimeout`，`connect_timeout` /
+`tls_handshake_timeout` / `idle_connection_timeout` 分别对应拨号、TLS 与
+空闲连接池预算。持久 HTTP/2 会话另有 `read_idle_timeout` / `ping_timeout`
+（PING 健康检查）与 `write_byte_timeout`（writer 进度）。流式用
+`StreamOptions::request_timeout` / `SseOptions::request_timeout` 覆盖整个流；
+单次覆盖仍可用 `RequestBuilder::timeout(head, idle)`。
+`WebSocketOptions::handshake_timeout` 默认 45s，约束 upgrade 请求 + 101 响应；
+帧阶段使用 `read_timeout` / `write_timeout`。
+
+### WebSocket
+
+```cpp
+server.router().route({simple_http::Method::Get, simple_http::Method::Connect}, "/chat",
+    [](simple_http::Request &req, simple_http::Response &res) -> simple_http::Task {
+        if (!req.is_websocket()) {
+            co_await res.status(426).header("upgrade", "websocket").send("expected websocket\n");
+            co_return;
+        }
+        auto [ec, ws] = co_await simple_http::WebSocketUpgrade::accept(req, res);
+        if (ec) co_return;
+        for (;;) {
+            auto [read_ec, message] = co_await ws->read();
+            if (read_ec || !message) break;
+            if (co_await ws->write_text(message->data)) break;
+        }
+    });
+```
+
+升级是 `Response` 的能力，不是路由类型：h1 升级的 method 是 `Get`，h2 RFC 8441
+extended CONNECT 是 `Connect`，两者都置 `is_websocket()`。
+`WebSocketUpgrade::prepare` 只校验、不写 wire；`PreparedUpgrade::accept_tunnel`
+返回字节透明的 `TunnelStream` 供反代使用。`make_websocket_reverse_proxy(target)` 是普通 `Handler`；
+`WebSocketReverseProxyTarget::handshake_timeout` 约束 TCP 连接后的 TLS 握手、
+upgrade 请求与响应以及拒绝响应体读取，`idle_timeout` 是任一方向流量都会刷新的隧道级空闲预算。
+
+客户端：
+
+```cpp
+auto [ec, ws] = co_await client.open_websocket("wss://example.com/chat");
+if (!ec) {
+    co_await ws->write_text("hi");
+}
+```
+
+permessage-deflate：客户端用 `WebSocketOptions{.deflate.enabled = true}` 协商；
+服务端用 `H1Limits::websocket_compression` / `H2Limits::websocket_compression` 开启。
+
+本地 WS 升级默认校验 `Origin` 与 `Host` 同源（gorilla 语义：缺少 `Origin`
+放行）。用 `WebSocketUpgradeOptions::check_origin` 覆盖；WebSocket 反向代理用
+`make_websocket_reverse_proxy(target)`。和 Go 的普通 HTTP handler 一样，升级前会先运行 `use()` /
+group 中间件；中间件可以用普通响应短路拒绝，未短路才写 101/200。
+
+### 路由与中间件
+
+以下代码片段假设 `using namespace simple_http;`。
+
+```cpp
+using Handler    = std::function<capy::task<void>(Request &, Response &)>;
+using Next       = std::function<capy::task<void>()>;
+using Middleware = std::function<capy::task<void>(Request &, Response &, Next)>;
+
+server.router()
+    .use(middleware::access_log())
+    .use(middleware::secure_headers())
+    .get("/users/{id}", [](Request &req, Response &res) -> Task {
+        co_await res.send("user " + std::string(req.path_param("id")));
+    })
+    .route(Method::Post, "/admin", {middleware::basic_auth("svc", "s3cret")},
+           [](Request &, Response &res) -> Task {
+               co_await res.send("ok");
+           });
+```
+
+- `{name}` 匹配一个非空段；末尾 `{*rest}` 捕获剩余路径。GET 同时服务 HEAD。
+  已知路径但方法不符（包括 `OPTIONS`）返回 405 + `Allow`；`OPTIONS *`
+  作用于整个服务器并返回 200。
+- 路由级中间件：`route(method, pattern, {middleware...}, handler)`。
+  `group(prefix, middleware, registrar)` 嵌套前缀。
+- 内置中间件：`access_log`、`request_id`、`recovery`、`timeout`、
+  `basic_auth`、`real_ip`、`clean_path`、`strip_prefix`、`redirect_slashes`、
+  `secure_headers`、`cors`（或 `server.cors(cfg)`）、
+  `compression`、`request_decompression`、`rate_limit`、`session`、`csrf`、`jwt`、
+  `require_scope`、`require_role`。
+- 条件请求不是中间件：handler 调用
+  `maybe_not_modified(req, res, etag, last_modified)`，返回 true 时跳过 body。
+- `csrf` 对非安全方法另做 gorilla 式 Origin/Referer 校验（`trusted_origins`）；
+  `jwt` 按 RFC 6750 发 challenge；`session` 在响应头发出前落库。
+
+### 提取与校验
+
+```cpp
+struct UserParams { std::string id; };
+struct CreateUser { std::string name; };
+
+server.router().route(Method::Post, "/users/{id}",
+    extract<Path<UserParams>, Valid<Json<CreateUser>>>(
+        [](const UserParams &params, CreateUser in, Request &, Response &res)
+            -> Task {
+            co_await res.send(params.id + ":" + in.name);
+        }));
+```
+
+提取值按模板参数顺序排在 `Request &` / `Response &` 之前；同一次提取最多一个
+body extractor（`Json` / `Form`）。可用提取器：`Path`、`Query`、`Json`、
+`Form`、`State`、`Header<T, "Name">`、`Cookie<T, "name">`、`Valid<E>`。
+`Path` / `Query` / `Json` / `Form` 需要 glaze。`Validator<T>` 提供
+`static ValidationResult validate(const T &)`，`ValidationResult` 暴露
+`.errors`、`has_value()` 与 `operator bool`。
+
+### Typed handler 结果
+
+handler 可以不手写每个错误响应，而是直接返回错误值。`HttpError` 与提取器
+共用（`ExtractError` 是它的别名），因此两条路径渲染同一个 `JsonError` 包装：
+
+```cpp
+router.get("/users/{id}", make_json_handler<User>(
+    [&repo](Request &req, Response &) -> capy::task<JsonResult<User>> {
+        auto user = co_await repo.find(req.path_param("id"));
+        if (!user) co_return HttpError{404, "user_not_found", "no such user"};
+        co_return *user; // glaze 序列化为 200 application/json
+    }));
+```
+
+`make_typed_handler(fn[, mapper])` 是不依赖 glaze 的形态：`fn` 自己写成功响应，
+返回 `HttpError{}`（或错误）；`make_json_handler<T>` 用 glaze 序列化 `T`，受
+`SIMPLE_HTTP_HAS_GLAZE` 门控。`extract<...>(fn)` 也接受同样的返回形态
+（`void`、`HttpError`、`JsonResult<T>`，直接返回或包在 `capy::task` 中）。
+一旦 `res.started()` 为真，返回错误只能关闭连接。可传自定义 mapper 输出
+`ProblemDetails` 或其他错误体；默认输出 `JsonError`。handler 收到 `Response&`，
+成功与错误路径都可用 `res.header(...)` 设置响应头；错误路径保留
+`WWW-Authenticate`、`Retry-After` 等头，默认渲染器用 `application/json`
+替换 `Content-Type`（不追加重复字段）。`make_json_handler` 在成功路径只在
+handler 未设置 `Content-Type` 时补 `application/json`。`make_typed_handler` 在
+`typed_handler.h`（不依赖 glaze），`JsonResult<T>` 与 `make_json_handler` 在
+`json_handler.h`。
+
+### 请求、响应与 body
+
+```cpp
+req.method(); req.method_token(); req.version(); req.target();
+req.path(); req.query(); req.header("host"); req.headers(); req.trailers();
+req.cookie("sid"); req.path_param("id"); req.peer_address();
+req.used_zero_rtt(); req.cancel(); req.cancelled(); req.stop_token();
+
+auto [ec, body]   = co_await req.body().read_all();  // Result<std::string>
+auto [ec2, chunk] = co_await req.body().read();     // Result<ReadResult>
+```
+
+`req.cancel()` 是幂等的，只能在请求所属 executor 上调用；它会发出 stop token
+并内联执行已安装的 transport cancel handler。需要从其他线程取消时，先把调用
+投递到该 executor。
+
+```cpp
+res.status(200).content_type("text/plain");
+co_await res.send("hello");    // 一次性
+co_await res.begin();          // 流式
+co_await res.write("chunk");
+co_await res.finish("last");
+res.header("x-trace", "1").trailer("grpc-status", "0");
+res.status(302).header("location", "/new");
+```
+
+一个响应只能发一次头；`status()` 只接受 100..599。`send()` 自动补
+`Date`、`Server`、`Content-Type` 并剥离 hop-by-hop 字段。trailer 需要流式
+framing；HTTP/1.0 会丢弃 trailer 并保留 Content-Length。
+
+### SSE
+
+服务端：
+
+```cpp
+router.get("/events", [](Request &, Response &res) -> Task {
+    if (auto ec = co_await async_sse_begin(res)) co_return;
+    for (int i = 0; i < 10; ++i) {
+        if (co_await async_sse_event(res, "tick")) break;
+    }
+    co_await async_sse_finish(res);
+});
+```
+
+客户端：
+
+```cpp
+auto [ec, sse] = co_await client.open_sse("https://example.com/events");
+auto [read_ec, event] = co_await sse->read();
+```
+
+`open_stream` / `open_sse` 默认 HTTP/1.1；把 `StreamOptions::version` 或
+`SseOptions::version` 设为 `HttpVersionPolicy::Http2` 即可走 HTTP/2（TLS 用
+ALPN h2，明文用 prior knowledge）；每个 h2 流使用一条专用连接。h2 流内部有
+独立读泵，因此同一流上的 `read()` 与 `write()` 可以并发（仍在客户端 context
+线程上）。
+
+### HTTP/3
+
+以 `SIMPLE_HTTP_ENABLE_HTTP3` 构建，并确保 ngtcp2/nghttp3 可用：
+
+```cpp
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3)
+config.quic.enable = true;
+config.quic.port = 7789;
+config.quic.tls.certificate_chain_file = "cert.pem";
+config.quic.tls.private_key_file = "key.pem";
+#endif
+```
+
+客户端需显式选择 `HttpVersionPolicy::Http3`；0-RTT 仅支持 GET/HEAD，使用
+`client.get_zero_rtt(url)` / `head_zero_rtt(url)` 或
+`RequestBuilder::allow_zero_rtt()`：
+
+```cpp
+auto [ec, response] = co_await client.get_zero_rtt("https://example.com/").send();
+if (is_client_error(ec, ClientErrc::zero_rtt_rejected)) {
+    // 服务端拒绝了早期数据；请求不会自动重试。
+}
+```
+
+`Request::used_zero_rtt()` 仅在 header 段于握手完成前交付时为 true；以 1-RTT
+重传的数据会报告 false。
+
+## 协议支持
+
+| 能力 | 服务端 | 客户端 |
+|---|---|---|
+| HTTP/1.0 | 支持 | —（只发 1.1） |
+| HTTP/1.1 | 支持 | 支持 |
+| HTTP/2 over TLS（ALPN） | 支持 | 支持 |
+| h2c prior knowledge | 支持 | 支持 |
+| h2c Upgrade | 支持 | 支持（`Http2Upgrade`） |
+| HTTP/3 over QUIC | 可选 | 可选（显式策略） |
+| HTTP/3 0-RTT | 支持 | 支持（GET/HEAD） |
+| WebSocket over HTTP/1.1 | 支持 | 支持 |
+| WebSocket over HTTP/2（RFC 8441） | 支持 | 未实现 |
+| WebSocket over HTTP/3 | 未实现 | 未实现 |
+| SSE | helper | `SseStream` |
+| UNIX domain socket | 未实现 | — |
+| HTTP/2 / HTTP/3 server push | 未实现 | — |
+
+## 构建
+
+### xmake（主构建）
+
+```sh
+xmake f -m release
+xmake build -j 12
+
+xmake build test_unit
+xmake run test_unit
+```
+
+依赖来自仓库内的 `xmake-repo`，版本由 `xmake-requires.lock` 固定。
+`simple_http` 是纯头文件的 static 目标：只导出 `include/` 与依赖图，没有
+源文件。
+
+测试目标都是 `set_default(false)`；裸 `xmake build` 只构建库。要编译测试，
+构建 `test_unit`（或运行 `test/run.sh`）。
+
+### CMake
+
+```cmake
+find_package(simple_http CONFIG REQUIRED)
+target_link_libraries(app PRIVATE simple_http::simple_http)
+```
+
+`simple_http` 是要求 C++23 的 `INTERFACE` 目标。HTTP/3 需要
+`-DSIMPLE_HTTP_ENABLE_HTTP3=ON`，并提供 ngtcp2/nghttp3。
+
+## 测试
+
+唯一入口是 `test/run.sh`：
+
+```sh
+test/run.sh fast        # Catch2 单测（509 个用例，59,509 条断言）
+test/run.sh standard    # unit + 端到端 + OpenAPI
+test/run.sh full        # + 差分、0-RTT、合规、压力
+test/run.sh list
+test/run.sh doctor
+test/run.sh unit '[h2]'
+```
+
+| 套件 | 内容 |
+|---|---|
+| `unit` | Catch2 纯逻辑测试（509 个用例，59,509 条断言） |
+| `e2e` | HTTP/1、h2、WebSocket、TLS、client、h3、proxy、static、helpers |
+| `openapi` | OAS 3.1 文档/路由契约与 Swagger UI |
+| `client-diff` / `server-diff` | 与 Go `net/http` 及 Go 参考服务端的差分 |
+| `0rtt` | C++ ↔ quic-go 0-RTT 交叉验证 |
+| `concurrency` | 多客户端/多线程拆卸 harness |
+| `conformance` | h2spec / h1spec / h3spec / Autobahn |
+| `stress` | h2load / k6 |
+
+- **差分测试**：C++ 客户端与 Go `net/http` 对比；C++ 服务端与 Go 参考服务端
+  对比；0-RTT 与 quic-go 双向交叉验证。
+- **外部套件**：h2spec、h1spec、h3spec、Autobahn、h2load、k6。
+- **Sanitizer/覆盖率/fuzz**：`test/run.sh sanitize asan|tsan|ubsan`、
+  `test/coverage.sh`、`test/fuzz/run.sh`。
+
+套件矩阵、端口契约与外部工具准备见 [test/README.md](test/README.md)。
+
+## 设计要点
+
+- **并发模型**：`ServerConfig::worker_threads` 个单线程 `io_context` 通过
+  `SO_REUSEPORT` 共享监听端口。每个 worker 有自己的阻塞 I/O 线程池
+  （`ServerConfig::thread_pool_size`，默认 1），用于 POSIX 文件读取与 DNS
+  解析。连接及其引擎、`Request`、`Response`、`Body`、`WebSocket` 整个生命
+  周期都在同一个 executor 上。`Request::cancel()` 也只能在请求所属 executor
+  上调用。
+- **错误处理**：异步操作返回 `Result<T>`，首元素是 `std::error_code`。
+  handler 抛异常时转为 500（响应已开始则关闭连接）；客户端失败以值返回。
+- **反压**：HTTP/1.1 请求体按需拉取；HTTP/2 只暂停受影响的那条流；
+  HTTP/3 以未确认字节数反压；每个解析器都有明确的 header/body/message 上限。
+
+## 状态与限制
+
+版本 `0.7.0`，尚未到 1.0：API 仍可能调整。已知限制包括：
+
+- HTTP/3 服务端不支持 WebSocket、请求 trailers、`Expect: 100-continue` 与
+  push；HTTP/3 客户端不支持代理、请求 trailers 与 1xx。
+- 0-RTT 无重放保护；被拒绝的早期请求不会自动重试。
+- 没有 HTTP/2 / HTTP/3 server push；没有 UNIX-domain 服务端监听。
+- `CookieJar` 不内置公共后缀列表（提供可选钩子）。
+- 文件 helper、上传、multipart 文件部分与静态文件服务通过 corosio 异步文件
+  后端读写；启动期 CA/证书读取仍为同步 I/O。
+- CI 不构建 CMake。
+- 未决审查项与修复状态见 [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md)。
+
+## 文档
+
+- [AGENTS.md](AGENTS.md)：架构、构建/测试细节、API 速查与不变量。
+- [test/README.md](test/README.md)：测试套件、差分框架与外部工具。
+- [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md)：代码审查发现与状态。
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。
