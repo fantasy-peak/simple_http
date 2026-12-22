@@ -20,6 +20,8 @@ cd "$ROOT"
 
 if [[ -n "${CLANG_FORMAT:-}" ]]; then
     fmt="$CLANG_FORMAT"
+elif [[ -x "$ROOT/test/.venv/bin/clang-format" ]]; then
+    fmt="$ROOT/test/.venv/bin/clang-format"
 else
     fmt="$(command -v clang-format-23 || command -v clang-format || true)"
 fi

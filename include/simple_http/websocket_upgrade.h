@@ -111,6 +111,27 @@ class TunnelStream {
     virtual capy::task<capy::results<std::size_t>> write_some(capy::const_buffer buffer) = 0;
     // Protocol-specific end of the accepted side (h2 sends END_STREAM).
     virtual capy::task<Error> finish() { co_return Error{}; }
+    // Raw-connection controls (net.Conn-like) for Hijack callers; protocols
+    // without a raw socket keep the defaults.
+    virtual void close() noexcept {}
+    virtual capy::task<Error> shutdown(bool send = true, bool receive = true) {
+        (void)send;
+        (void)receive;
+        co_return make_error_code(std::errc::operation_not_supported);
+    }
+    virtual Error set_read_deadline(Deadline deadline) {
+        (void)deadline;
+        return make_error_code(std::errc::operation_not_supported);
+    }
+    virtual Error set_write_deadline(Deadline deadline) {
+        (void)deadline;
+        return make_error_code(std::errc::operation_not_supported);
+    }
+    Error set_deadline(Deadline deadline) {
+        const Error read_ec = set_read_deadline(deadline);
+        const Error write_ec = set_write_deadline(deadline);
+        return read_ec ? read_ec : write_ec;
+    }
 };
 
 class PreparedUpgrade {
@@ -126,6 +147,13 @@ class UpgradeCapability {
     virtual ~UpgradeCapability() = default;
     virtual capy::task<Result<std::unique_ptr<PreparedUpgrade>>> prepare(const Request &req, Response &res,
                                                                          const WebSocketUpgradeOptions &options) = 0;
+    // Go net/http Hijacker: HTTP/1.x takes over the raw byte stream; other
+    // protocols (HTTP/2 has no Hijacker) report operation_not_supported.
+    virtual capy::task<Result<std::unique_ptr<TunnelStream>>> hijack(Request &req, Response &res) {
+        (void)req;
+        (void)res;
+        co_return Result<std::unique_ptr<TunnelStream>>{make_error_code(std::errc::operation_not_supported), nullptr};
+    }
 };
 
 namespace detail {

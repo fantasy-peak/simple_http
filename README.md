@@ -108,6 +108,56 @@ config.listeners.push_back(simple_http::TcpListenerConfig{
 Each listener can carry its own `H1Limits`, `H2Limits`, TLS settings, ALPN and
 socket hooks.
 
+UNIX-domain listeners are opt-in via an explicit header; default builds do
+not parse the local-stream headers or implementation:
+
+```cpp
+#include <simple_http/unix_listener.h>
+
+simple_http::UnixListenerConfig local;
+local.path = "/run/app/http.sock";   // Linux abstract socket: '@name' or start with '\0'
+local.plaintext = simple_http::PlaintextProtocols::Both;
+local.unlink_existing = true;        // remove a stale socket file before bind
+server.listen(local);
+// or: server.listen_unix("/run/app/http.sock", local);  // Gin RunUnix style
+```
+
+A single acceptor on worker 0 distributes accepted connections across all
+worker contexts (no `SO_REUSEPORT` for AF_UNIX). The socket path is unlinked on
+`stop()` by default (`unlink_on_stop = true`); abstract sockets are never
+unlinked. HTTP/1.1, h2c, WebSocket and TLS work over the local socket; proxies
+and HTTP/3 are not supported over it. When Unix listeners are configured
+through `listen`/`listen_unix` and no explicit `TcpListenerConfig` exists, no
+legacy TCP listener is synthesized.
+
+#### Hijacking (HTTP/1.x)
+
+`simple_http/hijack.h` mirrors Go's `http.Hijacker` for HTTP/1.x handlers:
+
+```cpp
+#include <simple_http/hijack.h>
+
+server.route(Method::Get, "/raw", [](Request &req, Response &res) -> capy::task<> {
+    auto [ec, raw] = co_await simple_http::hijack(req, res);
+    if (ec) co_return; // HTTP/2/3: operation_not_supported; started response: invalid_argument
+    const std::string_view reply = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+    co_await raw->write_some(capy::const_buffer(reply.data(), reply.size()));
+});
+```
+
+Hijack may be called before or after the response starts: any buffered
+response bytes (including a compression sink) are flushed first, mirroring
+Go's flush-then-hijack. It writes no HTTP headers itself; the handler owns the
+raw stream for the rest of the request and must not use `res` afterwards.
+After a successful takeover `req.body()` is invalidated (reads return
+`operation_not_permitted`). Bytes already buffered after the request head are
+replayed by `read_some`. `HijackedStream` also exposes `close()`,
+`shutdown(send, receive)`, and `set_read_deadline` / `set_write_deadline` /
+`set_deadline` (enforcing deadlines on subsequent I/O). Like server-side
+WebSocket handlers, the stream is valid only while the handler is running:
+returning from the handler half-closes and drains the connection. HTTP/2 and
+HTTP/3 do not support Hijacker and return `operation_not_supported`.
+
 #### Timeouts
 
 Server deadlines follow Go `net/http`'s absolute-deadline model:
@@ -181,6 +231,28 @@ int main() {
 `Client` binds to one `io_context`; all requests and subsequent stream/SSE/
 WebSocket operations must run on that thread. Call `client.shutdown()` while
 the context is still running to close pooled connections.
+
+`ClientConfig::dial_context` is the Go `http.Transport.DialContext` equivalent:
+
+```cpp
+cfg.dial_context = [&ioc](std::string_view network, std::string_view address)
+    -> capy::task<Result<std::unique_ptr<capy::any_stream>>> {
+    // network is "tcp"; address is "host:port" (proxy address when proxied).
+    corosio::local_stream_socket socket(ioc);
+    auto [ep_ec, ep] = corosio::make_local_endpoint("/run/app/http.sock");
+    if (ep_ec) co_return Result<std::unique_ptr<capy::any_stream>>{ep_ec, nullptr};
+    auto [ec] = co_await socket.connect(ep);
+    co_return Result<std::unique_ptr<capy::any_stream>>{
+        ec, ec ? nullptr : std::make_unique<capy::any_stream>(std::move(socket))};
+};
+```
+
+The hook returns a raw byte stream; TLS/ALPN, proxy CONNECT/SOCKS5, pooling and
+timeout cancellation stay in the client above it. Setting it bypasses the
+default resolver/TCP socket (and `resolve`/TCP options). HTTP/3 uses separate
+QUIC dialing and does not go through this hook. The URL still supplies the
+scheme/host/port for TLS, SNI and the pool key. Streaming, SSE and WebSocket
+use the same hook.
 
 When the response head was parsed but the body fails (size limit, framing
 error, early EOF, decompression), `send()` returns both `ec` and that
@@ -520,7 +592,8 @@ cfg.observer = std::make_shared<MyObserver>();
 | WebSocket over HTTP/2 (RFC 8441) | yes | no |
 | WebSocket over HTTP/3 | no | no |
 | SSE | helper | `SseStream` |
-| UNIX domain sockets | no | no |
+| UNIX domain sockets | opt-in (`unix_listener.h`) | via `ClientConfig::dial_context` |
+| HTTP/1.x Hijack (`hijack.h`) | yes (handler-scoped; h2/h3 unsupported) | — |
 | HTTP/2 or HTTP/3 push | no | — |
 
 ## Building
@@ -551,6 +624,9 @@ target_link_libraries(app PRIVATE simple_http::simple_http)
 
 `simple_http` is an `INTERFACE` target requiring C++23. Enable HTTP/3 with
 `-DSIMPLE_HTTP_ENABLE_HTTP3=ON`; ngtcp2 and nghttp3 must then be discoverable.
+Unix-domain socket listener support is a header include
+(`<simple_http/unix_listener.h>`), with no extra dependency or build option.
+Client-side Unix dialing uses `dial_context`.
 
 ## Testing
 
@@ -607,12 +683,13 @@ Version `0.7.0`, pre-1.0: the API may still change. Known limitations include:
 - HTTP/3 server lacks WebSocket, request trailers, `Expect: 100-continue` and
   push; the HTTP/3 client lacks proxies, request trailers and 1xx.
 - 0-RTT has no replay protection; rejected early requests are not retried.
-- No HTTP/2 or HTTP/3 server push; no UNIX-domain server listener.
+- No HTTP/2 or HTTP/3 server push. Unix-domain socket listeners are opt-in via `<simple_http/unix_listener.h>`; the client dials arbitrary streams via `dial_context` (TLS and proxies above it; HTTP/3 has its own QUIC dialer), and Windows AF_UNIX is not covered by CI.
+- Hijack (`hijack.h`) is HTTP/1.x only and handler-scoped; the raw stream cannot outlive the handler (unlike Go's detached `net.Conn`). Deadlines apply to subsequent I/O rather than aborting an already-blocked operation; TLS shutdown is all-or-nothing.
 - CookieJar does not ship a public-suffix list (an optional hook is provided).
 - File helpers, uploads, multipart file parts and static-file serving use
   corosio's asynchronous file backend; startup-time CA/certificate reads stay
   synchronous.
-- CMake is not exercised by CI.
+- CMake configure is smoke-tested in CI; CMake build/install artifacts are not.
 
 ## Documentation
 

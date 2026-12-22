@@ -10,6 +10,7 @@
 #include "simple_http/core/async_types.h"
 #include "simple_http/error_body.h"
 #include "simple_http/file_response.h"
+#include "simple_http/hijack.h"
 #include "simple_http/http_reverse_proxy.h"
 #include "simple_http/middleware.h"
 #include "simple_http/multipart.h"

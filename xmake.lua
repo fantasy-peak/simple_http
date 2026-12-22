@@ -153,6 +153,8 @@ local e2e = {
     { "helpers", "helpers_test.cpp" },
     { "ws_deflate", "ws_deflate_test.cpp" },
     { "jwks_fetch", "jwks_fetch_test.cpp", packages = { "glaze" } },
+    { "unix_socket", "unix_socket_test.cpp" },
+    { "hijack", "hijack_test.cpp" },
 }
 for _, entry in ipairs(e2e) do
     local packages = { "zlib", "brotli" }

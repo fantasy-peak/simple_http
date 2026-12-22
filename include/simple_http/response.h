@@ -99,6 +99,9 @@ class ResponseSink {
     }
     [[nodiscard]] virtual bool keep_alive() const noexcept = 0;
     virtual void close_after() noexcept = 0;
+    // Push any held response bytes (compression buffers) to the wire without
+    // finishing the message. Used by Hijack to match Go's flush-then-hijack.
+    virtual capy::task<Error> flush() { co_return Error{}; }
 
     // Go's ResponseController.SetReadDeadline/SetWriteDeadline. Returning
     // operation_not_supported lets a protocol that cannot express the deadline
@@ -147,6 +150,7 @@ class ForwardingSink : public ResponseSink {
     }
     [[nodiscard]] bool keep_alive() const noexcept override { return m_inner.keep_alive(); }
     void close_after() noexcept override { m_inner.close_after(); }
+    capy::task<Error> flush() override { co_return co_await m_inner.flush(); }
     [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_inner.upgrade_capability(); }
     Error set_read_deadline(Deadline deadline) override { return m_inner.set_read_deadline(deadline); }
     Error set_write_deadline(Deadline deadline) override { return m_inner.set_write_deadline(deadline); }

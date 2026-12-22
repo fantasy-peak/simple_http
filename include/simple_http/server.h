@@ -22,6 +22,7 @@
 #include <thread>
 #include <vector>
 
+#include <boost/capy/ex/async_event.hpp>
 #include <boost/corosio/timeout.hpp>
 #include <openssl/rand.h>
 #include <utility>
@@ -148,8 +149,8 @@ struct ListenerRuntime {
 
 // Plaintext connection: dispatch on the HTTP/2 client preface, otherwise
 // hand the already-read bytes to HTTP/1.1.
-template <ByteStream Stream>
-capy::task<> plain_session(Stream stream, Router &router, const TcpListenerConfig &config, std::string peer,
+template <ByteStream Stream, class Config>
+capy::task<> plain_session(Stream stream, Router &router, const Config &config, std::string peer,
                            corosio::io_context &context) {
     Result<std::string> head;
     const auto sniff_start = std::chrono::steady_clock::now();
@@ -181,8 +182,9 @@ inline std::chrono::milliseconds effective_handshake_timeout(const TlsConfig &tl
     return tls.handshake_timeout.count() == 0 ? limits.effective_tls_handshake_timeout() : std::chrono::milliseconds{0};
 }
 
-inline capy::task<> tls_session(corosio::tcp_socket socket, const corosio::tls_context &context, Router &router,
-                                const TcpListenerConfig &config, std::string peer, corosio::io_context &io_context) {
+template <ByteStream Stream, class Config>
+inline capy::task<> tls_session(Stream socket, const corosio::tls_context &context, Router &router,
+                                const Config &config, std::string peer, corosio::io_context &io_context) {
     corosio::openssl_stream tls(std::move(socket), context);
     const auto handshake_timeout = effective_handshake_timeout(*config.tls, config.h1_limits);
     Error ec{};
@@ -206,14 +208,9 @@ inline capy::task<> tls_session(corosio::tcp_socket socket, const corosio::tls_c
     }
 }
 
-// Route an accepted connection to the listener's configured protocol stack.
-inline capy::task<> dispatch_session(corosio::tcp_socket peer, Router &router, const ListenerRuntime &listener,
-                                     std::string peer_text, corosio::io_context &context) {
-    const auto &config = listener.config;
-    if (listener.tls != nullptr) {
-        co_await tls_session(std::move(peer), *listener.tls, router, config, std::move(peer_text), context);
-        co_return;
-    }
+template <ByteStream Stream, class Config>
+capy::task<> dispatch_plain_session(Stream peer, Router &router, const Config &config, std::string peer_text,
+                                    corosio::io_context &context) {
     switch (config.plaintext) {
     case PlaintextProtocols::Http2:
         co_await h2::session(std::move(peer), router, config.h2_limits, std::move(peer_text), context, {}, false,
@@ -232,6 +229,17 @@ inline capy::task<> dispatch_session(corosio::tcp_socket peer, Router &router, c
                              &context, std::nullopt, config.observer);
         break;
     }
+}
+
+// Route an accepted connection to the listener's configured protocol stack.
+inline capy::task<> dispatch_session(corosio::tcp_socket peer, Router &router, const ListenerRuntime &listener,
+                                     std::string peer_text, corosio::io_context &context) {
+    const auto &config = listener.config;
+    if (listener.tls != nullptr) {
+        co_await tls_session(std::move(peer), *listener.tls, router, config, std::move(peer_text), context);
+        co_return;
+    }
+    co_await dispatch_plain_session(std::move(peer), router, config, std::move(peer_text), context);
 }
 
 inline capy::task<> counted_session(capy::task<> session, ServerRuntime &runtime,
@@ -280,6 +288,33 @@ inline capy::task<> accept_loop(corosio::io_context &context, corosio::tcp_accep
     }
 }
 
+inline capy::task<> worker_keep_alive(capy::async_event &event) {
+    auto [ec] = co_await event.wait();
+    (void)ec;
+    co_return;
+}
+
+struct UnixListenerConfig;
+class Server;
+namespace detail {
+class ServerListenerExtension;
+class UnixListenerExtension;
+} // namespace detail
+
+// Internal lifecycle hook for optional listener protocols implemented in
+// separate opt-in headers (for example simple_http/unix_listener.h).
+namespace detail {
+class ServerListenerExtension {
+  public:
+    virtual ~ServerListenerExtension() = default;
+    virtual Error prepare(Server &server) = 0;
+    virtual Error start_worker(Server &server, unsigned worker_index, corosio::io_context &context) = 0;
+    virtual void start_accept(Server &server) = 0;
+    virtual void close_acceptors(Server &server) noexcept = 0;
+    virtual void cleanup(Server &server) noexcept = 0;
+};
+} // namespace detail
+
 class Server {
   public:
     explicit Server(ServerConfig config = {}, unsigned concurrency_hint = 0) : m_config(std::move(config)) {
@@ -313,12 +348,24 @@ class Server {
         return *this;
     }
 
+    // Unix-domain listener support; definitions live in
+    // <simple_http/unix_listener.h>, which must be included to use them.
+    Server &listen(UnixListenerConfig config);
+    Server &listen_unix(std::string path);
+    Server &listen_unix(std::string path, UnixListenerConfig config);
+
     [[nodiscard]] Error start() {
         if (m_started) {
             return make_error_code(std::errc::invalid_argument);
         }
         try {
             build_listeners();
+            for (auto &extension : m_listener_extensions) {
+                if (auto ec = extension->prepare(*this)) {
+                    cleanup_extensions();
+                    return ec;
+                }
+            }
             if (auto ec = init_listener_tls()) {
                 return ec;
             }
@@ -358,7 +405,23 @@ class Server {
                     capy::run_async(worker->context.get_executor(), m_runtime.stop.get_token())(
                         accept_loop(worker->context, *acceptor, listener, m_router, m_runtime));
                 }
+                for (auto &extension : m_listener_extensions) {
+                    if (auto ec = extension->start_worker(*this, index, worker->context)) {
+                        cleanup_workers();
+                        return ec;
+                    }
+                }
+                // Workers without a TCP acceptor still need a live context so
+                // extension-transferred connections can run there.
+                if (!m_listener_extensions.empty() && worker->acceptors.empty()) {
+                    capy::run_async(worker->context.get_executor(),
+                                    m_runtime.stop.get_token())(worker_keep_alive(worker->keep_alive));
+                }
                 m_workers.push_back(std::move(worker));
+            }
+
+            for (auto &extension : m_listener_extensions) {
+                extension->start_accept(*this);
             }
 
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
@@ -413,6 +476,7 @@ class Server {
                 }
             }
         }
+        cleanup_extensions();
         m_workers.clear();
         m_listeners.clear();
     }
@@ -545,6 +609,8 @@ class Server {
     }
 
   private:
+    friend class detail::UnixListenerExtension;
+
     [[nodiscard]] bool on_worker_thread() const noexcept {
         const auto self = std::this_thread::get_id();
         for (const auto &worker : m_workers) {
@@ -573,6 +639,7 @@ class Server {
 
         corosio::io_context context;
         std::vector<std::optional<corosio::tcp_acceptor>> acceptors;
+        capy::async_event keep_alive;
         std::thread thread;
     };
 
@@ -650,8 +717,16 @@ class Server {
         }
     }
 
+    void cleanup_extensions() noexcept {
+        for (auto &extension : m_listener_extensions) {
+            extension->close_acceptors(*this);
+            extension->cleanup(*this);
+        }
+    }
+
     void cleanup_workers() noexcept {
         stop_workers();
+        cleanup_extensions();
         m_workers.clear();
     }
 
@@ -707,7 +782,7 @@ class Server {
                 listener.config = config;
                 m_listeners.push_back(std::move(listener));
             }
-        } else {
+        } else if (m_listener_extensions.empty()) {
             ListenerRuntime listener;
             listener.config.listen = m_config.listen;
             listener.config.h1_limits = m_config.h1_limits;
@@ -863,6 +938,7 @@ class Server {
     ServerRuntime m_runtime;
     ServerConfig m_config;
     std::vector<ListenerRuntime> m_listeners;
+    std::vector<std::shared_ptr<detail::ServerListenerExtension>> m_listener_extensions;
     Router m_router;
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
     QuicState m_quic;

@@ -103,6 +103,12 @@ struct ProxyConfig {
     std::string password;
 };
 
+// Go net/http Transport.DialContext equivalent: returns a raw byte stream for
+// `network`/`address` ("tcp", "host:port"; IPv6 hosts are bracketed). The
+// client still owns TLS/ALPN, proxy CONNECT/SOCKS5, pooling and cancellation.
+using DialContext = std::function<capy::task<Result<std::unique_ptr<capy::any_stream>>>(std::string_view network,
+                                                                                        std::string_view address)>;
+
 struct ClientConfig {
     bool verify_peer = true;
     std::string ca_file;
@@ -175,8 +181,13 @@ struct ClientConfig {
     ProxyConfig proxy;
     std::vector<std::string> no_proxy;
     // Optional name-resolution hook (cache / DoH / private upstream). Empty
-    // means corosio::resolver.
+    // means corosio::resolver. Ignored when dial_context is set.
     ResolveFn resolve;
+    // Go Transport.DialContext: called for each new connection with
+    // network="tcp" and address="host:port" (the proxy address when the
+    // request goes through a configured proxy). Returning nullptr is treated
+    // as connection_reset. Ignored by HTTP/3, which uses QUIC dialing.
+    DialContext dial_context;
     // Offer HTTP/3 0-RTT for requests that opt in (get_zero_rtt / head_zero_rtt or
     // allow_zero_rtt) when a ticket from this Client's cache can be resumed.
     bool h3_enable_zero_rtt = true;
@@ -2354,21 +2365,23 @@ template <ByteStream Stream> capy::task<Error> proxy_write_all(Stream &stream, s
     co_return co_await stream_write_all(stream, bytes);
 }
 
-inline std::string authority_with_port(const ParsedUrl &url) {
+inline std::string join_host_port(std::string_view host, std::uint16_t port) {
     std::string out;
-    if (url.host.find(':') != std::string::npos) {
-        out.reserve(url.host.size() + 10);
+    if (host.find(':') != std::string_view::npos) {
+        out.reserve(host.size() + 9);
         out.push_back('[');
-        out.append(url.host);
+        out.append(host);
         out.push_back(']');
     } else {
-        out.reserve(url.host.size() + 8);
-        out.append(url.host);
+        out.reserve(host.size() + 7);
+        out.append(host);
     }
     out.push_back(':');
-    out.append(std::to_string(url.port));
+    out.append(std::to_string(port));
     return out;
 }
+
+inline std::string authority_with_port(const ParsedUrl &url) { return join_host_port(url.host, url.port); }
 
 template <ByteStream Stream>
 capy::task<Error> http_connect_tunnel(Stream &stream, std::string_view authority, const ProxyConfig &proxy) {
@@ -5171,8 +5184,8 @@ class Client {
         if (observation) {
             observation->note_get_conn();
         }
-        corosio::tcp_socket socket(m_context);
-        if (const auto ec = co_await dial_socket(parsed, socket, true, observation)) {
+        std::unique_ptr<capy::any_stream> raw;
+        if (const auto ec = co_await dial_stream(parsed, true, raw, observation)) {
             co_return WebSocketResult{ec, nullptr};
         }
         if (observation) {
@@ -5180,7 +5193,7 @@ class Client {
         }
         const auto handshake_timeout = options.handshake_timeout;
         if (!parsed.tls) {
-            co_return co_await detail::websocket_handshake(std::move(socket), parsed, std::move(options),
+            co_return co_await detail::websocket_handshake(std::move(*raw), parsed, std::move(options),
                                                            std::move(headers), m_config.max_header_bytes,
                                                            handshake_timeout, std::move(observation));
         }
@@ -5188,7 +5201,7 @@ class Client {
         if (const auto ec = ensure_tls_context(false)) {
             co_return WebSocketResult{ec, nullptr};
         }
-        corosio::openssl_stream tls(std::move(socket), *m_tls_h1);
+        corosio::openssl_stream tls(std::move(*raw), *m_tls_h1);
         tls.set_hostname(parsed.host);
         if (auto [handshake_ec] = co_await handshake(tls, observation); handshake_ec) {
             co_return WebSocketResult{handshake_ec, nullptr};
@@ -5989,22 +6002,22 @@ class Client {
             authorization = proxy_authorization_value();
         }
         if (!m_config.keep_alive) {
-            corosio::tcp_socket socket(m_context);
-            if (const auto ec = co_await dial_socket(parsed, socket, !plain_proxy, observation)) {
+            std::unique_ptr<capy::any_stream> raw;
+            if (const auto ec = co_await dial_stream(parsed, !plain_proxy, raw, observation)) {
                 co_return StreamResult{ec, nullptr};
             }
             if (observation) {
                 observation->note_got_conn(false);
             }
             if (!parsed.tls) {
-                co_return co_await detail::stream_handshake(std::move(socket), parsed, std::move(options), target,
+                co_return co_await detail::stream_handshake(std::move(*raw), parsed, std::move(options), target,
                                                             authorization, effective_stream_head_timeout(m_config),
                                                             nullptr, observation);
             }
             if (const auto ec = ensure_tls_context(false)) {
                 co_return StreamResult{ec, nullptr};
             }
-            corosio::openssl_stream tls(std::move(socket), *m_tls_h1);
+            corosio::openssl_stream tls(std::move(*raw), *m_tls_h1);
             tls.set_hostname(parsed.host);
             if (auto [handshake_ec] = co_await handshake(tls, observation); handshake_ec) {
                 co_return StreamResult{handshake_ec, nullptr};
@@ -6089,22 +6102,22 @@ class Client {
             authorization = proxy_authorization_value();
         }
         if (!m_config.keep_alive) {
-            corosio::tcp_socket socket(m_context);
-            if (const auto ec = co_await dial_socket(parsed, socket, !plain_proxy, observation)) {
+            std::unique_ptr<capy::any_stream> raw;
+            if (const auto ec = co_await dial_stream(parsed, !plain_proxy, raw, observation)) {
                 co_return SseResult{ec, nullptr};
             }
             if (observation) {
                 observation->note_got_conn(false);
             }
             if (!parsed.tls) {
-                co_return co_await detail::sse_handshake(std::move(socket), parsed, std::move(options),
+                co_return co_await detail::sse_handshake(std::move(*raw), parsed, std::move(options),
                                                          m_config.max_header_bytes, target, authorization,
                                                          effective_stream_head_timeout(m_config), nullptr, observation);
             }
             if (const auto ec = ensure_tls_context(false)) {
                 co_return SseResult{ec, nullptr};
             }
-            corosio::openssl_stream tls(std::move(socket), *m_tls_h1);
+            corosio::openssl_stream tls(std::move(*raw), *m_tls_h1);
             tls.set_hostname(parsed.host);
             if (auto [handshake_ec] = co_await handshake(tls, observation); handshake_ec) {
                 co_return SseResult{handshake_ec, nullptr};
@@ -6624,18 +6637,18 @@ class Client {
     capy::task<Error> connect_h1_stream_any(const detail::ParsedUrl &parsed, std::unique_ptr<capy::any_stream> &out,
                                             std::shared_ptr<detail::ClientObservation> observation = nullptr) {
         const bool plain_proxy = http_proxy_plaintext(parsed);
-        corosio::tcp_socket socket(m_context);
-        if (const auto ec = co_await dial_socket(parsed, socket, !plain_proxy, observation)) {
+        std::unique_ptr<capy::any_stream> raw;
+        if (const auto ec = co_await dial_stream(parsed, !plain_proxy, raw, observation)) {
             co_return ec;
         }
         if (!parsed.tls) {
-            out = std::make_unique<capy::any_stream>(std::move(socket));
+            out = std::move(raw);
             co_return Error{};
         }
         if (const auto ec = ensure_tls_context(false)) {
             co_return ec;
         }
-        corosio::openssl_stream tls(std::move(socket), *m_tls_h1);
+        corosio::openssl_stream tls(std::move(*raw), *m_tls_h1);
         tls.set_hostname(parsed.host);
         if (auto [handshake_ec] = co_await handshake(tls, observation); handshake_ec) {
             co_return handshake_ec;
@@ -6644,49 +6657,82 @@ class Client {
         co_return Error{};
     }
 
-    // Connects a fresh socket (through the proxy when configured) but does not
-    // start TLS. h2c Upgrade needs the raw socket because it reads the 101
-    // response and the server preface from the same byte stream.
     // corosio::timeout requires a results-returning awaitable.
     static capy::task<Result<>> dial_result(capy::task<Error> dial) { co_return Result<>{co_await std::move(dial)}; }
 
-    capy::task<Error> dial_socket(const detail::ParsedUrl &url, corosio::tcp_socket &socket,
-                                  bool tunnel_plaintext = true,
+    capy::task<Error> dial_hook(std::string_view host, std::uint16_t port, std::unique_ptr<capy::any_stream> &out,
+                                std::shared_ptr<detail::ClientObservation> observation) {
+        out.reset();
+        const std::string address = detail::join_host_port(host, port);
+        if (observation) {
+            observation->note_connect_start();
+        }
+        auto [ec, raw] = co_await m_config.dial_context(std::string_view{"tcp"}, std::string_view{address});
+        if (observation) {
+            observation->note_connect_done(ec);
+        }
+        if (ec) {
+            co_return ec;
+        }
+        if (!raw) {
+            co_return make_error_code(std::errc::connection_reset);
+        }
+        out = std::move(raw);
+        co_return Error{};
+    }
+
+    // Dials one raw connection for `url` through the configured proxy (with
+    // its CONNECT/SOCKS5 handshake when required). The dial_context hook, when
+    // set, replaces resolution + the TCP socket exactly like Go's
+    // Transport.DialContext; TLS and connection pooling stay above this layer.
+    capy::task<Error> dial_stream(const detail::ParsedUrl &url, bool tunnel_plaintext,
+                                  std::unique_ptr<capy::any_stream> &out,
                                   std::shared_ptr<detail::ClientObservation> observation = nullptr) {
         if (m_config.connect_timeout.count() <= 0) {
-            co_return co_await dial_socket_impl(url, socket, tunnel_plaintext, observation);
+            co_return co_await dial_stream_impl(url, tunnel_plaintext, out, observation);
         }
-        auto [ec] = co_await corosio::timeout(dial_result(dial_socket_impl(url, socket, tunnel_plaintext, observation)),
+        auto [ec] = co_await corosio::timeout(dial_result(dial_stream_impl(url, tunnel_plaintext, out, observation)),
                                               m_config.connect_timeout);
         co_return ec;
     }
 
-    capy::task<Error> dial_socket_impl(const detail::ParsedUrl &url, corosio::tcp_socket &socket, bool tunnel_plaintext,
+    capy::task<Error> dial_stream_impl(const detail::ParsedUrl &url, bool tunnel_plaintext,
+                                       std::unique_ptr<capy::any_stream> &out,
                                        std::shared_ptr<detail::ClientObservation> observation = nullptr) {
+        out.reset();
         if (!detail::proxy_bypassed(m_config, url)) {
             const bool http_proxy = m_config.proxy.kind == ProxyKind::Http;
-            if (observation)
-                observation->note_dns_start();
-            auto [proxy_ec, proxy_endpoints] =
-                co_await resolve_endpoints(m_context, m_config.resolve, m_config.proxy.host, m_config.proxy.port);
-            if (observation)
-                observation->note_dns_done(proxy_ec);
-            if (proxy_ec) {
-                co_return detail::proxy_failure(proxy_ec);
+            if (m_config.dial_context) {
+                if (const auto hook_ec = co_await dial_hook(m_config.proxy.host, m_config.proxy.port, out, observation);
+                    hook_ec) {
+                    co_return detail::proxy_failure(hook_ec);
+                }
+            } else {
+                if (observation)
+                    observation->note_dns_start();
+                auto [proxy_ec, proxy_endpoints] =
+                    co_await resolve_endpoints(m_context, m_config.resolve, m_config.proxy.host, m_config.proxy.port);
+                if (observation)
+                    observation->note_dns_done(proxy_ec);
+                if (proxy_ec) {
+                    co_return detail::proxy_failure(proxy_ec);
+                }
+                if (proxy_endpoints.empty()) {
+                    co_return make_client_error(ClientErrc::proxy_error);
+                }
+                if (observation)
+                    observation->note_connect_start();
+                corosio::tcp_socket socket(m_context);
+                auto [proxy_connect_ec] = co_await socket.connect(proxy_endpoints.front());
+                if (observation)
+                    observation->note_connect_done(proxy_connect_ec);
+                if (proxy_connect_ec) {
+                    co_return detail::proxy_failure(proxy_connect_ec);
+                }
+                configure_socket(socket);
+                configure_keepalive(socket);
+                out = std::make_unique<capy::any_stream>(std::move(socket));
             }
-            if (proxy_endpoints.empty()) {
-                co_return make_client_error(ClientErrc::proxy_error);
-            }
-            if (observation)
-                observation->note_connect_start();
-            auto [proxy_connect_ec] = co_await socket.connect(proxy_endpoints.front());
-            if (observation)
-                observation->note_connect_done(proxy_connect_ec);
-            if (proxy_connect_ec) {
-                co_return detail::proxy_failure(proxy_connect_ec);
-            }
-            configure_socket(socket);
-            configure_keepalive(socket);
             // Go sends plaintext HTTP through an HTTP proxy in absolute-form;
             // TLS and explicit tunnels (h2, WS, SSE, streams) use CONNECT.
             if (http_proxy && !url.tls && !tunnel_plaintext) {
@@ -6694,12 +6740,16 @@ class Client {
             }
             const auto tunnel_ec =
                 http_proxy
-                    ? co_await detail::http_connect_tunnel(socket, detail::authority_with_port(url), m_config.proxy)
-                    : co_await detail::socks5_tunnel(socket, url, m_config.proxy);
+                    ? co_await detail::http_connect_tunnel(*out, detail::authority_with_port(url), m_config.proxy)
+                    : co_await detail::socks5_tunnel(*out, url, m_config.proxy);
             if (tunnel_ec) {
+                out.reset();
                 co_return tunnel_ec;
             }
             co_return Error{};
+        }
+        if (m_config.dial_context) {
+            co_return co_await dial_hook(url.host, url.port, out, observation);
         }
         if (observation)
             observation->note_dns_start();
@@ -6714,6 +6764,7 @@ class Client {
         }
         if (observation)
             observation->note_connect_start();
+        corosio::tcp_socket socket(m_context);
         auto [origin_connect_ec] = co_await socket.connect(endpoints.front());
         if (observation)
             observation->note_connect_done(origin_connect_ec);
@@ -6722,6 +6773,7 @@ class Client {
         }
         configure_socket(socket);
         configure_keepalive(socket);
+        out = std::make_unique<capy::any_stream>(std::move(socket));
         co_return Error{};
     }
 
@@ -6748,18 +6800,18 @@ class Client {
     capy::task<Error> connect_stream(const detail::ParsedUrl &url, bool want_h2, std::unique_ptr<capy::any_stream> &out,
                                      bool &alpn_h2, std::shared_ptr<detail::ClientObservation> observation = nullptr) {
         alpn_h2 = false;
-        corosio::tcp_socket socket(m_context);
-        if (const auto ec = co_await dial_socket(url, socket, want_h2, observation)) {
+        std::unique_ptr<capy::any_stream> raw;
+        if (const auto ec = co_await dial_stream(url, want_h2, raw, observation)) {
             co_return ec;
         }
         if (!url.tls) {
-            out = std::make_unique<capy::any_stream>(std::move(socket));
+            out = std::move(raw);
             co_return Error{};
         }
         if (const auto ec = ensure_tls_context(want_h2)) {
             co_return ec;
         }
-        auto tls = std::make_unique<corosio::openssl_stream>(std::move(socket), want_h2 ? *m_tls_h2 : *m_tls_h1);
+        auto tls = std::make_unique<corosio::openssl_stream>(std::move(*raw), want_h2 ? *m_tls_h2 : *m_tls_h1);
         tls->set_hostname(url.host);
         if (auto [handshake_ec] = co_await handshake(*tls, observation); handshake_ec) {
             co_return handshake_ec;
@@ -7252,14 +7304,14 @@ class Client {
         if (policy == HttpVersionPolicy::Http2Upgrade) {
             // The 101 response and the server's h2 preface share this byte
             // stream, so Upgrade never runs on a pooled connection.
-            corosio::tcp_socket upgrade_socket(m_context);
-            if (const auto connect_ec = co_await dial_socket(url, upgrade_socket, true, observation)) {
+            std::unique_ptr<capy::any_stream> upgrade_stream;
+            if (const auto connect_ec = co_await dial_stream(url, true, upgrade_stream, observation)) {
                 co_return Result<ClientResponse>{connect_ec, {}};
             }
             if (observation) {
                 observation->note_got_conn(false);
             }
-            co_return co_await detail::h2c_upgrade_exchange(upgrade_socket, method, url, std::move(headers), body,
+            co_return co_await detail::h2c_upgrade_exchange(*upgrade_stream, method, url, std::move(headers), body,
                                                             m_config, options);
         }
         if (policy == HttpVersionPolicy::Http2 && h2_h1_only) {

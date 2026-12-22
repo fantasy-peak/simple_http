@@ -9,6 +9,10 @@ httpx==0.28.1
 jsonschema>=4.23
 brotli==1.2.1
 gcovr>=8.0
+# Pin the formatter used by ./format.sh --check (and CI) so formatting does
+# not drift with the host's clang-format version.
+clang-format==23.1.8
+
 # The h3raw differential probe and the h3 e2e tests speak HTTP/3 through
 # aioquic. Newer releases tighten header validation (1.9 rejects the invalid
 # Connection field a Go reference server used to emit), so pin it like the

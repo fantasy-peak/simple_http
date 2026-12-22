@@ -699,12 +699,8 @@ template <typename T> Param cookie(std::string name, ParamOptions opts = {}) {
 //     server.openapi().security_scheme("key",   openapi::api_key("X-Api-Key"));
 // An operation declares it is behind one or more of these via
 // OperationInfo::security = {"bearer"} — utoipa's security(("bearer" = [])).
-inline SecurityScheme bearer() {
-    return {"http", "bearer", {}, {}};
-}
-inline SecurityScheme basic() {
-    return {"http", "basic", {}, {}};
-}
+inline SecurityScheme bearer() { return {"http", "bearer", {}, {}}; }
+inline SecurityScheme basic() { return {"http", "basic", {}, {}}; }
 inline SecurityScheme api_key(std::string name, std::string in = "header") {
     return {"apiKey", {}, std::move(in), std::move(name)};
 }

@@ -9,6 +9,7 @@
 #include "simple_http/error_body.h"
 #include "simple_http/extract.h"
 #include "simple_http/file_response.h"
+#include "simple_http/hijack.h"
 #include "simple_http/http_reverse_proxy.h"
 #include "simple_http/json.h"
 #include "simple_http/json_handler.h"

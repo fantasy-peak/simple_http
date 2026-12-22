@@ -106,6 +106,52 @@ config.listeners.push_back(simple_http::TcpListenerConfig{
 
 每个 listener 可带自己的 `H1Limits`、`H2Limits`、TLS、ALPN 与 socket 钩子。
 
+UNIX domain socket 监听通过显式头文件启用；默认构建不会解析 local-stream 头与
+实现：
+
+```cpp
+#include <simple_http/unix_listener.h>
+
+simple_http::UnixListenerConfig local;
+local.path = "/run/app/http.sock";   // Linux abstract socket：'@name' 或以 '\0' 开头
+local.plaintext = simple_http::PlaintextProtocols::Both;
+local.unlink_existing = true;        // bind 前清理陈旧 socket 文件
+server.listen(local);
+// 或 server.listen_unix("/run/app/http.sock", local);  // Gin RunUnix 风格
+```
+
+单个 acceptor 在 worker 0 上 accept，并把连接分散到所有 worker context
+（AF_UNIX 不支持 `SO_REUSEPORT`）。`stop()` 默认删除 socket 文件
+（`unlink_on_stop = true`）；abstract socket 不删除。本地 socket 支持
+HTTP/1.1、h2c、WebSocket 与 TLS；不支持经它走代理或 HTTP/3。只通过
+`listen`/`listen_unix` 配置 Unix listener 且没有显式 `TcpListenerConfig` 时，
+不再合成 legacy TCP listener。
+
+#### Hijack（HTTP/1.x）
+
+`simple_http/hijack.h` 对齐 Go 的 `http.Hijacker`（仅 HTTP/1.x handler）：
+
+```cpp
+#include <simple_http/hijack.h>
+
+server.route(Method::Get, "/raw", [](Request &req, Response &res) -> capy::task<> {
+    auto [ec, raw] = co_await simple_http::hijack(req, res);
+    if (ec) co_return; // HTTP/2/3: operation_not_supported；响应已开始: invalid_argument
+    const std::string_view reply = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+    co_await raw->write_some(capy::const_buffer(reply.data(), reply.size()));
+});
+```
+
+可在响应开始前或开始后调用：已开始的响应会先 flush 缓冲字节（含压缩 sink，
+对应 Go 的 flush-then-hijack）。成功后不再自动写任何 HTTP 头，handler 接管原始流，
+之后不得再使用 `res`；`req.body()` 失效，读取返回 `operation_not_permitted`。
+请求头之后已经缓冲的字节（未读请求体或提前发送的数据）由 `read_some` 按序回放。
+`HijackedStream` 还提供 `close()`、`shutdown(send, receive)` 与
+`set_read_deadline` / `set_write_deadline` / `set_deadline`（约束后续 I/O）。
+与 Go 的差异：流只在 handler 执行期间有效，handler 返回时连接按升级路径
+half-close/drain 后关闭，不能把接管连接留到 handler 返回之后。HTTP/2 与
+HTTP/3 不支持 Hijacker，返回 `operation_not_supported`。
+
 #### 超时
 
 服务端 deadline 遵循 Go `net/http` 的绝对时间语义：
@@ -178,6 +224,26 @@ int main() {
 `Client` 绑定一个 `io_context`；所有请求以及后续的流式/SSE/WebSocket 操作都
 必须在该线程上调用。关闭池化连接时，请在 context 仍在运行时调用
 `client.shutdown()`。
+
+`ClientConfig::dial_context` 对应 Go `http.Transport.DialContext`：
+
+```cpp
+cfg.dial_context = [&ioc](std::string_view network, std::string_view address)
+    -> capy::task<Result<std::unique_ptr<capy::any_stream>>> {
+    // network 为 "tcp"；address 为 "host:port"（经代理时为代理地址）
+    corosio::local_stream_socket socket(ioc);
+    auto [ep_ec, ep] = corosio::make_local_endpoint("/run/app/http.sock");
+    if (ep_ec) co_return Result<std::unique_ptr<capy::any_stream>>{ep_ec, nullptr};
+    auto [ec] = co_await socket.connect(ep);
+    co_return Result<std::unique_ptr<capy::any_stream>>{
+        ec, ec ? nullptr : std::make_unique<capy::any_stream>(std::move(socket))};
+};
+```
+
+钩子返回原始字节流；TLS/ALPN、代理 CONNECT/SOCKS5、连接池和超时取消由客户端
+在上层处理。设置后跳过默认 resolver/TCP（以及 `resolve`/TCP 选项）。HTTP/3
+使用独立 QUIC 拨号，不经过该钩子。URL 仍提供 scheme/host/port 用于 TLS、SNI
+与连接池 key。流式、SSE 与 WebSocket 共用该钩子。
 
 响应头已解析、但 body 读取失败（超限、帧错误、提前 EOF、解压失败）时，
 `send()` 同时返回 `ec` 和该响应：`status`/`headers` 有效，`body` 可能不完整，
@@ -489,7 +555,8 @@ cfg.observer = std::make_shared<MyObserver>();
 | WebSocket over HTTP/2（RFC 8441） | 支持 | 未实现 |
 | WebSocket over HTTP/3 | 未实现 | 未实现 |
 | SSE | helper | `SseStream` |
-| UNIX domain socket | 未实现 | — |
+| UNIX domain socket | 可选（`unix_listener.h`） | 通过 `ClientConfig::dial_context` |
+| HTTP/1.x Hijack（`hijack.h`） | 支持（handler 作用域；h2/h3 不支持） | — |
 | HTTP/2 / HTTP/3 server push | 未实现 | — |
 
 ## 构建
@@ -519,7 +586,9 @@ target_link_libraries(app PRIVATE simple_http::simple_http)
 ```
 
 `simple_http` 是要求 C++23 的 `INTERFACE` 目标。HTTP/3 需要
-`-DSIMPLE_HTTP_ENABLE_HTTP3=ON`，并提供 ngtcp2/nghttp3。
+`-DSIMPLE_HTTP_ENABLE_HTTP3=ON`，并提供 ngtcp2/nghttp3。UNIX domain socket
+服务端监听通过显式包含 `<simple_http/unix_listener.h>` 启用（无需额外依赖或构建
+选项）；客户端经 `dial_context` 拨号。
 
 ## 测试
 
@@ -573,11 +642,12 @@ test/run.sh unit '[h2]'
 - HTTP/3 服务端不支持 WebSocket、请求 trailers、`Expect: 100-continue` 与
   push；HTTP/3 客户端不支持代理、请求 trailers 与 1xx。
 - 0-RTT 无重放保护；被拒绝的早期请求不会自动重试。
-- 没有 HTTP/2 / HTTP/3 server push；没有 UNIX-domain 服务端监听。
+- 没有 HTTP/2 / HTTP/3 server push。UNIX domain socket 服务端监听通过 `<simple_http/unix_listener.h>` 可选启用；客户端通过 `dial_context` 拨任意流（TLS 与代理在其上层，HTTP/3 使用独立 QUIC 拨号），Windows AF_UNIX 未纳入 CI。
+- Hijack（`hijack.h`）仅支持 HTTP/1.x 且是 handler 作用域：原始流不能越过 handler 返回（不同于 Go 可脱离 handler 的 `net.Conn`）。deadline 约束后续 I/O，不中止已阻塞操作；TLS shutdown 仅支持双向。
 - `CookieJar` 不内置公共后缀列表（提供可选钩子）。
 - 文件 helper、上传、multipart 文件部分与静态文件服务通过 corosio 异步文件
   后端读写；启动期 CA/证书读取仍为同步 I/O。
-- CI 不构建 CMake。
+- CI 对 CMake 只做 configure smoke，不验证构建/安装产物。
 
 ## 文档
 

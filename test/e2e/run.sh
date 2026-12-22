@@ -17,7 +17,8 @@ targets=(
     test_e2e_h3_tls test_e2e_h3_quic test_e2e_h3_server test_e2e_h3_client
     test_e2e_ws_client test_e2e_sse_client test_e2e_client_stream
     test_e2e_proxy test_e2e_ws_proxy test_e2e_listeners test_e2e_helpers
-    test_e2e_ws_deflate test_e2e_jwks_fetch
+    test_e2e_ws_deflate test_e2e_jwks_fetch test_e2e_unix_socket
+    test_e2e_hijack
 )
 
 python_bin="$PWD/test/.venv/bin/python"

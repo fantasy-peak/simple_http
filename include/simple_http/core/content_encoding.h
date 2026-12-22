@@ -95,6 +95,8 @@ class ContentEncoder {
     virtual ~ContentEncoder() = default;
     virtual std::string write(std::string_view data) = 0;
     virtual std::string finish() = 0;
+    // Emit bytes buffered by the codec without ending the stream (flush).
+    virtual std::string flush() { return {}; }
     // False when the underlying codec failed to initialise (or failed while
     // streaming). Callers must not advertise Content-Encoding for an encoder
     // that cannot produce bytes: its write()/finish() return empty strings,
@@ -244,6 +246,12 @@ class GzipEncoder final : public ContentEncoder {
         }
         return zlib_run(m_zs, m_ok, {}, Z_FINISH);
     }
+    std::string flush() override {
+        if (!m_ok) {
+            return {};
+        }
+        return zlib_run(m_zs, m_ok, {}, Z_SYNC_FLUSH);
+    }
     [[nodiscard]] bool ok() const noexcept override { return m_ok; }
 
   private:
@@ -276,6 +284,12 @@ class BrotliEncoderImpl final : public ContentEncoder {
             return {};
         }
         return brotli_run(m_st, m_ok, {}, BROTLI_OPERATION_FINISH);
+    }
+    std::string flush() override {
+        if (!m_st) {
+            return {};
+        }
+        return brotli_run(m_st, m_ok, {}, BROTLI_OPERATION_FLUSH);
     }
     [[nodiscard]] bool ok() const noexcept override { return m_st != nullptr && m_ok; }
 

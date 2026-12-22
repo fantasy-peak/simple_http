@@ -1393,33 +1393,98 @@ template <ByteStream Stream> class H1TunnelStream final : public TunnelStream {
         : m_stream(stream), m_pending(std::move(pending)), m_idle(idle) {}
 
     capy::task<capy::results<std::size_t>> read_some(capy::mutable_buffer buffer) override {
+        const Deadline deadline = effective_deadline(m_read_deadline);
+        if (const auto ec = check_deadline(deadline)) {
+            co_return capy::results<std::size_t>{ec, 0};
+        }
         if (!m_pending.empty()) {
             const std::size_t n = std::min(buffer.size(), m_pending.size());
             std::memcpy(buffer.data(), m_pending.data(), n);
             m_pending.erase(0, n);
             co_return capy::results<std::size_t>{Error{}, n};
         }
-        if (m_idle.count() <= 0) {
+        if (!deadline.has_value()) {
             auto [ec, n] = co_await m_stream.read_some(buffer);
             co_return capy::results<std::size_t>{ec, n};
         }
-        auto [ec, n] = co_await corosio::timeout(m_stream.read_some(buffer), m_idle);
+        auto [ec, n] = co_await corosio::timeout(m_stream.read_some(buffer), *deadline);
         co_return capy::results<std::size_t>{ec == capy::cond::timeout ? make_error_code(std::errc::timed_out) : ec, n};
     }
 
     capy::task<capy::results<std::size_t>> write_some(capy::const_buffer buffer) override {
-        if (m_idle.count() <= 0) {
+        const Deadline deadline = effective_deadline(m_write_deadline);
+        if (const auto ec = check_deadline(deadline)) {
+            co_return capy::results<std::size_t>{ec, 0};
+        }
+        if (!deadline.has_value()) {
             auto [ec, n] = co_await m_stream.write_some(buffer);
             co_return capy::results<std::size_t>{ec, n};
         }
-        auto [ec, n] = co_await corosio::timeout(m_stream.write_some(buffer), m_idle);
+        auto [ec, n] = co_await corosio::timeout(m_stream.write_some(buffer), *deadline);
         co_return capy::results<std::size_t>{ec == capy::cond::timeout ? make_error_code(std::errc::timed_out) : ec, n};
     }
 
+    void close() noexcept override {
+        if constexpr (requires { m_stream.close(); }) {
+            m_stream.close();
+        }
+    }
+
+    capy::task<Error> shutdown(bool send, bool receive) override {
+        if (!send && !receive) {
+            co_return Error{};
+        }
+        if constexpr (requires { m_stream.shutdown(corosio::shutdown_both); }) {
+            const auto what = send && receive ? corosio::shutdown_both
+                              : send          ? corosio::shutdown_send
+                                              : corosio::shutdown_receive;
+            co_return m_stream.shutdown(what);
+        } else if constexpr (requires { corosio::timeout(m_stream.shutdown(), std::chrono::milliseconds{1}); }) {
+            // TLS streams only expose an all-or-nothing close_notify shutdown.
+            if (!(send && receive)) {
+                co_return make_error_code(std::errc::operation_not_supported);
+            }
+            auto [ec] = co_await m_stream.shutdown();
+            co_return ec;
+        } else {
+            co_return make_error_code(std::errc::operation_not_supported);
+        }
+    }
+
+    Error set_read_deadline(Deadline deadline) override {
+        m_read_deadline = deadline;
+        return Error{};
+    }
+
+    Error set_write_deadline(Deadline deadline) override {
+        m_write_deadline = deadline;
+        return Error{};
+    }
+
   private:
+    [[nodiscard]] Deadline effective_deadline(Deadline explicit_deadline) const noexcept {
+        if (m_idle.count() <= 0) {
+            return explicit_deadline;
+        }
+        const Deadline idle_deadline = deadline_after(m_idle);
+        if (!explicit_deadline.has_value() || idle_deadline < *explicit_deadline) {
+            return idle_deadline;
+        }
+        return explicit_deadline;
+    }
+
+    [[nodiscard]] static Error check_deadline(const Deadline &deadline) noexcept {
+        if (deadline.has_value() && expired(deadline)) {
+            return make_error_code(std::errc::timed_out);
+        }
+        return Error{};
+    }
+
     Stream &m_stream;
     std::string m_pending;
     std::chrono::milliseconds m_idle;
+    Deadline m_read_deadline;
+    Deadline m_write_deadline;
 };
 
 template <ByteStream Stream> class H1PreparedUpgrade final : public PreparedUpgrade {
@@ -1529,6 +1594,23 @@ template <ByteStream Stream> class H1UpgradeCapability final : public UpgradeCap
   public:
     H1UpgradeCapability(Stream &stream, std::string &input, const H1Limits &limits) noexcept
         : m_stream(stream), m_input(input), m_limits(limits) {}
+
+    capy::task<Result<std::unique_ptr<TunnelStream>>> hijack(Request &req, Response &res) override {
+        if (req.version() != Version::Http11 && req.version() != Version::Http1) {
+            co_return Result<std::unique_ptr<TunnelStream>>{make_error_code(std::errc::operation_not_supported),
+                                                            nullptr};
+        }
+        // Go's Hijack flushes any buffered response (including a started or
+        // finished one) before handing over the raw connection.
+        if (auto ec = co_await res.sink().flush()) {
+            co_return Result<std::unique_ptr<TunnelStream>>{ec, nullptr};
+        }
+        res.mark_upgraded();
+        req.body().invalidate();
+        co_return Result<std::unique_ptr<TunnelStream>>{
+            Error{},
+            std::make_unique<H1TunnelStream<Stream>>(m_stream, std::move(m_input), std::chrono::milliseconds{0})};
+    }
 
     capy::task<Result<std::unique_ptr<PreparedUpgrade>>> prepare(const Request &req, Response &res,
                                                                  const WebSocketUpgradeOptions &options) override {

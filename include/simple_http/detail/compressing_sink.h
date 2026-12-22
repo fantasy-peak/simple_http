@@ -196,12 +196,39 @@ class CompressingSink final : public ResponseSink {
             }
             // Even an empty tail must reach the sink: HTTP/1.x needs it to
             // write the chunked terminator, HTTP/2 to mark the stream end.
-            co_return co_await m_inner.finish_body(out, std::move(trailers));
+            const auto ec = co_await m_inner.finish_body(out, std::move(trailers));
+            if (!ec) {
+                m_mode = Mode::Passthrough;
+            }
+            co_return ec;
         }
-        case Mode::Buffering:
-            co_return co_await finish_buffered(last, std::move(trailers));
+        case Mode::Buffering: {
+            const auto ec = co_await finish_buffered(last, std::move(trailers));
+            if (!ec) {
+                m_mode = Mode::Passthrough;
+                m_buffer.clear();
+            }
+            co_return ec;
+        }
         }
         co_return Error{};
+    }
+
+    capy::task<Error> flush() override {
+        if (m_mode == Mode::Compressing && m_encoder) {
+            if (!m_encoder->ok()) {
+                co_return make_error_code(std::errc::io_error);
+            }
+            std::string out = m_encoder->flush();
+            if (!m_encoder->ok()) {
+                co_return make_error_code(std::errc::io_error);
+            }
+            if (!out.empty()) {
+                co_return co_await m_inner.write_body(out);
+            }
+            co_return Error{};
+        }
+        co_return co_await m_inner.flush();
     }
 
     [[nodiscard]] bool supports_trailers() const noexcept override { return m_inner.supports_trailers(); }

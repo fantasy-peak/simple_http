@@ -31,6 +31,7 @@ find_package(glaze CONFIG REQUIRED)
 
 # Compression codecs are compiled in unconditionally.
 find_package(ZLIB REQUIRED)
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 find_package(Brotli REQUIRED)
 
 option(SIMPLE_HTTP_ENABLE_HTTP3 "Compile HTTP/3 and the QUIC listener (ngtcp2 + nghttp3)" OFF)
@@ -38,6 +39,7 @@ if(SIMPLE_HTTP_ENABLE_HTTP3)
     find_package(ngtcp2 CONFIG REQUIRED)
     find_package(nghttp3 CONFIG REQUIRED)
 endif()
+
 
 add_library(simple_http INTERFACE)
 
@@ -68,6 +70,7 @@ if(SIMPLE_HTTP_ENABLE_HTTP3)
         nghttp3::nghttp3_static
     )
 endif()
+
 
 install(DIRECTORY include/ DESTINATION include)
 

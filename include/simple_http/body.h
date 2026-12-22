@@ -56,8 +56,20 @@ class Body {
     // ServerObserver is active.
     void set_read_callback(std::function<void(Error, std::size_t)> callback) { m_on_read = std::move(callback); }
 
+    // After a protocol takeover (Hijack) the request body is no longer
+    // readable: further reads fail with the supplied error instead of racing
+    // the raw stream. Go's net/http documents the same restriction.
+    void invalidate(Error reason = make_error_code(std::errc::operation_not_permitted)) noexcept {
+        m_reader = nullptr;
+        m_invalid = true;
+        m_invalid_error = reason;
+    }
+
     // A Body without a provider reports end-of-body.
     [[nodiscard]] capy::task<Result<ReadResult>> read() {
+        if (m_invalid) {
+            co_return Result<ReadResult>{m_invalid_error, ReadResult{}};
+        }
         if (!m_reader) {
             co_return Result<ReadResult>{Error{}, ReadResult::end()};
         }
@@ -98,6 +110,8 @@ class Body {
     Reader m_reader;
     mutable std::shared_ptr<Headers> m_trailers;
     std::function<void(Error, std::size_t)> m_on_read;
+    bool m_invalid = false;
+    Error m_invalid_error;
 };
 
 } // namespace simple_http

@@ -6,6 +6,8 @@ on:
   pull_request:
     branches: ["main"]
   workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 0"
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -64,6 +66,9 @@ jobs:
       - name: Check header field literals
         run: python3 test/lint_field_literals.py
 
+      - name: Check formatting
+        run: ./format.sh --check
+
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: latest
@@ -83,14 +88,65 @@ jobs:
       - name: Configure
         run: xmake f -y -m release
 
-      # Core self-contained suites. openapi/client-diff/server-diff/0rtt/
-      # concurrency are available through test/run.sh but are run manually or
-      # in dedicated jobs; the external conformance/stress lanes need
-      # h2spec/h3spec/Autobahn/h2load-with-HTTP3.
+      # Core self-contained suites, OpenAPI, a core differential subset,
+      # CMake configure smoke and the deterministic fuzz smoke. Full 0rtt/
+      # concurrency and the external conformance/stress lanes stay manual.
       - name: Core suites
         run: test/run.sh --suites unit,e2e --jobs "$XMAKE_JOBS" --parallel 1
+
+      - name: OpenAPI contract suite
+        run: test/run.sh openapi --jobs "$XMAKE_JOBS" --parallel 1
+
+      - name: Core differentials
+        run: |
+          for target in diff_client_basic diff_client_body diff_client_policy diff_client_ws diff_server_cpp; do
+            xmake build -j "$XMAKE_JOBS" "$target"
+          done
+          export SIMPLE_HTTP_TEST_BIN_DIR="$PWD/build/linux/x86_64/release"
+          test/.venv/bin/python test/diff/client/run.py --groups basic,body,policy,ws
+          test/.venv/bin/python test/diff/server/run.py --groups routing,body,semantics,middleware,ws
+
+      - name: CMake configure smoke
+        run: |
+          PREFIXES=$(find "$HOME/.xmake/packages" -mindepth 4 -maxdepth 4 -type d | paste -sd';' -)
+          cmake -S . -B build-cmake -DCMAKE_PREFIX_PATH="$PREFIXES"
 
       # Deterministic ASan/UBSan mutation smoke, not a coverage-guided
       # libFuzzer campaign. The external conformance/stress lanes stay out.
       - name: Parser fuzz smoke (ASan/UBSan)
         run: test/fuzz/run.sh --jobs "$XMAKE_JOBS"
+
+  # Heavier ASan job for manual dispatch and the weekly schedule. Kept out of
+  # pull requests because it builds dependencies with instrumentation.
+  sanitizer:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      XMAKE_JOBS: "4"
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake git pkg-config autoconf automake \
+            libtool perl zip unzip
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+      - name: Cache xmake packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.xmake
+          key: xmake-sanitizer-${{ runner.os }}-${{ hashFiles('xmake.lua', 'xmake-repo/packages/c/**') }}
+      - name: ASan unit suite
+        run: test/run.sh sanitize asan unit --jobs 4 --parallel 1

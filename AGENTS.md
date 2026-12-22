@@ -56,7 +56,8 @@ token API。
 | SSE | `sse_writer.h` 服务端 helper | `SseStream`（h1/h2） |
 | HTTP/1.1 连接复用 | 支持（keep-alive；HTTP/1.1 默认） | 支持（默认开，空闲连接池） |
 | HTTP/2 持久多流会话 | 支持（单连接并发多流） | 支持（每 key 一个持久会话） |
-| UNIX domain socket | 未实现 | — |
+| UNIX domain socket | 可选（显式包含 `unix_listener.h`；h1/h2c/WS/TLS） | 通过 `ClientConfig::dial_context` 自定义拨号（Go DialContext 风格） |
+| HTTP/1.x Hijack | 支持（`hijack.h`，handler 作用域；h2/h3 不支持） | — |
 | HTTP/2 / HTTP/3 server push | 未实现 | 不支持（客户端禁用 push） |
 
 > `—` 表示该方向不适用；连接复用和多流是双向能力。
@@ -84,7 +85,7 @@ token API。
   传输错误保留一次安全重试（幂等，或 0 字节写出）。HTTP/2 每个 key 一个持久
   会话，一条连接并发多流；GOAWAY/EOF 后新请求重建会话。h3 只缓存会话票据
   （按 origin、单次使用）。
-- 服务端没有 UNIX-domain listener。
+- UNIX domain socket 服务端监听默认不编入：显式包含 `simple_http/unix_listener.h` 才解析 corosio local-stream 头与实现（无宏）。客户端通过 `ClientConfig::dial_context` 返回任意 `ByteStream`（例如 `local_stream_socket`），不依赖该头。
 
 ---
 
@@ -101,7 +102,8 @@ include/
     body.h  request.h  response.h  websocket.h
     router.h  extract.h  validation.h
     client_errors.h  client_stream.h
-    websocket_upgrade.h  websocket_reverse_proxy.h  websocket_reverse_proxy_target.h
+    hijack.h  websocket_upgrade.h  websocket_reverse_proxy.h  websocket_reverse_proxy_target.h
+    unix_listener.h                 可选 Unix domain socket 监听（显式包含，零默认编译开销）
     jwks.h  jwks_fetch.h  file_response.h  upload.h
     multipart.h  multipart_stream.h  params.h  json.h  error_body.h  typed_handler.h  json_handler.h
     openapi.h  openapi_doc.h  http_reverse_proxy.h  sse.h  sse_writer.h
@@ -269,6 +271,29 @@ server.stop();
 - 多监听用 `cfg.listeners` 或 `server.listen(TcpListenerConfig{...})`；每个
   listener 可带自己的 `H1Limits`/`H2Limits`/TLS/ALPN/`socket_setup`/
   `listener_setup`。
+- UNIX domain socket（显式包含 `<simple_http/unix_listener.h>`，无宏；不包含该头
+  时不解析 `local_stream_*` 头与相关代码）：
+
+```cpp
+#include <simple_http/unix_listener.h>
+
+UnixListenerConfig unix;
+unix.name = "local";
+unix.path = "/run/app/http.sock";   // Linux abstract: '@name' 或以 '\0' 开头
+unix.plaintext = PlaintextProtocols::Both;
+unix.unlink_existing = true;        // 启动时清理陈旧 socket 文件
+unix.unlink_on_stop = true;         // 停止时删除（默认 true）
+server.listen(unix);
+// 或 server.listen_unix("/run/app/http.sock", unix);  // Gin RunUnix 风格
+```
+
+  单个 acceptor 在 worker 0 上 accept，按 round-robin 把连接交给各 worker
+  context（跨 context `release()`/`assign()`）；`worker_threads > 1` 时连接仍
+  分散到所有 worker。`Server` 内的扩展槽只保存 `detail::ServerListenerExtension`
+  虚接口；具体实现全在 `unix_listener.h`。只通过 `listen`/`listen_unix` 配置了
+  Unix listener 且未配置显式 `TcpListenerConfig` 时不再合成 legacy TCP listener；
+  支持 h1/h2c/WS 与可选 TLS；未命名客户端对端在 `Request::peer_address()` 中为
+  `"@"`。客户端可用 `dial_context` 拨同一 socket。
 - `PlaintextProtocols::{Http1, Http2, Both, Http1WithH2cUpgrade}` 选择明文策略。
 - `cfg.io_backend` 选择 worker 的 corosio 后端：`IoBackend::Epoll`（默认）或
   `IoBackend::Uring`。可用性直接使用 corosio 的 `BOOST_COROSIO_HAS_EPOLL` /
@@ -337,6 +362,27 @@ router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
   无 Origin 放行）；没有 `middleware::ws_origin`。
 - 条件响应：handler 调用 `maybe_not_modified(req, res, etag, last_modified)`
   并在返回 true 时跳过 body。
+- HTTP/1.x Hijack（对齐 Go `http.Hijacker` 的接管语义，API 为 `hijack.h` 的
+  `hijack(req, res)` / `Hijacker::hijack`，返回 `HijackedStream`）：
+
+```cpp
+auto [ec, raw] = co_await simple_http::hijack(req, res);
+if (ec) co_return;
+co_await raw->write_some(capy::const_buffer(bytes.data(), bytes.size()));
+```
+
+  可在响应开始前或开始后调用：已开始的响应会先 flush（含压缩 sink 已缓冲
+  字节，对应 Go 的 flush-then-hijack），随后 `res.started()/finished()/upgraded()`
+  为 true，后续 `res.send()` / `res.write()` 返回错误；不自动写任何 HTTP 响应头。
+  成功后 `req.body()` 失效，`read()`/`read_all()` 返回 `operation_not_permitted`。
+  `HijackedStream` 复用 `TunnelStream` 的 `read_some`/`write_some` 并回放请求头后
+  已缓冲的输入字节（可包含请求体或客户端提前发送的数据），另提供
+  `close()`、`shutdown(send, receive)`、`set_read_deadline`/`set_write_deadline`/
+  `set_deadline`（`Deadline` 为 `std::optional<steady_clock::time_point>`；约束后续
+  I/O，不中断已阻塞的操作；TLS 流的 shutdown 仅支持 `send && receive`）。
+  HTTP/2（包括 h2c）无 Hijacker，返回 `operation_not_supported`；h3 同样。
+  与 Go 的差异：连接归 handler 所有，必须在 handler 返回前使用；handler 返回后
+  引擎按升级路径 half-close/drain 并关闭连接，不能把 stream 留到 handler 返回之后。
 
 ### 4.3 提取与校验
 
@@ -476,7 +522,27 @@ auto [st_ec, stream] = co_await client.open_stream(url, StreamOptions{});
   `max_header_bytes`、`max_body_bytes`、`tcp_no_delay`、`tcp_keep_alive`、
   `keep_alive`、`max_idle_connections_per_host`、`max_idle_connections`、
   `max_connections_per_host`、`idle_connection_timeout`、`proxy`、`no_proxy`、
-  `resolve`、`quic_max_udp_payload_size`、`h3_enable_zero_rtt`、`observer`。
+  `resolve`、`dial_context`、`quic_max_udp_payload_size`、`h3_enable_zero_rtt`、`observer`。
+- 拨号钩子 `ClientConfig::dial_context`（对齐 Go `Transport.DialContext`）：
+  `(network, address) -> task<Result<unique_ptr<any_stream>>>`。network 为
+  `"tcp"`，address 为 `"host:port"`（IPv6 带方括号；经代理时为代理地址）。
+  返回原始双向流，TLS/ALPN、代理 CONNECT/SOCKS5、连接池与超时取消都在其上层；
+  返回 `nullptr` 视为 `connection_reset`。设置后跳过 `resolve`/TCP 选项；为空时
+  走默认 resolver + TCP。HTTP/3 使用独立 QUIC 拨号，不经过该钩子。
+
+```cpp
+cfg.dial_context = [&ioc](std::string_view, std::string_view)
+    -> capy::task<Result<std::unique_ptr<capy::any_stream>>> {
+    // 忽略 network/address，拨固定 Unix socket（'@' 抽象名由调用方转换）
+    auto [ep_ec, endpoint] = corosio::make_local_endpoint("/run/app/http.sock");
+    if (ep_ec) co_return Result<std::unique_ptr<capy::any_stream>>{ep_ec, nullptr};
+    corosio::local_stream_socket socket(ioc);
+    auto [connect_ec] = co_await socket.connect(endpoint);
+    if (connect_ec) co_return Result<std::unique_ptr<capy::any_stream>>{connect_ec, nullptr};
+    co_return Result<std::unique_ptr<capy::any_stream>>{
+        Error{}, std::make_unique<capy::any_stream>(std::move(socket))};
+};
+```
 - 空闲连接按 `(scheme, authority, proxy)` 分桶，LIFO 取用、独占；超过
   `max_connections_per_host` 时 FIFO 等待。HTTP/2 每个 key 一个持久会话，
   请求在会话上并发开流。`Client` 绑定单个 executor，池与会话不做线程同步。
@@ -862,6 +928,8 @@ xmake run test_unit
 - `SIMPLE_HTTP_ENABLE_HTTP3` 只加在需要它的目标（`test_unit`、e2e h3_*、
   `fixture_conformance_server`、`diff_server_cpp`、`diff_client_h3`、
   `diff_0rtt_*`）。
+- Unix listener 无编译宏：`test_e2e_unix_socket` 显式包含 `simple_http/unix_listener.h`；
+  其余目标与裸库构建不解析该能力。
 
 ### 6.2 CMake
 
@@ -874,7 +942,7 @@ target_link_libraries(app PRIVATE simple_http::simple_http)
 - 依赖：`boost_capy` / `boost_corosio`（导出 `Boost::corosio_openssl` 等）、
   OpenSSL、Threads、ZLIB、Brotli、glaze。
 - `SIMPLE_HTTP_ENABLE_HTTP3=ON` 时额外找 ngtcp2/nghttp3 并定义宏。
-- CI 不构建 CMake；改动 CMake 时要本地验证或明确标注未验证。
+- CI 做 CMake configure smoke（HTTP/3 选项默认关闭），不构建安装产物；改动 CMake 时要本地验证。
 
 ### 6.3 编译宏
 
@@ -990,15 +1058,21 @@ test/fuzz/run.sh --libfuzzer --time 60
 
 ### 7.5 CI
 
-`.github/workflows/ci.yml`：`xmake f -y -m release`，然后
-`test/run.sh --suites unit,e2e --jobs "$XMAKE_JOBS" --parallel 1`，再跑
-`test/fuzz/run.sh`（默认 20k 次/目标的 ASan/UBSan 确定性变异 smoke，不是
-libFuzzer campaign）。`openapi` / `client-diff` / `server-diff` / `0rtt` /
-`concurrency` 不在 CI 中，需要用 `test/run.sh` 手工运行或放进专用 job。
-CI 另外运行 `python3 test/lint_field_literals.py`，禁止在
-`core/http_field.h` 之外重新引入 HTTP 字段名字面量。
-CI 不跑外部 conformance/stress、sanitizer 套件、coverage、libFuzzer、
-format check、clang-tidy、CMake 构建。
+`.github/workflows/ci.yml`：`xmake f -y -m release`，然后：
+- `test/run.sh --suites unit,e2e --jobs "$XMAKE_JOBS" --parallel 1`；
+- `test/run.sh openapi`；
+- 核心差分子集：客户端 `basic,body,policy,ws`，服务端
+  `routing,body,semantics,middleware,ws`；
+- CMake configure smoke（用 xmake 包目录拼 `CMAKE_PREFIX_PATH`，仅 configure）；
+- `test/fuzz/run.sh`（默认 20k 次/目标的 ASan/UBSan 确定性变异 smoke）；
+- `python3 test/lint_field_literals.py` 禁止在 `core/http_field.h` 之外重新引入
+  HTTP 字段名字面量；
+- `./format.sh --check`（venv 中固定 `clang-format==23.1.8`）。
+
+`0rtt` / 完整 `client-diff` / `server-diff` / `concurrency` 和外部
+conformance/stress 仍需手工运行。单独的 `sanitizer` job 仅在
+`workflow_dispatch` 与每周 `schedule` 上运行 `test/run.sh sanitize asan unit`
+（不在 PR CI 中）。
 
 ---
 
@@ -1060,6 +1134,20 @@ format check、clang-tidy、CMake 构建。
     `write_timeout` 从头读完起算。h2 每流 read/write deadline 互不影响其他流；
     h2 idle 只在无流时计时且 PING 不算活动。`write_byte_timeout` 是独立的
     进度预算，不能退化为绝对 deadline。
+18. UNIX listener 必须保持单 acceptor（AF_UNIX 无 SO_REUSEPORT）：worker 0 接受后
+    将 native handle 转移给目标 worker；不能用 `reuse_port` 多次绑定同一路径。
+    无 TLS/TCP acceptor 的 worker 需要 keep-alive 等待，否则 `io_context::run`
+    会立即返回。`unlink_on_stop` 只对已成功 bind 的文件系统路径生效，不删除
+    abstract socket 或预先存在的非本 listener socket。实现必须留在
+    `unix_listener.h`，`server.h` 不包含 corosio local-stream 头。
+19. Hijack 只支持 HTTP/1.x；响应已开始时先 flush 再接管（Go flush-then-hijack），
+    成功后 mark_upgraded、使请求体失效并让 handler 直接写原始字节，引擎不得再补发
+    响应头；请求头后缓冲的输入必须通过 HijackedStream 回放。HTTP/2/3 返回
+    `operation_not_supported`。
+20. `ClientConfig::dial_context` 对齐 Go `Transport.DialContext`：每次新连接收到
+    `("tcp", "host:port")`（经代理时是代理地址，IPv6 方括号化）；返回流后 TLS/ALPN、
+    CONNECT/SOCKS5、连接池与超时取消都在上层。设置钩子时不得再走 resolver/TCP
+    选项；`nullptr` 流视为失败，HTTP/3 不经过该钩子。
 
 ---
 
@@ -1090,11 +1178,12 @@ format check、clang-tidy、CMake 构建。
   （POSIX 后端在 corosio 线程池执行 `preadv`/`pwritev`）；静态文件路由按块流式
   发送，不再整文件读入。启动期 CA/证书读取仍是同步文件 I/O。
 - 反代是缓冲式（响应 cap 64 MiB）。
-- 不支持 UNIX-domain 服务端监听。
+- UNIX-domain socket 服务端通过显式包含 `unix_listener.h` 可选启用：仅覆盖 h1/h2c/WS/TLS（不支持 HTTP/3）；客户端通过 `dial_context` 返回本地流，TLS/代理在钩子之上工作，HTTP/3 使用独立 QUIC 拨号；Windows AF_UNIX 未在 CI 覆盖。
 - `Server::stop()` 会等待 `shutdown_grace` 内已进入 handler 的请求，然后用共享
   stop token 取消仍存活的 keep-alive 会话；超过 grace 的 handler 仍可能被
   `context.stop()` 强制停止。不要在 worker 线程上销毁 `Server`。
 - 启动后修改路由/中间件不受支持，且当前没有运行时拒绝（SRV-02）。
+- HTTP/1.x Hijack 为 handler 作用域：接管后的原始流不能越过 handler 返回后继续使用（h2/h3 不支持）。
 - CMake 未纳入 CI；h3 需要显式 `SIMPLE_HTTP_ENABLE_HTTP3=ON`。
 - 超时默认值是本库的生产安全值，不是 Go 的默认值（Go 服务端默认全部为 0）。
   需要逐字段对齐 Go 时使用 `H1Limits::go_defaults()` / `H2Limits::go_defaults()`。
