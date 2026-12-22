@@ -1630,6 +1630,286 @@ TEST_CASE("client: shutdown fails active multiplexed streams and closes the sess
     server.stop();
 }
 
+TEST_CASE("client: h1 streaming reuses idle pooled connections", "[review2026][h1][stream][pool]") {
+    std::atomic<int> accepted{0};
+    http::ServerConfig config;
+    config.shutdown_grace = std::chrono::milliseconds{200};
+    http::TcpListenerConfig listener;
+    listener.listen = http::corosio::endpoint(http::corosio::ipv4_address::loopback(), 0);
+    listener.socket_setup = [&accepted](http::corosio::tcp_socket &) { accepted.fetch_add(1); };
+    config.listeners.push_back(std::move(listener));
+    http::Server server{std::move(config)};
+    server.router().post("/stream", [](http::Request &req, http::Response &res) -> http::Task {
+        auto [ec, body] = co_await req.body().read_all(1 << 20);
+        if (ec) {
+            res.status(400);
+            co_await res.send("bad");
+            co_return;
+        }
+        co_await res.send("stream:" + body);
+    });
+    server.router().get("/events", [](http::Request &, http::Response &res) -> http::Task {
+        res.content_type("text/event-stream");
+        co_await res.send("data: one\n\n");
+    });
+    server.router().get("/close", [](http::Request &, http::Response &res) -> http::Task {
+        res.header("connection", "close");
+        co_await res.send("closed");
+    });
+    REQUIRE(!server.start());
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+
+    http::corosio::io_context ioc(1);
+    http::Error error{};
+    std::string first_body;
+    std::string second_body;
+    std::string third_body;
+    std::string sse_data;
+    int accepted_after_stream = 0;
+    int accepted_after_sse = 0;
+    int accepted_after_close = 0;
+    int accepted_after_next = 0;
+    auto task = [&]() -> http::Task {
+        http::ClientConfig client_config;
+        http::Client client(ioc, client_config);
+        {
+            http::StreamOptions options;
+            options.method = http::Method::Post;
+            options.version = http::HttpVersionPolicy::Http11;
+            auto [ec, stream] = co_await client.open_stream(base + "/stream", options);
+            if (ec || !stream) {
+                error = ec;
+                ioc.stop();
+                co_return;
+            }
+            (void)co_await stream->write("abc");
+            (void)co_await stream->finish();
+            auto [read_ec, body] = co_await stream->read_all(4096);
+            if (read_ec) {
+                error = read_ec;
+                ioc.stop();
+                co_return;
+            }
+            first_body = std::move(body);
+        }
+        accepted_after_stream = accepted.load();
+        {
+            http::SseOptions options;
+            options.version = http::HttpVersionPolicy::Http11;
+            auto [ec, sse] = co_await client.open_sse(base + "/events", options);
+            if (ec || !sse) {
+                error = ec;
+                ioc.stop();
+                co_return;
+            }
+            auto [ev_ec, ev] = co_await sse->read();
+            if (ev_ec || !ev.has_value()) {
+                error = ev_ec;
+                ioc.stop();
+                co_return;
+            }
+            sse_data = ev->data;
+        }
+        accepted_after_sse = accepted.load();
+        {
+            http::StreamOptions options;
+            options.method = http::Method::Get;
+            options.version = http::HttpVersionPolicy::Http11;
+            auto [ec, stream] = co_await client.open_stream(base + "/close", options);
+            if (ec || !stream) {
+                error = ec;
+                ioc.stop();
+                co_return;
+            }
+            (void)co_await stream->finish();
+            auto [read_ec, body] = co_await stream->read_all(4096);
+            if (read_ec) {
+                error = read_ec;
+                ioc.stop();
+                co_return;
+            }
+            second_body = std::move(body);
+        }
+        accepted_after_close = accepted.load();
+        {
+            http::StreamOptions options;
+            options.method = http::Method::Post;
+            options.version = http::HttpVersionPolicy::Http11;
+            auto [ec, stream] = co_await client.open_stream(base + "/stream", options);
+            if (ec || !stream) {
+                error = ec;
+                ioc.stop();
+                co_return;
+            }
+            (void)co_await stream->finish();
+            auto [read_ec, body] = co_await stream->read_all(4096);
+            if (read_ec) {
+                error = read_ec;
+                ioc.stop();
+                co_return;
+            }
+            third_body = std::move(body);
+        }
+        accepted_after_next = accepted.load();
+        ioc.stop();
+    };
+    http::capy::run_async(ioc.get_executor())(task());
+    ioc.run();
+
+    CHECK(error == http::Error{});
+    CHECK(first_body == "stream:abc");
+    CHECK(sse_data == "one");
+    CHECK(second_body == "closed");
+    CHECK(third_body == "stream:");
+    CHECK(accepted_after_stream == 1);
+    CHECK(accepted_after_sse == 1);
+    CHECK(accepted_after_close == 1);
+    CHECK(accepted_after_next == 2);
+    server.stop();
+}
+
+TEST_CASE("client: h1 streaming does not reuse disabled or incomplete connections", "[review2026][h1][stream][pool]") {
+    std::atomic<int> accepted{0};
+    http::ServerConfig config;
+    config.shutdown_grace = std::chrono::milliseconds{200};
+    http::TcpListenerConfig listener;
+    listener.listen = http::corosio::endpoint(http::corosio::ipv4_address::loopback(), 0);
+    listener.socket_setup = [&accepted](http::corosio::tcp_socket &) { accepted.fetch_add(1); };
+    config.listeners.push_back(std::move(listener));
+    http::Server server{std::move(config)};
+    server.router().post("/stream", [](http::Request &req, http::Response &res) -> http::Task {
+        auto [ec, body] = co_await req.body().read_all(1 << 20);
+        if (ec) {
+            co_return;
+        }
+        co_await res.send(body);
+    });
+    REQUIRE(!server.start());
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+
+    http::corosio::io_context ioc(1);
+    http::Error error{};
+    int accepted_after_disabled = 0;
+    int accepted_after_abandoned = 0;
+    int accepted_after_fresh = 0;
+    auto task = [&]() -> http::Task {
+        {
+            http::ClientConfig client_config;
+            client_config.keep_alive = false;
+            http::Client client(ioc, client_config);
+            http::StreamOptions options;
+            options.method = http::Method::Post;
+            options.version = http::HttpVersionPolicy::Http11;
+            auto [ec, stream] = co_await client.open_stream(base + "/stream", options);
+            if (ec || !stream) {
+                error = ec;
+                ioc.stop();
+                co_return;
+            }
+            (void)co_await stream->write("abc");
+            (void)co_await stream->finish();
+            (void)co_await stream->read_all(4096);
+        }
+        accepted_after_disabled = accepted.load();
+        {
+            http::ClientConfig client_config;
+            http::Client client(ioc, client_config);
+            http::StreamOptions options;
+            options.method = http::Method::Post;
+            options.version = http::HttpVersionPolicy::Http11;
+            auto [ec, stream] = co_await client.open_stream(base + "/stream", options);
+            if (ec || !stream) {
+                error = ec;
+                ioc.stop();
+                co_return;
+            }
+            // Destroy without finishing the chunked request: not reusable.
+            stream.reset();
+        }
+        co_await http::corosio::delay(std::chrono::milliseconds{100});
+        accepted_after_abandoned = accepted.load();
+        {
+            http::ClientConfig client_config;
+            http::Client client(ioc, client_config);
+            http::StreamOptions options;
+            options.method = http::Method::Post;
+            options.version = http::HttpVersionPolicy::Http11;
+            auto [ec, stream] = co_await client.open_stream(base + "/stream", options);
+            if (ec || !stream) {
+                error = ec;
+                ioc.stop();
+                co_return;
+            }
+            (void)co_await stream->write("x");
+            (void)co_await stream->finish();
+            (void)co_await stream->read_all(4096);
+        }
+        co_await http::corosio::delay(std::chrono::milliseconds{100});
+        accepted_after_fresh = accepted.load();
+        ioc.stop();
+    };
+    http::capy::run_async(ioc.get_executor())(task());
+    ioc.run();
+
+    CHECK(error == http::Error{});
+    CHECK(accepted_after_disabled == 1);
+    CHECK(accepted_after_abandoned == 2);
+    CHECK(accepted_after_fresh == 3);
+    server.stop();
+}
+
+TEST_CASE("client: idle h1 streaming connections expire and are redialed", "[review2026][h1][stream][pool]") {
+    std::atomic<int> accepted{0};
+    http::ServerConfig config;
+    config.shutdown_grace = std::chrono::milliseconds{200};
+    http::TcpListenerConfig listener;
+    listener.listen = http::corosio::endpoint(http::corosio::ipv4_address::loopback(), 0);
+    listener.socket_setup = [&accepted](http::corosio::tcp_socket &) { accepted.fetch_add(1); };
+    config.listeners.push_back(std::move(listener));
+    http::Server server{std::move(config)};
+    server.router().get("/x", [](http::Request &, http::Response &res) -> http::Task { co_await res.send("ok"); });
+    REQUIRE(!server.start());
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+
+    http::corosio::io_context ioc(1);
+    http::Error error{};
+    int accepted_after_idle = 0;
+    auto task = [&]() -> http::Task {
+        http::ClientConfig client_config;
+        client_config.idle_connection_timeout = std::chrono::milliseconds{80};
+        http::Client client(ioc, client_config);
+        for (int i = 0; i < 2; ++i) {
+            http::StreamOptions options;
+            options.method = http::Method::Get;
+            options.version = http::HttpVersionPolicy::Http11;
+            auto [ec, stream] = co_await client.open_stream(base + "/x", options);
+            if (ec || !stream) {
+                error = ec;
+                ioc.stop();
+                co_return;
+            }
+            (void)co_await stream->finish();
+            auto [read_ec, body] = co_await stream->read_all(4096);
+            if (read_ec) {
+                error = read_ec;
+                ioc.stop();
+                co_return;
+            }
+            if (i == 0) {
+                co_await http::corosio::delay(std::chrono::milliseconds{400});
+            }
+        }
+        accepted_after_idle = accepted.load();
+        ioc.stop();
+    };
+    http::capy::run_async(ioc.get_executor())(task());
+    ioc.run();
+
+    CHECK(error == http::Error{});
+    CHECK(accepted_after_idle == 2);
+    server.stop();
+}
+
 TEST_CASE("H2-2.6 declared body over the cap answers 413 then NO_ERROR", "[review2026][h2][h2-2.6]") {
     H2BodyLimitServer server;
     next_test::H2Conn conn(server.port);
@@ -1689,4 +1969,86 @@ TEST_CASE("H2 P3 HPACK rejects an overlong integer", "[review2026][p3]") {
     h2::HpackDecoder decoder;
     std::vector<h2::HpackHeader> fields;
     CHECK_FALSE(decoder.decode(block, fields));
+}
+
+TEST_CASE("client: h1 sse timeout must not return a half-read connection to the pool", "[review2026][h1][sse][pool]") {
+    std::atomic<int> accepted{0};
+    http::ServerConfig config;
+    config.shutdown_grace = std::chrono::milliseconds{200};
+    http::TcpListenerConfig listener;
+    listener.listen = http::corosio::endpoint(http::corosio::ipv4_address::loopback(), 0);
+    listener.socket_setup = [&accepted](http::corosio::tcp_socket &) { accepted.fetch_add(1); };
+    config.listeners.push_back(std::move(listener));
+    http::Server server{std::move(config)};
+    server.router().get("/sse", [](http::Request &, http::Response &res) -> http::Task {
+        res.content_type("text/event-stream");
+        co_await res.begin();
+        co_await res.write("data: one\n\n");
+        co_await http::corosio::delay(std::chrono::milliseconds{500});
+        co_await res.finish("data: two\n\n");
+    });
+    server.router().post("/x", [](http::Request &, http::Response &res) -> http::Task { co_await res.send("ok"); });
+    REQUIRE(!server.start());
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+
+    http::corosio::io_context ioc(1);
+    http::Error error{};
+    http::Error read_timeout_ec{};
+    http::Error second_ec{};
+    std::string second_body;
+    int accepted_after_sse = 0;
+    int accepted_after_second = 0;
+    auto task = [&]() -> http::Task {
+        http::ClientConfig client_config;
+        http::Client client(ioc, client_config);
+        {
+            http::SseOptions options;
+            options.version = http::HttpVersionPolicy::Http11;
+            options.request_timeout = std::chrono::milliseconds{200};
+            auto [ec, sse] = co_await client.open_sse(base + "/sse", options);
+            if (ec || !sse) {
+                error = ec;
+                ioc.stop();
+                co_return;
+            }
+            auto [ev_ec, ev] = co_await sse->read();
+            if (ev_ec || !ev.has_value()) {
+                error = ev_ec;
+                ioc.stop();
+                co_return;
+            }
+            auto [timeout_ec, more] = co_await sse->read();
+            read_timeout_ec = timeout_ec;
+            sse.reset();
+        }
+        accepted_after_sse = accepted.load();
+        {
+            http::StreamOptions options;
+            options.method = http::Method::Post;
+            options.version = http::HttpVersionPolicy::Http11;
+            auto [ec, stream] = co_await client.open_stream(base + "/x", options);
+            if (ec || !stream) {
+                second_ec = ec;
+                ioc.stop();
+                co_return;
+            }
+            (void)co_await stream->finish();
+            auto [read_ec, body] = co_await stream->read_all(4096);
+            second_ec = read_ec;
+            second_body = std::move(body);
+        }
+        accepted_after_second = accepted.load();
+        co_await http::corosio::delay(std::chrono::milliseconds{600});
+        ioc.stop();
+    };
+    http::capy::run_async(ioc.get_executor())(task());
+    ioc.run();
+
+    CHECK(error == http::Error{});
+    CHECK(read_timeout_ec == std::errc::timed_out);
+    CHECK(accepted_after_sse == 1);
+    CHECK(second_ec == http::Error{});
+    CHECK(second_body == "ok");
+    CHECK(accepted_after_second == 2);
+    server.stop();
 }

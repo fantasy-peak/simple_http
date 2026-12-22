@@ -102,6 +102,21 @@ struct StreamOptions {
 
 namespace detail {
 
+// Returns a finished HTTP/1.1 streaming connection to its owner. `reusable`
+// is true only when both the request and a self-delimited response completed
+// cleanly and the peer did not close the connection.
+class H1StreamLease {
+  public:
+    H1StreamLease() = default;
+    virtual ~H1StreamLease() = default;
+    H1StreamLease(const H1StreamLease &) = delete;
+    H1StreamLease &operator=(const H1StreamLease &) = delete;
+    H1StreamLease(H1StreamLease &&) = delete;
+    H1StreamLease &operator=(H1StreamLease &&) = delete;
+
+    virtual void release(capy::any_stream stream, bool reusable) noexcept = 0;
+};
+
 // Protocol transport behind ClientStream. The HTTP/1.1 implementation is
 // ClientStream itself; Client::open_stream installs an HTTP/2 stream instead
 // so the public streaming API is version-independent. The HTTP/2 transport
@@ -142,10 +157,11 @@ class ClientStream {
                  bool auto_decompress = false, std::size_t max_body_bytes = 0, std::size_t max_header_bytes = 64 * 1024,
                  std::chrono::milliseconds head_timeout = {},
                  std::chrono::milliseconds expect_continue_timeout = std::chrono::milliseconds{1000},
-                 std::chrono::milliseconds request_timeout = {})
-        : m_stream(std::move(stream)), m_method(method), m_request_chunked(request_chunked), m_expect(expect_continue),
-          m_auto_decompress(auto_decompress), m_max_body_bytes(max_body_bytes), m_max_header_bytes(max_header_bytes),
-          m_head_timeout(head_timeout), m_expect_continue_timeout(expect_continue_timeout),
+                 std::chrono::milliseconds request_timeout = {}, std::shared_ptr<detail::H1StreamLease> lease = nullptr)
+        : m_stream(std::move(stream)), m_lease(std::move(lease)), m_method(method), m_request_chunked(request_chunked),
+          m_expect(expect_continue), m_auto_decompress(auto_decompress), m_max_body_bytes(max_body_bytes),
+          m_max_header_bytes(max_header_bytes), m_head_timeout(head_timeout),
+          m_expect_continue_timeout(expect_continue_timeout),
           m_request_deadline(detail::deadline_after(request_timeout)) {}
 
     // The transport-backed stream takes the same decoding/framing settings as
@@ -159,6 +175,10 @@ class ClientStream {
     ~ClientStream() {
         if (m_transport) {
             m_transport->close();
+        } else if (m_lease && m_stream) {
+            auto stream = std::move(*m_stream);
+            m_stream.reset();
+            m_lease->release(std::move(stream), reusable());
         }
     }
 
@@ -231,6 +251,7 @@ class ClientStream {
             co_return ec;
         }
         m_request_finished = true;
+        maybe_release_lease();
         co_return Error{};
     }
 
@@ -269,6 +290,7 @@ class ClientStream {
             co_return ec;
         }
         m_request_finished = true;
+        maybe_release_lease();
         co_return Error{};
     }
 
@@ -358,6 +380,10 @@ class ClientStream {
             mode = Mode::length;
             length = parsed;
         }
+        m_self_delimited = mode != Mode::eof;
+        const bool connection_close = header_has_token(m_head.headers, field::connection, "close");
+        const bool connection_keep_alive = header_has_token(m_head.headers, field::connection, "keep-alive");
+        m_response_keep_alive = m_head.version == Version::Http11 ? !connection_close : connection_keep_alive;
         m_body.configure(mode, length, std::move(m_raw));
         m_raw.clear();
         m_head_read = true;
@@ -477,6 +503,7 @@ class ClientStream {
         }
         if (chunk.eof) {
             m_done = true;
+            maybe_release_lease();
         }
         if (m_decoder) {
             std::string decoded;
@@ -549,6 +576,20 @@ class ClientStream {
         return Error{};
     }
 
+    [[nodiscard]] bool reusable() const noexcept {
+        return m_request_finished && m_done && m_self_delimited && m_response_keep_alive;
+    }
+
+    void maybe_release_lease() noexcept {
+        if (!m_lease || !m_stream || !m_done || !m_request_finished) {
+            return;
+        }
+        auto lease = std::move(m_lease);
+        auto stream = std::move(*m_stream);
+        m_stream.reset();
+        lease->release(std::move(stream), reusable());
+    }
+
     [[nodiscard]] bool request_expired() const noexcept {
         return m_request_deadline.has_value() && *m_request_deadline <= std::chrono::steady_clock::now();
     }
@@ -608,6 +649,7 @@ class ClientStream {
 
     std::optional<capy::any_stream> m_stream;
     std::shared_ptr<detail::StreamingTransport> m_transport;
+    std::shared_ptr<detail::H1StreamLease> m_lease;
     Method m_method = Method::Get;
     StreamHead m_head;
     bool m_request_chunked = true;
@@ -615,6 +657,8 @@ class ClientStream {
     Error m_request_error{};
     bool m_head_read = false;
     bool m_done = false;
+    bool m_self_delimited = false;
+    bool m_response_keep_alive = false;
     bool m_expect = false;
     bool m_continue_done = false;
     Headers m_trailers;
@@ -641,7 +685,8 @@ template <ByteStream Stream> capy::task<bool> cs_write_all(Stream &stream, std::
 template <ByteStream Stream>
 capy::task<Result<std::unique_ptr<ClientStream>>>
 stream_handshake(Stream stream, const ParsedUrl &url, StreamOptions options, std::string_view absolute_target = {},
-                 std::string_view proxy_authorization = {}, std::chrono::milliseconds head_timeout = {}) {
+                 std::string_view proxy_authorization = {}, std::chrono::milliseconds head_timeout = {},
+                 std::shared_ptr<H1StreamLease> lease = nullptr) {
     std::string request;
     request.reserve(256);
     request += to_string(options.method);
@@ -698,10 +743,10 @@ stream_handshake(Stream stream, const ParsedUrl &url, StreamOptions options, std
 
     auto owned = capy::any_stream(std::move(stream));
     co_return Result<std::unique_ptr<ClientStream>>{
-        Error{},
-        std::make_unique<ClientStream>(std::move(owned), options.method, true, options.auto_expect_continue,
-                                       options.auto_decompress, options.max_body_bytes, options.max_header_bytes,
-                                       head_timeout, options.expect_continue_timeout, body_request_timeout)};
+        Error{}, std::make_unique<ClientStream>(std::move(owned), options.method, true, options.auto_expect_continue,
+                                                options.auto_decompress, options.max_body_bytes,
+                                                options.max_header_bytes, head_timeout, options.expect_continue_timeout,
+                                                body_request_timeout, std::move(lease))};
 }
 
 } // namespace detail

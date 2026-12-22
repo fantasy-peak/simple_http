@@ -2677,7 +2677,7 @@ template <ByteStream Stream>
 capy::task<Result<std::unique_ptr<SseStream>>>
 sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size_t max_header_bytes = 64 * 1024,
               std::string_view absolute_target = {}, std::string_view proxy_authorization = {},
-              std::chrono::milliseconds head_timeout = {}) {
+              std::chrono::milliseconds head_timeout = {}, std::shared_ptr<H1StreamLease> lease = nullptr) {
     std::string request;
     request.reserve(256);
     request += "GET ";
@@ -2800,9 +2800,12 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
         }
         body_budget = left;
     }
-    co_return Result<std::unique_ptr<SseStream>>{Error{}, std::make_unique<SseStream>(std::move(owned), mode, length,
-                                                                                      head.status, std::move(headers),
-                                                                                      std::move(initial), body_budget)};
+    const bool connection_close = header_has_token(head.headers, field::connection, "close");
+    const bool connection_keep_alive = header_has_token(head.headers, field::connection, "keep-alive");
+    const bool response_keep_alive = head.version == Version::Http11 ? !connection_close : connection_keep_alive;
+    co_return Result<std::unique_ptr<SseStream>>{
+        Error{}, std::make_unique<SseStream>(std::move(owned), mode, length, head.status, std::move(headers),
+                                             std::move(initial), body_budget, std::move(lease), response_keep_alive)};
 }
 
 // Set-Cookie field name (the first "name=value" pair), or empty when malformed.
@@ -4966,7 +4969,9 @@ class RequestBuilder {
 class Client {
   public:
     explicit Client(corosio::io_context &context, ClientConfig config = {})
-        : m_context(context), m_config(std::move(config)) {}
+        : m_context(context), m_config(std::move(config)) {
+        m_stream_pool = std::make_shared<StreamPool>(context, m_config);
+    }
 
     // Sessions may outlive the pool entry while their read loop holds a
     // reference; close() makes that loop exit at its next poll.
@@ -5005,6 +5010,9 @@ class Client {
             }
         }
         m_h2_sessions.clear();
+        if (m_stream_pool) {
+            m_stream_pool->shutdown();
+        }
     }
 
     ~Client() { shutdown(); }
@@ -5234,33 +5242,7 @@ class Client {
             co_return SseResult{Error{}, std::make_unique<SseStream>(std::move(transport), head.status, head.headers)};
         }
 
-        const bool plain_proxy = http_proxy_plaintext(*parsed);
-        std::string target;
-        std::string authorization;
-        if (plain_proxy) {
-            target = absolute_request_prefix(*parsed) + parsed->path_query;
-            authorization = proxy_authorization_value();
-        }
-        corosio::tcp_socket socket(m_context);
-        if (const auto ec = co_await dial_socket(*parsed, socket, !plain_proxy)) {
-            co_return SseResult{ec, nullptr};
-        }
-        if (!parsed->tls) {
-            co_return co_await detail::sse_handshake(std::move(socket), *parsed, std::move(options),
-                                                     m_config.max_header_bytes, target, authorization,
-                                                     effective_stream_head_timeout(m_config));
-        }
-
-        if (const auto ec = ensure_tls_context(false)) {
-            co_return SseResult{ec, nullptr};
-        }
-        corosio::openssl_stream tls(std::move(socket), *m_tls_h1);
-        tls.set_hostname(parsed->host);
-        if (auto [handshake_ec] = co_await handshake(tls); handshake_ec) {
-            co_return SseResult{handshake_ec, nullptr};
-        }
-        co_return co_await detail::sse_handshake(std::move(tls), *parsed, std::move(options), m_config.max_header_bytes,
-                                                 target, authorization, effective_stream_head_timeout(m_config));
+        co_return co_await open_sse_h1(*parsed, std::move(options));
     }
 
     using StreamResult = Result<std::unique_ptr<ClientStream>>;
@@ -5359,32 +5341,7 @@ class Client {
                                                                   max_body_bytes, max_header_bytes)};
         }
 
-        const bool plain_proxy = http_proxy_plaintext(*parsed);
-        std::string target;
-        std::string authorization;
-        if (plain_proxy) {
-            target = absolute_request_prefix(*parsed) + parsed->path_query;
-            authorization = proxy_authorization_value();
-        }
-        corosio::tcp_socket socket(m_context);
-        if (const auto ec = co_await dial_socket(*parsed, socket, !plain_proxy)) {
-            co_return StreamResult{ec, nullptr};
-        }
-        if (!parsed->tls) {
-            co_return co_await detail::stream_handshake(std::move(socket), *parsed, std::move(options), target,
-                                                        authorization, effective_stream_head_timeout(m_config));
-        }
-
-        if (const auto ec = ensure_tls_context(false)) {
-            co_return StreamResult{ec, nullptr};
-        }
-        corosio::openssl_stream tls(std::move(socket), *m_tls_h1);
-        tls.set_hostname(parsed->host);
-        if (auto [handshake_ec] = co_await handshake(tls); handshake_ec) {
-            co_return StreamResult{handshake_ec, nullptr};
-        }
-        co_return co_await detail::stream_handshake(std::move(tls), *parsed, std::move(options), target, authorization,
-                                                    effective_stream_head_timeout(m_config));
+        co_return co_await open_stream_h1(*parsed, std::move(options));
     }
 
     capy::task<StreamResult> open_stream(std::string url, Method method = Method::Get, Headers headers = {}) {
@@ -5441,6 +5398,273 @@ class Client {
         }
     };
 
+    // HTTP/1.1 streaming connections are owned directly by ClientStream /
+    // SseStream while active; once both request and a self-delimited response
+    // complete they return here for reuse by later streams. The pool keeps its
+    // own shared state so a stream's release hook stays valid even after the
+    // Client is gone (the stream then simply closes its socket).
+    struct IdleStreamConnection {
+        std::unique_ptr<capy::any_stream> stream;
+        std::chrono::steady_clock::time_point idle_since{};
+        std::uint64_t order = 0;
+    };
+
+    struct StreamPoolState {
+        std::deque<IdleStreamConnection> idle;
+        std::size_t conns = 0; // dialing + active + idle
+        std::deque<capy::async_event *> waiters;
+        std::unique_ptr<capy::any_stream> handoff;
+    };
+
+    class StreamPool : public std::enable_shared_from_this<StreamPool> {
+      public:
+        StreamPool(corosio::io_context &context, const ClientConfig &config) : m_context(context), m_config(config) {}
+
+        struct Lease final : detail::H1StreamLease {
+            std::shared_ptr<StreamPool> pool;
+            ConnectionKey key;
+            void release(capy::any_stream stream, bool reusable) noexcept override {
+                if (pool) {
+                    pool->release_stream(key, std::move(stream), reusable);
+                }
+            }
+        };
+
+        std::shared_ptr<detail::H1StreamLease> make_lease(const ConnectionKey &key) {
+            auto lease = std::make_shared<Lease>();
+            lease->pool = shared_from_this();
+            lease->key = key;
+            return lease;
+        }
+
+        void ensure_timer() {
+            if (m_timer_running || m_shutdown) {
+                return;
+            }
+            m_timer_running = true;
+            auto self = shared_from_this();
+            capy::run_async(m_context.get_executor(), m_stop.get_token())(timer_loop(std::move(self)));
+        }
+
+        std::shared_ptr<StreamPoolState> state_for(const ConnectionKey &key) {
+            auto &slot = m_states[key];
+            if (!slot) {
+                slot = std::make_shared<StreamPoolState>();
+            }
+            return slot;
+        }
+
+        static void wake_one(StreamPoolState &state) {
+            if (state.waiters.empty()) {
+                return;
+            }
+            capy::async_event *event = state.waiters.front();
+            state.waiters.pop_front();
+            event->set();
+        }
+
+        [[nodiscard]] bool idle_expired(const IdleStreamConnection &conn) const noexcept {
+            return m_config.idle_connection_timeout.count() > 0 &&
+                   std::chrono::steady_clock::now() - conn.idle_since >= m_config.idle_connection_timeout;
+        }
+
+        std::unique_ptr<capy::any_stream> pop_idle(const ConnectionKey &key, StreamPoolState &state) {
+            (void)key;
+            while (!state.idle.empty()) {
+                IdleStreamConnection candidate = std::move(state.idle.back());
+                state.idle.pop_back();
+                if (m_idle_total > 0) {
+                    --m_idle_total;
+                }
+                if (!candidate.stream || idle_expired(candidate)) {
+                    if (state.conns > 0) {
+                        --state.conns;
+                    }
+                    continue;
+                }
+                return std::move(candidate.stream);
+            }
+            return nullptr;
+        }
+
+        void release_slot(const ConnectionKey &key) noexcept {
+            auto it = m_states.find(key);
+            if (it == m_states.end()) {
+                return;
+            }
+            std::shared_ptr<StreamPoolState> state = it->second;
+            if (state->conns > 0) {
+                --state->conns;
+            }
+            wake_one(*state);
+            if (state->conns == 0 && state->idle.empty() && state->waiters.empty()) {
+                m_states.erase(it);
+            }
+        }
+
+        void drop_oldest_idle() {
+            std::shared_ptr<StreamPoolState> victim;
+            std::size_t index = 0;
+            std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
+            for (auto &entry : m_states) {
+                if (!entry.second) {
+                    continue;
+                }
+                StreamPoolState &state = *entry.second;
+                for (std::size_t i = 0; i < state.idle.size(); ++i) {
+                    if (state.idle[i].order < oldest) {
+                        oldest = state.idle[i].order;
+                        victim = entry.second;
+                        index = i;
+                    }
+                }
+            }
+            if (victim) {
+                victim->idle.erase(victim->idle.begin() + static_cast<std::ptrdiff_t>(index));
+                if (m_idle_total > 0) {
+                    --m_idle_total;
+                }
+                if (victim->conns > 0) {
+                    --victim->conns;
+                }
+            }
+        }
+
+        void release_stream(const ConnectionKey &key, capy::any_stream stream, bool reusable) noexcept {
+            auto it = m_states.find(key);
+            if (it == m_states.end()) {
+                return;
+            }
+            std::shared_ptr<StreamPoolState> state = it->second;
+            if (m_shutdown || !reusable || !m_config.keep_alive) {
+                if (state->conns > 0) {
+                    --state->conns;
+                }
+                wake_one(*state);
+                if (state->conns == 0 && state->idle.empty() && state->waiters.empty()) {
+                    m_states.erase(it);
+                }
+                return;
+            }
+            auto held = std::make_unique<capy::any_stream>(std::move(stream));
+            const auto park_idle = [&] {
+                if (state->idle.size() < m_config.max_idle_connections_per_host) {
+                    if (m_config.max_idle_connections != 0 && m_idle_total >= m_config.max_idle_connections) {
+                        drop_oldest_idle();
+                    }
+                    state->idle.push_back(
+                        IdleStreamConnection{std::move(held), std::chrono::steady_clock::now(), ++m_idle_order});
+                    ++m_idle_total;
+                } else {
+                    if (state->conns > 0) {
+                        --state->conns;
+                    }
+                }
+            };
+            if (!state->waiters.empty()) {
+                if (!state->handoff) {
+                    state->handoff = std::move(held);
+                } else {
+                    park_idle();
+                    ensure_timer();
+                }
+            } else {
+                park_idle();
+                ensure_timer();
+            }
+            wake_one(*state);
+            if (state->conns == 0 && state->idle.empty() && state->waiters.empty()) {
+                m_states.erase(it);
+            }
+        }
+
+        void sweep() {
+            for (auto it = m_states.begin(); it != m_states.end();) {
+                if (!it->second) {
+                    it = m_states.erase(it);
+                    continue;
+                }
+                StreamPoolState &state = *it->second;
+                for (auto jt = state.idle.begin(); jt != state.idle.end();) {
+                    if (!jt->stream || idle_expired(*jt)) {
+                        jt = state.idle.erase(jt);
+                        if (m_idle_total > 0) {
+                            --m_idle_total;
+                        }
+                        if (state.conns > 0) {
+                            --state.conns;
+                        }
+                    } else {
+                        ++jt;
+                    }
+                }
+                if (state.conns == 0 && state.idle.empty() && state.waiters.empty()) {
+                    it = m_states.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
+        void shutdown() noexcept {
+            if (m_shutdown) {
+                return;
+            }
+            m_shutdown = true;
+            m_timer_running = false;
+            m_stop.request_stop();
+            for (auto &entry : m_states) {
+                if (!entry.second) {
+                    continue;
+                }
+                StreamPoolState &state = *entry.second;
+                for (auto *waiter : state.waiters) {
+                    waiter->set();
+                }
+                state.waiters.clear();
+                state.handoff.reset();
+                state.idle.clear();
+            }
+            m_states.clear();
+            m_idle_total = 0;
+        }
+
+        [[nodiscard]] bool shutdown_requested() const noexcept { return m_shutdown; }
+
+      private:
+        static capy::task<void> timer_loop(std::shared_ptr<StreamPool> self) {
+            while (!self->m_shutdown) {
+                if (self->m_idle_total == 0) {
+                    self->m_timer_running = false;
+                    co_return;
+                }
+                auto poll = std::chrono::milliseconds{1000};
+                if (const auto timeout = self->m_config.idle_connection_timeout;
+                    timeout.count() > 0 && timeout < poll) {
+                    poll = timeout;
+                }
+                if (poll.count() <= 0) {
+                    poll = std::chrono::milliseconds{1};
+                }
+                auto [ec] = co_await corosio::delay(poll);
+                if (ec || self->m_shutdown) {
+                    break;
+                }
+                self->sweep();
+            }
+            self->m_timer_running = false;
+        }
+
+        corosio::io_context &m_context;
+        ClientConfig m_config;
+        std::unordered_map<ConnectionKey, std::shared_ptr<StreamPoolState>, ConnectionKeyHash> m_states;
+        std::size_t m_idle_total = 0;
+        std::uint64_t m_idle_order = 0;
+        std::stop_source m_stop;
+        bool m_timer_running = false;
+        bool m_shutdown = false;
+    };
+
     // An idle connection owned by its reader/writer coroutines.
     struct IdleConnection {
         std::shared_ptr<detail::H1ClientConnection> conn;
@@ -5490,24 +5714,58 @@ class Client {
             target = absolute_request_prefix(parsed) + parsed.path_query;
             authorization = proxy_authorization_value();
         }
-        corosio::tcp_socket socket(m_context);
-        if (const auto ec = co_await dial_socket(parsed, socket, !plain_proxy)) {
-            co_return StreamResult{ec, nullptr};
-        }
-        if (!parsed.tls) {
-            co_return co_await detail::stream_handshake(std::move(socket), parsed, std::move(options), target,
+        if (!m_config.keep_alive) {
+            corosio::tcp_socket socket(m_context);
+            if (const auto ec = co_await dial_socket(parsed, socket, !plain_proxy)) {
+                co_return StreamResult{ec, nullptr};
+            }
+            if (!parsed.tls) {
+                co_return co_await detail::stream_handshake(std::move(socket), parsed, std::move(options), target,
+                                                            authorization, effective_stream_head_timeout(m_config));
+            }
+            if (const auto ec = ensure_tls_context(false)) {
+                co_return StreamResult{ec, nullptr};
+            }
+            corosio::openssl_stream tls(std::move(socket), *m_tls_h1);
+            tls.set_hostname(parsed.host);
+            if (auto [handshake_ec] = co_await handshake(tls); handshake_ec) {
+                co_return StreamResult{handshake_ec, nullptr};
+            }
+            co_return co_await detail::stream_handshake(std::move(tls), parsed, std::move(options), target,
                                                         authorization, effective_stream_head_timeout(m_config));
         }
-        if (const auto ec = ensure_tls_context(false)) {
+
+        maybe_sweep();
+        const ConnectionKey key = connection_key(parsed);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            auto outcome = co_await acquire_stream_lease(key, attempt > 0);
+            if (outcome.ec) {
+                co_return StreamResult{outcome.ec, nullptr};
+            }
+            const bool reused = outcome.reused;
+            std::unique_ptr<capy::any_stream> stream = std::move(outcome.stream);
+            if (!stream) {
+                if (const auto ec = co_await connect_h1_stream_any(parsed, stream)) {
+                    m_stream_pool->release_slot(key);
+                    co_return StreamResult{ec, nullptr};
+                }
+            }
+            auto lease = m_stream_pool->make_lease(key);
+            auto raw = std::move(*stream);
+            stream.reset();
+            auto [ec, client] =
+                co_await detail::stream_handshake(std::move(raw), parsed, options, target, authorization,
+                                                  effective_stream_head_timeout(m_config), std::move(lease));
+            if (!ec) {
+                co_return StreamResult{Error{}, std::move(client)};
+            }
+            m_stream_pool->release_slot(key);
+            if (attempt == 0 && reused && is_idempotent(options.method) && detail::is_retryable_transport_error(ec)) {
+                continue;
+            }
             co_return StreamResult{ec, nullptr};
         }
-        corosio::openssl_stream tls(std::move(socket), *m_tls_h1);
-        tls.set_hostname(parsed.host);
-        if (auto [handshake_ec] = co_await handshake(tls); handshake_ec) {
-            co_return StreamResult{handshake_ec, nullptr};
-        }
-        co_return co_await detail::stream_handshake(std::move(tls), parsed, std::move(options), target, authorization,
-                                                    effective_stream_head_timeout(m_config));
+        co_return StreamResult{make_error_code(std::errc::connection_reset), nullptr};
     }
 
     capy::task<SseResult> open_sse_h1(const detail::ParsedUrl &parsed, SseOptions options) {
@@ -5518,25 +5776,60 @@ class Client {
             target = absolute_request_prefix(parsed) + parsed.path_query;
             authorization = proxy_authorization_value();
         }
-        corosio::tcp_socket socket(m_context);
-        if (const auto ec = co_await dial_socket(parsed, socket, !plain_proxy)) {
-            co_return SseResult{ec, nullptr};
-        }
-        if (!parsed.tls) {
-            co_return co_await detail::sse_handshake(std::move(socket), parsed, std::move(options),
+        if (!m_config.keep_alive) {
+            corosio::tcp_socket socket(m_context);
+            if (const auto ec = co_await dial_socket(parsed, socket, !plain_proxy)) {
+                co_return SseResult{ec, nullptr};
+            }
+            if (!parsed.tls) {
+                co_return co_await detail::sse_handshake(std::move(socket), parsed, std::move(options),
+                                                         m_config.max_header_bytes, target, authorization,
+                                                         effective_stream_head_timeout(m_config));
+            }
+            if (const auto ec = ensure_tls_context(false)) {
+                co_return SseResult{ec, nullptr};
+            }
+            corosio::openssl_stream tls(std::move(socket), *m_tls_h1);
+            tls.set_hostname(parsed.host);
+            if (auto [handshake_ec] = co_await handshake(tls); handshake_ec) {
+                co_return SseResult{handshake_ec, nullptr};
+            }
+            co_return co_await detail::sse_handshake(std::move(tls), parsed, std::move(options),
                                                      m_config.max_header_bytes, target, authorization,
                                                      effective_stream_head_timeout(m_config));
         }
-        if (const auto ec = ensure_tls_context(false)) {
+
+        maybe_sweep();
+        const ConnectionKey key = connection_key(parsed);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            auto outcome = co_await acquire_stream_lease(key, attempt > 0);
+            if (outcome.ec) {
+                co_return SseResult{outcome.ec, nullptr};
+            }
+            const bool reused = outcome.reused;
+            std::unique_ptr<capy::any_stream> stream = std::move(outcome.stream);
+            if (!stream) {
+                if (const auto ec = co_await connect_h1_stream_any(parsed, stream)) {
+                    m_stream_pool->release_slot(key);
+                    co_return SseResult{ec, nullptr};
+                }
+            }
+            auto lease = m_stream_pool->make_lease(key);
+            auto raw = std::move(*stream);
+            stream.reset();
+            auto [ec, sse] = co_await detail::sse_handshake(std::move(raw), parsed, options, m_config.max_header_bytes,
+                                                            target, authorization,
+                                                            effective_stream_head_timeout(m_config), std::move(lease));
+            if (!ec) {
+                co_return SseResult{Error{}, std::move(sse)};
+            }
+            m_stream_pool->release_slot(key);
+            if (attempt == 0 && reused && detail::is_retryable_transport_error(ec)) {
+                continue;
+            }
             co_return SseResult{ec, nullptr};
         }
-        corosio::openssl_stream tls(std::move(socket), *m_tls_h1);
-        tls.set_hostname(parsed.host);
-        if (auto [handshake_ec] = co_await handshake(tls); handshake_ec) {
-            co_return SseResult{handshake_ec, nullptr};
-        }
-        co_return co_await detail::sse_handshake(std::move(tls), parsed, std::move(options), m_config.max_header_bytes,
-                                                 target, authorization, effective_stream_head_timeout(m_config));
+        co_return SseResult{make_error_code(std::errc::connection_reset), nullptr};
     }
 
     ConnectionKey connection_key(const detail::ParsedUrl &url) const {
@@ -5784,6 +6077,9 @@ class Client {
                 }
             }
         }
+        if (m_stream_pool) {
+            m_stream_pool->sweep();
+        }
     }
 
     // Takes a live connection, or claims a slot to dial, or parks FIFO until a
@@ -5850,6 +6146,90 @@ class Client {
                 co_return Result<PoolLease>{ec, PoolLease{}};
             }
         }
+    }
+
+    struct StreamAcquireOutcome {
+        Error ec;
+        std::unique_ptr<capy::any_stream> stream;
+        bool reused = false;
+    };
+
+    // Acquires a raw HTTP/1.1 connection for a streaming request, or claims a
+    // slot to dial a fresh one (`stream == nullptr`).
+    capy::task<StreamAcquireOutcome> acquire_stream_lease(const ConnectionKey &key, bool avoid_idle = false) {
+        bool waited = false;
+        for (;;) {
+            if (m_shutdown || !m_stream_pool || m_stream_pool->shutdown_requested()) {
+                co_return StreamAcquireOutcome{make_error_code(std::errc::connection_reset), nullptr, false};
+            }
+            std::shared_ptr<StreamPoolState> state = m_stream_pool->state_for(key);
+            bool park_now = false;
+            if (state->handoff) {
+                if (!waited) {
+                    park_now = true;
+                } else {
+                    co_return StreamAcquireOutcome{Error{}, std::move(state->handoff), true};
+                }
+            }
+            if (!park_now && !waited && !state->waiters.empty()) {
+                park_now = true;
+            }
+            if (!park_now && !avoid_idle) {
+                if (auto stream = m_stream_pool->pop_idle(key, *state)) {
+                    co_return StreamAcquireOutcome{Error{}, std::move(stream), true};
+                }
+            }
+            if (!park_now &&
+                (m_config.max_connections_per_host == 0 || state->conns < m_config.max_connections_per_host)) {
+                ++state->conns;
+                co_return StreamAcquireOutcome{Error{}, nullptr, false};
+            }
+
+            capy::async_event event;
+            state->waiters.push_back(&event);
+            struct WaiterGuard {
+                std::deque<capy::async_event *> &waiters;
+                capy::async_event &event;
+                void remove() { waiters.erase(std::remove(waiters.begin(), waiters.end(), &event), waiters.end()); }
+                ~WaiterGuard() { remove(); }
+            } guard{state->waiters, event};
+            waited = true;
+            auto [ec] = co_await event.wait();
+            if (ec) {
+                guard.remove();
+                if (state->handoff) {
+                    auto stream = std::move(state->handoff);
+                    if (stream) {
+                        m_stream_pool->release_stream(key, std::move(*stream), true);
+                    }
+                }
+                co_return StreamAcquireOutcome{ec, nullptr, false};
+            }
+        }
+    }
+
+    // Dials a raw HTTP/1.1 streaming connection, honoring the configured HTTP
+    // proxy in absolute-form for plaintext and CONNECT for TLS.
+    capy::task<Error> connect_h1_stream_any(const detail::ParsedUrl &parsed, std::unique_ptr<capy::any_stream> &out) {
+        const bool plain_proxy = http_proxy_plaintext(parsed);
+        corosio::tcp_socket socket(m_context);
+        if (const auto ec = co_await dial_socket(parsed, socket, !plain_proxy)) {
+            co_return ec;
+        }
+        if (!parsed.tls) {
+            out = std::make_unique<capy::any_stream>(std::move(socket));
+            co_return Error{};
+        }
+        if (const auto ec = ensure_tls_context(false)) {
+            co_return ec;
+        }
+        corosio::openssl_stream tls(std::move(socket), *m_tls_h1);
+        tls.set_hostname(parsed.host);
+        if (auto [handshake_ec] = co_await handshake(tls); handshake_ec) {
+            co_return handshake_ec;
+        }
+        out = std::make_unique<capy::any_stream>(std::move(tls));
+        co_return Error{};
     }
 
     // Connects a fresh socket (through the proxy when configured) but does not
@@ -6507,6 +6887,7 @@ class Client {
     std::unordered_map<ConnectionKey, std::shared_ptr<PoolState>, ConnectionKeyHash> m_pool;
     // In-flight requests hold their own shared_ptr; sweep/shutdown may erase the node.
     std::unordered_map<ConnectionKey, std::shared_ptr<H2PoolEntry>, ConnectionKeyHash> m_h2_sessions;
+    std::shared_ptr<StreamPool> m_stream_pool;
     static constexpr std::chrono::milliseconds kSweepInterval{1000};
 
     std::size_t m_idle_total = 0;   // idle h1 streams across all keys

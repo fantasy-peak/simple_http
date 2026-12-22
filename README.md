@@ -413,6 +413,11 @@ persistent session shared with `send()` (per origin/proxy); with
 `keep_alive=false` each stream uses a dedicated connection. A stream timeout or
 reset only closes that stream; `read()` and `write()` may run concurrently on
 the same stream (both on the client's context thread).
+With `keep_alive=true`, h1 streaming also reuses idle stream connections after a
+completed request and a fully consumed, self-delimited keep-alive response;
+`keep_alive=false`, early destruction, `Connection: close` or close-delimited
+responses close the connection. Idle stream connections expire after
+`idle_connection_timeout`.
 
 ### HTTP/3
 

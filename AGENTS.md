@@ -513,6 +513,13 @@ auto [st_ec, stream] = co_await client.open_stream(url, StreamOptions{});
   薄包装，与共享多流复用同一 `H2SessionStreamTransport` 状态机。RST_STREAM 的
   `REFUSED_STREAM`/`CANCEL`/`ENHANCE_YOUR_CALM` 分别映射为
   `connection_refused`/`operation_canceled`/`resource_unavailable_try_again`。
+  h1 流式在 `keep_alive=true` 时也复用空闲连接：按 `(scheme, authority, proxy)`
+  独立分桶（池中是 ClientStream/SseStream 直接持有的原始 socket，与 `send()` 的
+  `H1ClientConnection` 池分开）。只有请求完整结束、响应流被消费到 EOF、响应
+  framing 自定界且 keep-alive 时才回收；未 `finish`、提前销毁流、`Connection:
+  close`、close-delimited 响应或 `keep_alive=false` 都关闭连接。空闲连接受
+  `idle_connection_timeout` 定时清理与相同 idle/总连接上限约束；复用的空闲连接
+  握手失败时幂等 GET/HEAD 与 SSE 重试一次新拨号。
 - `open_stream` 在自动注入 `Accept-Encoding` 时会增量解压 gzip/br 并从响应头
   剥离 `content-encoding`/`content-length`；调用方自己设置 `Accept-Encoding`
   时按原始字节返回。

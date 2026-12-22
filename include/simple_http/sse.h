@@ -208,9 +208,11 @@ class SseStream {
     using Mode = detail::H1BodyReader::Mode;
 
     SseStream(capy::any_stream stream, Mode mode, std::uint64_t length, int status, Headers headers,
-              std::string initial, std::chrono::milliseconds request_timeout = {})
-        : m_stream(std::move(stream)), m_status(status), m_headers(std::move(headers)),
-          m_request_deadline(detail::deadline_after(request_timeout)) {
+              std::string initial, std::chrono::milliseconds request_timeout = {},
+              std::shared_ptr<detail::H1StreamLease> lease = nullptr, bool response_keep_alive = true)
+        : m_stream(std::move(stream)), m_lease(std::move(lease)), m_status(status), m_headers(std::move(headers)),
+          m_request_deadline(detail::deadline_after(request_timeout)), m_self_delimited(mode != Mode::eof),
+          m_response_keep_alive(response_keep_alive) {
         m_body.configure(mode, length, std::move(initial));
     }
 
@@ -224,6 +226,10 @@ class SseStream {
     ~SseStream() {
         if (m_transport) {
             m_transport->close();
+        } else if (m_lease && m_stream) {
+            auto stream = std::move(*m_stream);
+            m_stream.reset();
+            m_lease->release(std::move(stream), m_completed && m_self_delimited && m_response_keep_alive);
         }
     }
 
@@ -259,6 +265,7 @@ class SseStream {
             }
             if (chunk.eof) {
                 m_done = true;
+                maybe_release_lease();
                 auto events = m_parser.finish();
                 for (auto &event : events) {
                     m_queue.push_back(std::move(event));
@@ -274,6 +281,16 @@ class SseStream {
 
     [[nodiscard]] bool request_expired() const noexcept {
         return m_request_deadline.has_value() && *m_request_deadline <= std::chrono::steady_clock::now();
+    }
+
+    void maybe_release_lease() noexcept {
+        if (!m_lease || !m_stream || !m_completed) {
+            return;
+        }
+        auto lease = std::move(m_lease);
+        auto stream = std::move(*m_stream);
+        m_stream.reset();
+        lease->release(std::move(stream), m_self_delimited && m_response_keep_alive);
     }
 
     capy::task<std::tuple<Error, std::size_t>> read_some(capy::mutable_buffer buffer) {
@@ -303,19 +320,29 @@ class SseStream {
         }
         auto [ec, chunk] = co_await m_body.read(*this, SseParser::max_framing_line_bytes);
         if (ec || chunk.eof) {
+            // m_done also covers read errors so later read() calls return
+            // nullopt; only a clean EOF leaves the connection reusable.
             m_done = true;
+            if (!ec && chunk.eof) {
+                m_completed = true;
+                maybe_release_lease();
+            }
         }
         co_return Result<BodyChunk>{ec, std::move(chunk)};
     }
 
     std::optional<capy::any_stream> m_stream;
     std::shared_ptr<detail::StreamingTransport> m_transport;
+    std::shared_ptr<detail::H1StreamLease> m_lease;
     detail::H1BodyReader m_body;
     int m_status = 0;
     Headers m_headers;
     detail::Deadline m_request_deadline;
     SseParser m_parser;
     std::deque<SseEvent> m_queue;
+    bool m_self_delimited = false;
+    bool m_response_keep_alive = false;
+    bool m_completed = false;
     bool m_done = false;
 };
 

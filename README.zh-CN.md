@@ -387,6 +387,9 @@ auto [read_ec, event] = co_await sse->read();
 ALPN h2，明文用 prior knowledge）。h2 流式默认复用按 origin/代理分桶的持久
 多流会话（与 `send()` 共用连接；`keep_alive=false` 时每流专用连接），单流超时
 或 reset 只重置该流；流内读写在客户端 context 线程上可并发。
+h1 流式在 `keep_alive=true` 时复用空闲流式连接（请求须 `finish`、响应完整读到
+EOF、自定界且 keep-alive；`keep_alive=false`、提前销毁或 `Connection: close`
+会关闭连接），空闲连接受 `idle_connection_timeout` 清理。
 
 ### HTTP/3
 
