@@ -4969,8 +4969,8 @@ class RequestBuilder {
 class Client {
   public:
     explicit Client(corosio::io_context &context, ClientConfig config = {})
-        : m_context(context), m_config(std::move(config)) {
-        m_stream_pool = std::make_shared<StreamPool>(context, m_config);
+        : m_context(context), m_config(std::move(config)), m_budget(std::make_shared<PoolBudget>()) {
+        m_stream_pool = std::make_shared<StreamPool>(context, m_config, m_budget, this);
     }
 
     // Sessions may outlive the pool entry while their read loop holds a
@@ -4999,7 +4999,7 @@ class Client {
             }
         }
         m_pool.clear();
-        m_idle_total = 0;
+        m_budget->idle_total = 0;
         for (auto &entry : m_h2_sessions) {
             if (!entry.second) {
                 continue;
@@ -5013,6 +5013,9 @@ class Client {
         if (m_stream_pool) {
             m_stream_pool->shutdown();
         }
+        m_budget->conns.clear();
+        m_budget->idle_total = 0;
+        m_budget->idle_order = 0;
     }
 
     ~Client() { shutdown(); }
@@ -5126,12 +5129,7 @@ class Client {
                     if (!auto_policy) {
                         co_return SseResult{make_error_code(std::errc::protocol_error), nullptr};
                     }
-                    if (h1_stream) {
-                        co_return co_await detail::sse_handshake(std::move(*h1_stream), *parsed, std::move(options),
-                                                                 m_config.max_header_bytes, {}, {},
-                                                                 effective_stream_head_timeout(m_config));
-                    }
-                    co_return co_await open_sse_h1(*parsed, std::move(options));
+                    co_return co_await open_sse_h1(*parsed, std::move(options), std::move(h1_stream));
                 }
                 StreamOptions stream_options;
                 stream_options.method = Method::Get;
@@ -5292,11 +5290,7 @@ class Client {
                     if (!auto_policy) {
                         co_return StreamResult{make_error_code(std::errc::protocol_error), nullptr};
                     }
-                    if (h1_stream) {
-                        co_return co_await detail::stream_handshake(std::move(*h1_stream), *parsed, std::move(options),
-                                                                    {}, {}, effective_stream_head_timeout(m_config));
-                    }
-                    co_return co_await open_stream_h1(*parsed, std::move(options));
+                    co_return co_await open_stream_h1(*parsed, std::move(options), std::move(h1_stream));
                 }
                 auto transport = std::make_shared<detail::H2SessionStreamTransport>(
                     session, method, parsed->path_query, options, m_config, /*end_stream=*/false);
@@ -5398,6 +5392,15 @@ class Client {
         }
     };
 
+    // Shared connection budget across the send() pool and the streaming pool.
+    // `conns` counts dialing + active + idle connections per key; `idle_total`
+    // and `idle_order` give both pools one global idle cap and LRU clock.
+    struct PoolBudget {
+        std::unordered_map<ConnectionKey, std::size_t, ConnectionKeyHash> conns;
+        std::size_t idle_total = 0;
+        std::uint64_t idle_order = 0;
+    };
+
     // HTTP/1.1 streaming connections are owned directly by ClientStream /
     // SseStream while active; once both request and a self-delimited response
     // complete they return here for reuse by later streams. The pool keeps its
@@ -5410,6 +5413,7 @@ class Client {
     };
 
     struct StreamPoolState {
+        ConnectionKey key;
         std::deque<IdleStreamConnection> idle;
         std::size_t conns = 0; // dialing + active + idle
         std::deque<capy::async_event *> waiters;
@@ -5418,7 +5422,9 @@ class Client {
 
     class StreamPool : public std::enable_shared_from_this<StreamPool> {
       public:
-        StreamPool(corosio::io_context &context, const ClientConfig &config) : m_context(context), m_config(config) {}
+        StreamPool(corosio::io_context &context, const ClientConfig &config, std::shared_ptr<PoolBudget> budget,
+                   Client *owner)
+            : m_context(context), m_config(config), m_budget(std::move(budget)), m_owner(owner) {}
 
         struct Lease final : detail::H1StreamLease {
             std::shared_ptr<StreamPool> pool;
@@ -5437,8 +5443,13 @@ class Client {
             return lease;
         }
 
+        void claim_slot(const ConnectionKey &key) {
+            auto state = state_for(key);
+            inc_conns(*state);
+        }
+
         void ensure_timer() {
-            if (m_timer_running || m_shutdown) {
+            if (m_timer_running || m_shutdown || m_config.idle_connection_timeout.count() <= 0) {
                 return;
             }
             m_timer_running = true;
@@ -5450,8 +5461,58 @@ class Client {
             auto &slot = m_states[key];
             if (!slot) {
                 slot = std::make_shared<StreamPoolState>();
+                slot->key = key;
             }
             return slot;
+        }
+
+        [[nodiscard]] std::size_t conns_for(const ConnectionKey &key) const {
+            const auto it = m_budget->conns.find(key);
+            return it == m_budget->conns.end() ? 0 : it->second;
+        }
+
+        void inc_conns(StreamPoolState &state) {
+            ++state.conns;
+            ++m_budget->conns[state.key];
+        }
+
+        void dec_conns(StreamPoolState &state) noexcept {
+            if (state.conns > 0) {
+                --state.conns;
+            }
+            if (auto it = m_budget->conns.find(state.key); it != m_budget->conns.end() && it->second > 0) {
+                if (--it->second == 0) {
+                    m_budget->conns.erase(it);
+                }
+            }
+            if (m_owner != nullptr) {
+                m_owner->wake_pool_waiters(state.key);
+            }
+        }
+
+        [[nodiscard]] bool has_waiters(const ConnectionKey &key) const {
+            const auto it = m_states.find(key);
+            return it != m_states.end() && it->second && !it->second->waiters.empty();
+        }
+
+        void wake_waiters(const ConnectionKey &key) {
+            const auto it = m_states.find(key);
+            if (it != m_states.end() && it->second) {
+                wake_one(*it->second);
+            }
+        }
+
+        [[nodiscard]] std::uint64_t oldest_idle_order() const {
+            std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
+            for (const auto &entry : m_states) {
+                if (!entry.second) {
+                    continue;
+                }
+                for (const auto &idle : entry.second->idle) {
+                    oldest = std::min(oldest, idle.order);
+                }
+            }
+            return oldest;
         }
 
         static void wake_one(StreamPoolState &state) {
@@ -5473,13 +5534,11 @@ class Client {
             while (!state.idle.empty()) {
                 IdleStreamConnection candidate = std::move(state.idle.back());
                 state.idle.pop_back();
-                if (m_idle_total > 0) {
-                    --m_idle_total;
+                if (m_budget->idle_total > 0) {
+                    --m_budget->idle_total;
                 }
                 if (!candidate.stream || idle_expired(candidate)) {
-                    if (state.conns > 0) {
-                        --state.conns;
-                    }
+                    dec_conns(state);
                     continue;
                 }
                 return std::move(candidate.stream);
@@ -5493,9 +5552,7 @@ class Client {
                 return;
             }
             std::shared_ptr<StreamPoolState> state = it->second;
-            if (state->conns > 0) {
-                --state->conns;
-            }
+            dec_conns(*state);
             wake_one(*state);
             if (state->conns == 0 && state->idle.empty() && state->waiters.empty()) {
                 m_states.erase(it);
@@ -5504,6 +5561,7 @@ class Client {
 
         void drop_oldest_idle() {
             std::shared_ptr<StreamPoolState> victim;
+            ConnectionKey victim_key;
             std::size_t index = 0;
             std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
             for (auto &entry : m_states) {
@@ -5515,17 +5573,20 @@ class Client {
                     if (state.idle[i].order < oldest) {
                         oldest = state.idle[i].order;
                         victim = entry.second;
+                        victim_key = entry.first;
                         index = i;
                     }
                 }
             }
             if (victim) {
                 victim->idle.erase(victim->idle.begin() + static_cast<std::ptrdiff_t>(index));
-                if (m_idle_total > 0) {
-                    --m_idle_total;
+                if (m_budget->idle_total > 0) {
+                    --m_budget->idle_total;
                 }
-                if (victim->conns > 0) {
-                    --victim->conns;
+                dec_conns(*victim);
+                wake_one(*victim);
+                if (victim->conns == 0 && victim->idle.empty() && victim->waiters.empty()) {
+                    m_states.erase(victim_key);
                 }
             }
         }
@@ -5537,28 +5598,52 @@ class Client {
             }
             std::shared_ptr<StreamPoolState> state = it->second;
             if (m_shutdown || !reusable || !m_config.keep_alive) {
-                if (state->conns > 0) {
-                    --state->conns;
-                }
+                dec_conns(*state);
                 wake_one(*state);
                 if (state->conns == 0 && state->idle.empty() && state->waiters.empty()) {
                     m_states.erase(it);
                 }
                 return;
             }
-            auto held = std::make_unique<capy::any_stream>(std::move(stream));
+            std::unique_ptr<capy::any_stream> held;
+            try {
+                held = std::make_unique<capy::any_stream>(std::move(stream));
+            } catch (...) {
+                // noexcept release: drop the connection instead of terminating.
+                dec_conns(*state);
+                wake_one(*state);
+                if (state->conns == 0 && state->idle.empty() && state->waiters.empty()) {
+                    m_states.erase(it);
+                }
+                return;
+            }
             const auto park_idle = [&] {
                 if (state->idle.size() < m_config.max_idle_connections_per_host) {
-                    if (m_config.max_idle_connections != 0 && m_idle_total >= m_config.max_idle_connections) {
-                        drop_oldest_idle();
+                    if (m_config.max_idle_connections != 0 && m_budget->idle_total >= m_config.max_idle_connections) {
+                        if (m_owner != nullptr) {
+                            m_owner->evict_oldest_idle();
+                        } else {
+                            drop_oldest_idle();
+                        }
                     }
-                    state->idle.push_back(
-                        IdleStreamConnection{std::move(held), std::chrono::steady_clock::now(), ++m_idle_order});
-                    ++m_idle_total;
+                    if (m_config.max_connections_per_host != 0 &&
+                        conns_for(state->key) >= m_config.max_connections_per_host && state->waiters.empty() &&
+                        m_owner != nullptr && m_owner->pool_has_waiters(state->key)) {
+                        held.reset();
+                        dec_conns(*state);
+                        return;
+                    }
+                    try {
+                        state->idle.push_back(IdleStreamConnection{std::move(held), std::chrono::steady_clock::now(),
+                                                                   ++m_budget->idle_order});
+                        ++m_budget->idle_total;
+                    } catch (...) {
+                        held.reset();
+                        dec_conns(*state);
+                    }
                 } else {
-                    if (state->conns > 0) {
-                        --state->conns;
-                    }
+                    held.reset();
+                    dec_conns(*state);
                 }
             };
             if (!state->waiters.empty()) {
@@ -5588,12 +5673,10 @@ class Client {
                 for (auto jt = state.idle.begin(); jt != state.idle.end();) {
                     if (!jt->stream || idle_expired(*jt)) {
                         jt = state.idle.erase(jt);
-                        if (m_idle_total > 0) {
-                            --m_idle_total;
+                        if (m_budget->idle_total > 0) {
+                            --m_budget->idle_total;
                         }
-                        if (state.conns > 0) {
-                            --state.conns;
-                        }
+                        dec_conns(state);
                     } else {
                         ++jt;
                     }
@@ -5626,7 +5709,8 @@ class Client {
                 state.idle.clear();
             }
             m_states.clear();
-            m_idle_total = 0;
+            m_owner = nullptr;
+            m_budget->idle_total = 0;
         }
 
         [[nodiscard]] bool shutdown_requested() const noexcept { return m_shutdown; }
@@ -5634,7 +5718,7 @@ class Client {
       private:
         static capy::task<void> timer_loop(std::shared_ptr<StreamPool> self) {
             while (!self->m_shutdown) {
-                if (self->m_idle_total == 0) {
+                if (self->m_budget->idle_total == 0) {
                     self->m_timer_running = false;
                     co_return;
                 }
@@ -5657,9 +5741,9 @@ class Client {
 
         corosio::io_context &m_context;
         ClientConfig m_config;
+        std::shared_ptr<PoolBudget> m_budget;
+        Client *m_owner = nullptr;
         std::unordered_map<ConnectionKey, std::shared_ptr<StreamPoolState>, ConnectionKeyHash> m_states;
-        std::size_t m_idle_total = 0;
-        std::uint64_t m_idle_order = 0;
         std::stop_source m_stop;
         bool m_timer_running = false;
         bool m_shutdown = false;
@@ -5673,6 +5757,7 @@ class Client {
     };
 
     struct PoolState {
+        ConnectionKey key;
         std::vector<IdleConnection> idle;
         std::size_t conns = 0; // dialing + active + idle
         std::deque<capy::async_event *> waiters;
@@ -5706,7 +5791,8 @@ class Client {
 
     // Plain HTTP/1.1 streaming path, shared by the HTTP/1.1 entry and the
     // ALPN/keep_alive fallbacks out of the HTTP/2 branches.
-    capy::task<StreamResult> open_stream_h1(const detail::ParsedUrl &parsed, StreamOptions options) {
+    capy::task<StreamResult> open_stream_h1(const detail::ParsedUrl &parsed, StreamOptions options,
+                                            std::unique_ptr<capy::any_stream> initial = nullptr) {
         const bool plain_proxy = http_proxy_plaintext(parsed);
         std::string target;
         std::string authorization;
@@ -5737,24 +5823,49 @@ class Client {
 
         maybe_sweep();
         const ConnectionKey key = connection_key(parsed);
+        std::unique_ptr<capy::any_stream> pending = std::move(initial);
+        const std::optional<std::chrono::steady_clock::time_point> budget_deadline =
+            options.request_timeout.count() > 0
+                ? std::optional<std::chrono::steady_clock::time_point>{std::chrono::steady_clock::now() +
+                                                                       options.request_timeout}
+                : std::nullopt;
         for (int attempt = 0; attempt < 2; ++attempt) {
-            auto outcome = co_await acquire_stream_lease(key, attempt > 0);
-            if (outcome.ec) {
-                co_return StreamResult{outcome.ec, nullptr};
+            if (budget_deadline && *budget_deadline <= std::chrono::steady_clock::now()) {
+                co_return StreamResult{make_error_code(std::errc::timed_out), nullptr};
             }
-            const bool reused = outcome.reused;
-            std::unique_ptr<capy::any_stream> stream = std::move(outcome.stream);
+            std::unique_ptr<capy::any_stream> stream;
+            bool reused = false;
+            if (pending) {
+                stream = std::move(pending);
+                m_stream_pool->claim_slot(key);
+            } else {
+                auto outcome = co_await acquire_stream_lease(key, attempt > 0);
+                if (outcome.ec) {
+                    co_return StreamResult{outcome.ec, nullptr};
+                }
+                reused = outcome.reused;
+                stream = std::move(outcome.stream);
+            }
             if (!stream) {
                 if (const auto ec = co_await connect_h1_stream_any(parsed, stream)) {
                     m_stream_pool->release_slot(key);
                     co_return StreamResult{ec, nullptr};
                 }
             }
+            StreamOptions attempt_options = options;
+            if (budget_deadline) {
+                const auto remaining = *budget_deadline - std::chrono::steady_clock::now();
+                if (remaining <= std::chrono::steady_clock::duration::zero()) {
+                    m_stream_pool->release_slot(key);
+                    co_return StreamResult{make_error_code(std::errc::timed_out), nullptr};
+                }
+                attempt_options.request_timeout = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+            }
             auto lease = m_stream_pool->make_lease(key);
             auto raw = std::move(*stream);
             stream.reset();
             auto [ec, client] =
-                co_await detail::stream_handshake(std::move(raw), parsed, options, target, authorization,
+                co_await detail::stream_handshake(std::move(raw), parsed, attempt_options, target, authorization,
                                                   effective_stream_head_timeout(m_config), std::move(lease));
             if (!ec) {
                 co_return StreamResult{Error{}, std::move(client)};
@@ -5768,7 +5879,8 @@ class Client {
         co_return StreamResult{make_error_code(std::errc::connection_reset), nullptr};
     }
 
-    capy::task<SseResult> open_sse_h1(const detail::ParsedUrl &parsed, SseOptions options) {
+    capy::task<SseResult> open_sse_h1(const detail::ParsedUrl &parsed, SseOptions options,
+                                      std::unique_ptr<capy::any_stream> initial = nullptr) {
         const bool plain_proxy = http_proxy_plaintext(parsed);
         std::string target;
         std::string authorization;
@@ -5801,24 +5913,49 @@ class Client {
 
         maybe_sweep();
         const ConnectionKey key = connection_key(parsed);
+        std::unique_ptr<capy::any_stream> pending = std::move(initial);
+        const std::optional<std::chrono::steady_clock::time_point> budget_deadline =
+            options.request_timeout.count() > 0
+                ? std::optional<std::chrono::steady_clock::time_point>{std::chrono::steady_clock::now() +
+                                                                       options.request_timeout}
+                : std::nullopt;
         for (int attempt = 0; attempt < 2; ++attempt) {
-            auto outcome = co_await acquire_stream_lease(key, attempt > 0);
-            if (outcome.ec) {
-                co_return SseResult{outcome.ec, nullptr};
+            if (budget_deadline && *budget_deadline <= std::chrono::steady_clock::now()) {
+                co_return SseResult{make_error_code(std::errc::timed_out), nullptr};
             }
-            const bool reused = outcome.reused;
-            std::unique_ptr<capy::any_stream> stream = std::move(outcome.stream);
+            std::unique_ptr<capy::any_stream> stream;
+            bool reused = false;
+            if (pending) {
+                stream = std::move(pending);
+                m_stream_pool->claim_slot(key);
+            } else {
+                auto outcome = co_await acquire_stream_lease(key, attempt > 0);
+                if (outcome.ec) {
+                    co_return SseResult{outcome.ec, nullptr};
+                }
+                reused = outcome.reused;
+                stream = std::move(outcome.stream);
+            }
             if (!stream) {
                 if (const auto ec = co_await connect_h1_stream_any(parsed, stream)) {
                     m_stream_pool->release_slot(key);
                     co_return SseResult{ec, nullptr};
                 }
             }
+            SseOptions attempt_options = options;
+            if (budget_deadline) {
+                const auto remaining = *budget_deadline - std::chrono::steady_clock::now();
+                if (remaining <= std::chrono::steady_clock::duration::zero()) {
+                    m_stream_pool->release_slot(key);
+                    co_return SseResult{make_error_code(std::errc::timed_out), nullptr};
+                }
+                attempt_options.request_timeout = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+            }
             auto lease = m_stream_pool->make_lease(key);
             auto raw = std::move(*stream);
             stream.reset();
-            auto [ec, sse] = co_await detail::sse_handshake(std::move(raw), parsed, options, m_config.max_header_bytes,
-                                                            target, authorization,
+            auto [ec, sse] = co_await detail::sse_handshake(std::move(raw), parsed, attempt_options,
+                                                            m_config.max_header_bytes, target, authorization,
                                                             effective_stream_head_timeout(m_config), std::move(lease));
             if (!ec) {
                 co_return SseResult{Error{}, std::move(sse)};
@@ -5857,16 +5994,14 @@ class Client {
         while (!state.idle.empty()) {
             IdleConnection candidate = std::move(state.idle.back());
             state.idle.pop_back();
-            if (m_idle_total > 0) {
-                --m_idle_total;
+            if (m_budget->idle_total > 0) {
+                --m_budget->idle_total;
             }
             if (!candidate.conn || idle_expired(candidate) || !candidate.conn->usable()) {
                 if (candidate.conn) {
                     candidate.conn->close();
                 }
-                if (state.conns > 0) {
-                    --state.conns;
-                }
+                dec_pool_conns(state);
                 continue;
             }
             return std::move(candidate.conn);
@@ -5889,8 +6024,45 @@ class Client {
         auto &slot = m_pool[key];
         if (!slot) {
             slot = std::make_shared<PoolState>();
+            slot->key = key;
         }
         return slot;
+    }
+
+    [[nodiscard]] std::size_t budget_conns(const ConnectionKey &key) const {
+        const auto it = m_budget->conns.find(key);
+        return it == m_budget->conns.end() ? 0 : it->second;
+    }
+
+    void inc_pool_conns(PoolState &state) {
+        ++state.conns;
+        ++m_budget->conns[state.key];
+    }
+
+    void dec_pool_conns(PoolState &state) noexcept {
+        if (state.conns > 0) {
+            --state.conns;
+        }
+        if (auto it = m_budget->conns.find(state.key); it != m_budget->conns.end() && it->second > 0) {
+            if (--it->second == 0) {
+                m_budget->conns.erase(it);
+            }
+        }
+        wake_pool_waiters(state.key);
+    }
+
+    void wake_pool_waiters(const ConnectionKey &key) {
+        if (const auto it = m_pool.find(key); it != m_pool.end() && it->second) {
+            wake_one(*it->second);
+        }
+        if (m_stream_pool) {
+            m_stream_pool->wake_waiters(key);
+        }
+    }
+
+    [[nodiscard]] bool pool_has_waiters(const ConnectionKey &key) const {
+        const auto it = m_pool.find(key);
+        return it != m_pool.end() && it->second && !it->second->waiters.empty();
     }
 
     void release_slot(const ConnectionKey &key) {
@@ -5899,9 +6071,7 @@ class Client {
             return;
         }
         std::shared_ptr<PoolState> state = it->second;
-        if (state->conns > 0) {
-            --state->conns;
-        }
+        dec_pool_conns(*state);
         wake_one(*state);
         if (state->conns == 0 && state->idle.empty() && state->waiters.empty()) {
             m_pool.erase(it);
@@ -5909,9 +6079,10 @@ class Client {
     }
 
     // Closes the globally least recently idle connection (Go's MaxIdleConns
-    // eviction).
+    // eviction) across both the send pool and the streaming pool.
     void drop_oldest_idle() {
         PoolState *victim = nullptr;
+        ConnectionKey victim_key;
         std::size_t index = 0;
         std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
         for (auto &entry : m_pool) {
@@ -5923,6 +6094,7 @@ class Client {
                 if (state.idle[i].order < oldest) {
                     oldest = state.idle[i].order;
                     victim = &state;
+                    victim_key = entry.first;
                     index = i;
                 }
             }
@@ -5932,12 +6104,33 @@ class Client {
                 victim->idle[index].conn->close();
             }
             victim->idle.erase(victim->idle.begin() + static_cast<std::ptrdiff_t>(index));
-            if (m_idle_total > 0) {
-                --m_idle_total;
+            if (m_budget->idle_total > 0) {
+                --m_budget->idle_total;
             }
-            if (victim->conns > 0) {
-                --victim->conns;
+            dec_pool_conns(*victim);
+            wake_one(*victim);
+            if (victim->conns == 0 && victim->idle.empty() && victim->waiters.empty()) {
+                m_pool.erase(victim_key);
             }
+        }
+    }
+
+    void evict_oldest_idle() {
+        std::uint64_t main_oldest = std::numeric_limits<std::uint64_t>::max();
+        for (const auto &entry : m_pool) {
+            if (!entry.second) {
+                continue;
+            }
+            for (const auto &idle : entry.second->idle) {
+                main_oldest = std::min(main_oldest, idle.order);
+            }
+        }
+        const std::uint64_t stream_oldest =
+            m_stream_pool ? m_stream_pool->oldest_idle_order() : std::numeric_limits<std::uint64_t>::max();
+        if (main_oldest <= stream_oldest && main_oldest != std::numeric_limits<std::uint64_t>::max()) {
+            drop_oldest_idle();
+        } else if (stream_oldest != std::numeric_limits<std::uint64_t>::max()) {
+            m_stream_pool->drop_oldest_idle();
         }
     }
 
@@ -5953,17 +6146,21 @@ class Client {
         std::shared_ptr<PoolState> state = it->second;
         const auto park_idle = [&] {
             if (state->idle.size() < m_config.max_idle_connections_per_host) {
-                if (m_config.max_idle_connections != 0 && m_idle_total >= m_config.max_idle_connections) {
-                    drop_oldest_idle();
+                if (m_config.max_idle_connections != 0 && m_budget->idle_total >= m_config.max_idle_connections) {
+                    evict_oldest_idle();
+                }
+                if (m_config.max_connections_per_host != 0 && budget_conns(key) >= m_config.max_connections_per_host &&
+                    state->waiters.empty() && m_stream_pool && m_stream_pool->has_waiters(key)) {
+                    conn->close();
+                    dec_pool_conns(*state);
+                    return;
                 }
                 state->idle.push_back(
-                    IdleConnection{std::move(conn), std::chrono::steady_clock::now(), ++m_idle_order});
-                ++m_idle_total;
+                    IdleConnection{std::move(conn), std::chrono::steady_clock::now(), ++m_budget->idle_order});
+                ++m_budget->idle_total;
             } else {
                 conn->close();
-                if (state->conns > 0) {
-                    --state->conns;
-                }
+                dec_pool_conns(*state);
             }
         };
         if (reusable && conn && m_config.keep_alive) {
@@ -5983,9 +6180,7 @@ class Client {
             if (conn) {
                 conn->close();
             }
-            if (state->conns > 0) {
-                --state->conns;
-            }
+            dec_pool_conns(*state);
         }
         wake_one(*state);
         if (state->conns == 0 && state->idle.empty() && state->waiters.empty()) {
@@ -6008,8 +6203,19 @@ class Client {
         }
         const auto count = state->idle.size();
         state->idle.clear();
-        state->conns -= std::min(state->conns, count);
-        m_idle_total -= std::min(m_idle_total, count);
+        const auto removed = std::min(state->conns, count);
+        if (removed > 0) {
+            state->conns -= removed;
+            if (auto bit = m_budget->conns.find(key); bit != m_budget->conns.end()) {
+                const auto sub = std::min(bit->second, removed);
+                bit->second -= sub;
+                if (bit->second == 0) {
+                    m_budget->conns.erase(bit);
+                }
+            }
+            wake_pool_waiters(key);
+        }
+        m_budget->idle_total -= std::min(m_budget->idle_total, count);
         if (state->conns == 0 && state->waiters.empty()) {
             m_pool.erase(it);
         }
@@ -6038,12 +6244,10 @@ class Client {
                         jt->conn->close();
                     }
                     jt = state.idle.erase(jt);
-                    if (m_idle_total > 0) {
-                        --m_idle_total;
+                    if (m_budget->idle_total > 0) {
+                        --m_budget->idle_total;
                     }
-                    if (state.conns > 0) {
-                        --state.conns;
-                    }
+                    dec_pool_conns(state);
                 } else {
                     ++jt;
                 }
@@ -6110,8 +6314,8 @@ class Client {
                 }
             }
             if (!park_now &&
-                (m_config.max_connections_per_host == 0 || state->conns < m_config.max_connections_per_host)) {
-                ++state->conns;
+                (m_config.max_connections_per_host == 0 || budget_conns(key) < m_config.max_connections_per_host)) {
+                inc_pool_conns(*state);
                 co_return Result<PoolLease>{Error{}, PoolLease{nullptr, false}};
             }
 
@@ -6131,15 +6335,13 @@ class Client {
                     auto conn = std::move(state->handoff);
                     if (conn && m_config.keep_alive && state->idle.size() < m_config.max_idle_connections_per_host) {
                         state->idle.push_back(
-                            IdleConnection{std::move(conn), std::chrono::steady_clock::now(), ++m_idle_order});
-                        ++m_idle_total;
+                            IdleConnection{std::move(conn), std::chrono::steady_clock::now(), ++m_budget->idle_order});
+                        ++m_budget->idle_total;
                     } else {
                         if (conn) {
                             conn->close();
                         }
-                        if (state->conns > 0) {
-                            --state->conns;
-                        }
+                        dec_pool_conns(*state);
                     }
                     wake_one(*state);
                 }
@@ -6179,9 +6381,9 @@ class Client {
                     co_return StreamAcquireOutcome{Error{}, std::move(stream), true};
                 }
             }
-            if (!park_now &&
-                (m_config.max_connections_per_host == 0 || state->conns < m_config.max_connections_per_host)) {
-                ++state->conns;
+            if (!park_now && (m_config.max_connections_per_host == 0 ||
+                              m_stream_pool->conns_for(key) < m_config.max_connections_per_host)) {
+                m_stream_pool->inc_conns(*state);
                 co_return StreamAcquireOutcome{Error{}, nullptr, false};
             }
 
@@ -6765,7 +6967,7 @@ class Client {
                     // was just negotiated instead of dialing a second one.
                     if (h1_stream) {
                         auto pool_state = state_for(h2_key);
-                        ++pool_state->conns;
+                        inc_pool_conns(*pool_state);
                         auto conn = std::make_shared<detail::H1ClientConnection>(m_context, std::move(h1_stream),
                                                                                  m_config, url.authority);
                         conn->start();
@@ -6884,14 +7086,13 @@ class Client {
     // PoolState is shared: a woken waiter keeps a reference while it resumes,
     // so erasing the map entry must not free the state it is still using.
     bool m_shutdown = false;
+    std::shared_ptr<PoolBudget> m_budget;
     std::unordered_map<ConnectionKey, std::shared_ptr<PoolState>, ConnectionKeyHash> m_pool;
     // In-flight requests hold their own shared_ptr; sweep/shutdown may erase the node.
     std::unordered_map<ConnectionKey, std::shared_ptr<H2PoolEntry>, ConnectionKeyHash> m_h2_sessions;
     std::shared_ptr<StreamPool> m_stream_pool;
     static constexpr std::chrono::milliseconds kSweepInterval{1000};
 
-    std::size_t m_idle_total = 0;   // idle h1 streams across all keys
-    std::uint64_t m_idle_order = 0; // global LRU clock
     std::chrono::steady_clock::time_point m_last_sweep{};
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3) && defined(__linux__)
     // Per-Client resumption state; a null pointer in the exchange config makes

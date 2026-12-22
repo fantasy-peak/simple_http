@@ -515,11 +515,14 @@ auto [st_ec, stream] = co_await client.open_stream(url, StreamOptions{});
   `connection_refused`/`operation_canceled`/`resource_unavailable_try_again`。
   h1 流式在 `keep_alive=true` 时也复用空闲连接：按 `(scheme, authority, proxy)`
   独立分桶（池中是 ClientStream/SseStream 直接持有的原始 socket，与 `send()` 的
-  `H1ClientConnection` 池分开）。只有请求完整结束、响应流被消费到 EOF、响应
-  framing 自定界且 keep-alive 时才回收；未 `finish`、提前销毁流、`Connection:
-  close`、close-delimited 响应或 `keep_alive=false` 都关闭连接。空闲连接受
-  `idle_connection_timeout` 定时清理与相同 idle/总连接上限约束；复用的空闲连接
-  握手失败时幂等 GET/HEAD 与 SSE 重试一次新拨号。
+  `H1ClientConnection` 池分开）。两个池共享 `max_connections_per_host` 与
+  `max_idle_connections` 计数和全局 LRU 淘汰；只有请求完整结束（chunked 终止块
+  已写出）、响应流正常消费到 EOF 且解码成功、响应 framing 自定界且 keep-alive
+  时才回收；未 `finish`、expect-continue 提前最终响应、解码失败、提前销毁流、
+  `Connection: close`、close-delimited 响应或 `keep_alive=false` 都关闭连接。
+  空闲连接受 `idle_connection_timeout` 定时清理；复用的空闲连接握手失败时幂等
+  GET/HEAD 与 SSE 重试一次新拨号，重试共享原 `request_timeout` 预算。ALPN 选择
+  h1 的 `Auto` 回退连接也进入同一池。SSE 读取失败后再次 `read()` 返回同一错误。
 - `open_stream` 在自动注入 `Accept-Encoding` 时会增量解压 gzip/br 并从响应头
   剥离 `content-encoding`/`content-length`；调用方自己设置 `Accept-Encoding`
   时按原始字节返回。

@@ -415,9 +415,13 @@ reset only closes that stream; `read()` and `write()` may run concurrently on
 the same stream (both on the client's context thread).
 With `keep_alive=true`, h1 streaming also reuses idle stream connections after a
 completed request and a fully consumed, self-delimited keep-alive response;
-`keep_alive=false`, early destruction, `Connection: close` or close-delimited
-responses close the connection. Idle stream connections expire after
-`idle_connection_timeout`.
+`keep_alive=false`, early destruction, a failed decode, an unterminated chunked
+request (for example a final response to `Expect: 100-continue`),
+`Connection: close` or close-delimited responses close the connection. The
+stream and `send()` pools share `max_connections_per_host` and
+`max_idle_connections`, idle stream connections expire after
+`idle_connection_timeout`, and a retry keeps the original `request_timeout`
+budget.
 
 ### HTTP/3
 

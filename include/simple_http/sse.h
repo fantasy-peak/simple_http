@@ -251,7 +251,7 @@ class SseStream {
                 co_return Result<std::optional<SseEvent>>{Error{}, std::move(event)};
             }
             if (m_done) {
-                co_return Result<std::optional<SseEvent>>{Error{}, std::nullopt};
+                co_return Result<std::optional<SseEvent>>{m_error, std::nullopt};
             }
             auto [ec, chunk] = co_await read_body();
             if (ec) {
@@ -311,6 +311,8 @@ class SseStream {
         if (m_transport) {
             auto [ec, result] = co_await m_transport->read_body();
             if (ec) {
+                m_error = ec;
+                m_done = true;
                 co_return Result<BodyChunk>{ec, {}};
             }
             if (result.eof) {
@@ -320,10 +322,13 @@ class SseStream {
         }
         auto [ec, chunk] = co_await m_body.read(*this, SseParser::max_framing_line_bytes);
         if (ec || chunk.eof) {
-            // m_done also covers read errors so later read() calls return
-            // nullopt; only a clean EOF leaves the connection reusable.
+            // m_done also covers read errors so later read() calls report the
+            // saved error instead of a clean end; only a clean EOF leaves the
+            // connection reusable.
             m_done = true;
-            if (!ec && chunk.eof) {
+            if (ec) {
+                m_error = ec;
+            } else {
                 m_completed = true;
                 maybe_release_lease();
             }
@@ -342,6 +347,7 @@ class SseStream {
     std::deque<SseEvent> m_queue;
     bool m_self_delimited = false;
     bool m_response_keep_alive = false;
+    Error m_error{};
     bool m_completed = false;
     bool m_done = false;
 };

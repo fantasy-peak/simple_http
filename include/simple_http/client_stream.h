@@ -251,6 +251,7 @@ class ClientStream {
             co_return ec;
         }
         m_request_finished = true;
+        m_request_complete = true;
         maybe_release_lease();
         co_return Error{};
     }
@@ -290,6 +291,7 @@ class ClientStream {
             co_return ec;
         }
         m_request_finished = true;
+        m_request_complete = true;
         maybe_release_lease();
         co_return Error{};
     }
@@ -503,19 +505,23 @@ class ClientStream {
         }
         if (chunk.eof) {
             m_done = true;
-            maybe_release_lease();
         }
         if (m_decoder) {
             std::string decoded;
             if (const auto decode_ec = decode_chunk(chunk.data, chunk.eof, decoded)) {
+                m_failed = true;
                 co_return Result<ReadResult>{decode_ec, {}};
             }
             chunk.data = std::move(decoded);
         } else if (m_max_body_bytes != 0 && !chunk.data.empty()) {
             if (m_decoded_bytes > m_max_body_bytes || chunk.data.size() > m_max_body_bytes - m_decoded_bytes) {
+                m_failed = true;
                 co_return Result<ReadResult>{make_error_code(std::errc::message_size), {}};
             }
             m_decoded_bytes += chunk.data.size();
+        }
+        if (m_done) {
+            maybe_release_lease();
         }
         if (!chunk.data.empty()) {
             co_return Result<ReadResult>{Error{}, ReadResult::chunk(std::move(chunk.data))};
@@ -577,11 +583,14 @@ class ClientStream {
     }
 
     [[nodiscard]] bool reusable() const noexcept {
-        return m_request_finished && m_done && m_self_delimited && m_response_keep_alive;
+        // A final response read while waiting for 100-continue sets
+        // m_request_finished to stop body writes, but the chunked request was
+        // never terminated on the wire, so the connection is not reusable.
+        return !m_failed && m_request_complete && m_done && m_self_delimited && m_response_keep_alive;
     }
 
     void maybe_release_lease() noexcept {
-        if (!m_lease || !m_stream || !m_done || !m_request_finished) {
+        if (!m_lease || !m_stream || !m_done || !m_request_complete || m_failed) {
             return;
         }
         auto lease = std::move(m_lease);
@@ -654,9 +663,11 @@ class ClientStream {
     StreamHead m_head;
     bool m_request_chunked = true;
     bool m_request_finished = false;
+    bool m_request_complete = false;
     Error m_request_error{};
     bool m_head_read = false;
     bool m_done = false;
+    bool m_failed = false;
     bool m_self_delimited = false;
     bool m_response_keep_alive = false;
     bool m_expect = false;

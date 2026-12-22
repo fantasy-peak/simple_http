@@ -3,6 +3,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <poll.h>
+#include <sys/time.h>
+
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -1994,6 +1997,7 @@ TEST_CASE("client: h1 sse timeout must not return a half-read connection to the 
     http::corosio::io_context ioc(1);
     http::Error error{};
     http::Error read_timeout_ec{};
+    http::Error repeat_error_ec{};
     http::Error second_ec{};
     std::string second_body;
     int accepted_after_sse = 0;
@@ -2019,6 +2023,8 @@ TEST_CASE("client: h1 sse timeout must not return a half-read connection to the 
             }
             auto [timeout_ec, more] = co_await sse->read();
             read_timeout_ec = timeout_ec;
+            auto [again_ec, again] = co_await sse->read();
+            repeat_error_ec = again_ec;
             sse.reset();
         }
         accepted_after_sse = accepted.load();
@@ -2046,9 +2052,924 @@ TEST_CASE("client: h1 sse timeout must not return a half-read connection to the 
 
     CHECK(error == http::Error{});
     CHECK(read_timeout_ec == std::errc::timed_out);
+    CHECK(repeat_error_ec == std::errc::timed_out);
     CHECK(accepted_after_sse == 1);
     CHECK(second_ec == http::Error{});
     CHECK(second_body == "ok");
     CHECK(accepted_after_second == 2);
     server.stop();
+}
+
+TEST_CASE("client: h1 streaming must not reuse a connection after an early final response to expect-continue",
+          "[review2026][h1][stream][pool]") {
+    struct RawServer {
+        int listen_fd = -1;
+        std::uint16_t port = 0;
+        std::atomic<int> accepted{0};
+        std::atomic<bool> reused_old{false};
+        std::atomic<bool> stop{false};
+        std::thread thread;
+
+        RawServer() {
+            listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            REQUIRE(listen_fd >= 0);
+            int reuse = 1;
+            (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+            sockaddr_in address{};
+            address.sin_family = AF_INET;
+            address.sin_port = 0;
+            (void)::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
+            REQUIRE(::bind(listen_fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0);
+            REQUIRE(::listen(listen_fd, 4) == 0);
+            socklen_t length = sizeof(address);
+            REQUIRE(::getsockname(listen_fd, reinterpret_cast<sockaddr *>(&address), &length) == 0);
+            port = ntohs(address.sin_port);
+            thread = std::thread([this] { run(); });
+        }
+        ~RawServer() {
+            stop.store(true);
+            if (thread.joinable()) {
+                thread.join();
+            }
+            if (listen_fd >= 0) {
+                ::close(listen_fd);
+            }
+        }
+        RawServer(const RawServer &) = delete;
+        RawServer &operator=(const RawServer &) = delete;
+
+        static void send_all(int fd, std::string_view bytes) {
+            while (!bytes.empty()) {
+                const ssize_t n = ::send(fd, bytes.data(), bytes.size(), 0);
+                if (n <= 0) {
+                    return;
+                }
+                bytes.remove_prefix(static_cast<std::size_t>(n));
+            }
+        }
+        void run() {
+            while (!stop.load()) {
+                pollfd p{listen_fd, POLLIN, 0};
+                if (::poll(&p, 1, 50) <= 0) {
+                    continue;
+                }
+                const int fd = ::accept(listen_fd, nullptr, nullptr);
+                if (fd < 0) {
+                    continue;
+                }
+                const int index = accepted.fetch_add(1);
+                handle(fd, index);
+                ::close(fd);
+            }
+        }
+        void handle(int fd, int index) {
+            std::string request;
+            char buffer[4096];
+            while (request.find("\r\n\r\n") == std::string::npos) {
+                const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+                if (n <= 0) {
+                    return;
+                }
+                request.append(buffer, static_cast<std::size_t>(n));
+            }
+            if (index == 0) {
+                // Final response without consuming the chunked request body.
+                send_all(fd,
+                         "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\nbad");
+                timeval timeout{0, 200000};
+                ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+                std::string seen;
+                char extra[1024];
+                while (seen.find("/next") == std::string::npos) {
+                    const ssize_t n = ::recv(fd, extra, sizeof(extra), 0);
+                    if (n <= 0) {
+                        break;
+                    }
+                    seen.append(extra, static_cast<std::size_t>(n));
+                }
+                if (seen.find("/next") != std::string::npos) {
+                    reused_old.store(true);
+                }
+            } else {
+                // Wait for the chunked request terminator so closing after the
+                // response cannot RST the client's still-in-flight request body.
+                timeval timeout{0, 200000};
+                ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+                while (request.find("0\r\n\r\n") == std::string::npos) {
+                    const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+                    if (n <= 0) {
+                        break;
+                    }
+                    request.append(buffer, static_cast<std::size_t>(n));
+                }
+                send_all(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        }
+    };
+
+    RawServer server;
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port);
+
+    http::corosio::io_context ioc(1);
+    http::Error error{};
+    http::Error second_ec{};
+    std::string first_body;
+    std::string second_body;
+    auto task = [&]() -> http::Task {
+        http::Client client(ioc, http::ClientConfig{});
+        {
+            http::StreamOptions options;
+            options.method = http::Method::Post;
+            options.version = http::HttpVersionPolicy::Http11;
+            options.auto_expect_continue = true;
+            options.expect_continue_timeout = std::chrono::milliseconds{1000};
+            auto [ec, stream] = co_await client.open_stream(base + "/early", options);
+            if (ec || !stream) {
+                error = ec;
+                ioc.stop();
+                co_return;
+            }
+            (void)co_await stream->write("abc");
+            auto [read_ec, body] = co_await stream->read_all(4096);
+            error = read_ec;
+            first_body = std::move(body);
+            stream.reset();
+        }
+        {
+            http::StreamOptions options;
+            options.method = http::Method::Post;
+            options.version = http::HttpVersionPolicy::Http11;
+            options.request_timeout = std::chrono::milliseconds{2000};
+            auto [ec, stream] = co_await client.open_stream(base + "/next", options);
+            if (ec || !stream) {
+                second_ec = ec;
+                ioc.stop();
+                co_return;
+            }
+            (void)co_await stream->finish();
+            auto [read_ec, body] = co_await stream->read_all(4096);
+            second_ec = read_ec;
+            second_body = std::move(body);
+        }
+        ioc.stop();
+    };
+    http::capy::run_async(ioc.get_executor())(task());
+    ioc.run();
+
+    CHECK(error == http::Error{});
+    CHECK(first_body == "bad");
+    CHECK(second_ec == http::Error{});
+    CHECK(second_body == "ok");
+    CHECK(server.accepted.load() == 2);
+    CHECK_FALSE(server.reused_old.load());
+}
+
+TEST_CASE("client: h1 streaming decode failure must not return the connection to the pool",
+          "[review2026][h1][stream][pool]") {
+    struct RawServer {
+        int listen_fd = -1;
+        std::uint16_t port = 0;
+        std::atomic<int> accepted{0};
+        std::atomic<bool> reused_old{false};
+        std::atomic<bool> stop{false};
+        std::thread thread;
+
+        RawServer() {
+            listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            REQUIRE(listen_fd >= 0);
+            int reuse = 1;
+            (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+            sockaddr_in address{};
+            address.sin_family = AF_INET;
+            address.sin_port = 0;
+            (void)::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
+            REQUIRE(::bind(listen_fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0);
+            REQUIRE(::listen(listen_fd, 4) == 0);
+            socklen_t length = sizeof(address);
+            REQUIRE(::getsockname(listen_fd, reinterpret_cast<sockaddr *>(&address), &length) == 0);
+            port = ntohs(address.sin_port);
+            thread = std::thread([this] { run(); });
+        }
+        ~RawServer() {
+            stop.store(true);
+            if (thread.joinable()) {
+                thread.join();
+            }
+            if (listen_fd >= 0) {
+                ::close(listen_fd);
+            }
+        }
+        RawServer(const RawServer &) = delete;
+        RawServer &operator=(const RawServer &) = delete;
+
+        static void send_all(int fd, std::string_view bytes) {
+            while (!bytes.empty()) {
+                const ssize_t n = ::send(fd, bytes.data(), bytes.size(), 0);
+                if (n <= 0) {
+                    return;
+                }
+                bytes.remove_prefix(static_cast<std::size_t>(n));
+            }
+        }
+        void run() {
+            while (!stop.load()) {
+                pollfd p{listen_fd, POLLIN, 0};
+                if (::poll(&p, 1, 50) <= 0) {
+                    continue;
+                }
+                const int fd = ::accept(listen_fd, nullptr, nullptr);
+                if (fd < 0) {
+                    continue;
+                }
+                const int index = accepted.fetch_add(1);
+                handle(fd, index);
+                ::close(fd);
+            }
+        }
+        void handle(int fd, int index) {
+            std::string request;
+            char buffer[4096];
+            while (request.find("\r\n\r\n") == std::string::npos) {
+                const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+                if (n <= 0) {
+                    return;
+                }
+                request.append(buffer, static_cast<std::size_t>(n));
+            }
+            if (index == 0) {
+                // Self-delimited body with a truncated gzip payload; the wire
+                // framing completes but decoding fails.
+                std::string response = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n"
+                                       "Connection: keep-alive\r\n\r\n";
+                response.append("\x1f\x8b\x08\x00", 4);
+                send_all(fd, response);
+                timeval timeout{0, 200000};
+                ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+                std::string seen;
+                char extra[1024];
+                while (seen.find("/next") == std::string::npos) {
+                    const ssize_t n = ::recv(fd, extra, sizeof(extra), 0);
+                    if (n <= 0) {
+                        break;
+                    }
+                    seen.append(extra, static_cast<std::size_t>(n));
+                }
+                if (seen.find("/next") != std::string::npos) {
+                    reused_old.store(true);
+                }
+            } else {
+                timeval timeout{0, 200000};
+                ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+                while (request.find("0\r\n\r\n") == std::string::npos) {
+                    const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+                    if (n <= 0) {
+                        break;
+                    }
+                    request.append(buffer, static_cast<std::size_t>(n));
+                }
+                send_all(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        }
+    };
+
+    RawServer server;
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port);
+
+    http::corosio::io_context ioc(1);
+    http::Error first_ec{};
+    http::Error second_ec{};
+    std::string second_body;
+    auto task = [&]() -> http::Task {
+        http::Client client(ioc, http::ClientConfig{});
+        {
+            http::StreamOptions options;
+            options.method = http::Method::Get;
+            options.version = http::HttpVersionPolicy::Http11;
+            options.auto_decompress = true;
+            auto [ec, stream] = co_await client.open_stream(base + "/gz", options);
+            if (ec || !stream) {
+                first_ec = ec;
+                ioc.stop();
+                co_return;
+            }
+            (void)co_await stream->finish();
+            auto [read_ec, body] = co_await stream->read_all(4096);
+            first_ec = read_ec;
+            stream.reset();
+        }
+        {
+            http::StreamOptions options;
+            options.method = http::Method::Post;
+            options.version = http::HttpVersionPolicy::Http11;
+            options.request_timeout = std::chrono::milliseconds{2000};
+            auto [ec, stream] = co_await client.open_stream(base + "/next", options);
+            if (ec || !stream) {
+                second_ec = ec;
+                ioc.stop();
+                co_return;
+            }
+            (void)co_await stream->finish();
+            auto [read_ec, body] = co_await stream->read_all(4096);
+            second_ec = read_ec;
+            second_body = std::move(body);
+        }
+        ioc.stop();
+    };
+    http::capy::run_async(ioc.get_executor())(task());
+    ioc.run();
+
+    CHECK(first_ec == std::errc::protocol_error);
+    CHECK(second_ec == http::Error{});
+    CHECK(second_body == "ok");
+    CHECK(server.accepted.load() == 2);
+    CHECK_FALSE(server.reused_old.load());
+}
+
+TEST_CASE("client: h1 streaming retry keeps the original request_timeout budget", "[review2026][h1][stream][pool]") {
+    struct RawServer {
+        int listen_fd = -1;
+        std::uint16_t port = 0;
+        std::atomic<bool> stop{false};
+        std::thread thread;
+
+        RawServer() {
+            listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            REQUIRE(listen_fd >= 0);
+            int reuse = 1;
+            (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+            sockaddr_in address{};
+            address.sin_family = AF_INET;
+            address.sin_port = 0;
+            (void)::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
+            REQUIRE(::bind(listen_fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0);
+            REQUIRE(::listen(listen_fd, 4) == 0);
+            socklen_t length = sizeof(address);
+            REQUIRE(::getsockname(listen_fd, reinterpret_cast<sockaddr *>(&address), &length) == 0);
+            port = ntohs(address.sin_port);
+            thread = std::thread([this] { run(); });
+        }
+        ~RawServer() {
+            stop.store(true);
+            if (thread.joinable()) {
+                thread.join();
+            }
+            if (listen_fd >= 0) {
+                ::close(listen_fd);
+            }
+        }
+        RawServer(const RawServer &) = delete;
+        RawServer &operator=(const RawServer &) = delete;
+
+        static void send_all(int fd, std::string_view bytes) {
+            while (!bytes.empty()) {
+                const ssize_t n = ::send(fd, bytes.data(), bytes.size(), 0);
+                if (n <= 0) {
+                    return;
+                }
+                bytes.remove_prefix(static_cast<std::size_t>(n));
+            }
+        }
+        static bool read_until(int fd, std::string &seen, std::string_view needle) {
+            char buffer[4096];
+            while (seen.find(needle) == std::string::npos) {
+                const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+                if (n <= 0) {
+                    return false;
+                }
+                seen.append(buffer, static_cast<std::size_t>(n));
+            }
+            return true;
+        }
+        void run() {
+            int index = 0;
+            while (!stop.load()) {
+                pollfd p{listen_fd, POLLIN, 0};
+                if (::poll(&p, 1, 50) <= 0) {
+                    continue;
+                }
+                const int fd = ::accept(listen_fd, nullptr, nullptr);
+                if (fd < 0) {
+                    continue;
+                }
+                handle(fd, index++);
+                ::close(fd);
+            }
+        }
+        void handle(int fd, int index) {
+            timeval timeout{0, 200000};
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+            std::string seen;
+            if (index == 0) {
+                if (!read_until(fd, seen, "\r\n\r\n")) {
+                    return;
+                }
+                send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 10\r\n"
+                             "Connection: keep-alive\r\n\r\ndata: ok\n\n");
+                if (!read_until(fd, seen, "/next")) {
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{150});
+                return;
+            }
+            if (!read_until(fd, seen, "\r\n\r\n")) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{150});
+            send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 10\r\n"
+                         "Connection: close\r\n\r\ndata: ok\n\n");
+        }
+    };
+
+    RawServer server;
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port);
+
+    http::corosio::io_context ioc(1);
+    http::Error first_ec{};
+    http::Error second_ec{};
+    auto task = [&]() -> http::Task {
+        http::Client client(ioc, http::ClientConfig{});
+        {
+            http::SseOptions options;
+            options.version = http::HttpVersionPolicy::Http11;
+            auto [ec, sse] = co_await client.open_sse(base + "/first", options);
+            if (ec || !sse) {
+                first_ec = ec;
+                ioc.stop();
+                co_return;
+            }
+            auto [ev_ec, ev] = co_await sse->read();
+            if (ev_ec) {
+                first_ec = ev_ec;
+                ioc.stop();
+                co_return;
+            }
+            auto [end_ec, end] = co_await sse->read();
+            if (end_ec) {
+                first_ec = end_ec;
+            }
+        }
+        {
+            http::SseOptions options;
+            options.version = http::HttpVersionPolicy::Http11;
+            options.request_timeout = std::chrono::milliseconds{200};
+            auto [ec, sse] = co_await client.open_sse(base + "/next", options);
+            second_ec = ec;
+        }
+        ioc.stop();
+    };
+    http::capy::run_async(ioc.get_executor())(task());
+    ioc.run();
+
+    CHECK(first_ec == http::Error{});
+    CHECK(second_ec == std::errc::timed_out);
+}
+
+TEST_CASE("client: h1 streaming pools the ALPN http/1.1 fallback connection", "[review2026][h1][stream][pool]") {
+    std::atomic<int> accepted{0};
+    http::ServerConfig config;
+    config.shutdown_grace = std::chrono::milliseconds{200};
+    http::TcpListenerConfig listener;
+    listener.listen = http::corosio::endpoint(http::corosio::ipv4_address::loopback(), 0);
+    http::TlsConfig tls;
+    tls.certificate_chain_file = "test/tls_certificates/server_cert.pem";
+    tls.private_key_file = "test/tls_certificates/server_key.pem";
+    listener.tls = std::move(tls);
+    listener.socket_setup = [&accepted](http::corosio::tcp_socket &) { accepted.fetch_add(1); };
+    config.listeners.push_back(std::move(listener));
+    http::Server server{std::move(config)};
+    server.router().get("/x", [](http::Request &, http::Response &res) -> http::Task { co_await res.send("ok"); });
+    REQUIRE(!server.start());
+    const std::string base = "https://127.0.0.1:" + std::to_string(server.port());
+
+    http::corosio::io_context ioc(1);
+    http::Error error{};
+    std::string first_body;
+    std::string second_body;
+    int accepted_after_first = 0;
+    int accepted_after_second = 0;
+    auto task = [&]() -> http::Task {
+        http::ClientConfig client_config;
+        client_config.verify_peer = false;
+        client_config.enable_http2 = true;
+        http::Client client(ioc, client_config);
+        for (int i = 0; i < 2; ++i) {
+            http::StreamOptions options;
+            options.method = http::Method::Get;
+            options.version = http::HttpVersionPolicy::Auto;
+            auto [ec, stream] = co_await client.open_stream(base + "/x", options);
+            if (ec || !stream) {
+                error = ec;
+                ioc.stop();
+                co_return;
+            }
+            (void)co_await stream->finish();
+            auto [read_ec, body] = co_await stream->read_all(4096);
+            if (read_ec) {
+                error = read_ec;
+                ioc.stop();
+                co_return;
+            }
+            if (i == 0) {
+                first_body = std::move(body);
+                accepted_after_first = accepted.load();
+            } else {
+                second_body = std::move(body);
+                accepted_after_second = accepted.load();
+            }
+        }
+        ioc.stop();
+    };
+    http::capy::run_async(ioc.get_executor())(task());
+    ioc.run();
+
+    CHECK(error == http::Error{});
+    CHECK(first_body == "ok");
+    CHECK(second_body == "ok");
+    CHECK(accepted_after_first == 1);
+    CHECK(accepted_after_second == 1);
+    server.stop();
+}
+
+TEST_CASE("client: h1 streaming and send pools share max_connections_per_host", "[review2026][h1][stream][pool]") {
+    http::ServerConfig config;
+    config.shutdown_grace = std::chrono::milliseconds{200};
+    http::TcpListenerConfig listener;
+    listener.listen = http::corosio::endpoint(http::corosio::ipv4_address::loopback(), 0);
+    config.listeners.push_back(std::move(listener));
+    http::Server server{std::move(config)};
+    server.router().get("/slow", [](http::Request &, http::Response &res) -> http::Task {
+        co_await http::corosio::delay(std::chrono::milliseconds{300});
+        co_await res.send("slow");
+    });
+    server.router().get("/x", [](http::Request &, http::Response &res) -> http::Task { co_await res.send("ok"); });
+    REQUIRE(!server.start());
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+
+    http::corosio::io_context ioc(1);
+    http::Error send_ec{};
+    http::Error stream_ec{};
+    std::atomic<bool> send_finished{false};
+    std::atomic<bool> stream_opened_after_send{false};
+    auto task = [&]() -> http::Task {
+        http::ClientConfig client_config;
+        client_config.max_connections_per_host = 1;
+        http::Client client(ioc, client_config);
+        http::capy::async_event done;
+        int remaining = 2;
+        const auto finish_task = [&] {
+            if (--remaining == 0) {
+                done.set();
+            }
+        };
+        auto slow = [&]() -> http::Task {
+            auto [ec, response] = co_await client.get(base + "/slow").send();
+            send_ec = ec;
+            send_finished.store(true);
+            finish_task();
+        };
+        auto stream = [&]() -> http::Task {
+            co_await http::corosio::delay(std::chrono::milliseconds{50});
+            http::StreamOptions options;
+            options.method = http::Method::Get;
+            options.version = http::HttpVersionPolicy::Http11;
+            auto [ec, st] = co_await client.open_stream(base + "/x", options);
+            stream_ec = ec;
+            stream_opened_after_send.store(send_finished.load());
+            if (!ec && st) {
+                (void)co_await st->finish();
+                auto [read_ec, body] = co_await st->read_all(4096);
+                if (read_ec) {
+                    stream_ec = read_ec;
+                }
+            }
+            finish_task();
+        };
+        http::capy::run_async(ioc.get_executor())(slow());
+        http::capy::run_async(ioc.get_executor())(stream());
+        co_await done.wait();
+        ioc.stop();
+    };
+    http::capy::run_async(ioc.get_executor())(task());
+    ioc.run();
+
+    CHECK(send_ec == http::Error{});
+    CHECK(stream_ec == http::Error{});
+    CHECK(stream_opened_after_send.load());
+    server.stop();
+}
+
+TEST_CASE("client: h1 streaming reuses pooled TLS connections", "[review2026][h1][stream][pool][tls]") {
+    std::atomic<int> accepted{0};
+    http::ServerConfig config;
+    config.shutdown_grace = std::chrono::milliseconds{200};
+    http::TcpListenerConfig listener;
+    listener.listen = http::corosio::endpoint(http::corosio::ipv4_address::loopback(), 0);
+    http::TlsConfig tls;
+    tls.certificate_chain_file = "test/tls_certificates/server_cert.pem";
+    tls.private_key_file = "test/tls_certificates/server_key.pem";
+    listener.tls = std::move(tls);
+    listener.socket_setup = [&accepted](http::corosio::tcp_socket &) { accepted.fetch_add(1); };
+    config.listeners.push_back(std::move(listener));
+    http::Server server{std::move(config)};
+    server.router().get("/x", [](http::Request &, http::Response &res) -> http::Task { co_await res.send("ok"); });
+    REQUIRE(!server.start());
+    const std::string base = "https://127.0.0.1:" + std::to_string(server.port());
+
+    http::corosio::io_context ioc(1);
+    http::Error error{};
+    std::string first_body;
+    std::string second_body;
+    int accepted_after_first = 0;
+    int accepted_after_second = 0;
+    auto task = [&]() -> http::Task {
+        http::ClientConfig client_config;
+        client_config.verify_peer = false;
+        http::Client client(ioc, client_config);
+        for (int i = 0; i < 2; ++i) {
+            http::StreamOptions options;
+            options.method = http::Method::Get;
+            options.version = http::HttpVersionPolicy::Http11;
+            auto [ec, stream] = co_await client.open_stream(base + "/x", options);
+            if (ec || !stream) {
+                error = ec;
+                ioc.stop();
+                co_return;
+            }
+            (void)co_await stream->finish();
+            auto [read_ec, body] = co_await stream->read_all(4096);
+            if (read_ec) {
+                error = read_ec;
+                ioc.stop();
+                co_return;
+            }
+            if (i == 0) {
+                first_body = std::move(body);
+                accepted_after_first = accepted.load();
+            } else {
+                second_body = std::move(body);
+                accepted_after_second = accepted.load();
+            }
+        }
+        ioc.stop();
+    };
+    http::capy::run_async(ioc.get_executor())(task());
+    ioc.run();
+
+    CHECK(error == http::Error{});
+    CHECK(first_body == "ok");
+    CHECK(second_body == "ok");
+    CHECK(accepted_after_first == 1);
+    CHECK(accepted_after_second == 1);
+    server.stop();
+}
+
+TEST_CASE("client: h1 streaming queues behind max_connections_per_host", "[review2026][h1][stream][pool]") {
+    std::atomic<int> accepted{0};
+    http::ServerConfig config;
+    config.shutdown_grace = std::chrono::milliseconds{200};
+    http::TcpListenerConfig listener;
+    listener.listen = http::corosio::endpoint(http::corosio::ipv4_address::loopback(), 0);
+    listener.socket_setup = [&accepted](http::corosio::tcp_socket &) { accepted.fetch_add(1); };
+    config.listeners.push_back(std::move(listener));
+    http::Server server{std::move(config)};
+    server.router().get("/hold", [](http::Request &, http::Response &res) -> http::Task {
+        co_await res.begin();
+        co_await res.write("a");
+        co_await http::corosio::delay(std::chrono::milliseconds{300});
+        co_await res.finish("b");
+    });
+    server.router().get("/x", [](http::Request &, http::Response &res) -> http::Task { co_await res.send("ok"); });
+    REQUIRE(!server.start());
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+
+    http::corosio::io_context ioc(1);
+    http::Error error{};
+    std::string hold_body;
+    std::string next_body;
+    std::atomic<bool> hold_finished{false};
+    std::atomic<bool> next_opened_after_hold{false};
+    auto task = [&]() -> http::Task {
+        http::ClientConfig client_config;
+        client_config.max_connections_per_host = 1;
+        http::Client client(ioc, client_config);
+        http::capy::async_event done;
+        int remaining = 2;
+        const auto finish_task = [&] {
+            if (--remaining == 0) {
+                done.set();
+            }
+        };
+        auto hold = [&]() -> http::Task {
+            http::StreamOptions options;
+            options.method = http::Method::Get;
+            options.version = http::HttpVersionPolicy::Http11;
+            auto [ec, stream] = co_await client.open_stream(base + "/hold", options);
+            if (ec || !stream) {
+                error = ec;
+                finish_task();
+                co_return;
+            }
+            (void)co_await stream->finish();
+            auto [read_ec, body] = co_await stream->read_all(4096);
+            if (read_ec) {
+                error = read_ec;
+            }
+            hold_body = std::move(body);
+            hold_finished.store(true);
+            finish_task();
+        };
+        auto next = [&]() -> http::Task {
+            co_await http::corosio::delay(std::chrono::milliseconds{50});
+            http::StreamOptions options;
+            options.method = http::Method::Get;
+            options.version = http::HttpVersionPolicy::Http11;
+            auto [ec, stream] = co_await client.open_stream(base + "/x", options);
+            if (ec || !stream) {
+                error = ec;
+                finish_task();
+                co_return;
+            }
+            next_opened_after_hold.store(hold_finished.load());
+            (void)co_await stream->finish();
+            auto [read_ec, body] = co_await stream->read_all(4096);
+            if (read_ec) {
+                error = read_ec;
+            }
+            next_body = std::move(body);
+            finish_task();
+        };
+        http::capy::run_async(ioc.get_executor())(hold());
+        http::capy::run_async(ioc.get_executor())(next());
+        co_await done.wait();
+        ioc.stop();
+    };
+    http::capy::run_async(ioc.get_executor())(task());
+    ioc.run();
+
+    CHECK(error == http::Error{});
+    CHECK(hold_body == "ab");
+    CHECK(next_body == "ok");
+    CHECK(next_opened_after_hold.load());
+    CHECK(accepted.load() == 1);
+    server.stop();
+}
+
+TEST_CASE("client: h1 streaming honors HTTP/1.0 keep-alive", "[review2026][h1][stream][pool]") {
+    struct RawServer {
+        int listen_fd = -1;
+        std::uint16_t port = 0;
+        std::atomic<int> accepted{0};
+        std::atomic<bool> stop{false};
+        std::thread thread;
+
+        RawServer() {
+            listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            REQUIRE(listen_fd >= 0);
+            int reuse = 1;
+            (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+            sockaddr_in address{};
+            address.sin_family = AF_INET;
+            address.sin_port = 0;
+            (void)::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
+            REQUIRE(::bind(listen_fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0);
+            REQUIRE(::listen(listen_fd, 4) == 0);
+            socklen_t length = sizeof(address);
+            REQUIRE(::getsockname(listen_fd, reinterpret_cast<sockaddr *>(&address), &length) == 0);
+            port = ntohs(address.sin_port);
+            thread = std::thread([this] { run(); });
+        }
+        ~RawServer() {
+            stop.store(true);
+            if (thread.joinable()) {
+                thread.join();
+            }
+            if (listen_fd >= 0) {
+                ::close(listen_fd);
+            }
+        }
+        RawServer(const RawServer &) = delete;
+        RawServer &operator=(const RawServer &) = delete;
+
+        static void send_all(int fd, std::string_view bytes) {
+            while (!bytes.empty()) {
+                const ssize_t n = ::send(fd, bytes.data(), bytes.size(), 0);
+                if (n <= 0) {
+                    return;
+                }
+                bytes.remove_prefix(static_cast<std::size_t>(n));
+            }
+        }
+        static bool read_until(int fd, std::string &seen, std::string_view needle) {
+            char buffer[4096];
+            while (seen.find(needle) == std::string::npos) {
+                const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+                if (n <= 0) {
+                    return false;
+                }
+                seen.append(buffer, static_cast<std::size_t>(n));
+            }
+            return true;
+        }
+        void run() {
+            while (!stop.load()) {
+                pollfd p{listen_fd, POLLIN, 0};
+                if (::poll(&p, 1, 50) <= 0) {
+                    continue;
+                }
+                const int fd = ::accept(listen_fd, nullptr, nullptr);
+                if (fd < 0) {
+                    continue;
+                }
+                handle(fd, accepted.fetch_add(1));
+                ::close(fd);
+            }
+        }
+        void handle(int fd, int index) {
+            timeval timeout{0, 200000};
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+            std::string seen;
+            if (!read_until(fd, seen, "\r\n\r\n")) {
+                return;
+            }
+            const auto drain_tail = [&](std::size_t head_end) -> bool {
+                while (seen.find("0\r\n\r\n", head_end) == std::string::npos) {
+                    char buffer[4096];
+                    const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+                    if (n <= 0) {
+                        return false;
+                    }
+                    seen.append(buffer, static_cast<std::size_t>(n));
+                }
+                return true;
+            };
+            if (index == 0) {
+                send_all(fd, "HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok");
+                if (!read_until(fd, seen, "/next")) {
+                    return;
+                }
+                const auto next_pos = seen.find("/next");
+                while (seen.find("\r\n\r\n", next_pos) == std::string::npos) {
+                    char buffer[4096];
+                    const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+                    if (n <= 0) {
+                        return;
+                    }
+                    seen.append(buffer, static_cast<std::size_t>(n));
+                }
+                const auto head_end = seen.find("\r\n\r\n", next_pos) + 4;
+                if (!drain_tail(head_end)) {
+                    return;
+                }
+                send_all(fd, "HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            } else {
+                const auto head_end = seen.find("\r\n\r\n") + 4;
+                if (!drain_tail(head_end)) {
+                    return;
+                }
+                send_all(fd, "HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        }
+    };
+
+    RawServer server;
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port);
+
+    http::corosio::io_context ioc(1);
+    http::Error error{};
+    std::string first_body;
+    std::string second_body;
+    auto task = [&]() -> http::Task {
+        http::Client client(ioc, http::ClientConfig{});
+        for (int i = 0; i < 2; ++i) {
+            http::StreamOptions options;
+            options.method = http::Method::Get;
+            options.version = http::HttpVersionPolicy::Http11;
+            auto [ec, stream] = co_await client.open_stream(base + (i == 0 ? "/first" : "/next"), options);
+            if (ec || !stream) {
+                error = ec;
+                ioc.stop();
+                co_return;
+            }
+            (void)co_await stream->finish();
+            auto [read_ec, body] = co_await stream->read_all(4096);
+            if (read_ec) {
+                error = read_ec;
+                ioc.stop();
+                co_return;
+            }
+            if (i == 0) {
+                first_body = std::move(body);
+            } else {
+                second_body = std::move(body);
+            }
+        }
+        ioc.stop();
+    };
+    http::capy::run_async(ioc.get_executor())(task());
+    ioc.run();
+
+    CHECK(error == http::Error{});
+    CHECK(first_body == "ok");
+    CHECK(second_body == "ok");
+    CHECK(server.accepted.load() == 1);
 }
