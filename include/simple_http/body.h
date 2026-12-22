@@ -51,12 +51,24 @@ class Body {
         return m_trailers ? *m_trailers : kEmpty;
     }
 
+    // Internal observability hook: called after each provider read with the
+    // error (empty on success) and the chunk size. Installed only when a
+    // ServerObserver is active.
+    void set_read_callback(std::function<void(Error, std::size_t)> callback) { m_on_read = std::move(callback); }
+
     // A Body without a provider reports end-of-body.
     [[nodiscard]] capy::task<Result<ReadResult>> read() {
         if (!m_reader) {
             co_return Result<ReadResult>{Error{}, ReadResult::end()};
         }
-        co_return co_await m_reader();
+        auto [ec, result] = co_await m_reader();
+        if (m_on_read) {
+            try {
+                m_on_read(ec, ec ? 0 : result.data.size());
+            } catch (...) {
+            }
+        }
+        co_return Result<ReadResult>{ec, std::move(result)};
     }
 
     // `max_bytes == 0` means no extra limit.
@@ -85,6 +97,7 @@ class Body {
   private:
     Reader m_reader;
     mutable std::shared_ptr<Headers> m_trailers;
+    std::function<void(Error, std::size_t)> m_on_read;
 };
 
 } // namespace simple_http

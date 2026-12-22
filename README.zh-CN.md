@@ -421,6 +421,59 @@ if (is_client_error(ec, ClientErrc::zero_rtt_rejected)) {
 `Request::used_zero_rtt()` 仅在 header 段于握手完成前交付时为 true；以 1-RTT
 重传的数据会报告 false。
 
+### 可观测性钩子
+
+核心库提供极薄、可选的观测缝，不引入 OpenTelemetry 依赖或编译宏：
+
+```cpp
+struct MyObserver : simple_http::ServerObserver {
+    bool on_server_start(simple_http::ServerExchangeInfo &) override { return true; }
+    void on_server_finish(const simple_http::ServerExchangeInfo &,
+                          const simple_http::ServerExchangeResult &) override {}
+};
+
+ServerConfig cfg;
+cfg.observer = std::make_shared<MyObserver>();
+// 也可按 listener 覆盖：listener.observer = ...
+```
+
+- 服务端：`ServerConfig::observer`、`TcpListenerConfig::observer`、`Server::observer(...)`；
+  回调在连接所属 executor 上执行，遵循 owner-thread 约束。
+- 客户端：`ClientConfig::observer` 按 redirect hop 报告缓冲请求，覆盖内部重试、
+  `open_stream` / `open_sse` 流式交换与 WebSocket 握手。
+- 显式上下文：`Request::user_context()`，以及 `RequestOptions` / `StreamOptions` /
+  `SseOptions` / `WebSocketOptions` 的 `user_context` 字段和
+  `RequestBuilder::user_context(...)`；`Request::matched_route()` 给出命中路由模板。
+- `wants_body_events() == false` 时不触发 body 事件回调（字节计数仍记录）。
+  `on_server_start` / `on_exchange_start` 返回 `false` 可跳过该次交换。
+  观察者回调抛出的异常会被隔离。
+- 可选 `OpenTelemetry` 适配器（纯头文件、单 TU 实现）：
+  - `include/simple_http/otel/otel.h` 是薄的选项/工厂头，不包含任何 OTel 头；业务代码可直接
+    include。
+  - 在应用的某一个 `.cpp` 中 include `include/simple_http/otel/otel_impl.h`，并由应用自行
+    链接 OpenTelemetry C++ SDK；`otel_sdk.h` 可通过 `SdkHandles` 接收已有 `TracerProvider`
+    （推荐，便于复用应用自己的 exporter/resource）。
+  - 已提供 traces：W3C TraceContext/Baggage 传播、路由命名、filter、公网入口 root+link、
+    状态码/错误映射、body 字节属性与消息事件。
+  - 已提供对齐 Go `otelhttp` 的 metrics：默认 `http.server.request.duration` /
+    `http.client.request.duration`；可独立 opt-in 的 server request/response body size、
+    client request body size、`http.client.active_requests` 与 `url.scheme` 指标属性；
+    `apply_environment_opt_ins()` 对应 `OTEL_GO_X_HTTP_METRICS_OPTIN` /
+    `OTEL_GO_X_HTTP_METRIC_ATTRIBUTES_OPTIN`。通过 `SdkHandles` 注入 `MeterProvider` 导出；
+    默认 SDK meter provider 会配置 Go duration buckets，外部 provider 自行控制 views。
+  - ClientTrace：`OTelOptions::client_trace(info, ClientTraceEvent)` 在客户端 executor 上报告
+    连接阶段（`get_conn`、`got_conn`、`put_idle_conn`、`dns_start/done`、`connect_start/done`、
+    `tls_handshake_start/done`、`wrote_headers`、`wrote_request`、`got_first_response_byte`），
+    对应 Go `WithClientTrace`；按 HTTP exchange/stream 的语义边界触发一次（H2/H3 同样），不做逐帧事件。
+  - Logs 桥接：`runtime->log_sink()` / `make_log_sink()` 返回基于 OTel `LoggerProvider` 的
+    `LogSink`（通过 `SdkHandles::logger_provider` 注入外部 provider；默认 provider 使用有界
+    `BatchLogRecordProcessor` 并丢弃记录）。在 `access_log` 之前的中间件调用
+    `attach_trace_log_fields(req)` 会把 `trace_id`/`span_id`/`trace_flags` 写入请求
+    `LogFields`，供 `access_log` 与 `OtelLogSink` 关联；`trace_fields(req)` 可直接读取这些值。
+  - OTLP/HTTP 导出是显式可选项：定义 `SIMPLE_HTTP_OTEL_OTLP_HTTP=1` 并链接 OTel OTLP HTTP
+    导出器库；否则通过 `otel_sdk.h` 注入 provider。
+  - 核心伞形头不包含任何 OTel 头，默认构建不依赖 OTel；详见 `OTEL_IMPLEMENTATION_PLAN.md`。
+
 ## 协议支持
 
 | 能力 | 服务端 | 客户端 |
@@ -473,7 +526,7 @@ target_link_libraries(app PRIVATE simple_http::simple_http)
 唯一入口是 `test/run.sh`：
 
 ```sh
-test/run.sh fast        # Catch2 单测（509 个用例，59,509 条断言）
+test/run.sh fast        # Catch2 单测（840 个用例，60,897 条断言）
 test/run.sh standard    # unit + 端到端 + OpenAPI
 test/run.sh full        # + 差分、0-RTT、合规、压力
 test/run.sh list
@@ -483,7 +536,7 @@ test/run.sh unit '[h2]'
 
 | 套件 | 内容 |
 |---|---|
-| `unit` | Catch2 纯逻辑测试（509 个用例，59,509 条断言） |
+| `unit` | Catch2 纯逻辑测试（840 个用例，60,897 条断言） |
 | `e2e` | HTTP/1、h2、WebSocket、TLS、client、h3、proxy、static、helpers |
 | `openapi` | OAS 3.1 文档/路由契约与 Swagger UI |
 | `client-diff` / `server-diff` | 与 Go `net/http` 及 Go 参考服务端的差分 |
@@ -525,13 +578,11 @@ test/run.sh unit '[h2]'
 - 文件 helper、上传、multipart 文件部分与静态文件服务通过 corosio 异步文件
   后端读写；启动期 CA/证书读取仍为同步 I/O。
 - CI 不构建 CMake。
-- 未决审查项与修复状态见 [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md)。
 
 ## 文档
 
 - [AGENTS.md](AGENTS.md)：架构、构建/测试细节、API 速查与不变量。
 - [test/README.md](test/README.md)：测试套件、差分框架与外部工具。
-- [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md)：代码审查发现与状态。
 
 ## 许可
 

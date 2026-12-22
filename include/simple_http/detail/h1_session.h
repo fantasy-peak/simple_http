@@ -1578,7 +1578,8 @@ template <ByteStream Stream>
 capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::string peer, std::string initial = {},
                          bool secure = false, std::optional<H2cUpgradeConfig> h2c = std::nullopt,
                          corosio::io_context *context = nullptr,
-                         std::optional<std::chrono::steady_clock::time_point> first_request_epoch = std::nullopt) {
+                         std::optional<std::chrono::steady_clock::time_point> first_request_epoch = std::nullopt,
+                         std::shared_ptr<ServerObserver> observer = nullptr) {
     std::string input = std::move(initial);
     std::array<char, body_read_buffer_size> read_scratch{};
     std::string response_head_buffer;
@@ -1829,7 +1830,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                 break;
             }
             co_await h2::session(std::move(stream), router, h2c->h2_limits, std::move(peer), *h2c->context,
-                                 std::move(input), secure, std::move(replay));
+                                 std::move(input), secure, std::move(replay), std::move(observer));
             co_return;
         }
 
@@ -1857,6 +1858,9 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         const bool websocket_candidate = no_request_body && detail::is_websocket_upgrade(head);
         Request request(method, std::move(head.method_token), version, std::move(head.target), std::move(head.headers),
                         std::move(body), peer, keep_alive, secure, context, router.state_ptr());
+        if (observer) {
+            request.set_server_observer_override(observer);
+        }
         request.set_websocket(websocket_candidate);
         pump.set_cancelled(request.stop_token());
         // h1 has one operation in flight at a time, so cancelling the transport
@@ -1898,6 +1902,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         H1UpgradeCapability<Stream> upgrade_capability(stream, input, limits);
         sink.set_upgrade_capability(&upgrade_capability);
         Response response(sink, head_request);
+        ::simple_http::detail::ServerObservationFinishGuard observation_guard{request, response};
         if (expect_continue) {
             pump.set_continue_handler([&stream, &response, &deadlines]() -> capy::task<Error> {
                 if (response.started()) {

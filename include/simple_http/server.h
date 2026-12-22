@@ -102,10 +102,14 @@ struct TcpListenerConfig {
     std::optional<TlsConfig> tls;
     std::function<void(corosio::tcp_acceptor &)> listener_setup;
     std::function<void(corosio::tcp_socket &)> socket_setup;
+    // Per-listener observer override; null falls back to ServerConfig::observer.
+    std::shared_ptr<ServerObserver> observer;
 };
 
 struct ServerConfig {
     corosio::endpoint listen{};
+    // Optional HTTP exchange observer; null means no observability work.
+    std::shared_ptr<ServerObserver> observer;
     H1Limits h1_limits{};
     H2Limits h2_limits{};
     bool tcp_no_delay = true;
@@ -161,10 +165,11 @@ capy::task<> plain_session(Stream stream, Router &router, const TcpListenerConfi
         co_return;
     }
     if (initial == h2::kH2ClientPreface) {
-        co_await h2::session(std::move(stream), router, config.h2_limits, std::move(peer), context, std::move(initial));
+        co_await h2::session(std::move(stream), router, config.h2_limits, std::move(peer), context, std::move(initial),
+                             false, std::nullopt, config.observer);
     } else {
         co_await h1::session(std::move(stream), router, config.h1_limits, std::move(peer), std::move(initial), false,
-                             h1::H2cUpgradeConfig{config.h2_limits, &context}, &context, sniff_start);
+                             h1::H2cUpgradeConfig{config.h2_limits, &context}, &context, sniff_start, config.observer);
     }
 }
 
@@ -193,10 +198,11 @@ inline capy::task<> tls_session(corosio::tcp_socket socket, const corosio::tls_c
     }
     const std::string_view alpn = tls.alpn_protocol();
     if (alpn == "h2" && config.tls.has_value() && config.tls->alpn_http2) {
-        co_await h2::session(std::move(tls), router, config.h2_limits, std::move(peer), io_context, {}, true);
+        co_await h2::session(std::move(tls), router, config.h2_limits, std::move(peer), io_context, {}, true,
+                             std::nullopt, config.observer);
     } else if (alpn.empty() || alpn == "http/1.1") {
         co_await h1::session(std::move(tls), router, config.h1_limits, std::move(peer), {}, true, std::nullopt,
-                             &io_context);
+                             &io_context, std::nullopt, config.observer);
     }
 }
 
@@ -210,19 +216,20 @@ inline capy::task<> dispatch_session(corosio::tcp_socket peer, Router &router, c
     }
     switch (config.plaintext) {
     case PlaintextProtocols::Http2:
-        co_await h2::session(std::move(peer), router, config.h2_limits, std::move(peer_text), context);
+        co_await h2::session(std::move(peer), router, config.h2_limits, std::move(peer_text), context, {}, false,
+                             std::nullopt, config.observer);
         break;
     case PlaintextProtocols::Both:
         co_await plain_session(std::move(peer), router, config, std::move(peer_text), context);
         break;
     case PlaintextProtocols::Http1WithH2cUpgrade:
         co_await h1::session(std::move(peer), router, config.h1_limits, std::move(peer_text), {}, false,
-                             h1::H2cUpgradeConfig{config.h2_limits, &context}, &context);
+                             h1::H2cUpgradeConfig{config.h2_limits, &context}, &context, std::nullopt, config.observer);
         break;
     case PlaintextProtocols::Http1:
     default:
         co_await h1::session(std::move(peer), router, config.h1_limits, std::move(peer_text), {}, false, std::nullopt,
-                             &context);
+                             &context, std::nullopt, config.observer);
         break;
     }
 }
@@ -279,6 +286,16 @@ class Server {
         if (concurrency_hint != 0 && m_config.worker_threads == 1) {
             m_config.worker_threads = concurrency_hint;
         }
+        m_router.set_server_observer(m_config.observer);
+    }
+
+    // Installs the HTTP exchange observer. Configure before start().
+    Server &observer(std::shared_ptr<ServerObserver> value) {
+        if (!m_started) {
+            m_config.observer = std::move(value);
+            m_router.set_server_observer(m_config.observer);
+        }
+        return *this;
     }
 
     Server(const Server &) = delete;
@@ -704,6 +721,9 @@ class Server {
             m_listeners.push_back(std::move(listener));
         }
         for (auto &listener : m_listeners) {
+            if (!listener.config.observer) {
+                listener.config.observer = m_config.observer;
+            }
             // Go's ConfigureServer: h2 IdleTimeout 0 falls back to the HTTP/1
             // IdleTimeout, then to ReadTimeout.
             if (listener.config.h2_limits.idle_timeout.count() == 0) {
@@ -768,7 +788,7 @@ class Server {
             m_quic.cids = std::make_shared<quic::SharedCidRegistry<quic::QuicConnection>>();
 
             const auto serve = [this](std::shared_ptr<quic::QuicConnection> connection, std::function<void()> done) {
-                auto engine = std::make_shared<h3::H3Engine>(std::move(connection), m_quic.limits);
+                auto engine = std::make_shared<h3::H3Engine>(std::move(connection), m_quic.limits, m_config.observer);
                 engine->run(m_router, std::move(done));
             };
 

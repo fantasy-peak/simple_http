@@ -20,7 +20,7 @@ package("corosio")
         -- the HTTP server speaks TLS and ALPN. xmake's openssl4 package is the
         -- same one the rest of this project links.
         if is_plat("linux", "macosx", "bsd", "mingw", "windows") then
-            package:add("deps", "openssl4")
+            package:add("deps", "openssl3")
             package:add("links", "boost_corosio_openssl")
         end
         if is_plat("linux", "bsd") then
@@ -73,7 +73,7 @@ package("corosio")
             table.insert(configs, "-DCMAKE_PREFIX_PATH=" .. table.concat(prefix_paths, ";"))
         end
 
-        local openssl = package:dep("openssl4")
+        local openssl = package:dep("openssl3")
         if openssl and not openssl:is_system() then
             table.insert(configs, "-DOPENSSL_ROOT_DIR=" .. openssl:installdir())
         end

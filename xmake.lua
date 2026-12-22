@@ -13,20 +13,31 @@ set_policy("package.librarydeps.strict_compatibility", true)
 -- Sources are downloaded by xmake into ~/.xmake, not /tmp, so the dependency
 -- survives reboots.
 add_repositories("simple_http_local xmake-repo")
+add_requires("openssl3", {system = false})
 add_requires("corosio")
-add_requires("ngtcp2", { configs = { openssl = "openssl4" } })
+add_requires("ngtcp2", { configs = { openssl = "openssl3" } })
 add_requires("nghttp3")
 add_requires("catch2")
 add_requires("glaze")
 add_requires("zlib", "brotli")
+
+option("otel")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Build the optional OpenTelemetry adapter static library")
+option_end()
+if has_config("otel") then
+    add_requires("opentelemetry-cpp", { configs = { openssl3 = true } })
+end
 
 add_cxflags("-O2 -Wextra -Wno-missing-field-initializers -Wno-ignored-qualifiers")
 
 target("simple_http")
     set_kind("static")
     add_includedirs("include", { public = true })
-    add_packages("corosio", "capy", "openssl4", "glaze", "zlib", "brotli", "ngtcp2", "nghttp3", { public = true })
+    add_packages("corosio", "capy", "openssl3", "glaze", "zlib", "brotli", "ngtcp2", "nghttp3", { public = true })
 target_end()
+
 
 -- TEST TARGETS --
 -- Three roles:
@@ -97,6 +108,19 @@ target("test_unit")
     add_packages("catch2", "glaze", "zlib", "brotli", "ngtcp2", "nghttp3")
     set_rundir(".")
 target_end()
+
+if has_config("otel") then
+    target("test_otel")
+        set_kind("binary")
+        set_default(false)
+        set_group("test/otel")
+        add_deps("simple_http")
+        add_files("test/otel/test_otel.cpp", "test/support/catch_main.cpp")
+        add_packages("catch2", "opentelemetry-cpp")
+        add_links("opentelemetry_exporter_in_memory_metric")
+        set_rundir(".")
+    target_end()
+end
 
 -- Corosio dependency / runtime smoke test --------------------------------
 add_test_binary("test_smoke", "test/e2e/smoke.cpp", { group = "test/e2e" })

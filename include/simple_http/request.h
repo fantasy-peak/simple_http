@@ -21,6 +21,7 @@
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_method.h"
+#include "simple_http/core/observer.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/url_encoding.h"
 #include "simple_http/proto/headers.h"
@@ -120,6 +121,26 @@ class Request {
     [[nodiscard]] corosio::io_context *io_context() const noexcept { return m_context; }
     [[nodiscard]] bool used_zero_rtt() const noexcept { return m_used_zero_rtt; }
     void set_used_zero_rtt(bool value) noexcept { m_used_zero_rtt = value; }
+
+    // Route template matched by Router::dispatch (e.g. "/users/{id}"), empty
+    // when no route matched. Points into the Router's frozen route storage.
+    [[nodiscard]] std::string_view matched_route() const noexcept { return m_matched_route; }
+    void set_matched_route(std::string_view pattern) noexcept { m_matched_route = pattern; }
+
+    // Explicit per-request user context. Observability adapters store their
+    // trace/exchange state here; the core never interprets it. Passing it to
+    // client options is the C++ equivalent of Go's req.WithContext.
+    [[nodiscard]] const std::shared_ptr<void> &user_context() const noexcept { return m_user_context; }
+    void set_user_context(std::shared_ptr<void> context) noexcept { m_user_context = std::move(context); }
+
+    // Per-listener observer override installed by protocol sessions before
+    // Router::dispatch. Internal; null falls back to Router's observer.
+    [[nodiscard]] const std::shared_ptr<ServerObserver> &server_observer_override() const noexcept {
+        return m_server_observer_override;
+    }
+    void set_server_observer_override(std::shared_ptr<ServerObserver> observer) noexcept {
+        m_server_observer_override = std::move(observer);
+    }
 
     // Set by the session before middleware runs for a WebSocket upgrade
     // (h1 Upgrade or h2 RFC 8441 extended CONNECT).
@@ -292,6 +313,9 @@ class Request {
     const AppStateRegistry *m_app_state = nullptr;
     bool m_used_zero_rtt = false;
     bool m_websocket = false;
+    std::string_view m_matched_route;
+    std::shared_ptr<void> m_user_context;
+    std::shared_ptr<ServerObserver> m_server_observer_override;
     std::vector<std::pair<std::string, std::string>> m_params;
     std::unordered_map<std::type_index, std::shared_ptr<void>> m_state;
     CancelState m_cancel;

@@ -296,9 +296,10 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
   public:
     H2Connection(std::shared_ptr<Stream> stream, Router &router, H2Limits limits, std::string peer,
                  corosio::io_context &context, bool secure = false,
-                 std::optional<H2UpgradeRequest> upgrade = std::nullopt)
+                 std::optional<H2UpgradeRequest> upgrade = std::nullopt,
+                 std::shared_ptr<ServerObserver> observer = nullptr)
         : m_stream(std::move(stream)), m_router(router), m_limits(limits), m_peer(std::move(peer)), m_context(context),
-          m_upgrade(std::move(upgrade)), m_secure(secure) {
+          m_upgrade(std::move(upgrade)), m_secure(secure), m_server_observer(std::move(observer)) {
         // The decoder's default list cap is independent of the configured one;
         // make SETTINGS_MAX_HEADER_LIST_SIZE the single source of truth.
         m_decoder.set_max_list_size(m_limits.max_header_list_size);
@@ -1929,6 +1930,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         Request request(stream->method, stream->method_token, Version::Http2, stream->target,
                         std::move(stream->headers), std::move(body), m_peer, true, m_secure, &m_context,
                         m_router.state_ptr());
+        if (m_server_observer) {
+            request.set_server_observer_override(m_server_observer);
+        }
         request.set_websocket(stream->websocket);
         if (stream->cancel_before_dispatch) {
             request.cancel();
@@ -1940,6 +1944,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         H2UpgradeCapability upgrade_capability(*this, stream, m_limits);
         sink.set_upgrade_capability(&upgrade_capability);
         Response response(sink, stream->head_request);
+        ::simple_http::detail::ServerObservationFinishGuard observation_guard{request, response};
 
         stream->active_request = &request;
         bool threw = false;
@@ -2575,6 +2580,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 
     std::shared_ptr<Stream> m_stream;
     Router &m_router;
+    std::shared_ptr<ServerObserver> m_server_observer;
     H2Limits m_limits;
     std::string m_peer;
     corosio::io_context &m_context;
@@ -2757,12 +2763,13 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
 template <ByteStream Stream>
 capy::task<void> session(Stream stream, Router &router, H2Limits limits, std::string peer, corosio::io_context &context,
                          std::string initial = {}, bool secure = false,
-                         std::optional<H2UpgradeRequest> upgrade = std::nullopt) {
+                         std::optional<H2UpgradeRequest> upgrade = std::nullopt,
+                         std::shared_ptr<ServerObserver> observer = nullptr) {
     // The connection owns the stream: the detached writer/pump may outlive this
     // coroutine frame on cancellation, so a reference would dangle.
     auto owned = std::make_shared<Stream>(std::move(stream));
     auto connection = std::make_shared<H2Connection<Stream>>(owned, router, limits, std::move(peer), context, secure,
-                                                             std::move(upgrade));
+                                                             std::move(upgrade), std::move(observer));
     co_await connection->run(std::move(initial));
     if constexpr (requires { owned->shutdown(corosio::shutdown_both); }) {
         (void)owned->shutdown(corosio::shutdown_both);

@@ -36,9 +36,11 @@
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/logging.h"
 #include "simple_http/core/mime.h"
+#include "simple_http/core/observer.h"
 #include "simple_http/core/resolve.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/url_path.h"
+#include "simple_http/detail/observer_runtime.h"
 #include "simple_http/file_response.h"
 #include "simple_http/openapi_doc.h"
 #include "simple_http/request.h"
@@ -221,6 +223,7 @@ class Router {
                          std::make_move_iterator(middleware.end()));
 
         RegexRoute route;
+        route.pattern = full;
         route.methods.assign(methods.begin(), methods.end());
         try {
             route.regex = std::regex(full);
@@ -238,8 +241,9 @@ class Router {
     Router &http_reverse_proxy(std::string path, HttpReverseProxyTarget target) {
         m_http_reverse_proxy_runner = &detail::forward_http_request;
         auto [full, middleware] = scoped(std::move(path));
-        m_http_reverse_proxy_exact.emplace(std::move(full),
-                                           HttpReverseProxyRoute{std::move(target), std::move(middleware)});
+        std::string route_pattern = full;
+        m_http_reverse_proxy_exact.emplace(
+            std::move(full), HttpReverseProxyRoute{std::move(target), std::move(middleware), std::move(route_pattern)});
         return *this;
     }
 
@@ -247,8 +251,10 @@ class Router {
         m_http_reverse_proxy_runner = &detail::forward_http_request;
         auto [full, middleware] = scoped(std::move(pattern));
         try {
-            m_http_reverse_proxy_regex.emplace_back(std::regex(full),
-                                                    HttpReverseProxyRoute{std::move(target), std::move(middleware)});
+            std::string route_pattern = full;
+            m_http_reverse_proxy_regex.emplace_back(
+                std::regex(full),
+                HttpReverseProxyRoute{std::move(target), std::move(middleware), std::move(route_pattern)});
         } catch (const std::regex_error &error) {
             throw std::runtime_error("simple_http: invalid reverse-proxy regex [" + full + "]: " + error.what());
         }
@@ -320,7 +326,13 @@ class Router {
         if (!key.has_value()) {
             return *this;
         }
-        StaticMount mount{std::move(*key), std::move(root), {}, {}, false, max_bytes, std::move(middleware)};
+        std::string mount_pattern = *key;
+        if (mount_pattern.empty() || mount_pattern.back() != '/') {
+            mount_pattern.push_back('/');
+        }
+        mount_pattern += "{*path}";
+        StaticMount mount{*key,      std::move(mount_pattern), std::move(root), {}, {}, false,
+                          max_bytes, std::move(middleware)};
         std::error_code ec;
         mount.canonical_root = std::filesystem::weakly_canonical(mount.root, ec);
         if (!ec) {
@@ -335,9 +347,11 @@ class Router {
     // strip_prefix) affect the match, and CORS preflight can short-circuit
     // before 404/405.
     void set_request_counter(std::atomic<std::size_t> *counter) noexcept { m_request_counter = counter; }
+    void set_server_observer(std::shared_ptr<ServerObserver> observer) { m_server_observer = std::move(observer); }
 
     capy::task<void> dispatch(Request &req, Response &res) {
         const CounterGuard guard{m_request_counter};
+        req.set_matched_route({});
         req.clear_path_params();
         // RFC 9110 §9.3.7: asterisk-form OPTIONS addresses the server itself,
         // not a resource. Answer before routing and middleware, as Go's
@@ -346,6 +360,16 @@ class Router {
             res.status(status::ok);
             co_await res.send({});
             co_return;
+        }
+        std::optional<detail::RouterObservationGuard> observation;
+        std::shared_ptr<ServerObserver> effective_observer;
+        if (const auto &override_observer = req.server_observer_override(); override_observer) {
+            effective_observer = override_observer;
+        } else {
+            effective_observer = m_server_observer;
+        }
+        if (effective_observer && detail::start_server_observation(std::move(effective_observer), req, res)) {
+            observation.emplace(req, res);
         }
         // Go's ServeMux matches percent-unescaped segments, and global
         // middleware runs against the same path. Canonicalize once before the
@@ -395,6 +419,7 @@ class Router {
     };
 
     struct Route : Pattern {
+        std::string pattern;
         Method method = Method::Unknown;
         Handler handler;
         std::vector<Middleware> middleware;
@@ -406,6 +431,7 @@ class Router {
     };
 
     struct RegexRoute {
+        std::string pattern;
         std::vector<Method> methods;
         std::regex regex;
         Handler handler;
@@ -419,6 +445,7 @@ class Router {
 
     Router &add_scoped(Method method, std::string pattern, Handler handler, std::vector<Middleware> middleware) {
         Route route;
+        route.pattern = pattern;
         route.method = method;
         route.handler = std::move(handler);
         route.middleware = std::move(middleware);
@@ -742,6 +769,7 @@ class Router {
 
         const Route *route = find_route(req.path(), req.method(), req.path_params_mutable());
         if (route != nullptr) {
+            req.set_matched_route(route->pattern);
             if (route->handler) {
                 if (route->middleware.empty()) {
                     co_await route->handler(req, res);
@@ -758,6 +786,7 @@ class Router {
         for (const auto &regex_route : m_regex) {
             if (methods_match(regex_route.methods, req.method()) &&
                 std::regex_match(req.path().begin(), req.path().end(), regex_route.regex)) {
+                req.set_matched_route(regex_route.pattern);
                 if (regex_route.handler) {
                     co_await run_route_chain(regex_route.middleware, 0, req, res, regex_route.handler);
                 }
@@ -766,6 +795,7 @@ class Router {
         }
         if (const HttpReverseProxyRoute *proxy = find_http_reverse_proxy(req.path()); proxy != nullptr) {
             if (m_http_reverse_proxy_runner != nullptr) {
+                req.set_matched_route(proxy->pattern);
                 const auto runner = m_http_reverse_proxy_runner;
                 Handler handler = [runner, proxy](Request &request, Response &response) -> capy::task<void> {
                     co_await runner(request, response, proxy->target);
@@ -897,6 +927,7 @@ class Router {
         if (!under_prefix(key, m_static->prefix)) {
             co_return false;
         }
+        req.set_matched_route(m_static->pattern);
         const bool mount_root_slash =
             key == m_static->prefix && raw_path.size() == key.size() + 1 && raw_path.back() == '/';
         if (key != raw_path && !mount_root_slash) {
@@ -1183,6 +1214,7 @@ class Router {
 
     struct StaticMount {
         std::string prefix;
+        std::string pattern;
         std::filesystem::path root;
         std::filesystem::path canonical_root;
         std::string root_text;
@@ -1191,11 +1223,13 @@ class Router {
         std::vector<Middleware> middleware;
     };
 
+    std::shared_ptr<ServerObserver> m_server_observer;
     std::optional<StaticMount> m_static;
     using HttpReverseProxyRunner = capy::task<void> (*)(Request &, Response &, const HttpReverseProxyTarget &);
     struct HttpReverseProxyRoute {
         HttpReverseProxyTarget target;
         std::vector<Middleware> middleware;
+        std::string pattern;
     };
     std::unordered_map<std::string, HttpReverseProxyRoute> m_http_reverse_proxy_exact;
     std::vector<std::pair<std::regex, HttpReverseProxyRoute>> m_http_reverse_proxy_regex;

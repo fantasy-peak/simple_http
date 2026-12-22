@@ -138,8 +138,10 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
     using Stream = H3Stream;
     using StreamPtr = std::shared_ptr<Stream>;
 
-    H3Engine(std::shared_ptr<quic::QuicConnection> connection, H3Limits limits = {})
-        : m_conn(std::move(connection)), m_context(m_conn->get_executor()), m_limits(std::move(limits)) {
+    H3Engine(std::shared_ptr<quic::QuicConnection> connection, H3Limits limits = {},
+             std::shared_ptr<ServerObserver> observer = nullptr)
+        : m_conn(std::move(connection)), m_context(m_conn->get_executor()), m_limits(std::move(limits)),
+          m_server_observer(std::move(observer)) {
         m_peer = h3_peer_string(m_conn->peer().to_corosio());
         m_deadlines = std::make_shared<DeadlineQueue>(m_context);
         m_deadlines->start();
@@ -1416,6 +1418,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
     H3Limits m_limits;
     std::shared_ptr<DeadlineQueue> m_deadlines;
     Router *m_router{nullptr};
+    std::shared_ptr<ServerObserver> m_server_observer;
     std::string m_peer;
     std::function<void()> m_done;
 
@@ -1527,6 +1530,9 @@ inline capy::task<> H3Engine::run_handler(std::shared_ptr<H3Engine> self, std::i
     Request request(stream->method, std::move(stream->method_token), Version::Http3, std::move(stream->target),
                     std::move(stream->headers), std::move(body), h3_peer_string(self->m_conn->peer().to_corosio()),
                     /*keep_alive=*/true, /*secure=*/true, &self->m_context, self->m_router->state_ptr());
+    if (self->m_server_observer) {
+        request.set_server_observer_override(self->m_server_observer);
+    }
     // ngtcp2 sets the 0-RTT flag when stream data is delivered before the
     // handshake completes, not when the packet was originally sent. A 0-RTT
     // request whose first packet was lost and retransmitted in 1-RTT can
@@ -1540,6 +1546,7 @@ inline capy::task<> H3Engine::run_handler(std::shared_ptr<H3Engine> self, std::i
     });
     H3Sink sink(self, stream_id, stream->is_head, request.stop_token());
     Response response(sink, stream->is_head);
+    ::simple_http::detail::ServerObservationFinishGuard observation_guard{request, response};
 
     bool threw = false;
     try {

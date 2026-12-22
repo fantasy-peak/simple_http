@@ -30,6 +30,7 @@
 #include "simple_http/core/http_version.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/url_parse.h"
+#include "simple_http/detail/client_observation.h"
 #include "simple_http/detail/deadline.h"
 #include "simple_http/detail/h1_body_reader.h"
 #include "simple_http/detail/h1_head_read.h"
@@ -98,6 +99,8 @@ struct StreamOptions {
     // negotiates h2 over TLS (when enabled) and falls back to h1; Http2 forces
     // ALPN h2 over TLS and prior knowledge over plaintext.
     std::optional<HttpVersionPolicy> version{};
+    // Explicit request-scoped context for observers.
+    std::shared_ptr<void> user_context;
 };
 
 namespace detail {
@@ -157,22 +160,25 @@ class ClientStream {
                  bool auto_decompress = false, std::size_t max_body_bytes = 0, std::size_t max_header_bytes = 64 * 1024,
                  std::chrono::milliseconds head_timeout = {},
                  std::chrono::milliseconds expect_continue_timeout = std::chrono::milliseconds{1000},
-                 std::chrono::milliseconds request_timeout = {}, std::shared_ptr<detail::H1StreamLease> lease = nullptr)
-        : m_stream(std::move(stream)), m_lease(std::move(lease)), m_method(method), m_request_chunked(request_chunked),
-          m_expect(expect_continue), m_auto_decompress(auto_decompress), m_max_body_bytes(max_body_bytes),
-          m_max_header_bytes(max_header_bytes), m_head_timeout(head_timeout),
-          m_expect_continue_timeout(expect_continue_timeout),
+                 std::chrono::milliseconds request_timeout = {}, std::shared_ptr<detail::H1StreamLease> lease = nullptr,
+                 std::shared_ptr<detail::ClientObservation> observation = nullptr)
+        : m_stream(std::move(stream)), m_lease(std::move(lease)), m_observation(std::move(observation)),
+          m_method(method), m_request_chunked(request_chunked), m_expect(expect_continue),
+          m_auto_decompress(auto_decompress), m_max_body_bytes(max_body_bytes), m_max_header_bytes(max_header_bytes),
+          m_head_timeout(head_timeout), m_expect_continue_timeout(expect_continue_timeout),
           m_request_deadline(detail::deadline_after(request_timeout)) {}
 
     // The transport-backed stream takes the same decoding/framing settings as
     // the HTTP/1.1 constructor; Client::open_stream fills them from the
     // StreamOptions it negotiated.
     ClientStream(std::shared_ptr<detail::StreamingTransport> transport, Method method, bool auto_decompress = false,
-                 std::size_t max_body_bytes = 0, std::size_t max_header_bytes = 64 * 1024)
-        : m_transport(std::move(transport)), m_method(method), m_auto_decompress(auto_decompress),
-          m_max_body_bytes(max_body_bytes), m_max_header_bytes(max_header_bytes) {}
+                 std::size_t max_body_bytes = 0, std::size_t max_header_bytes = 64 * 1024,
+                 std::shared_ptr<detail::ClientObservation> observation = nullptr)
+        : m_transport(std::move(transport)), m_observation(std::move(observation)), m_method(method),
+          m_auto_decompress(auto_decompress), m_max_body_bytes(max_body_bytes), m_max_header_bytes(max_header_bytes) {}
 
     ~ClientStream() {
+        finish_observation();
         if (m_transport) {
             m_transport->close();
         } else if (m_lease && m_stream) {
@@ -198,7 +204,13 @@ class ClientStream {
 
     capy::task<Error> write(std::string_view data) {
         if (m_transport) {
-            co_return co_await m_transport->write(data);
+            const Error ec = co_await m_transport->write(data);
+            if (ec) {
+                finish_observation(ec);
+            } else if (!data.empty()) {
+                note_request_bytes(data.size());
+            }
+            co_return ec;
         }
         if (m_request_error) {
             co_return m_request_error;
@@ -214,6 +226,7 @@ class ClientStream {
         }
         if (m_expect && !m_continue_done) {
             if (auto ec = co_await await_continue()) {
+                finish_observation(ec);
                 co_return ec;
             }
         }
@@ -226,13 +239,22 @@ class ClientStream {
         const Error ec = co_await write_all(frame);
         if (ec) {
             m_request_error = ec;
+            finish_observation(ec);
+        } else {
+            note_request_bytes(data.size());
         }
         co_return ec;
     }
 
     capy::task<Error> finish() {
         if (m_transport) {
-            co_return co_await m_transport->finish();
+            const Error ec = co_await m_transport->finish();
+            if (ec) {
+                finish_observation(ec);
+            } else if (m_observation) {
+                m_observation->note_wrote_request(Error{});
+            }
+            co_return ec;
         }
         if (m_request_error) {
             co_return m_request_error;
@@ -242,16 +264,21 @@ class ClientStream {
         }
         if (m_expect && !m_continue_done) {
             if (auto ec = co_await await_continue()) {
+                finish_observation(ec);
                 co_return ec;
             }
         }
         const Error ec = co_await write_all("0\r\n\r\n");
         if (ec) {
             m_request_error = ec;
+            finish_observation(ec);
             co_return ec;
         }
         m_request_finished = true;
         m_request_complete = true;
+        if (m_observation) {
+            m_observation->note_wrote_request(Error{});
+        }
         maybe_release_lease();
         co_return Error{};
     }
@@ -260,7 +287,13 @@ class ClientStream {
     //   0\r\n<name>: <value>\r\n...\r\n
     capy::task<Error> finish_trailers(Headers fields) {
         if (m_transport) {
-            co_return co_await m_transport->finish_trailers(std::move(fields));
+            const Error ec = co_await m_transport->finish_trailers(std::move(fields));
+            if (ec) {
+                finish_observation(ec);
+            } else if (m_observation) {
+                m_observation->note_wrote_request(Error{});
+            }
+            co_return ec;
         }
         if (m_request_error) {
             co_return m_request_error;
@@ -270,6 +303,7 @@ class ClientStream {
         }
         if (m_expect && !m_continue_done) {
             if (auto ec = co_await await_continue()) {
+                finish_observation(ec);
                 co_return ec;
             }
         }
@@ -288,10 +322,14 @@ class ClientStream {
         const Error ec = co_await write_all(frame);
         if (ec) {
             m_request_error = ec;
+            finish_observation(ec);
             co_return ec;
         }
         m_request_finished = true;
         m_request_complete = true;
+        if (m_observation) {
+            m_observation->note_wrote_request(Error{});
+        }
         maybe_release_lease();
         co_return Error{};
     }
@@ -452,8 +490,11 @@ class ClientStream {
                 m_continue_done = true;
                 m_request_finished = true;
                 if (auto head_ec = apply_head(head)) {
+                    finish_observation(head_ec);
                     co_return head_ec;
                 }
+                note_head_observation();
+                finish_observation(make_client_error(ClientErrc::expectation_failed));
                 co_return make_client_error(ClientErrc::expectation_failed);
             }
             // Other 1xx (e.g. 103 Early Hints) are informational; keep reading.
@@ -463,11 +504,18 @@ class ClientStream {
     capy::task<Error> read_head() {
         if (m_transport) {
             if (auto ec = co_await m_transport->read_head()) {
+                finish_observation(ec);
                 co_return ec;
             }
             m_head = m_transport->head();
             m_head_read = true;
-            co_return configure_decoder(m_method == Method::Head || m_head.status == 204 || m_head.status == 304);
+            if (const auto ec =
+                    configure_decoder(m_method == Method::Head || m_head.status == 204 || m_head.status == 304)) {
+                finish_observation(ec);
+                co_return ec;
+            }
+            note_head_observation();
+            co_return Error{};
         }
         if (m_head_read) {
             co_return Error{};
@@ -479,12 +527,18 @@ class ClientStream {
         for (;;) {
             auto [ec, head] = co_await read_one_head(ReadErrorPolicy::reset, true, phase_deadline);
             if (ec) {
+                finish_observation(ec);
                 co_return ec;
             }
             // 1xx is informational; the final head follows it. A 100 that the
             // caller explicitly waited for is consumed by await_continue().
             if (head.status >= 200 || head.status == 101) {
-                co_return apply_head(head);
+                if (const auto head_ec = apply_head(head)) {
+                    finish_observation(head_ec);
+                    co_return head_ec;
+                }
+                note_head_observation();
+                co_return Error{};
             }
         }
     }
@@ -501,6 +555,7 @@ class ClientStream {
         }
         auto [ec, chunk] = co_await read_body();
         if (ec) {
+            finish_observation(ec);
             co_return Result<ReadResult>{ec, {}};
         }
         if (chunk.eof) {
@@ -510,18 +565,25 @@ class ClientStream {
             std::string decoded;
             if (const auto decode_ec = decode_chunk(chunk.data, chunk.eof, decoded)) {
                 m_failed = true;
+                finish_observation(decode_ec);
                 co_return Result<ReadResult>{decode_ec, {}};
             }
             chunk.data = std::move(decoded);
         } else if (m_max_body_bytes != 0 && !chunk.data.empty()) {
             if (m_decoded_bytes > m_max_body_bytes || chunk.data.size() > m_max_body_bytes - m_decoded_bytes) {
                 m_failed = true;
-                co_return Result<ReadResult>{make_error_code(std::errc::message_size), {}};
+                const auto size_ec = make_error_code(std::errc::message_size);
+                finish_observation(size_ec);
+                co_return Result<ReadResult>{size_ec, {}};
             }
             m_decoded_bytes += chunk.data.size();
         }
+        if (!chunk.data.empty()) {
+            note_response_bytes(chunk.data.size());
+        }
         if (m_done) {
             maybe_release_lease();
+            finish_observation(Error{}, true);
         }
         if (!chunk.data.empty()) {
             co_return Result<ReadResult>{Error{}, ReadResult::chunk(std::move(chunk.data))};
@@ -580,6 +642,34 @@ class ClientStream {
             }
         }
         return Error{};
+    }
+
+    void note_head_observation() {
+        if (m_observation) {
+            m_observation->note_response_head(m_head.status, m_head.version, m_head.headers);
+        }
+    }
+
+    void note_request_bytes(std::size_t n) {
+        if (m_observation) {
+            m_observation->note_request_body_write(n);
+        }
+    }
+
+    void note_response_bytes(std::size_t n) {
+        if (m_observation) {
+            m_observation->note_response_body_read(n);
+        }
+    }
+
+    void finish_observation(Error ec = {}, bool eof = false) {
+        if (!m_observation) {
+            return;
+        }
+        if (eof) {
+            m_observation->note_eof();
+        }
+        m_observation->finish(ec, false, false, eof);
     }
 
     [[nodiscard]] bool reusable() const noexcept {
@@ -659,6 +749,7 @@ class ClientStream {
     std::optional<capy::any_stream> m_stream;
     std::shared_ptr<detail::StreamingTransport> m_transport;
     std::shared_ptr<detail::H1StreamLease> m_lease;
+    std::shared_ptr<detail::ClientObservation> m_observation;
     Method m_method = Method::Get;
     StreamHead m_head;
     bool m_request_chunked = true;
@@ -697,7 +788,8 @@ template <ByteStream Stream>
 capy::task<Result<std::unique_ptr<ClientStream>>>
 stream_handshake(Stream stream, const ParsedUrl &url, StreamOptions options, std::string_view absolute_target = {},
                  std::string_view proxy_authorization = {}, std::chrono::milliseconds head_timeout = {},
-                 std::shared_ptr<H1StreamLease> lease = nullptr) {
+                 std::shared_ptr<H1StreamLease> lease = nullptr,
+                 std::shared_ptr<ClientObservation> observation = nullptr) {
     std::string request;
     request.reserve(256);
     request += to_string(options.method);
@@ -743,6 +835,9 @@ stream_handshake(Stream stream, const ParsedUrl &url, StreamOptions options, std
     } else if (!co_await cs_write_all(stream, request)) {
         co_return Result<std::unique_ptr<ClientStream>>{make_error_code(std::errc::broken_pipe), nullptr};
     }
+    if (observation) {
+        observation->note_wrote_headers();
+    }
 
     auto body_request_timeout = options.request_timeout;
     if (request_deadline.has_value()) {
@@ -757,7 +852,7 @@ stream_handshake(Stream stream, const ParsedUrl &url, StreamOptions options, std
         Error{}, std::make_unique<ClientStream>(std::move(owned), options.method, true, options.auto_expect_continue,
                                                 options.auto_decompress, options.max_body_bytes,
                                                 options.max_header_bytes, head_timeout, options.expect_continue_timeout,
-                                                body_request_timeout, std::move(lease))};
+                                                body_request_timeout, std::move(lease), std::move(observation))};
 }
 
 } // namespace detail

@@ -3,8 +3,8 @@
 面向参与本工程的 AI / 协作者的工程说明。内容以当前源码、构建脚本和测试为准。
 头文件注释、README 或本文与代码冲突时以代码为准，并顺手修正文档。
 
-- 最后核对：2026-12-12
-- 版本：`0.9.2`（`include/simple_http/core/version.h`）
+- 最后核对：2026-12-22
+- 版本：`0.7.0`（`include/simple_http/core/version.h`）
 
 ---
 
@@ -12,7 +12,7 @@
 
 | 项 | 当前值 |
 |---|---|
-| 版本 | `0.9.2` |
+| 版本 | `0.7.0` |
 | 形态 | 纯头文件；`include/` 下没有 `.cpp` |
 | 入口头 | `#include <simple_http.h>` |
 | 最低标准 | C++23 |
@@ -110,14 +110,16 @@ include/
     middleware/                     每个中间件一个头（access_log/request_id/session/…）
     middleware/detail/              共享 helper（path/chain/context）
     client/                         multipart_stream（客户端流式上传）
-    core/                           协议无关基础设施（limits/url_*/logging/压缩）
-    detail/                         内部实现（会话、h3 客户端、sink、字节队列）
+    core/                           协议无关基础设施（limits/url_*/logging/压缩/observer.h）
+    otel/                           可选 OpenTelemetry 适配：otel.h 薄头、otel_sdk.h、
+                                    otel_impl.h（单 TU 实现；仅此头包含 OTel SDK 头）
+    detail/                         内部实现（会话、h3 客户端、sink、字节队列、observer_runtime/client_observation）
     proto/                          Headers、WebSocket 帧、deflate 等值类型
     engine/h1/  engine/h2/  engine/h3/   解析器与协议引擎
     quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（宏门控）
 test/
   support/ws_test_support.h         测试用 router.ws 兼容包装
-  unit/                             Catch2 单测（681 个 TEST_CASE）
+  unit/                             Catch2 单测（840 个 TEST_CASE）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/…）
   manual/                           手工联网冒烟（真实站点客户端测试，不在 CI）
@@ -130,9 +132,6 @@ test/
 
 `build-*`、`.cache/`、`include.bak/`、`v2ray-cpp/`、`repro/`、`bench/`、`bin/`
 不是公共接口，不要据此写文档或改代码。
-
-`REVIEW_FINDINGS.md` 是审查发现与修复状态的跟踪表。**每修复一项，更新对应行
-的状态、修复记录和文末变更记录。**
 
 ### 2.1 编译开销
 
@@ -212,7 +211,7 @@ engine（h1 / h2 / h3）
   `m_listeners`、`m_runtime` 在 context 销毁期间仍存活（`server.h` 尾部注释）。
 - 异步任务捕获 `shared_ptr` 或 `this` 时，必须保证对象活到任务结束；
   `Server`/`Client` 的拆解顺序由调用方保证。不要在 handler 线程上销毁
-  `Server`（见 `REVIEW_FINDINGS.md` 的 SRV-01）。
+  `Server`。
 - `capy::task` 的 lambda 协程闭包不能短于协程；需要跨挂起时用具名协程或持有
   闭包对象。
 - `capy::any_stream` 按值构造会接管底层流；按指针构造只是引用，被指向的流
@@ -262,6 +261,11 @@ server.stop();
 
 - `Server::start()` 自己启动 worker 线程；没有 `run()`/`join()`。
 - 观测：`port()`、`quic_port()`、`active_connections()`、`active_requests()`。
+- 可选交换观测：`cfg.observer` / `TcpListenerConfig::observer` / `server.observer(...)`
+  （`std::shared_ptr<ServerObserver>`，无 OTel 依赖）；listener 非空时覆盖 `cfg.observer`，
+  为空回退全局；QUIC 使用 `cfg.observer`。回调在连接 executor 上执行，异常被隔离；
+  `on_server_start` 返回 false 跳过该交换。`h1/h2/h3` 会话在构造 `Request` 后把有效
+  observer 写入 request state。
 - 多监听用 `cfg.listeners` 或 `server.listen(TcpListenerConfig{...})`；每个
   listener 可带自己的 `H1Limits`/`H2Limits`/TLS/ALPN/`socket_setup`/
   `listener_setup`。
@@ -272,8 +276,7 @@ server.stop();
   `operation_not_supported`，运行时初始化失败则返回 `io_context` 的错误。
 - HTTP/3：`cfg.quic.enable = true; cfg.quic.port = p; cfg.quic.tls = ...;`
   （仅 `SIMPLE_HTTP_ENABLE_HTTP3`，Linux）。
-- 路由配置应在 `start()` 前完成；启动后修改路由不受支持（见
-  `REVIEW_FINDINGS.md` 的 SRV-02）。
+- 路由配置应在 `start()` 前完成；启动后修改路由不受支持。
 
 ### 4.2 Handler / Middleware / Router
 
@@ -362,6 +365,7 @@ req.method(); method_token(); version(); target(); path(); query();
 req.header("host"); headers(); trailers(); cookie("sid"); peer();
 req.path_param("id"); path_params(); body(); io_context(); stop_token();
 req.cancel(); req.cancelled(); is_websocket(); used_zero_rtt(); app_state<T>();
+req.matched_route(); user_context(); set_user_context(...)
 req.set_target(...); req.set_path(...); req.set_peer(...);
 ```
 
@@ -472,12 +476,13 @@ auto [st_ec, stream] = co_await client.open_stream(url, StreamOptions{});
   `max_header_bytes`、`max_body_bytes`、`tcp_no_delay`、`tcp_keep_alive`、
   `keep_alive`、`max_idle_connections_per_host`、`max_idle_connections`、
   `max_connections_per_host`、`idle_connection_timeout`、`proxy`、`no_proxy`、
-  `resolve`、`quic_max_udp_payload_size`、`h3_enable_zero_rtt`。
+  `resolve`、`quic_max_udp_payload_size`、`h3_enable_zero_rtt`、`observer`。
 - 空闲连接按 `(scheme, authority, proxy)` 分桶，LIFO 取用、独占；超过
   `max_connections_per_host` 时 FIFO 等待。HTTP/2 每个 key 一个持久会话，
   请求在会话上并发开流。`Client` 绑定单个 executor，池与会话不做线程同步。
 - `RequestBuilder`：`header`、`content_type`、`basic_auth`、`bearer_auth`、
-  `body`、`max_body_bytes`、`max_redirects`、`timeout`、`version`、`allow_zero_rtt`、`send`。
+  `body`、`max_body_bytes`、`max_redirects`、`timeout`、`version`、`allow_zero_rtt`、
+  `user_context`、`send`。
 - `send()` 返回 `Result<ClientResponse>`；自动跟随重定向、Cookie、状态码重试、
   自动解压（默认只 gzip）。没有 `.json(...)`。响应头已解析、body 读取失败时
   `ec` 与 `ClientResponse` 同时返回（`status`/`headers` 有效，`body` 可能不完整，
@@ -537,6 +542,100 @@ auto [st_ec, stream] = co_await client.open_stream(url, StreamOptions{});
 - `Client::shutdown()` 关闭池化连接与 h2 会话；调用时 context 应仍在运行。
 - h1 池化连接：请求体写失败时给常驻 reader 100ms 让已到达的响应（如早拒
   413）先完成，再报 `broken_pipe`（对齐 Go `persistConn` 的 response/write 竞争）。
+
+### 4.6.1 观测接口（core/observer.h）
+
+```cpp
+struct ServerObserver {
+    virtual bool wants_body_events() const noexcept;
+    virtual bool on_server_start(ServerExchangeInfo &);          // false = 跳过
+    virtual void on_server_finish(const ServerExchangeInfo &, const ServerExchangeResult &);
+    virtual void on_request_body_read(const ServerExchangeInfo &, std::size_t);
+    virtual void on_response_write(const ServerExchangeInfo &, std::size_t);
+};
+struct ClientObserver {
+    virtual bool wants_body_events() const noexcept;
+    virtual bool on_exchange_start(ClientExchangeInfo &);        // 可改 request_headers；false = 跳过
+    virtual void on_response_head(const ClientExchangeInfo &, int status, const Headers &);
+    virtual void on_exchange_finish(const ClientExchangeInfo &, const ClientExchangeResult &);
+    virtual void on_request_body_write(const ClientExchangeInfo &, std::size_t);
+    virtual void on_response_body_read(const ClientExchangeInfo &, std::size_t);
+};
+```
+
+- `ServerExchangeInfo`：method/token/version/scheme/authority/path/query/target/
+  peer/request_headers/route_pattern/user_context/started；finish 结果含 status、
+  started/upgraded/cancelled、body bytes、read/write error、route_pattern。
+- `ClientExchangeInfo`：method/token/scheme/authority/path_query/version/via_proxy/
+  reused_connection（暂未填充）/redirect_hop/retry_attempt/request_headers（start 时可注入）/
+  user_context；结果含 status/version/error/headers_received/response_eof/cancelled/upgraded/
+  body bytes、finished。
+- `ClientConfig::observer` 接入：缓冲 `send()` 每个 redirect hop 一次 exchange
+  （completion 后 finish；状态重试属同一 hop，`retry_attempt` 更新）；`open_stream` /
+  `open_sse` 在握手前 start，`ClientStream`/`SseStream` 在响应 EOF 或错误时 finish，
+  析构时未收尾则补一次；`open_websocket` 握手成功以 101、`upgraded=true` finish。
+- 缓冲路径的 body 事件（`wants_body_events()==true`）以整块请求/响应体各一次触发；
+  流式路径按 `write` / `read` 的 chunk 触发。回调必须快速、不阻塞、不挂起，在连接/客户端
+  executor 线程执行；抛异常会被核心捕获。
+- 服务端 `on_server_start` 在 router dispatch 前、路径归一化前触发，畸形请求在解析阶段
+  拒绝时不触发；`finish` 在 router dispatch 正常返回或 session fallback 500 后执行一次。
+- 不引入 OTel 宏；OpenTelemetry 适配层实施记录见 `OTEL_IMPLEMENTATION_PLAN.md`。
+
+### 4.6.2 OpenTelemetry 适配（include/simple_http/otel/）
+
+- 纯头文件发布：不增加编译库目标；业务代码包含 `simple_http/otel/otel.h`（无 OTel 头），
+  **一个**应用 `.cpp` 包含 `simple_http/otel/otel_impl.h`（唯一解析 OTel SDK 头的 TU）。
+- `otel_sdk.h` 的 `SdkHandles` 可注入已有 `std::shared_ptr<opentelemetry::trace::TracerProvider>`；
+  不注入时默认 SDK provider 使用丢弃 exporter（仍生成有效 W3C trace context），
+  `OTelOptions::otlp_endpoint` 需要显式定义 `SIMPLE_HTTP_OTEL_OTLP_HTTP=1` 并链接 OTel
+  OTLP HTTP/curl/protobuf 相关库，避免默认把 curl/OpenSSL 版本绑定进库。
+- 对齐 Go 选项：`server_filter` / `client_filter`、`public_endpoint_fn`（新 root + link）、
+  `server_span_name` / `client_span_name`（server 在 start 与 finish 路由确定后两阶段）、
+  `server_attributes` / `client_attributes`、`message_events`（事件名 `read`/`write`）、
+  `server_name` 与 metrics 字段为 Phase 3 预留。
+- 传播：默认 W3C TraceContext + Baggage；`on_exchange_start` 注入/替换配置字段；
+  server context 通过 `info.user_context` 同步到 `Request::user_context()`，业务把它显式传给
+  client options 即可形成 parent-child。
+- 属性：method 标准化/`http.request.method_original`、server `url.path/query/scheme/server.*/
+  client.address/network.*/user_agent.original/http.route/http.response.status_code/body sizes`、
+  client `url.full`（脱敏敏感 query）、`error.type`；server 5xx/invalid Error、4xx Unset；
+  client >=400/error/cancel Error。http 协议省略 `network.protocol.name`（对齐 Go semconv）；
+  server.port 按 Go `requiredHTTPPort` 省略默认端口；method 标准化按 Go（已知方法大小写归一 +
+  original）。
+- Metrics：`OTelOptions` 支持 `server_name`、`server_metric_attributes` /
+  `client_metric_attributes`（Go Labeler）、`enable_server_request_body_size_metrics` /
+  `enable_server_response_body_size_metrics`、`enable_client_active_requests`、
+  `enable_client_request_body_size_metrics`、`record_url_scheme`；
+  `apply_environment_opt_ins()` 对应两个 Go X_* env。默认 duration histograms 使用 Go
+  buckets（ViewRegistry 配置于默认 SDK meter provider）；外部 `SdkHandles::meter_provider`
+  由调用方控制 views。记录名称/单位/属性对齐 Go：server duration/body sizes、client
+  duration/request body size/active_requests（start +1，response head/finish -1）；
+  server 指标 `server.address/port` 只来自 `server_name`；client 指标 server.port 默认端口
+  按有效 authority 推断；client duration 的 `error.type` 状态码优先再 error/cancel。
+- ClientTrace：`ClientObserver` 增加连接阶段回调（`on_get_conn` / `on_got_conn(reused)` /
+  `on_put_idle_conn` / `on_dns_start/done` / `on_connect_start/done` / `on_tls_handshake_start/done` /
+  `on_wrote_headers` / `on_wrote_request` / `on_got_first_response_byte`）；`OTelOptions::client_trace`
+  以 `ClientTraceEvent{phase, reused, error}` 回调暴露，phase 名为 Go httptrace 风格 snake_case。
+  H1 常驻连接读写循环覆盖 wrote_headers/wrote_request/first-byte，dial/TLS 覆盖 DNS/connect/TLS；
+  h1 流式/SSE/WebSocket 握手接入了主要阶段；h2 在 send_header_block 成功后触发 wrote_headers，
+  body END_STREAM/trailers/失败触发 wrote_request，首个响应 HEADERS/DATA 帧触发 first-byte；
+  h3 在 submit_request 成功触发 wrote_headers，body reader EOF/提交失败触发 wrote_request，
+  首个响应 header 回调触发 first-byte，QUIC 建立/握手触发连接/TLS 阶段；均按 Go httptrace
+  语义边界每流触发一次，不做逐帧事件。
+- Logs：`runtime->log_sink()` / `make_log_sink()` 返回 `OtelLogSink`；severity 映射
+  Trace/Debug/Info/Warn/Error/Critical → TRACE/DEBUG/INFO/WARN/ERROR/FATAL；`log.category`、
+  `code.file.path/function.name/line/column`（`log_include_source` 可控）、`LogRecord::attrs`
+  保持 bool/int64/uint64/double/string；`trace_id`/`span_id`/`trace_flags` 属性同时填充 LogRecord
+  的 trace 字段。默认 provider 用有界 `BatchLogRecordProcessor` + 丢弃 exporter（非阻塞），
+  导出通过 `SdkHandles::logger_provider` 注入。`attach_trace_log_fields(req)` 写入请求
+  `LogFields`（应在 access_log 前的中间件调用），`trace_fields(req)` 读取当前 server span 上下文。
+- 测试：`test/otel/test_otel.cpp`（8 cases / 387 assertions，含内存 trace/metric/log exporter
+  注入 provider、Go buckets/opt-in metrics/labeler/env/filters、trace fields 关联；
+  `xmake f --otel=y` 后 `xmake build test_otel`，或 `test/run.sh otel`）。默认 `xmake build`
+  与 `unit` 不拉 OTel。
+- 可选 WebSocket connection span 未实现（默认关闭与 Go otelhttp 对齐）；metrics 的流式/缓冲
+  精确 duration 截止点与 Go RoundTrip 返回有轻微时序差异；ClientTrace 按 Go 语义阶段而非
+  逐帧触发（h2/h3 不产生帧级事件）。
 
 ### 4.7 OpenAPI / 数据 / 其他
 
@@ -668,7 +767,7 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 - QUIC 收发缓冲按 `max_udp_payload_size` 定尺寸；缺
   `quic_transport_parameters` 按 RFC 9001 §8.2 关闭。
 - 0-RTT 在 nghttp3 就绪前有 64 KiB 待处理缓冲；已知会误杀 64–256 KiB 的
-  合法 0-RTT 上传（`REVIEW_FINDINGS.md` H3-01）。
+  合法 0-RTT 上传。
 
 ### 5.4 WebSocket
 
@@ -758,6 +857,8 @@ xmake run test_unit
 - `simple_http` 是 `static` 目标，仅提供 `include/` 与依赖；没有源文件。
 - 测试目标都是 `set_default(false)`；`set_rundir(".")`，TLS 路径相对仓库根。
 - 裸 `xmake build` 只构建库，不构建测试。
+- OTel 适配测试默认不启用：`xmake f --otel=y && xmake build test_otel`；
+  `test/run.sh otel`（full tier）会自动启用并拉取 `opentelemetry-cpp`。
 - `SIMPLE_HTTP_ENABLE_HTTP3` 只加在需要它的目标（`test_unit`、e2e h3_*、
   `fixture_conformance_server`、`diff_server_cpp`、`diff_client_h3`、
   `diff_0rtt_*`）。
@@ -805,13 +906,14 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（681 个 `TEST_CASE`） |
+| `unit` | fast | Catch2 单测（840 个 `TEST_CASE`） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |
 | `server-diff` | full | Go 探针 → C++ server ↔ Go server；含 h2raw/h3raw |
 | `0rtt` | full | C++/quic-go 双向 0-RTT 交叉验证 |
 | `concurrency` | full | 多客户端/多线程/teardown harness |
+| `otel` | full | 可选 OpenTelemetry 适配器测试（`test_otel`；启用 `--otel=y` 并拉取 OTel C++） |
 | `conformance` | full | h2spec / h1spec / h3spec / Autobahn |
 | `stress` | full | h2load / k6 |
 
@@ -911,8 +1013,6 @@ format check、clang-tidy、CMake 构建。
 - 新异步操作必须是 `capy::task`；不要在库内部引入 Asio/token/线程池。
 - 新差异必须登记 `test/diff/known_diffs.json` 并写 RFC 依据。
 - 头文件注释与代码不一致时以代码为准并修正。
-- 修复 `REVIEW_FINDINGS.md` 中的问题时，同步更新该表（状态、修复记录、变更
-  记录）；新发现按 `<模块>-<两位序号>` 追加。
 
 ### 代码风格
 
@@ -1012,7 +1112,6 @@ format check、clang-tidy、CMake 构建。
 - 超时是协作式的：Model A 单线程 executor 上，一个不 `co_await` 的
   CPU-bound handler 会推迟 `DeadlineQueue` 的定时回调；h1 的写 deadline 仍在
   写入口检查，不依赖定时器。
-- 详细的未决审查项与修复状态见 `REVIEW_FINDINGS.md`。
 
 ---
 

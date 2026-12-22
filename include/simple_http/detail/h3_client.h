@@ -27,6 +27,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -165,6 +166,8 @@ struct H3ClientConfig {
     // QUIC handshake/connect budget; 0 disables.
     std::chrono::milliseconds connect_timeout{0};
     std::chrono::milliseconds tls_handshake_timeout{0};
+    // Optional client trace phases (client-trace callbacks on the executor).
+    std::function<void(std::string_view phase, bool reused, Error error)> trace_phase;
 };
 
 struct H3Response {
@@ -559,11 +562,16 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         m_handshake_complete = true;
         m_progress_event.set();
         if (m_conn->alpn_selected() != quic::kHttp3Alpn) {
+            trace("tls_handshake_done", false, make_error_code(std::errc::protocol_error));
+            trace("connect_done", false, make_error_code(std::errc::protocol_error));
             SIMPLE_HTTP_ERROR_LOG("h3 client: peer selected ALPN '{}', not 'h3'", m_conn->alpn_selected());
             fail(make_error_code(std::errc::protocol_error));
             m_conn->close(NGHTTP3_H3_NO_ERROR, "bad alpn");
             return;
         }
+        trace("tls_handshake_done", false, Error{});
+        trace("connect_done", false, Error{});
+        trace("got_conn", false, Error{});
         if (m_completed) {
             return; // an early request was rejected
         }
@@ -593,6 +601,10 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     bool on_headers_begin(std::int64_t stream_id) noexcept override {
         if (stream_id != m_stream_id) {
             return true;
+        }
+        if (!m_trace_first_byte) {
+            m_trace_first_byte = true;
+            trace("got_first_response_byte");
         }
         m_decoded_field_bytes = 0;
         m_status_text.clear();
@@ -752,6 +764,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         vec[0].len = m_request.body.size() - m_body_off;
         m_body_off = m_request.body.size();
         *flags |= NGHTTP3_DATA_FLAG_EOF;
+        trace_wrote_request(Error{});
         return 1;
     }
 
@@ -1002,10 +1015,12 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
 
     Error submit_request() {
         if (h3() == nullptr) {
+            trace("wrote_request", false, make_error_code(std::errc::protocol_error));
             return make_error_code(std::errc::protocol_error);
         }
         const std::optional<std::int64_t> id = m_conn->open_bidi_stream();
         if (!id) {
+            trace("wrote_request", false, make_error_code(std::errc::protocol_error));
             return make_error_code(std::errc::protocol_error);
         }
         m_stream_id = *id;
@@ -1013,6 +1028,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         std::vector<nghttp3_nv> nva;
         std::deque<std::string> owned;
         if (const auto ec = build_headers(nva, owned)) {
+            trace("wrote_request", false, ec);
             return ec;
         }
         nghttp3_data_reader reader{};
@@ -1022,11 +1038,34 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
             reader_ptr = &reader;
         }
         if (nghttp3_conn_submit_request(h3(), m_stream_id, nva.data(), nva.size(), reader_ptr, nullptr) != 0) {
+            trace("wrote_request", false, make_error_code(std::errc::protocol_error));
             return make_error_code(std::errc::protocol_error);
         }
         m_submitted = true;
+        trace("wrote_headers", false, Error{});
+        if (m_request.body.empty()) {
+            trace_wrote_request(Error{});
+        }
         m_conn->flush();
         return {};
+    }
+
+    void trace(std::string_view phase, bool reused = false, Error error = {}) const noexcept {
+        if (!m_config.trace_phase) {
+            return;
+        }
+        try {
+            m_config.trace_phase(phase, reused, error);
+        } catch (...) {
+        }
+    }
+
+    void trace_wrote_request(Error error) noexcept {
+        if (m_trace_wrote_request) {
+            return;
+        }
+        m_trace_wrote_request = true;
+        trace("wrote_request", false, error);
     }
 
     // The nghttp3 connection, or null once it reported a connection-level
@@ -1051,6 +1090,8 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     std::stop_source m_stop;
     nghttp3_conn *m_h3{nullptr};
     bool m_h3_dead{false};
+    bool m_trace_wrote_request{false};
+    bool m_trace_first_byte{false};
     std::int64_t m_stream_id{-1};
     std::size_t m_body_off{0};
     std::array<quic::ByteVec, 8> m_vec{};
@@ -1145,7 +1186,19 @@ inline quic::QuicConnectionConfig make_h3_client_quic_config(const H3ClientConfi
 // One buffered HTTP/3 exchange to `host:port`.
 inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std::string host, std::uint16_t port,
                                                H3Request request, H3ClientConfig config) {
+    const auto trace = [&config](std::string_view phase, bool reused = false, Error error = {}) noexcept {
+        if (!config.trace_phase) {
+            return;
+        }
+        try {
+            config.trace_phase(phase, reused, error);
+        } catch (...) {
+        }
+    };
+    trace("get_conn");
+    trace("dns_start");
     auto [resolve_ec, endpoints] = co_await resolve_endpoints(context, config.resolve, host, port);
+    trace("dns_done", false, resolve_ec);
     if (resolve_ec) {
         co_return Result<H3Response>{resolve_ec, H3Response{}};
     }
@@ -1168,6 +1221,8 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
                                         ? corosio::endpoint(corosio::ip_address(corosio::ipv4_address{}), 0)
                                         : corosio::endpoint(corosio::ip_address(corosio::ipv6_address::any()), 0);
 
+    trace("connect_start");
+    trace("tls_handshake_start");
     std::shared_ptr<QuicUdp> udp;
     try {
         udp = std::make_shared<QuicUdp>(context, local, /*reuse_port=*/false);

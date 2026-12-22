@@ -64,6 +64,8 @@ struct WebSocketOptions {
     // DefaultDialer.HandshakeTimeout; 0 disables. The server side uses
     // H1Limits/H2Limits::websocket_handshake_timeout instead.
     std::chrono::milliseconds handshake_timeout{45000};
+    // Explicit request-scoped context for observers.
+    std::shared_ptr<void> user_context;
 };
 
 struct WebSocketMessage {

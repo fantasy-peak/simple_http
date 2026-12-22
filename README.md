@@ -450,6 +450,61 @@ if (is_client_error(ec, ClientErrc::zero_rtt_rejected)) {
 `Request::used_zero_rtt()` is true only when the header section was delivered
 before the handshake completed; data retransmitted at 1-RTT reports false.
 
+### Observability hooks
+
+The core library has a tiny, optional observer seam with no OpenTelemetry dependency or compile-time switch:
+
+```cpp
+struct MyObserver : simple_http::ServerObserver {
+    bool on_server_start(simple_http::ServerExchangeInfo &) override { return true; }
+    void on_server_finish(const simple_http::ServerExchangeInfo &,
+                          const simple_http::ServerExchangeResult &) override {}
+};
+
+ServerConfig cfg;
+cfg.observer = std::make_shared<MyObserver>();
+// Per-listener override: listener.observer = ...
+```
+
+- `ServerConfig::observer` / `TcpListenerConfig::observer` / `Server::observer(...)`.
+  Callbacks run on the connection executor; owner-thread rules apply.
+- `ClientConfig::observer` reports buffered requests per redirect hop, internal retries,
+  streaming `open_stream` / `open_sse`, and the WebSocket handshake. `RequestOptions`,
+  `StreamOptions`, `SseOptions`, `WebSocketOptions` and `RequestBuilder::user_context(...)`
+  carry an explicit `std::shared_ptr<void>` context; `Request::user_context()` is the server
+  equivalent. `Request::matched_route()` exposes the normalized route template.
+- `wants_body_events() == false` keeps body hooks dormant; byte counters are still recorded.
+  Returning `false` from `on_server_start` / `on_exchange_start` skips instrumentation for
+  that exchange. Observer callbacks are isolated from exceptions.
+- Optional `OpenTelemetry` adapter (header-only, single-TU implementation):
+  - `include/simple_http/otel/otel.h` is a thin options/factory header with no OTel includes;
+    business code can include it freely.
+  - Include `include/simple_http/otel/otel_impl.h` in exactly one application `.cpp`, and link
+    the OpenTelemetry C++ SDK yourself. `otel_sdk.h` accepts an existing `TracerProvider`
+    via `SdkHandles` (recommended when the application already owns an exporter/resource).
+  - Built-in traces cover W3C TraceContext/Baggage propagation, route naming, filters,
+    public-endpoint root+link, status/error mapping, body byte attributes and message events.
+  - Metrics follow Go `otelhttp`: `http.server.request.duration` and
+    `http.client.request.duration` by default, plus independently opt-in server request/response
+    body sizes, client request body size, client active requests and `url.scheme` metric
+    attributes. `apply_environment_opt_ins()` mirrors `OTEL_GO_X_HTTP_METRICS_OPTIN` /
+    `OTEL_GO_X_HTTP_METRIC_ATTRIBUTES_OPTIN`. Supply a `MeterProvider` through `SdkHandles` to
+    export metrics (the adapter configures the Go duration buckets for its own default SDK
+    meter provider; external providers control their own views).
+  - Client trace: `OTelOptions::client_trace(info, ClientTraceEvent)` reports connection
+    phases (`get_conn`, `got_conn`, `put_idle_conn`, `dns_start/done`, `connect_start/done`,
+    `tls_handshake_start/done`, `wrote_headers`, `wrote_request`, `got_first_response_byte`)
+    on the client executor, mirroring Go `WithClientTrace`.
+  - Logs bridge: `runtime->log_sink()` / `make_log_sink()` returns a `LogSink` backed by an
+    OTel `LoggerProvider` (inject one through `SdkHandles::logger_provider`; the default provider
+    uses a bounded `BatchLogRecordProcessor` that discards records). `attach_trace_log_fields(req)`
+    adds `trace_id`/`span_id`/`trace_flags` to the request `LogFields` for `access_log` and
+    `OtelLogSink` mapping; `trace_fields(req)` exposes the same values directly.
+  - OTLP/HTTP export is opt-in via `SIMPLE_HTTP_OTEL_OTLP_HTTP=1` plus the OTel OTLP HTTP
+    exporter libraries; otherwise pass providers through `otel_sdk.h`.
+  - The core umbrella headers never include OTel and default builds do not depend on it.
+    See `OTEL_IMPLEMENTATION_PLAN.md` for the phase status.
+
 ## Protocol support
 
 | Feature | Server | Client |
@@ -502,7 +557,7 @@ target_link_libraries(app PRIVATE simple_http::simple_http)
 `test/run.sh` is the only entry point:
 
 ```sh
-test/run.sh fast        # Catch2 unit suite (509 cases, 59,509 assertions)
+test/run.sh fast        # Catch2 unit suite (840 cases, 60,897 assertions)
 test/run.sh standard    # unit + end-to-end + OpenAPI
 test/run.sh full        # + differential, 0-RTT, conformance, stress
 test/run.sh list
@@ -512,7 +567,7 @@ test/run.sh unit '[h2]'
 
 | Suite | Covers |
 |---|---|
-| `unit` | Catch2 logic suite (509 cases, 59,509 assertions) |
+| `unit` | Catch2 logic suite (840 cases, 60,897 assertions) |
 | `e2e` | HTTP/1, h2, WebSocket, TLS, client, h3, proxy, static, helpers |
 | `openapi` | OAS 3.1 document/route contract and Swagger UI |
 | `client-diff` / `server-diff` | Differential tests against Go `net/http` and a Go reference server |
@@ -558,8 +613,6 @@ Version `0.7.0`, pre-1.0: the API may still change. Known limitations include:
   corosio's asynchronous file backend; startup-time CA/certificate reads stay
   synchronous.
 - CMake is not exercised by CI.
-- Outstanding review findings and their fix status are tracked in
-  [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md).
 
 ## Documentation
 
@@ -567,7 +620,6 @@ Version `0.7.0`, pre-1.0: the API may still change. Known limitations include:
   reference and invariants for contributors.
 - [test/README.md](test/README.md) — test suites, differential harness and
   external tools.
-- [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md) — code review findings and status.
 
 ## License
 

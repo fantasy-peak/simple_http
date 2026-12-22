@@ -90,6 +90,7 @@ SUITES = (
           "python", "diff/0rtt/run.py", tools=("go",)),
     Suite("concurrency", "full", ("test_sanitizer_concurrency",), "binary",
           "test_sanitizer_concurrency", timeout=300),
+    Suite("otel", "full", ("test_otel",), "binary", "test_otel", timeout=300),
     Suite("conformance", "full", ("fixture_conformance_server",), "bash",
           "external/conformance/run.sh",
           tools=("h2spec", "h3spec-linux-x86_64", "docker", "curl"), timeout=1800),
@@ -143,6 +144,11 @@ def build_targets(targets: tuple[str, ...], jobs: int, build_parallel: int,
         result = subprocess.run(command, cwd=str(ROOT), capture_output=True, text=True)
         record(command, result)
         return result.returncode == 0
+
+    # The OpenTelemetry adapter is header-only but its optional test target
+    # requires the OTel C++ package; enable it only when that target is selected.
+    if "test_otel" in targets and not run(["xmake", "f", "-y", "--otel=y"]):
+        return False
 
     # The static library and the multi-TU unit binary are shared dependencies;
     # build them first so the per-target jobs below cannot race on them.

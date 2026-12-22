@@ -45,6 +45,8 @@ struct SseOptions {
     std::chrono::milliseconds request_timeout{0};
     // See StreamOptions::version.
     std::optional<HttpVersionPolicy> version{};
+    // Explicit request-scoped context for observers.
+    std::shared_ptr<void> user_context;
 };
 
 class SseParser {
@@ -209,21 +211,25 @@ class SseStream {
 
     SseStream(capy::any_stream stream, Mode mode, std::uint64_t length, int status, Headers headers,
               std::string initial, std::chrono::milliseconds request_timeout = {},
-              std::shared_ptr<detail::H1StreamLease> lease = nullptr, bool response_keep_alive = true)
-        : m_stream(std::move(stream)), m_lease(std::move(lease)), m_status(status), m_headers(std::move(headers)),
-          m_request_deadline(detail::deadline_after(request_timeout)), m_self_delimited(mode != Mode::eof),
-          m_response_keep_alive(response_keep_alive) {
+              std::shared_ptr<detail::H1StreamLease> lease = nullptr, bool response_keep_alive = true,
+              std::shared_ptr<detail::ClientObservation> observation = nullptr)
+        : m_stream(std::move(stream)), m_lease(std::move(lease)), m_observation(std::move(observation)),
+          m_status(status), m_headers(std::move(headers)), m_request_deadline(detail::deadline_after(request_timeout)),
+          m_self_delimited(mode != Mode::eof), m_response_keep_alive(response_keep_alive) {
         m_body.configure(mode, length, std::move(initial));
     }
 
     // HTTP/2: a dedicated stream whose DATA frames supply the body. The head
     // must already be read; status/headers come from it.
-    SseStream(std::shared_ptr<detail::StreamingTransport> transport, int status, Headers headers)
-        : m_transport(std::move(transport)), m_status(status), m_headers(std::move(headers)) {
+    SseStream(std::shared_ptr<detail::StreamingTransport> transport, int status, Headers headers,
+              std::shared_ptr<detail::ClientObservation> observation = nullptr)
+        : m_transport(std::move(transport)), m_observation(std::move(observation)), m_status(status),
+          m_headers(std::move(headers)) {
         m_body.configure(Mode::eof, 0);
     }
 
     ~SseStream() {
+        finish_observation();
         if (m_transport) {
             m_transport->close();
         } else if (m_lease && m_stream) {
@@ -313,10 +319,15 @@ class SseStream {
             if (ec) {
                 m_error = ec;
                 m_done = true;
+                finish_observation(ec);
                 co_return Result<BodyChunk>{ec, {}};
+            }
+            if (!result.data.empty()) {
+                note_response_bytes(result.data.size());
             }
             if (result.eof) {
                 m_done = true;
+                finish_observation(Error{}, true);
             }
             co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(result.data), result.eof}};
         }
@@ -328,17 +339,41 @@ class SseStream {
             m_done = true;
             if (ec) {
                 m_error = ec;
+                finish_observation(ec);
             } else {
+                if (!chunk.data.empty()) {
+                    note_response_bytes(chunk.data.size());
+                }
                 m_completed = true;
+                finish_observation(Error{}, true);
                 maybe_release_lease();
             }
+        } else if (!chunk.data.empty()) {
+            note_response_bytes(chunk.data.size());
         }
         co_return Result<BodyChunk>{ec, std::move(chunk)};
+    }
+
+    void note_response_bytes(std::size_t n) {
+        if (m_observation) {
+            m_observation->note_response_body_read(n);
+        }
+    }
+
+    void finish_observation(Error ec = {}, bool eof = false) {
+        if (!m_observation) {
+            return;
+        }
+        if (eof) {
+            m_observation->note_eof();
+        }
+        m_observation->finish(ec, false, false, eof);
     }
 
     std::optional<capy::any_stream> m_stream;
     std::shared_ptr<detail::StreamingTransport> m_transport;
     std::shared_ptr<detail::H1StreamLease> m_lease;
+    std::shared_ptr<detail::ClientObservation> m_observation;
     detail::H1BodyReader m_body;
     int m_status = 0;
     Headers m_headers;
