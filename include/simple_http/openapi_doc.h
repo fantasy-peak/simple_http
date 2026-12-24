@@ -15,6 +15,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -24,6 +25,7 @@
 
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/http_status.h" // reason_phrase for the default response descriptions
+#include "simple_http/core/json_escape.h"
 
 namespace simple_http {
 namespace openapi {
@@ -143,6 +145,10 @@ class JsonOut {
     }
     void number(double v) {
         value_();
+        if (!std::isfinite(v)) {
+            m_out += "null"; // JSON has no inf/nan tokens
+            return;
+        }
         constexpr std::size_t buffer_size{64};
         std::array<char, buffer_size> buffer{};
         const auto [end, ec] = std::to_chars(buffer.begin(), buffer.end(), v);
@@ -191,19 +197,7 @@ class JsonOut {
     }
     void quote(std::string_view s) {
         m_out += '"';
-        for (char c : s) {
-            if (c == '"' || c == '\\') {
-                m_out += '\\';
-                m_out += c;
-            } else if (static_cast<unsigned char>(c) < 0x20) {
-                static constexpr char hex[] = "0123456789abcdef";
-                m_out += "\\u00";
-                m_out += hex[(c >> 4) & 0xF];
-                m_out += hex[c & 0xF];
-            } else {
-                m_out += c;
-            }
-        }
+        simple_http::detail::json_escape_into(m_out, s);
         m_out += '"';
     }
     std::string m_out;
@@ -238,7 +232,22 @@ class OpenApiSpec {
                        std::string request_schema, std::string response_schema, std::vector<Param> params = {},
                        std::vector<Response> extras = {}, std::string request_schema_name = {},
                        std::string response_schema_name = {}) {
-        auto &ops = m_paths[std::move(path)];
+        // Catch-all route syntax `{*name}` maps to OAS template `{name}` so the
+        // path expression and the declared path parameter agree.
+        std::string normalized_path;
+        normalized_path.reserve(path.size());
+        for (std::size_t i = 0; i < path.size();) {
+            if (i + 1 < path.size() && path[i] == '{' && path[i + 1] == '*') {
+                normalized_path += '{';
+                i += 2;
+                while (i < path.size() && path[i] != '}') {
+                    normalized_path += path[i++];
+                }
+            } else {
+                normalized_path += path[i++];
+            }
+        }
+        auto &ops = m_paths[std::move(normalized_path)];
         ops.push_back(Operation{methods, std::move(info), std::move(request_schema), std::move(response_schema),
                                 std::move(params), std::move(extras), std::move(request_schema_name),
                                 std::move(response_schema_name)});
@@ -366,21 +375,34 @@ class OpenApiSpec {
         }
         j.key("paths");
         j.begin_object();
+        std::vector<std::string> used_operation_ids;
         for (const auto &[path, ops] : m_paths) {
+            bool has_renderable = false;
+            for (const auto &op : ops) {
+                for (const Method candidate : op.methods) {
+                    if (candidate != Method::Connect && !method_name_lower(candidate).empty()) {
+                        has_renderable = true;
+                    }
+                }
+            }
+            if (!has_renderable) {
+                continue;
+            }
             j.key(path);
             j.begin_object();
             std::vector<std::string_view> emitted_methods;
             for (const auto &op : ops) {
-                // A descriptor attached to several methods is one operation
-                // shape; give each an operationId suffix so the document-wide
-                // uniqueness requirement holds. Method::Connect (h2 extended
-                // CONNECT/WebSocket) is not a valid OAS path-item key.
-                std::size_t renderable_methods = 0;
+                // Count unique renderable method names: Get and Get0RTT share
+                // one "get" operation, so they must not trigger a suffix.
+                std::vector<std::string_view> unique_methods;
                 for (const Method candidate : op.methods) {
-                    if (candidate != Method::Connect && !method_name_lower(candidate).empty()) {
-                        ++renderable_methods;
+                    const std::string_view name = method_name_lower(candidate);
+                    if (candidate != Method::Connect && !name.empty() &&
+                        std::find(unique_methods.begin(), unique_methods.end(), name) == unique_methods.end()) {
+                        unique_methods.push_back(name);
                     }
                 }
+                const std::size_t renderable_methods = unique_methods.size();
                 for (Method m : op.methods) {
                     const std::string_view method = method_name_lower(m);
                     if (method.empty() || m == Method::Connect) {
@@ -407,12 +429,20 @@ class OpenApiSpec {
                         j.str(op.info.description);
                     }
                     if (!op.info.operation_id.empty()) {
-                        j.key("operationId");
+                        std::string id = op.info.operation_id;
                         if (renderable_methods > 1) {
-                            j.str(op.info.operation_id + "_" + std::string(method));
-                        } else {
-                            j.str(op.info.operation_id);
+                            id += "_";
+                            id += method;
                         }
+                        const std::string base = id;
+                        for (std::size_t n = 2; std::find(used_operation_ids.begin(), used_operation_ids.end(), id) !=
+                                                used_operation_ids.end();
+                             ++n) {
+                            id = base + "_" + std::to_string(n);
+                        }
+                        used_operation_ids.push_back(id);
+                        j.key("operationId");
+                        j.str(id);
                     }
                     if (op.info.deprecated) {
                         j.key("deprecated");
@@ -653,7 +683,15 @@ inline void record_operation(OpenApiSpec &spec, const Operation &op, const std::
 // Escape a value spliced into a <script> string literal.
 inline std::string js_escape(std::string_view text) {
     std::string out;
-    for (const char c : text) {
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (i + 2 < text.size() && static_cast<unsigned char>(text[i]) == 0xE2 &&
+            static_cast<unsigned char>(text[i + 1]) == 0x80 &&
+            (static_cast<unsigned char>(text[i + 2]) == 0xA8 || static_cast<unsigned char>(text[i + 2]) == 0xA9)) {
+            out += static_cast<unsigned char>(text[i + 2]) == 0xA8 ? "\\u2028" : "\\u2029";
+            i += 2;
+            continue;
+        }
         switch (c) {
         case '\\':
             out += "\\\\";

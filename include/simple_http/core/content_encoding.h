@@ -467,6 +467,12 @@ class BrotliDecoderImpl final : public ContentDecoder {
         if (!m_st || m_failed) {
             return {};
         }
+        if (m_stream_end) {
+            if (!data.empty()) {
+                m_failed = true; // trailing bytes after a complete Brotli stream
+            }
+            return {};
+        }
         std::size_t avail_in = data.size();
         const std::uint8_t *next_in = reinterpret_cast<const std::uint8_t *>(data.data());
         std::string out;
@@ -487,6 +493,9 @@ class BrotliDecoderImpl final : public ContentDecoder {
             out.append(reinterpret_cast<const char *>(buf.data()), produced);
             if (rc == BROTLI_DECODER_RESULT_SUCCESS) {
                 m_stream_end = true;
+                if (avail_in != 0) {
+                    m_failed = true; // trailing garbage in the same buffer
+                }
                 break;
             }
             if (rc == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT) {
@@ -522,9 +531,10 @@ class BrotliDecoderImpl final : public ContentDecoder {
 [[nodiscard]] inline std::unique_ptr<ContentEncoder> make_encoder(std::string_view encoding,
                                                                   const CompressionConfig &config) {
     std::unique_ptr<ContentEncoder> encoder;
-    if (encoding == kEncodingGzip) {
+    const ContentCoding coding = parse_content_coding(encoding);
+    if (coding == ContentCoding::Gzip) {
         encoder = std::make_unique<detail::GzipEncoder>(config.gzip_level);
-    } else if (encoding == kEncodingBrotli) {
+    } else if (coding == ContentCoding::Brotli) {
         encoder = std::make_unique<detail::BrotliEncoderImpl>(config.brotli_quality);
     } else {
         return nullptr;
@@ -540,13 +550,14 @@ class BrotliDecoderImpl final : public ContentDecoder {
 // Returns nullptr when `encoding` is unknown or is `identity` - the caller then
 // leaves the body alone.
 [[nodiscard]] inline std::unique_ptr<ContentDecoder> make_decoder(std::string_view encoding) {
-    if (encoding == kEncodingGzip) {
+    switch (parse_content_coding(encoding)) {
+    case ContentCoding::Gzip:
         return std::make_unique<detail::GzipDecoder>();
-    }
-    if (encoding == kEncodingBrotli) {
+    case ContentCoding::Brotli:
         return std::make_unique<detail::BrotliDecoderImpl>();
+    default:
+        return nullptr;
     }
-    return nullptr;
 }
 
 // Compresses a whole buffer with one call. Falls back to a copy when the

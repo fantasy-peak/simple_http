@@ -39,6 +39,27 @@ class CompressingSink final : public ResponseSink {
         : m_inner(inner), m_config(std::move(config)), m_encoding(std::move(encoding)),
           m_require_encoding(require_encoding) {}
 
+    [[nodiscard]] static bool response_eligible(int status_code, const Headers &headers,
+                                                const CompressionConfig &config) {
+        if (status_code == status::no_content || status_code == status::not_modified ||
+            status_code == status::partial_content) {
+            return false;
+        }
+        if (headers.contains(field::content_encoding) || headers.contains(field::content_range)) {
+            return false;
+        }
+        if (config.respect_no_transform) {
+            if (headers.any_value(field::cache_control,
+                                  [](std::string_view value) { return value_has_token(value, "no-transform"); })) {
+                return false;
+            }
+        }
+        const auto content_type = headers.get(field::content_type);
+        return content_type.has_value() && is_compressible_type(*content_type, config);
+    }
+
+    static void add_vary_header(Headers &headers) { merge_vary(headers); }
+
     capy::task<Error> send_head(int status, Headers headers, std::optional<std::size_t> content_length, bool bodyless,
                                 const Headers &trailers) override {
         if (bodyless) {
@@ -51,6 +72,22 @@ class CompressingSink final : public ResponseSink {
             if (eligible(status, headers)) {
                 if (!content_length.has_value()) {
                     streamed_compress = m_config.compress_streamed || m_require_encoding;
+                } else if (m_require_encoding && *content_length == 0 &&
+                           !(m_config.max_buffer_bytes != 0 && *content_length > m_config.max_buffer_bytes)) {
+                    // GET's buffered path compresses an empty required-encoding
+                    // body; compute the same compressed empty stream length for
+                    // HEAD so Content-Encoding/Content-Length match GET.
+                    if (auto encoder = make_encoder(m_encoding, m_config)) {
+                        std::string packed = encoder->write({});
+                        packed += encoder->finish();
+                        if (encoder->ok()) {
+                            m_mode = Mode::Passthrough;
+                            decorate(headers);
+                            co_return co_await m_inner.send_head(status, std::move(headers), packed.size(), bodyless,
+                                                                 trailers);
+                        }
+                    }
+                    streamed_compress = false;
                 } else {
                     streamed_compress =
                         (m_config.max_buffer_bytes != 0 && *content_length > m_config.max_buffer_bytes) &&
@@ -215,6 +252,16 @@ class CompressingSink final : public ResponseSink {
     }
 
     capy::task<Error> flush() override {
+        if (m_mode == Mode::Buffering) {
+            // A fixed-length response has not emitted its head yet. Flush the
+            // held representation now so flush-then-hijack does not discard it.
+            const Error ec = co_await finish_buffered({}, m_trailers);
+            if (!ec) {
+                m_mode = Mode::Passthrough;
+                m_buffer.clear();
+            }
+            co_return ec;
+        }
         if (m_mode == Mode::Compressing && m_encoder) {
             if (!m_encoder->ok()) {
                 co_return make_error_code(std::errc::io_error);
@@ -244,6 +291,14 @@ class CompressingSink final : public ResponseSink {
     }
     [[nodiscard]] bool keep_alive() const noexcept override { return m_inner.keep_alive(); }
     void close_after() noexcept override { m_inner.close_after(); }
+    capy::task<Error> abort() override {
+        m_buffer.clear();
+        m_mode = Mode::Passthrough;
+        co_return co_await m_inner.abort();
+    }
+    capy::task<Error> send_informational(int status, Headers headers) override {
+        co_return co_await m_inner.send_informational(status, std::move(headers));
+    }
     [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_inner.upgrade_capability(); }
     Error set_read_deadline(Deadline deadline) override { return m_inner.set_read_deadline(deadline); }
     Error set_write_deadline(Deadline deadline) override { return m_inner.set_write_deadline(deadline); }
@@ -252,21 +307,7 @@ class CompressingSink final : public ResponseSink {
     enum class Mode { Passthrough, Buffering, Compressing };
 
     bool eligible(int status_code, const Headers &headers) const {
-        if (status_code == status::no_content || status_code == status::not_modified ||
-            status_code == status::partial_content) {
-            return false;
-        }
-        if (headers.contains(field::content_encoding) || headers.contains(field::content_range)) {
-            return false;
-        }
-        if (m_config.respect_no_transform) {
-            const auto cache_control = headers.get(field::cache_control);
-            if (cache_control && value_has_token(*cache_control, "no-transform")) {
-                return false;
-            }
-        }
-        const auto content_type = headers.get(field::content_type);
-        return content_type.has_value() && is_compressible_type(*content_type, m_config);
+        return response_eligible(status_code, headers, m_config);
     }
 
     capy::task<Error> finish_buffered(std::string_view last, Headers trailers) {

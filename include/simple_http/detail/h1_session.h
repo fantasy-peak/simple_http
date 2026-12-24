@@ -340,7 +340,13 @@ template <ByteStream Stream> struct H1DeadlineState {
     Deadline write;
     Deadline write_byte_deadline;
     H1Timer<Stream> *timer = nullptr;
+    // Used only in the no-timer fallback so a past deadline cancels a parked
+    // operation of the matching direction, not an unrelated transfer.
+    bool read_parked = false;
+    bool write_parked = false;
 };
+
+enum class H1PreDrainOutcome { KeepAlive, Close, TooLarge };
 
 template <ByteStream Stream> class H1Sink final : public ResponseSink {
   public:
@@ -350,7 +356,7 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
     H1Sink(Stream &stream, Version version, bool head_request, bool keep_alive,
            std::function<bool()> body_keep_alive = {}, std::stop_token cancelled = {}, std::string alt_svc = {},
            H1DeadlineState<Stream> *deadlines = nullptr, std::chrono::milliseconds write_byte_timeout = {},
-           std::function<capy::task<bool>()> pre_drain = {}, std::string *head_buffer = nullptr) noexcept
+           std::function<capy::task<H1PreDrainOutcome>()> pre_drain = {}, std::string *head_buffer = nullptr) noexcept
         : m_stream(stream), m_version(version), m_head_request(head_request), m_keep_alive(keep_alive),
           m_body_keep_alive(std::move(body_keep_alive)), m_cancelled(std::move(cancelled)),
           m_alt_svc(std::move(alt_svc)), m_deadlines(deadlines), m_write_byte_timeout(write_byte_timeout),
@@ -363,6 +369,13 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
         }
         if (m_write_error) {
             co_return m_write_error;
+        }
+        const bool close_requested = !m_keep_alive || headers.any_value(field::connection, [](std::string_view value) {
+            return value_has_token(value, "close");
+        });
+        const H1PreDrainOutcome pre = co_await maybe_pre_drain(close_requested);
+        if (pre == H1PreDrainOutcome::TooLarge) {
+            co_return co_await send_too_large();
         }
         co_return co_await write_all(build_head(status_code, std::move(headers), content_length, bodyless, trailers));
     }
@@ -379,12 +392,12 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
         if (m_write_error) {
             co_return m_write_error;
         }
-        // A chunked request body has no declared length: drain it before the
-        // head goes out so `Connection: close` can be sent when it exceeds the
-        // post-handler tolerance (Go's maxPostHandlerReadBytes). Streaming
-        // responses use send_head() directly and keep the old timing.
-        if (m_keep_alive && m_pre_drain) {
-            m_keep_alive = co_await m_pre_drain();
+        const bool close_requested = !m_keep_alive || headers.any_value(field::connection, [](std::string_view value) {
+            return value_has_token(value, "close");
+        });
+        const H1PreDrainOutcome pre = co_await maybe_pre_drain(close_requested);
+        if (pre == H1PreDrainOutcome::TooLarge) {
+            co_return co_await send_too_large();
         }
         if (!content_length.has_value()) {
             if (auto ec = co_await send_head(status_code, std::move(headers), content_length, bodyless, trailers)) {
@@ -404,11 +417,56 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
     }
 
   private:
+    // Drain the unread request body before the response head goes out so the
+    // head can advertise `Connection: close`, matching Go's WriteHeader
+    // maxPostHandlerReadBytes behavior for fixed and chunked bodies, streaming
+    // and one-shot responses alike.
+    capy::task<H1PreDrainOutcome> maybe_pre_drain(bool close_requested = false) {
+        if (m_pre_drained) {
+            co_return m_pre_drain_outcome;
+        }
+        m_pre_drained = true;
+        if (close_requested) {
+            // The response is already closing the connection; do not block the
+            // head waiting for a request body the peer may never finish sending.
+            m_keep_alive = false;
+            m_pre_drain_outcome = H1PreDrainOutcome::Close;
+            co_return m_pre_drain_outcome;
+        }
+        if (m_keep_alive && m_pre_drain) {
+            m_pre_drain_outcome = co_await m_pre_drain();
+            if (m_pre_drain_outcome != H1PreDrainOutcome::KeepAlive) {
+                m_keep_alive = false;
+            }
+        }
+        co_return m_pre_drain_outcome;
+    }
+
+    // Replaces a response with a complete 413 message when draining the
+    // request body proved it exceeded max_body_bytes before the head went out.
+    capy::task<Error> send_too_large() {
+        static constexpr std::string_view body = "payload too large\n";
+        Headers headers;
+        headers.add_lower(field::content_type, "text/plain; charset=utf-8");
+        m_keep_alive = false;
+        std::string &out =
+            build_head(status::payload_too_large, std::move(headers), body.size(), m_head_request, Headers{});
+        m_bodyless = true; // ignore any later handler writes after the 413
+        if (m_head_request) {
+            co_return co_await write_all(out);
+        }
+        co_return co_await write_all(capy::const_buffer(out.data(), out.size()),
+                                     capy::const_buffer(body.data(), body.size()));
+    }
+
     // Builds the response head. Kept separate so the one-shot path can append
     // the body before the single write.
     std::string &build_head(int status_code, Headers headers, std::optional<std::size_t> content_length, bool bodyless,
                             const Headers &trailers) {
         m_bodyless = bodyless;
+        m_chunked = false;
+        m_declared_length.reset();
+        m_body_written = 0;
         // Decide reuse before the head goes out: an unread fixed body at or over
         // the drain limit is not drained (Go's maxPostHandlerReadBytes), so the
         // connection must already say close.
@@ -455,6 +513,7 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
                 append_header(out, field::content_length, std::to_string(*content_length));
             }
         } else if (content_length.has_value()) {
+            m_declared_length = content_length;
             append_header(out, field::content_length, std::to_string(*content_length));
         } else if (m_version == Version::Http11) {
             append_header(out, field::transfer_encoding, "chunked");
@@ -517,6 +576,12 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
             co_return Error{};
         }
         if (!m_chunked) {
+            if (m_declared_length.has_value()) {
+                if (m_body_written > *m_declared_length || data.size() > *m_declared_length - m_body_written) {
+                    co_return note_write_failure(make_error_code(std::errc::message_size));
+                }
+                m_body_written += data.size();
+            }
             co_return co_await write_all(data);
         }
         if (data.empty()) {
@@ -554,7 +619,15 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
             co_return co_await write_all(end);
         }
         if (!last.empty()) {
-            co_return co_await write_all(last);
+            if (const auto ec = co_await write_body(last)) {
+                co_return ec;
+            }
+        }
+        if (!m_bodyless && m_declared_length.has_value() && m_body_written < *m_declared_length) {
+            // Sending fewer bytes than advertised would desynchronise the next
+            // response on a keep-alive connection.
+            m_keep_alive = false;
+            co_return make_error_code(std::errc::message_size);
         }
         co_return Error{};
     }
@@ -564,6 +637,42 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
     [[nodiscard]] bool head_request() const noexcept override { return m_head_request; }
     [[nodiscard]] bool keep_alive() const noexcept override { return m_keep_alive; }
     void close_after() noexcept override { m_keep_alive = false; }
+    capy::task<Error> abort() override {
+        if (!m_write_error) {
+            m_write_error = make_error_code(std::errc::operation_canceled);
+        }
+        m_keep_alive = false;
+        if constexpr (requires { m_stream.cancel(); }) {
+            m_stream.cancel();
+        }
+        co_return Error{};
+    }
+    capy::task<Error> send_informational(int status_code, Headers headers) override {
+        if (m_cancelled.stop_requested()) {
+            co_return make_error_code(std::errc::operation_canceled);
+        }
+        if (m_write_error) {
+            co_return m_write_error;
+        }
+        if (m_version == Version::Http1) {
+            co_return make_error_code(std::errc::operation_not_supported);
+        }
+        std::string out;
+        out.reserve(96 + headers.size() * 40);
+        out += "HTTP/1.1 ";
+        out += std::to_string(status_code);
+        out += ' ';
+        out += reason_phrase(status_code);
+        out += "\r\n";
+        for (const auto &[name, value] : headers.fields()) {
+            if (is_hop_by_hop_field(name) || !is_http_token(name) || contains_invalid_field_value(value)) {
+                continue;
+            }
+            append_header(out, name, value);
+        }
+        out += "\r\n";
+        co_return co_await write_all(out);
+    }
     void set_upgrade_capability(UpgradeCapability *capability) noexcept { m_upgrade = capability; }
     [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_upgrade; }
 
@@ -593,7 +702,7 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
             if (m_deadlines->timer->read_parked()) {
                 m_deadlines->timer->update_read_deadline(deadline);
             }
-        } else {
+        } else if (m_deadlines->read_parked) {
             cancel_transport_if_expired(deadline);
         }
         return Error{};
@@ -607,7 +716,7 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
             if (m_deadlines->timer->write_parked()) {
                 m_deadlines->timer->update_write_deadline(earliest(deadline, m_deadlines->write_byte_deadline));
             }
-        } else {
+        } else if (m_deadlines->write_parked) {
             cancel_transport_if_expired(deadline);
         }
         return Error{};
@@ -674,12 +783,21 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
         if (timer == nullptr) {
             const Deadline deadline = write_deadline();
             if (!deadline.has_value()) {
-                co_return co_await m_stream.write_some(buffers);
+                if (m_deadlines != nullptr)
+                    m_deadlines->write_parked = true;
+                auto [ec, written] = co_await m_stream.write_some(buffers);
+                if (m_deadlines != nullptr)
+                    m_deadlines->write_parked = false;
+                co_return std::tuple<Error, std::size_t>{ec, written};
             }
             if (expired(deadline)) {
                 co_return std::tuple<Error, std::size_t>{make_error_code(std::errc::timed_out), 0};
             }
+            if (m_deadlines != nullptr)
+                m_deadlines->write_parked = true;
             auto [ec, written] = co_await corosio::timeout(m_stream.write_some(buffers), *deadline);
+            if (m_deadlines != nullptr)
+                m_deadlines->write_parked = false;
             if (ec == capy::cond::timeout) {
                 co_return std::tuple<Error, std::size_t>{make_error_code(std::errc::timed_out), 0};
             }
@@ -737,7 +855,11 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
     std::string m_alt_svc;
     H1DeadlineState<Stream> *m_deadlines;
     std::chrono::milliseconds m_write_byte_timeout;
-    std::function<capy::task<bool>()> m_pre_drain;
+    std::function<capy::task<H1PreDrainOutcome>()> m_pre_drain;
+    H1PreDrainOutcome m_pre_drain_outcome = H1PreDrainOutcome::KeepAlive;
+    bool m_pre_drained = false;
+    std::optional<std::size_t> m_declared_length;
+    std::size_t m_body_written = 0;
     UpgradeCapability *m_upgrade = nullptr;
     std::string *m_head_buffer = nullptr;
     bool m_bodyless = false;
@@ -757,6 +879,7 @@ template <ByteStream Stream> class H1BodyPump {
     [[nodiscard]] bool done() const noexcept { return m_done; }
     [[nodiscard]] bool continue_sent() const noexcept { return m_continue_sent; }
     [[nodiscard]] bool timed_out() const noexcept { return m_timed_out; }
+    [[nodiscard]] bool limit_exceeded() const noexcept { return m_limit_exceeded; }
 
     // Reads then report operation_canceled instead of a clean EOF once the
     // request's stop token is signalled.
@@ -854,6 +977,7 @@ template <ByteStream Stream> class H1BodyPump {
                     const std::size_t take = static_cast<std::size_t>(
                         std::min<std::uint64_t>(m_remaining, static_cast<std::uint64_t>(available())));
                     if (m_limits.max_body_bytes != 0 && m_delivered + take > m_limits.max_body_bytes) {
+                        m_limit_exceeded = true;
                         co_return failed(make_error_code(std::errc::message_size));
                     }
                     std::string chunk = m_input.substr(m_pos, take);
@@ -918,8 +1042,12 @@ template <ByteStream Stream> class H1BodyPump {
             std::error_code ec;
             std::size_t n = 0;
             if (timer == nullptr) {
+                if (m_deadlines != nullptr)
+                    m_deadlines->read_parked = true;
                 auto [read_ec, read_n] =
                     co_await detail::h1_read_some(m_stream, capy::mutable_buffer(m_scratch, m_scratch_size), deadline);
+                if (m_deadlines != nullptr)
+                    m_deadlines->read_parked = false;
                 ec = read_ec;
                 n = read_n;
             } else {
@@ -1035,6 +1163,7 @@ template <ByteStream Stream> class H1BodyPump {
     Error m_sticky_error;
     bool m_done = false;
     bool m_timed_out = false;
+    bool m_limit_exceeded = false;
 };
 
 namespace detail {
@@ -1269,18 +1398,23 @@ template <ByteStream Stream> class H1PreDrain {
     H1PreDrain(H1BodyPump<Stream> &pump, std::size_t limit, bool expect_continue) noexcept
         : m_pump(&pump), m_limit(limit), m_expect_continue(expect_continue) {}
 
-    capy::task<bool> operator()() const {
+    capy::task<H1PreDrainOutcome> operator()() const {
         if (m_pump->done()) {
-            co_return true;
+            co_return H1PreDrainOutcome::KeepAlive;
         }
         if (m_expect_continue && !m_pump->continue_sent()) {
             // The client is waiting for 100 Continue and will not send the body.
-            co_return false;
+            co_return H1PreDrainOutcome::Close;
+        }
+        if (!m_pump->body_allows_keep_alive(m_limit)) {
+            // Fixed-length body at or above the tolerance: Go closes instead of
+            // reading it (body.Close early close).
+            co_return H1PreDrainOutcome::Close;
         }
         if (const auto ec = co_await drain(*m_pump, m_limit)) {
-            co_return false;
+            co_return m_pump->limit_exceeded() ? H1PreDrainOutcome::TooLarge : H1PreDrainOutcome::Close;
         }
-        co_return true;
+        co_return H1PreDrainOutcome::KeepAlive;
     }
 
   private:
@@ -1393,15 +1527,18 @@ template <ByteStream Stream> class H1TunnelStream final : public TunnelStream {
         : m_stream(stream), m_pending(std::move(pending)), m_idle(idle) {}
 
     capy::task<capy::results<std::size_t>> read_some(capy::mutable_buffer buffer) override {
-        const Deadline deadline = effective_deadline(m_read_deadline);
-        if (const auto ec = check_deadline(deadline)) {
-            co_return capy::results<std::size_t>{ec, 0};
+        if (m_closed) {
+            co_return capy::results<std::size_t>{make_error_code(std::errc::bad_file_descriptor), 0};
         }
         if (!m_pending.empty()) {
             const std::size_t n = std::min(buffer.size(), m_pending.size());
             std::memcpy(buffer.data(), m_pending.data(), n);
             m_pending.erase(0, n);
             co_return capy::results<std::size_t>{Error{}, n};
+        }
+        const Deadline deadline = effective_deadline(m_read_deadline);
+        if (const auto ec = check_deadline(deadline)) {
+            co_return capy::results<std::size_t>{ec, 0};
         }
         if (!deadline.has_value()) {
             auto [ec, n] = co_await m_stream.read_some(buffer);
@@ -1412,6 +1549,9 @@ template <ByteStream Stream> class H1TunnelStream final : public TunnelStream {
     }
 
     capy::task<capy::results<std::size_t>> write_some(capy::const_buffer buffer) override {
+        if (m_closed) {
+            co_return capy::results<std::size_t>{make_error_code(std::errc::bad_file_descriptor), 0};
+        }
         const Deadline deadline = effective_deadline(m_write_deadline);
         if (const auto ec = check_deadline(deadline)) {
             co_return capy::results<std::size_t>{ec, 0};
@@ -1425,8 +1565,15 @@ template <ByteStream Stream> class H1TunnelStream final : public TunnelStream {
     }
 
     void close() noexcept override {
+        if (m_closed) {
+            return;
+        }
+        m_closed = true;
+        m_pending.clear();
         if constexpr (requires { m_stream.close(); }) {
             m_stream.close();
+        } else if constexpr (requires { m_stream.cancel(); }) {
+            m_stream.cancel();
         }
     }
 
@@ -1439,13 +1586,13 @@ template <ByteStream Stream> class H1TunnelStream final : public TunnelStream {
                               : send          ? corosio::shutdown_send
                                               : corosio::shutdown_receive;
             co_return m_stream.shutdown(what);
-        } else if constexpr (requires { corosio::timeout(m_stream.shutdown(), std::chrono::milliseconds{1}); }) {
+        } else if constexpr (requires { corosio::timeout(m_stream.shutdown(), tls_shutdown_timeout); }) {
             // TLS streams only expose an all-or-nothing close_notify shutdown.
             if (!(send && receive)) {
                 co_return make_error_code(std::errc::operation_not_supported);
             }
-            auto [ec] = co_await m_stream.shutdown();
-            co_return ec;
+            auto [ec] = co_await corosio::timeout(m_stream.shutdown(), tls_shutdown_timeout);
+            co_return ec == capy::cond::timeout ? make_error_code(std::errc::timed_out) : ec;
         } else {
             co_return make_error_code(std::errc::operation_not_supported);
         }
@@ -1485,6 +1632,7 @@ template <ByteStream Stream> class H1TunnelStream final : public TunnelStream {
     std::chrono::milliseconds m_idle;
     Deadline m_read_deadline;
     Deadline m_write_deadline;
+    bool m_closed = false;
 };
 
 template <ByteStream Stream> class H1PreparedUpgrade final : public PreparedUpgrade {
@@ -1501,12 +1649,13 @@ template <ByteStream Stream> class H1PreparedUpgrade final : public PreparedUpgr
             co_return Result<std::unique_ptr<WebSocket>>{make_error_code(WebSocketErrc::already_started), nullptr};
         }
         m_done = true;
-        m_response.status(status::switching_protocols);
-        m_response.mark_upgraded();
         const std::string head = response_head(nullptr);
         if (auto ec = co_await detail::write_all_raw_deadline(m_stream, head, upgrade_deadline())) {
+            (void)co_await m_response.sink().abort();
             co_return Result<std::unique_ptr<WebSocket>>{ec, nullptr};
         }
+        m_response.status(status::switching_protocols);
+        m_response.mark_upgraded();
         co_return Result<std::unique_ptr<WebSocket>>{
             Error{},
             std::make_unique<WebSocket>(capy::any_stream(&m_stream), std::move(m_options), std::move(m_input))};
@@ -1518,12 +1667,13 @@ template <ByteStream Stream> class H1PreparedUpgrade final : public PreparedUpgr
             co_return Result<std::unique_ptr<TunnelStream>>{make_error_code(WebSocketErrc::already_started), nullptr};
         }
         m_done = true;
-        m_response.status(status::switching_protocols);
-        m_response.mark_upgraded();
         const std::string head = response_head(&response_headers);
         if (auto ec = co_await detail::write_all_raw_deadline(m_stream, head, upgrade_deadline())) {
+            (void)co_await m_response.sink().abort();
             co_return Result<std::unique_ptr<TunnelStream>>{ec, nullptr};
         }
+        m_response.status(status::switching_protocols);
+        m_response.mark_upgraded();
         co_return Result<std::unique_ptr<TunnelStream>>{
             Error{}, std::make_unique<H1TunnelStream<Stream>>(m_stream, std::move(m_input), options.idle_timeout)};
     }
@@ -1592,12 +1742,17 @@ template <ByteStream Stream> class H1PreparedUpgrade final : public PreparedUpgr
 
 template <ByteStream Stream> class H1UpgradeCapability final : public UpgradeCapability {
   public:
-    H1UpgradeCapability(Stream &stream, std::string &input, const H1Limits &limits) noexcept
-        : m_stream(stream), m_input(input), m_limits(limits) {}
+    H1UpgradeCapability(Stream &stream, std::string &input, const H1Limits &limits,
+                        std::function<void()> compact_input = {}) noexcept
+        : m_stream(stream), m_input(input), m_limits(limits), m_compact_input(std::move(compact_input)) {}
 
     capy::task<Result<std::unique_ptr<TunnelStream>>> hijack(Request &req, Response &res) override {
         if (req.version() != Version::Http11 && req.version() != Version::Http1) {
             co_return Result<std::unique_ptr<TunnelStream>>{make_error_code(std::errc::operation_not_supported),
+                                                            nullptr};
+        }
+        if (res.upgraded()) {
+            co_return Result<std::unique_ptr<TunnelStream>>{make_error_code(std::errc::operation_not_permitted),
                                                             nullptr};
         }
         // Go's Hijack flushes any buffered response (including a started or
@@ -1607,6 +1762,9 @@ template <ByteStream Stream> class H1UpgradeCapability final : public UpgradeCap
         }
         res.mark_upgraded();
         req.body().invalidate();
+        if (m_compact_input) {
+            m_compact_input();
+        }
         co_return Result<std::unique_ptr<TunnelStream>>{
             Error{},
             std::make_unique<H1TunnelStream<Stream>>(m_stream, std::move(m_input), std::chrono::milliseconds{0})};
@@ -1654,6 +1812,7 @@ template <ByteStream Stream> class H1UpgradeCapability final : public UpgradeCap
     Stream &m_stream;
     std::string &m_input;
     const H1Limits &m_limits;
+    std::function<void()> m_compact_input;
 };
 
 template <ByteStream Stream>
@@ -1903,9 +2062,38 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             replay.headers = head.headers;
             replay.initial_settings = std::move(*upgrade_settings);
             replay.has_initial_settings = true;
+            // RFC 9110 §7.6.1 / RFC 9113 §8.2.2: remove fields nominated by
+            // Connection and connection-specific fields before replaying the
+            // HTTP/1.1 request as HTTP/2 stream 1.
+            for (const auto &token : ::simple_http::connection_tokens(head.headers)) {
+                replay.headers.erase(token);
+            }
+            std::vector<std::string> connection_fields;
+            for (const auto &header : replay.headers.fields()) {
+                if (is_connection_specific_field(header.first)) {
+                    connection_fields.push_back(header.first);
+                }
+            }
+            for (const auto &name : connection_fields) {
+                replay.headers.erase(name);
+            }
             replay.headers.erase(field::connection);
             replay.headers.erase(field::upgrade);
             replay.headers.erase(field::http2_settings);
+            bool invalid_te = false;
+            replay.headers.for_each(field::te, [&invalid_te](std::string_view value) {
+                if (!iequals_ci(trim_ows(value), "trailers")) {
+                    invalid_te = true;
+                }
+            });
+            if (invalid_te) {
+                co_await detail::send_plain(stream, status::bad_request, "invalid te\n",
+                                            detail::deadline_after(limits.effective_write_timeout()),
+                                            std::chrono::milliseconds{0}, head_request);
+                lingering_close =
+                    replay.headers.contains(field::content_length) || replay.headers.contains(field::transfer_encoding);
+                break;
+            }
             if (auto ec = co_await detail::write_all_raw_progress(
                     stream, "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: h2c\r\n\r\n",
                     detail::deadline_after(limits.effective_write_timeout()), limits.effective_write_byte_timeout())) {
@@ -1956,11 +2144,11 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                 }
             },
             &stream);
-        // Chunked bodies have no declared length, so the one-shot response path
-        // drains them before writing the head. This lets the head carry
-        // `Connection: close` when the body exceeds the tolerance, matching Go.
-        std::function<capy::task<bool>()> pre_drain;
-        if (mode == BodyMode::chunked) {
+        // The response head is written only after unread request body bytes are
+        // drained (or the connection is declared closing), for fixed and
+        // chunked bodies and for one-shot and streaming responses alike.
+        std::function<capy::task<H1PreDrainOutcome>()> pre_drain;
+        if (mode != BodyMode::none) {
             pre_drain = detail::H1PreDrain<Stream>{pump, limits.drain_limit_bytes, expect_continue};
         }
         deadlines.write = detail::deadline_after(limits.effective_write_timeout());
@@ -1981,7 +2169,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             stream, version, head_request, keep_alive, [&keep_alive_check] { return keep_alive_check(); },
             request.stop_token(), limits.alt_svc, &deadlines, write_byte_timeout, std::move(pre_drain),
             &response_head_buffer);
-        H1UpgradeCapability<Stream> upgrade_capability(stream, input, limits);
+        H1UpgradeCapability<Stream> upgrade_capability(stream, input, limits, [&pump] { pump.compact(); });
         sink.set_upgrade_capability(&upgrade_capability);
         Response response(sink, head_request);
         ::simple_http::detail::ServerObservationFinishGuard observation_guard{request, response};
@@ -2048,6 +2236,9 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             // A started response without its terminator cannot be reused.
             sink.close_after();
         }
+        // End the exchange observation at handler-completion time; the
+        // post-handler body drain below can wait up to read_timeout.
+        ::simple_http::detail::finish_server_observation(request, response);
 
         // Only a request that actually declared a body can leave bytes in
         // flight; a bodyless request must not pay the RST-avoidance delay.

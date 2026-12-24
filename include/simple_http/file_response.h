@@ -87,6 +87,101 @@ inline std::string content_range_value(std::uint64_t first, std::uint64_t last, 
 
 } // namespace detail
 
+namespace detail {
+
+// Streams an already-open regular file. `total` is the size from fstat on the
+// same descriptor; ownership of the descriptor is in `file`.
+inline capy::task<Error> send_open_file(Response &response, corosio::stream_file &file, std::uint64_t total,
+                                        std::string path, std::string content_type, std::optional<ByteRange> range) {
+    std::uint64_t first = 0;
+    std::uint64_t remaining = total;
+    if (range.has_value()) {
+        if (range->first > range->last || range->last >= total) {
+            co_return make_error_code(std::errc::invalid_argument);
+        }
+        first = range->first;
+        remaining = range->length();
+    }
+    if (remaining > std::numeric_limits<std::size_t>::max()) {
+        co_return make_error_code(std::errc::value_too_large);
+    }
+    if (first != 0) {
+        const auto [seek_ec, position] = file.seek(static_cast<std::int64_t>(first), corosio::file_base::seek_set);
+        (void)position;
+        if (seek_ec) {
+            co_return seek_ec;
+        }
+    }
+
+    if (content_type.empty()) {
+        if (!response.headers().contains(field::content_type)) {
+            response.content_type(mime::by_extension(path));
+        }
+    } else {
+        response.replace_header(field::content_type, content_type);
+    }
+    response.replace_header(field::accept_ranges, "bytes");
+    if (range.has_value()) {
+        response.status(206);
+        response.header(std::string{field::content_range}, content_range_value(first, range->last, total));
+    }
+
+    // HEAD must advertise the same middleware representation (compression,
+    // body-derived ETag) as GET. For buffered-size files, feed the bytes
+    // through the one-shot path so decorators make the identical decision; the
+    // engine drops the body because the request is HEAD.
+    constexpr std::uint64_t kHeadBufferLimit = 1024 * 1024;
+    const auto head_body_limit = response.sink().head_representation_body_limit();
+    const bool head_needs_body = head_body_limit.has_value() && remaining <= *head_body_limit;
+    if (response.sink().head_request() && (remaining <= kHeadBufferLimit || head_needs_body)) {
+        std::string body(static_cast<std::size_t>(remaining), '\0');
+        std::size_t have = 0;
+        while (have < body.size()) {
+            const auto [read_ec, count] =
+                co_await file.read_some(capy::mutable_buffer(body.data() + have, body.size() - have));
+            if (read_ec) {
+                co_return read_ec;
+            }
+            if (count == 0) {
+                co_return make_error_code(std::errc::io_error);
+            }
+            have += count;
+        }
+        co_return co_await response.send(std::move(body));
+    }
+
+    ResponseSink &inner = response.sink();
+    FixedLengthSink fixed(inner, static_cast<std::size_t>(remaining));
+    SinkRestore restore(response, fixed);
+    if (auto ec = co_await response.begin()) {
+        co_return ec;
+    }
+    // begin() marks a HEAD response finished without writing a body.
+    if (response.sink().head_request()) {
+        co_return Error{};
+    }
+
+    std::array<char, 64 * 1024> buffer{};
+    while (remaining != 0) {
+        const auto want = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), remaining));
+        const auto [read_ec, count] = co_await file.read_some(capy::mutable_buffer(buffer.data(), want));
+        if (read_ec) {
+            co_return read_ec;
+        }
+        if (count == 0) {
+            // The file shrank after its size was announced.
+            co_return make_error_code(std::errc::io_error);
+        }
+        remaining -= count;
+        if (auto ec = co_await response.write(std::string_view(buffer.data(), count))) {
+            co_return ec;
+        }
+    }
+    co_return co_await response.finish();
+}
+
+} // namespace detail
+
 // Streams `path` as the response body. `range` is an inclusive byte range
 // (core/conditional.h); when set the status becomes 206 and Content-Range is
 // sent. Errors are reported before the head is written: a missing or
@@ -133,92 +228,38 @@ inline capy::task<Error> async_send_file(Response &response, std::string path, s
     }
     total = file_size;
 #endif
-
-    std::uint64_t first = 0;
-    std::uint64_t remaining = total;
-    if (range.has_value()) {
-        if (range->first > range->last || range->last >= total) {
-            co_return make_error_code(std::errc::invalid_argument);
-        }
-        first = range->first;
-        remaining = range->length();
-    }
-    if (remaining > std::numeric_limits<std::size_t>::max()) {
-        co_return make_error_code(std::errc::value_too_large);
-    }
-    if (first != 0) {
-        const auto [seek_ec, position] = file.seek(static_cast<std::int64_t>(first), corosio::file_base::seek_set);
-        (void)position;
-        if (seek_ec) {
-            co_return seek_ec;
-        }
-    }
-
-    if (content_type.empty()) {
-        if (!response.headers().contains(field::content_type)) {
-            response.content_type(mime::by_extension(path));
-        }
-    } else {
-        response.replace_header(field::content_type, content_type);
-    }
-    response.replace_header(field::accept_ranges, "bytes");
-    if (range.has_value()) {
-        response.status(206);
-        response.header(std::string{field::content_range}, detail::content_range_value(first, range->last, total));
-    }
-
-    // HEAD must advertise the same middleware representation (compression,
-    // body-derived ETag) as GET. For buffered-size files, feed the bytes
-    // through the one-shot path so decorators make the identical decision; the
-    // engine drops the body because the request is HEAD.
-    constexpr std::uint64_t kHeadBufferLimit = 1024 * 1024;
-    const auto head_body_limit = response.sink().head_representation_body_limit();
-    const bool head_needs_body = head_body_limit.has_value() && remaining <= *head_body_limit;
-    if (response.sink().head_request() && (remaining <= kHeadBufferLimit || head_needs_body)) {
-        std::string body(static_cast<std::size_t>(remaining), '\0');
-        std::size_t have = 0;
-        while (have < body.size()) {
-            const auto [read_ec, count] =
-                co_await file.read_some(capy::mutable_buffer(body.data() + have, body.size() - have));
-            if (read_ec) {
-                co_return read_ec;
-            }
-            if (count == 0) {
-                co_return make_error_code(std::errc::io_error);
-            }
-            have += count;
-        }
-        co_return co_await response.send(std::move(body));
-    }
-
-    ResponseSink &inner = response.sink();
-    detail::FixedLengthSink fixed(inner, static_cast<std::size_t>(remaining));
-    detail::SinkRestore restore(response, fixed);
-    if (auto ec = co_await response.begin()) {
-        co_return ec;
-    }
-    // begin() marks a HEAD response finished without writing a body.
-    if (response.sink().head_request()) {
-        co_return Error{};
-    }
-
-    std::array<char, 64 * 1024> buffer{};
-    while (remaining != 0) {
-        const auto want = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), remaining));
-        const auto [read_ec, count] = co_await file.read_some(capy::mutable_buffer(buffer.data(), want));
-        if (read_ec) {
-            co_return read_ec;
-        }
-        if (count == 0) {
-            // The file shrank after its size was announced.
-            co_return make_error_code(std::errc::io_error);
-        }
-        remaining -= count;
-        if (auto ec = co_await response.write(std::string_view(buffer.data(), count))) {
-            co_return ec;
-        }
-    }
-    co_return co_await response.finish();
+    co_return co_await detail::send_open_file(response, file, total, std::move(path), std::move(content_type), range);
 }
+
+#if !defined(_WIN32)
+// Streams an already-open descriptor (takes ownership). Callers that need to
+// verify the opened object against a directory boundary (e.g. static files)
+// open and check the fd, then hand it here so no path is re-resolved.
+inline capy::task<Error> async_send_file_fd(Response &response, int fd, std::string path, std::string content_type = {},
+                                            std::optional<ByteRange> range = {}) {
+    struct FdGuard {
+        int fd;
+        ~FdGuard() {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+    } guard{fd};
+    struct stat info{};
+    if (::fstat(fd, &info) != 0) {
+        co_return make_error_code(std::errc::io_error);
+    }
+    if (!S_ISREG(info.st_mode) || info.st_size < 0) {
+        co_return make_error_code(std::errc::no_such_file_or_directory);
+    }
+    const std::uint64_t total = static_cast<std::uint64_t>(info.st_size);
+    corosio::stream_file file{co_await capy::this_coro::executor};
+    if (const auto assign_ec = file.assign(fd)) {
+        co_return assign_ec;
+    }
+    guard.fd = -1;
+    co_return co_await detail::send_open_file(response, file, total, std::move(path), std::move(content_type), range);
+}
+#endif
 
 } // namespace simple_http

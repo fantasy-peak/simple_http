@@ -431,8 +431,10 @@ struct OtelContextDeleter {
 };
 
 std::shared_ptr<void> make_context_token(Context context) {
-    auto *box = new OtelContextBox{std::move(context)};
-    return std::shared_ptr<void>(box, OtelContextDeleter{});
+    auto box = std::make_unique<OtelContextBox>(OtelContextBox{std::move(context)});
+    std::shared_ptr<void> token(box.get(), OtelContextDeleter{});
+    box.release();
+    return token;
 }
 
 OtelContextBox *context_box(const std::shared_ptr<void> &token) noexcept {
@@ -692,7 +694,7 @@ void init_logger(OTelRuntime::Impl &impl) {
     if (!impl.logger_provider) {
         return;
     }
-    impl.logger = impl.logger_provider->GetLogger("simple_http", "", SIMPLE_HTTP_VERSION_STR);
+    impl.logger = impl.logger_provider->GetLogger("simple_http", "simple_http", SIMPLE_HTTP_VERSION_STR);
 }
 
 std::shared_ptr<OTelRuntime::Impl> make_default_impl(OTelOptions options) {
@@ -821,6 +823,18 @@ class OtelServerObserver final : public ServerObserver {
 
         auto state = std::make_shared<ServerOtelState>();
         state->impl = m_impl;
+        struct StartAbortGuard {
+            ServerOtelState &state;
+            bool committed = false;
+            ~StartAbortGuard() {
+                if (!committed && state.span && !state.span_ended) {
+                    state.span->SetStatus(StatusCode::kError, "observer start failed");
+                    state.span->End();
+                    state.span_ended = true;
+                    state.span = nullptr;
+                }
+            }
+        } abort_guard{*state};
         Context extracted;
         if (m_impl->propagator && info.request_headers != nullptr) {
             HeadersCarrier carrier(*info.request_headers);
@@ -943,9 +957,24 @@ class OtelServerObserver final : public ServerObserver {
         Context downstream = extracted;
         if (state->span) {
             downstream = ot::trace::SetSpan(downstream, state->span);
+            const auto span_context = state->span->GetContext();
+            if (span_context.IsValid()) {
+                auto local_span = std::make_shared<ServerLocalSpan>();
+                std::array<char, 32> trace_buffer{};
+                std::array<char, 16> span_buffer{};
+                std::array<char, 2> flags_buffer{};
+                span_context.trace_id().ToLowerBase16(ot::nostd::span<char, 32>{trace_buffer});
+                span_context.span_id().ToLowerBase16(ot::nostd::span<char, 16>{span_buffer});
+                span_context.trace_flags().ToLowerBase16(ot::nostd::span<char, 2>{flags_buffer});
+                local_span->trace_id.assign(trace_buffer.data(), trace_buffer.size());
+                local_span->span_id.assign(span_buffer.data(), span_buffer.size());
+                local_span->trace_flags.assign(flags_buffer.data(), flags_buffer.size());
+                info.local_span = std::move(local_span);
+            }
         }
         info.user_context = make_context_token(std::move(downstream));
         info.observer_state = state;
+        abort_guard.committed = true;
         return true;
     }
 
@@ -994,12 +1023,18 @@ class OtelServerObserver final : public ServerObserver {
                 span->SetAttribute("http.response.body.size", static_cast<std::int64_t>(result.response_body_bytes));
             }
 
-            if (result.status < 100 || result.status >= 600) {
+            if (result.status == 0) {
+                if (result.cancelled || !result.started) {
+                    const std::string_view description =
+                        result.cancelled ? std::string_view{"canceled"} : std::string_view{"no response"};
+                    span->SetStatus(StatusCode::kError, ot::nostd::string_view(description.data(), description.size()));
+                } else {
+                    span->SetStatus(StatusCode::kUnset);
+                }
+            } else if (result.status < 100 || result.status >= 600) {
                 const std::string description = "Invalid HTTP status code " + std::to_string(result.status);
                 span->SetStatus(StatusCode::kError, ot::nostd::string_view(description.data(), description.size()));
             } else if (result.status >= 500) {
-                span->SetStatus(StatusCode::kError);
-            } else if (result.cancelled && result.status == 0) {
                 span->SetStatus(StatusCode::kError);
             } else {
                 span->SetStatus(StatusCode::kUnset);
@@ -1101,6 +1136,20 @@ class OtelClientObserver final : public ClientObserver {
 
         auto state = std::make_shared<ClientOtelState>();
         state->impl = m_impl;
+        struct StartAbortGuard {
+            ClientOtelState &state;
+            bool committed = false;
+            ~StartAbortGuard() {
+                if (!committed) {
+                    release_active_requests(state);
+                    if (state.span && !state.span_ended) {
+                        state.span->End();
+                        state.span_ended = true;
+                        state.span = nullptr;
+                    }
+                }
+            }
+        } abort_guard{*state};
 
         Context parent_context;
         if (auto *box = context_box(info.user_context)) {
@@ -1203,19 +1252,16 @@ class OtelClientObserver final : public ClientObserver {
             outgoing = ot::trace::SetSpan(outgoing, state->span);
         }
         if (m_impl->propagator && info.request_headers != nullptr) {
-            std::vector<std::string> fields;
-            m_impl->propagator->Fields([&fields](ot::nostd::string_view field) {
-                fields.emplace_back(field.data(), field.size());
-                return true;
-            });
-            for (const auto &field : fields) {
-                info.request_headers->erase(field);
-            }
+            // HeadersCarrier::Set replaces any existing header of the same
+            // name; do not erase propagator fields up front, or manual
+            // traceparent/tracestate/baggage headers vanish when the
+            // outgoing context has no span/baggage to inject.
             HeadersCarrier carrier(*info.request_headers);
             m_impl->propagator->Inject(carrier, outgoing);
         }
 
         info.observer_state = state;
+        abort_guard.committed = true;
         return true;
     }
 
@@ -1283,10 +1329,8 @@ class OtelClientObserver final : public ClientObserver {
             }
 
             std::string error_type;
-            if (result.status > 0) {
-                if (result.status >= 400 || result.status < 100) {
-                    error_type = std::to_string(result.status);
-                }
+            if (result.status >= 400 || (result.status > 0 && result.status < 100)) {
+                error_type = std::to_string(result.status);
             } else if (result.error) {
                 error_type = error_type_for(result.error);
             } else if (result.cancelled) {
@@ -1368,9 +1412,9 @@ class OtelClientObserver final : public ClientObserver {
         attributes.str("network.protocol.version", protocol_version(result.version));
         if (result.status > 0) {
             attributes.i64("http.response.status_code", result.status);
-            if (result.status >= 400 || result.status < 100) {
-                attributes.str("error.type", std::to_string(result.status));
-            }
+        }
+        if (result.status >= 400 || (result.status > 0 && result.status < 100)) {
+            attributes.str("error.type", std::to_string(result.status));
         } else if (result.error) {
             attributes.str("error.type", error_type_for(result.error));
         } else if (result.cancelled) {
@@ -1538,24 +1582,14 @@ std::shared_ptr<OTelRuntime> make_runtime(OTelOptions options, SdkHandles handle
 
 std::optional<TraceFields> trace_fields(const Request &req) noexcept {
     try {
-        auto *box = context_box(req.user_context());
-        if (box == nullptr) {
+        const auto local_span = req.get_request_state<ServerLocalSpan>();
+        if (!local_span || local_span->trace_id.empty() || local_span->span_id.empty()) {
             return std::nullopt;
         }
-        const auto span_context = ot::trace::GetSpan(box->context)->GetContext();
-        if (!span_context.IsValid()) {
-            return std::nullopt;
-        }
-        std::array<char, 32> trace_buffer{};
-        std::array<char, 16> span_buffer{};
-        std::array<char, 2> flags_buffer{};
-        span_context.trace_id().ToLowerBase16(ot::nostd::span<char, 32>{trace_buffer});
-        span_context.span_id().ToLowerBase16(ot::nostd::span<char, 16>{span_buffer});
-        span_context.trace_flags().ToLowerBase16(ot::nostd::span<char, 2>{flags_buffer});
         TraceFields fields;
-        fields.trace_id.assign(trace_buffer.data(), trace_buffer.size());
-        fields.span_id.assign(span_buffer.data(), span_buffer.size());
-        fields.trace_flags.assign(flags_buffer.data(), flags_buffer.size());
+        fields.trace_id = local_span->trace_id;
+        fields.span_id = local_span->span_id;
+        fields.trace_flags = local_span->trace_flags;
         return fields;
     } catch (...) {
         return std::nullopt;

@@ -498,6 +498,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 m_waiting.erase(waiting);
             }
             m_streams.erase(it);
+            m_out_drained.set(); // wake an upgrade handshake waiting on this stream
             refresh_idle_deadline();
         }
         append_frame(id, H2FrameType::RstStream, 0, encode_u32(code));
@@ -821,6 +822,10 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         m_dispatch_ready.set();
         m_out_ready.set();
         for (auto &[id, stream] : m_streams) {
+            if (stream->active_request != nullptr) {
+                stream->active_request->clear_cancel_handler();
+                stream->active_request->cancel();
+            }
             stream->body->fail(make_error_code(std::errc::operation_canceled));
         }
         if (m_active > 0) {
@@ -1008,12 +1013,14 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 return_unread(it->second);
                 // The credited bytes must not be delivered and credited again.
                 it->second->body->clear();
+                it->second->pending.clear();
                 cancel_stream_deadlines(it->second);
                 // RFC 9113 §5.1: a reset stream is closed and frees its
                 // SETTINGS_MAX_CONCURRENT_STREAMS slot immediately. The
                 // handler that was already running keeps its executing slot;
                 // only the wire-table entry goes away.
                 m_streams.erase(it);
+                m_out_drained.set(); // wake an upgrade handshake waiting on this stream
                 refresh_idle_deadline();
             }
             // A reset stream that was still waiting for a handler slot never
@@ -1064,19 +1071,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 co_await send_goaway(H2_FRAME_SIZE_ERROR);
                 co_return false;
             }
-            // RFC 9113 §6.8: drain streams <= last-stream-id; higher ones are dead.
+            // RFC 9113 §6.8: a client's last-stream-id describes server-initiated
+            // streams (push is disabled), never the client-initiated odd streams
+            // in m_streams. Keep in-flight client streams draining; a client
+            // GOAWAY only requests connection shutdown once they complete.
             m_peer_goaway = true;
-            m_peer_goaway_last = read_u32(payload, 0) & 0x7FFFFFFFU;
-            std::vector<std::uint32_t> refused;
-            refused.reserve(m_streams.size());
-            for (const auto &entry : m_streams) {
-                if (entry.first > m_peer_goaway_last) {
-                    refused.push_back(entry.first);
-                }
-            }
-            for (const std::uint32_t id : refused) {
-                (void)co_await reset_stream(id, H2_REFUSED_STREAM);
-            }
             if (m_streams.empty()) {
                 // Nothing left to drain; finish as soon as the writer flushes.
                 m_closing = true;
@@ -1131,6 +1130,15 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 co_await send_goaway(H2_PROTOCOL_ERROR);
                 co_return false;
             }
+            ++m_continuation_frames;
+            // Empty CONTINUATION frames do not grow m_header_block, so bound
+            // the frame count as well (CONTINUATION flood).
+            const std::size_t max_continuations = std::max<std::size_t>(
+                16, (header_block_limit() + h2_default_max_frame_size - 1) / h2_default_max_frame_size + 8);
+            if (m_continuation_frames > max_continuations) {
+                co_await send_goaway(H2_ENHANCE_YOUR_CALM);
+                co_return false;
+            }
             m_header_block.append(payload);
             // A CONTINUATION run must be bounded just like the initial HEADERS
             // block; otherwise a peer can append forever without END_HEADERS
@@ -1172,6 +1180,13 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             co_await send_goaway(H2_PROTOCOL_ERROR);
             co_return false;
         }
+        // After a peer GOAWAY no new request stream may be opened; allowing
+        // them would prevent the in-flight streams from ever draining.
+        if (m_peer_goaway && frame.stream_id > m_last_stream_id) {
+            co_await send_goaway(H2_PROTOCOL_ERROR);
+            co_return false;
+        }
+        m_continuation_frames = 0;
         // A pending priority error belongs to one header block; a new block
         // starts clean (a block that is decoded outside finish_* never clears it).
         m_header_priority_error = false;
@@ -1253,15 +1268,16 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         m_header_stream = frame.stream_id;
         m_header_flags = frame.flags;
         m_header_is_trailer = true;
+        m_continuation_frames = 0;
         if (malformed) {
             m_header_malformed_trailer = true;
         }
         m_header_block.assign(block);
+        if (m_header_block.size() > header_block_limit()) {
+            co_await send_goaway(H2_ENHANCE_YOUR_CALM);
+            co_return false;
+        }
         if ((frame.flags & H2_FLAG_END_HEADERS) == 0) {
-            if (m_header_block.size() > header_block_limit()) {
-                co_await send_goaway(H2_ENHANCE_YOUR_CALM);
-                co_return false;
-            }
             m_expect_continuation = true;
             co_return true;
         }
@@ -1363,6 +1379,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         bool has_authority = false;
         bool has_protocol = false;
         bool regular_seen = false;
+        bool pending_payload_too_large = false;
         for (auto &field : decoded) {
             std::string_view name = field.name;
             std::string_view value = field.value;
@@ -1432,25 +1449,12 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 stream->has_content_length = true;
                 stream->declared_content_length = length;
                 if (m_limits.max_body_bytes != 0 && length > m_limits.max_body_bytes) {
-                    // RFC 9113 §8.1 / RFC 9110 §15.5.14: answer 413 with
-                    // END_STREAM, then ask the client to stop with NO_ERROR.
-                    std::string block;
-                    hpack_append_status(block, status::payload_too_large);
-                    hpack_append_literal(block, field::content_length, "0");
-                    hpack_append_literal(block, field::date, http_date_now());
-                    hpack_append_literal(block, field::server, std::string{server_product});
-                    if (!m_limits.alt_svc.empty()) {
-                        hpack_append_literal(block, field::alt_svc, m_limits.alt_svc);
-                    }
-                    append_headers(stream->id, block,
-                                   static_cast<std::uint8_t>(H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM));
-                    (void)co_await reset_stream(stream->id, H2_NO_ERROR);
-                    co_return true;
+                    pending_payload_too_large = true;
                 }
             }
             stream->headers.add_lower(std::move(field.name), std::move(field.value));
         }
-        const bool is_connect = iequals_ci(stream->method_token, "CONNECT");
+        const bool is_connect = stream->method_token == "CONNECT";
         if (!has_method || stream->method_token.empty() || !is_http_token(stream->method_token)) {
             (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
             co_return true;
@@ -1530,13 +1534,30 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 stream->headers.add_lower(field::host, std::string{authority});
             }
         }
-        stream->head_request = stream->method == Method::Head;
-        if (m_peer_goaway && stream->id > m_peer_goaway_last) {
-            (void)co_await reset_stream(stream->id, H2_REFUSED_STREAM);
-            m_header_block.clear();
-            m_expect_continuation = false;
+        if (is_connect && stream->has_content_length) {
+            // RFC 9113 §8.5 / RFC 8441: CONNECT requests carry no HTTP body and
+            // must not declare Content-Length.
+            (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
             co_return true;
         }
+        if (pending_payload_too_large) {
+            // RFC 9113 §8.1 / RFC 9110 §15.5.14: answer 413 with END_STREAM,
+            // then ask the client to stop with NO_ERROR. Done only after all
+            // pseudo/header validation so malformed requests remain protocol
+            // errors.
+            std::string block;
+            hpack_append_status(block, status::payload_too_large);
+            hpack_append_literal(block, field::content_length, "0");
+            hpack_append_literal(block, field::date, http_date_now());
+            hpack_append_literal(block, field::server, std::string{server_product});
+            if (!m_limits.alt_svc.empty()) {
+                hpack_append_literal(block, field::alt_svc, m_limits.alt_svc);
+            }
+            append_headers(stream->id, block, static_cast<std::uint8_t>(H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM));
+            (void)co_await reset_stream(stream->id, H2_NO_ERROR);
+            co_return true;
+        }
+        stream->head_request = stream->method == Method::Head;
 
         stream->body = std::make_shared<ByteQueue>(m_limits.body_queue_frames);
         // Weak callbacks: see start_upgrade_stream. A strong capture here
@@ -1682,8 +1703,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         // Discarded data is never consumed, so its connection-level credit is
         // returned here rather than left to shrink the window.
         const auto return_dropped = [&return_connection_credit](std::size_t bytes) { return_connection_credit(bytes); };
-        if (stream.has_content_length && (stream.received_body > stream.declared_content_length ||
-                                          data.size() > stream.declared_content_length - stream.received_body)) {
+        if (!stream.websocket && stream.has_content_length &&
+            (stream.received_body > stream.declared_content_length ||
+             data.size() > stream.declared_content_length - stream.received_body)) {
             return_dropped(data.size());
             (void)co_await reset_stream(stream.id, H2_PROTOCOL_ERROR);
             co_return;
@@ -1786,8 +1808,10 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         }
         stream.reset = true;
         m_pending_stream_credit.erase(id);
+        stream.pending.clear();
         if (stream.body) {
             stream.body->fail(make_error_code(std::errc::operation_canceled));
+            stream.body->clear();
         }
         m_send_ready.set(); // wake a writer parked on flow control
         m_out_space.set();  // or on the local outbound budget
@@ -1808,6 +1832,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         }
         if (it->second->reset) {
             return make_error_code(std::errc::operation_canceled);
+        }
+        if (it->second->local_end) {
+            return Error{};
         }
         if (expired(it->second->write_deadline)) {
             it->second->write_timed_out = true;
@@ -1959,9 +1986,10 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         if (request.cancelled() && !stream->reset) {
             cancel_stream(stream->id);
         }
-        // A handler that read the short body has observed the protocol error;
-        // its reset code takes precedence over the incomplete-response fallback.
-        const bool short_body_protocol_error = stream->short_body_error && stream->body_read;
+        // RFC 9113 §8.1.1: a Content-Length mismatch is a stream error even if
+        // the handler never read the request body; do not condition it on
+        // body_read.
+        const bool short_body_protocol_error = stream->short_body_error;
         const auto incomplete_reset_code = short_body_protocol_error ? H2_PROTOCOL_ERROR : H2_INTERNAL_ERROR;
         // A cancelled stream was already reset; do not answer it.
         if (!response.started() && !stream->reset) {
@@ -2171,7 +2199,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             // puts it on the wire (a peer that stops reading must not hold the
             // handshake for write_byte_timeout). Wait for this head's bytes,
             // not the whole connection queue.
-            if (const auto ec = co_await m_connection.wait_out_drained(handshake_deadline, m_connection.out_queued())) {
+            if (const auto ec =
+                    co_await m_connection.wait_out_drained(handshake_deadline, m_connection.out_queued(), m_id)) {
                 m_connection.abort_upgrade_stream(m_id);
                 co_return Result<std::unique_ptr<WebSocket>>{ec, nullptr};
             }
@@ -2204,7 +2233,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                     co_await m_connection.send_response_head(m_id, status_block(&response_headers), false)) {
                 co_return Result<std::unique_ptr<TunnelStream>>{ec, nullptr};
             }
-            if (const auto ec = co_await m_connection.wait_out_drained(handshake_deadline, m_connection.out_queued())) {
+            if (const auto ec =
+                    co_await m_connection.wait_out_drained(handshake_deadline, m_connection.out_queued(), m_id)) {
                 m_connection.abort_upgrade_stream(m_id);
                 co_return Result<std::unique_ptr<TunnelStream>>{ec, nullptr};
             }
@@ -2254,7 +2284,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                     if (std::find(nominated.begin(), nominated.end(), name) != nominated.end()) {
                         continue;
                     }
-                    if (!::simple_http::detail::websocket_tunnel_header_allowed(name, value)) {
+                    if (!::simple_http::detail::websocket_tunnel_header_allowed(name, value) ||
+                        !is_lowercase_http_token(name)) {
                         continue;
                     }
                     h2::hpack_append_literal(block, name, value);
@@ -2428,7 +2459,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 if (ec) {
                     m_closing = true;
                     m_out_ready.set();
-                    // Wake readers and producers parked on the budget.
+                    // Wake readers and producers parked on the budget or flow control.
+                    m_send_ready.set();
                     m_out_drained.set();
                     m_out_space.set();
                     m_writer_done.set();
@@ -2441,6 +2473,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             }
             if (m_closing) {
                 m_writer_done.set();
+                m_send_ready.set();
                 // Wake a read parked after the last stream of a peer GOAWAY
                 // drain; the outbound queue is empty, so no write is lost.
                 if constexpr (requires { m_stream->cancel(); }) {
@@ -2465,13 +2498,19 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     // draining, keeps another stream's queued bytes from consuming the
     // handshake budget. Used by the handshake, whose budget must cover the wire
     // write, not merely the enqueue.
-    capy::task<Error> wait_out_drained(Deadline deadline, std::size_t target) {
+    capy::task<Error> wait_out_drained(Deadline deadline, std::size_t target, std::uint32_t stream_id = 0) {
         for (;;) {
             if (m_out_written >= target) {
                 co_return Error{};
             }
             if (m_closing) {
                 co_return make_error_code(std::errc::operation_canceled);
+            }
+            if (stream_id != 0) {
+                const auto it = m_streams.find(stream_id);
+                if (it == m_streams.end() || it->second->reset) {
+                    co_return make_error_code(std::errc::operation_canceled);
+                }
             }
             if (expired(deadline)) {
                 co_return make_error_code(std::errc::timed_out);
@@ -2637,9 +2676,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     bool m_closing = false;
     bool m_goaway_sent = false;
     bool m_expect_continuation = false;
+    std::size_t m_continuation_frames = 0;
     bool m_awaiting_initial_settings = true;
     bool m_peer_goaway = false;
-    std::uint32_t m_peer_goaway_last = 0;
 };
 
 template <ByteStream Stream> class H2Sink final : public ResponseSink {
@@ -2652,13 +2691,23 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
         : m_connection(std::move(connection)), m_stream(std::move(stream)), m_head_request(head_request),
           m_cancelled(std::move(cancelled)), m_alt_svc(alt_svc) {}
 
+    Error check_write_error() const {
+        if (m_stream->write_timed_out) {
+            return make_error_code(std::errc::timed_out);
+        }
+        if (m_stream->reset) {
+            return make_error_code(std::errc::operation_canceled);
+        }
+        return m_connection->check_stream_write_deadline(m_stream->id);
+    }
+
     capy::task<Error> send_head(int status_code, Headers headers, std::optional<std::size_t> content_length,
                                 bool bodyless, const Headers &trailers) override {
+        if (auto ec = check_write_error()) {
+            co_return ec;
+        }
         if (m_cancelled.stop_requested()) {
             co_return make_error_code(std::errc::operation_canceled);
-        }
-        if (auto ec = m_connection->check_stream_write_deadline(m_stream->id)) {
-            co_return ec;
         }
         (void)trailers; // h2 trailers follow the body; nothing to announce
         headers.erase(field::connection);
@@ -2701,27 +2750,27 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
     }
 
     capy::task<Error> write_body(std::string_view data) override {
-        if (m_cancelled.stop_requested()) {
-            co_return make_error_code(std::errc::operation_canceled);
-        }
-        if (auto ec = m_connection->check_stream_write_deadline(m_stream->id)) {
-            co_return ec;
-        }
         if (m_finished) {
             co_return Error{};
+        }
+        if (auto ec = check_write_error()) {
+            co_return ec;
+        }
+        if (m_cancelled.stop_requested()) {
+            co_return make_error_code(std::errc::operation_canceled);
         }
         co_return co_await m_connection->send_response_data(m_stream->id, data, false);
     }
 
     capy::task<Error> finish_body(std::string_view last, Headers trailers) override {
-        if (m_cancelled.stop_requested()) {
-            co_return make_error_code(std::errc::operation_canceled);
-        }
-        if (auto ec = m_connection->check_stream_write_deadline(m_stream->id)) {
-            co_return ec;
-        }
         if (m_finished) {
             co_return Error{};
+        }
+        if (auto ec = check_write_error()) {
+            co_return ec;
+        }
+        if (m_cancelled.stop_requested()) {
+            co_return make_error_code(std::errc::operation_canceled);
         }
         m_finished = true;
         if (trailers.empty()) {
@@ -2738,6 +2787,40 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
     [[nodiscard]] bool head_request() const noexcept override { return m_head_request; }
     [[nodiscard]] bool keep_alive() const noexcept override { return !m_connection->closing(); }
     void close_after() noexcept override {}
+    capy::task<Error> abort() override {
+        if (m_finished) {
+            co_return Error{};
+        }
+        m_finished = true;
+        if (m_stream->reset || m_stream->local_end) {
+            co_return Error{}; // stream already reset/closed; never send a second RST_STREAM
+        }
+        co_return co_await m_connection->reset_stream(m_stream->id, h2::H2_CANCEL);
+    }
+    capy::task<Error> send_informational(int status_code, Headers headers) override {
+        if (m_finished) {
+            co_return Error{};
+        }
+        if (auto ec = check_write_error()) {
+            co_return ec;
+        }
+        if (m_cancelled.stop_requested()) {
+            co_return make_error_code(std::errc::operation_canceled);
+        }
+        std::string block;
+        block.reserve(32 + headers.size() * 24);
+        h2::hpack_append_status(block, status_code);
+        for (const auto &header : headers.fields()) {
+            if (is_hop_by_hop_field(header.first)) {
+                continue;
+            }
+            if (!detail::h2_valid_header_name(header.first) || !detail::h2_valid_header_value(header.second)) {
+                continue;
+            }
+            h2::hpack_append_literal(block, header.first, header.second);
+        }
+        co_return co_await m_connection->send_response_head(m_stream->id, std::move(block), false);
+    }
     void set_upgrade_capability(UpgradeCapability *capability) noexcept { m_upgrade = capability; }
     [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_upgrade; }
 

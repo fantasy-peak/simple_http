@@ -3,7 +3,7 @@
 // Server-Sent Events: the parser is reused verbatim; the stream is coroutine
 // native and owns its (type-erased) HTTP/1.1 connection.
 
-#include <boost/capy/io/any_stream.hpp>
+#include "simple_http/core/client_byte_stream.h"
 #include <boost/corosio/timeout.hpp>
 
 #include <algorithm>
@@ -60,7 +60,23 @@ class SseParser {
     [[nodiscard]] bool overflowed() const noexcept { return m_overflow; }
 
     std::vector<SseEvent> feed(std::string_view bytes) {
+        if (m_overflow) {
+            return {};
+        }
         m_buf.append(bytes);
+        // WHATWG HTML "Interpreting an event stream": a leading UTF-8 BOM is
+        // ignored. Keep up to three bytes until we can decide; a split BOM
+        // must not leak into the first field name.
+        if (!m_bom_done) {
+            static constexpr std::string_view kBom{"\xEF\xBB\xBF", 3};
+            if (m_buf.size() < kBom.size() && kBom.starts_with(m_buf)) {
+                return {};
+            }
+            if (m_buf.starts_with(kBom)) {
+                m_buf.erase(0, kBom.size());
+            }
+            m_bom_done = true;
+        }
         std::vector<SseEvent> out;
         std::size_t pos = 0;
         for (;;) {
@@ -90,14 +106,15 @@ class SseParser {
                 break;
             }
             if (end - pos > max_line_bytes) {
-                m_buf.clear();
-                m_scan_from = 0;
-                m_overflow = true;
+                set_overflow();
                 return out;
             }
             process_line(std::string_view{m_buf.data() + pos, end - pos}, out);
             pos = end + term;
             m_scan_from = pos;
+            if (m_overflow) {
+                break;
+            }
         }
         m_buf.erase(0, pos);
         m_scan_from = m_scan_from >= pos ? m_scan_from - pos : 0;
@@ -105,9 +122,12 @@ class SseParser {
             m_scan_from = 0;
         }
         if (m_buf.size() > max_line_bytes) {
-            m_buf.clear();
-            m_scan_from = 0;
-            m_overflow = true;
+            // A single trailing CR may be the first half of CRLF; it is not
+            // line content and must not trip the bound until the next byte.
+            const bool pending_cr = m_buf.size() == max_line_bytes + 1 && m_buf.back() == '\r';
+            if (!pending_cr) {
+                set_overflow();
+            }
         }
         return out;
     }
@@ -127,7 +147,24 @@ class SseParser {
     }
 
   private:
+    void reset_event_state() {
+        m_buf.clear();
+        m_scan_from = 0;
+        m_data.clear();
+        m_event.clear();
+        m_retry.reset();
+        m_has_data = false;
+    }
+
+    void set_overflow() noexcept {
+        m_overflow = true;
+        reset_event_state();
+    }
+
     void process_line(std::string_view line, std::vector<SseEvent> &out) {
+        if (m_overflow) {
+            return;
+        }
         if (line.empty()) {
             dispatch(out);
             return;
@@ -146,9 +183,7 @@ class SseParser {
         }
         if (field == "data") {
             if (m_data.size() + value.size() + 1 > max_event_bytes) {
-                m_overflow = true;
-                m_data.clear();
-                m_has_data = false;
+                set_overflow();
                 return;
             }
             m_data.append(value);
@@ -197,6 +232,7 @@ class SseParser {
 
     std::string m_buf;
     std::size_t m_scan_from{0};
+    bool m_bom_done{false};
     bool m_overflow{false};
     std::string m_data;
     std::string m_event;
@@ -209,7 +245,7 @@ class SseStream {
   public:
     using Mode = detail::H1BodyReader::Mode;
 
-    SseStream(capy::any_stream stream, Mode mode, std::uint64_t length, int status, Headers headers,
+    SseStream(ClientByteStream stream, Mode mode, std::uint64_t length, int status, Headers headers,
               std::string initial, std::chrono::milliseconds request_timeout = {},
               std::shared_ptr<detail::H1StreamLease> lease = nullptr, bool response_keep_alive = true,
               std::shared_ptr<detail::ClientObservation> observation = nullptr)
@@ -265,17 +301,33 @@ class SseStream {
             }
             if (!chunk.data.empty()) {
                 auto events = m_parser.feed(chunk.data);
+                if (m_parser.overflowed()) {
+                    const Error overflow = make_error_code(std::errc::message_size);
+                    m_error = overflow;
+                    m_done = true;
+                    finish_observation(overflow);
+                    co_return Result<std::optional<SseEvent>>{overflow, std::nullopt};
+                }
                 for (auto &event : events) {
                     m_queue.push_back(std::move(event));
                 }
             }
             if (chunk.eof) {
+                if (m_parser.overflowed()) {
+                    const Error overflow = make_error_code(std::errc::message_size);
+                    m_error = overflow;
+                    m_done = true;
+                    finish_observation(overflow);
+                    co_return Result<std::optional<SseEvent>>{overflow, std::nullopt};
+                }
                 m_done = true;
+                m_completed = true;
                 maybe_release_lease();
                 auto events = m_parser.finish();
                 for (auto &event : events) {
                     m_queue.push_back(std::move(event));
                 }
+                finish_observation(Error{}, true);
             }
         }
     }
@@ -327,7 +379,6 @@ class SseStream {
             }
             if (result.eof) {
                 m_done = true;
-                finish_observation(Error{}, true);
             }
             co_return Result<BodyChunk>{Error{}, BodyChunk{std::move(result.data), result.eof}};
         }
@@ -335,7 +386,8 @@ class SseStream {
         if (ec || chunk.eof) {
             // m_done also covers read errors so later read() calls report the
             // saved error instead of a clean end; only a clean EOF leaves the
-            // connection reusable.
+            // connection reusable. Observation/release is deferred until the
+            // final chunk has passed through the SSE parser in read().
             m_done = true;
             if (ec) {
                 m_error = ec;
@@ -345,8 +397,6 @@ class SseStream {
                     note_response_bytes(chunk.data.size());
                 }
                 m_completed = true;
-                finish_observation(Error{}, true);
-                maybe_release_lease();
             }
         } else if (!chunk.data.empty()) {
             note_response_bytes(chunk.data.size());
@@ -370,7 +420,7 @@ class SseStream {
         m_observation->finish(ec, false, false, eof);
     }
 
-    std::optional<capy::any_stream> m_stream;
+    std::optional<ClientByteStream> m_stream;
     std::shared_ptr<detail::StreamingTransport> m_transport;
     std::shared_ptr<detail::H1StreamLease> m_lease;
     std::shared_ptr<detail::ClientObservation> m_observation;

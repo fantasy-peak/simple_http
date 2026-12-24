@@ -145,14 +145,6 @@ TEST_CASE("batch1: WebSocket proxy guard keeps the default Origin check", "[revi
     CHECK_FALSE(capability.check_origin(same));
 }
 
-TEST_CASE("batch1: invalid reverse-proxy regex fails at registration", "[review][router][proxy]") {
-    Router router;
-    HttpReverseProxyTarget target;
-    target.host = "127.0.0.1";
-    target.port = 9;
-    CHECK_THROWS_AS(router.http_reverse_proxy_regex("/api/(.*", target), std::runtime_error);
-}
-
 TEST_CASE("batch1: static failures do not leave representation headers", "[review][router][static]") {
     TempRoot root;
     root.write("app.js", "console.log('app');");

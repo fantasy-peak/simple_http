@@ -186,8 +186,8 @@ struct Payload {
     std::vector<std::string> roles;
     std::string iss;
     std::string aud;
-    std::int64_t exp{0};
-    std::int64_t nbf{0};
+    std::optional<std::int64_t> exp;
+    std::optional<std::int64_t> nbf;
     std::int64_t iat{0};
 };
 
@@ -457,20 +457,22 @@ class JwtVerifier {
         // to unsigned, disabling the time checks entirely. Clamp to zero.
         const std::int64_t leeway_seconds = m_config.leeway.count();
         const std::uint64_t leeway = leeway_seconds > 0 ? static_cast<std::uint64_t>(leeway_seconds) : std::uint64_t{0};
-        if (m_config.require_exp && payload.exp == 0) {
+        if (m_config.require_exp && !payload.exp.has_value()) {
             return reject(JwtErrc::missing_exp);
         }
         // Differences, not sums: `exp`/`nbf` are attacker-controlled, and
         // `exp + leeway` can overflow. Unsigned subtraction of the two values
         // yields the correct positive distance even at the int64 extremes.
-        if (payload.exp != 0 && now > payload.exp) {
-            const auto elapsed = static_cast<std::uint64_t>(now) - static_cast<std::uint64_t>(payload.exp);
-            if (elapsed > leeway) {
+        if (payload.exp.has_value() && now >= *payload.exp) {
+            const auto elapsed = static_cast<std::uint64_t>(now) - static_cast<std::uint64_t>(*payload.exp);
+            // RFC 7519 §4.1.4: current time must be before exp. With no
+            // leeway even now == exp is expired.
+            if ((leeway == 0 && elapsed == 0) || elapsed > leeway) {
                 return reject(JwtErrc::expired);
             }
         }
-        if (payload.nbf != 0 && payload.nbf > now) {
-            const auto early = static_cast<std::uint64_t>(payload.nbf) - static_cast<std::uint64_t>(now);
+        if (payload.nbf.has_value() && *payload.nbf > now) {
+            const auto early = static_cast<std::uint64_t>(*payload.nbf) - static_cast<std::uint64_t>(now);
             if (early > leeway) {
                 return reject(JwtErrc::not_yet_valid);
             }
@@ -482,8 +484,14 @@ class JwtVerifier {
             return reject(JwtErrc::audience_mismatch);
         }
 
-        JwtClaims claims{payload.sub,   payload.iss, payload.aud, jwt_detail::split_space(payload.scope),
-                         payload.roles, payload.exp, payload.nbf, payload.iat};
+        JwtClaims claims{payload.sub,
+                         payload.iss,
+                         payload.aud,
+                         jwt_detail::split_space(payload.scope),
+                         payload.roles,
+                         payload.exp.value_or(0),
+                         payload.nbf.value_or(0),
+                         payload.iat};
         return Result<JwtClaims>{Error{}, std::move(claims)};
     }
 

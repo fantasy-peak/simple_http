@@ -237,8 +237,8 @@ inline WebSocketNegotiation websocket_negotiate(const Request &req, const WebSoc
 inline bool websocket_tunnel_header_allowed(std::string_view name, std::string_view value) {
     return !is_hop_by_hop_field(name) && !iequals_ci(name, field::content_length) &&
            !iequals_ci(name, field::transfer_encoding) && !iequals_ci(name, field::sec_websocket_accept) &&
-           !iequals_ci(name, field::date) && !iequals_ci(name, field::server) && !contains_ctl(name) &&
-           !contains_ctl(value);
+           !iequals_ci(name, field::date) && !iequals_ci(name, field::server) && is_http_token(name) &&
+           !contains_invalid_field_value(value);
 }
 
 } // namespace detail

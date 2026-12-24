@@ -4,16 +4,19 @@
 #include <simple_http/client.h>
 #include <simple_http/hijack.h>
 #include <simple_http/middleware/compression.h>
+#include <simple_http/middleware/etag.h>
 #include <simple_http/server.h>
 
 #include <zlib.h>
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 #if !defined(_WIN32)
@@ -204,9 +207,51 @@ int main() {
         (void)extra_n;
         close_write_failed.store(static_cast<bool>(wec));
     });
-    server.use(http::middleware::compression(http::CompressionConfig{.min_bytes = 0},
-                                             [](const http::Request &req) { return req.path() != "/compressed"; }));
+    server.use(http::middleware::compression(http::CompressionConfig{.min_bytes = 0}, [](const http::Request &req) {
+        return req.path() != "/compressed" && req.path() != "/etag-compressed";
+    }));
+    server.use(http::middleware::etag());
     server.route(http::Method::Get, "/compressed", [](http::Request &req, http::Response &res) -> http::Task {
+        res.content_type("text/plain");
+        co_await res.begin();
+        co_await res.write("hello");
+        auto [ec, raw] = co_await http::hijack(req, res);
+        if (ec || !raw) {
+            co_return;
+        }
+        const std::string_view tail = "|RAW";
+        (void)co_await raw->write_some(http::capy::const_buffer(tail.data(), tail.size()));
+    });
+    std::atomic<bool> body_hijack_ok{false};
+    std::atomic<bool> close_pending_failed{false};
+    server.route(http::Method::Post, "/body", [&](http::Request &req, http::Response &res) -> http::Task {
+        auto [bec, body] = co_await req.body().read_all();
+        if (bec || body != "abc") {
+            co_return;
+        }
+        auto [ec, raw] = co_await http::hijack(req, res);
+        if (ec || !raw) {
+            co_return;
+        }
+        std::array<char, 8> buf{};
+        auto [rec, n] = co_await raw->read_some(http::capy::mutable_buffer(buf.data(), buf.size()));
+        std::string reply = "HTTP/1.1 200 OK\r\ncontent-length: " + std::to_string(n) + "\r\nconnection: close\r\n\r\n";
+        reply.append(buf.data(), n);
+        (void)rec;
+        (void)co_await raw->write_some(http::capy::const_buffer(reply.data(), reply.size()));
+        body_hijack_ok.store(n == 1 && buf[0] == 'Z');
+    });
+    server.route(http::Method::Get, "/close-pending", [&](http::Request &req, http::Response &res) -> http::Task {
+        auto [ec, raw] = co_await http::hijack(req, res);
+        if (ec || !raw) {
+            co_return;
+        }
+        raw->close();
+        std::array<char, 8> buf{};
+        auto [rec, n] = co_await raw->read_some(http::capy::mutable_buffer(buf.data(), buf.size()));
+        close_pending_failed.store(static_cast<bool>(rec) && n == 0);
+    });
+    server.route(http::Method::Get, "/etag-compressed", [](http::Request &req, http::Response &res) -> http::Task {
         res.content_type("text/plain");
         co_await res.begin();
         co_await res.write("hello");
@@ -289,6 +334,91 @@ int main() {
         if (response.find("closed") == std::string::npos) {
             std::fprintf(stderr, "close response mismatch: [%s]\n", response.c_str());
             ok = false;
+        }
+    }
+    {
+        const int fd = connect_loopback(server.port());
+        if (fd < 0) {
+            std::fprintf(stderr, "body hijack connect failed\n");
+            ok = false;
+        } else {
+            const std::string request = "POST /body HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n"
+                                        "Connection: close\r\n\r\nabcZ";
+            const ssize_t sent = ::send(fd, request.data(), request.size(), 0);
+            const std::string response = sent == static_cast<ssize_t>(request.size()) ? read_all_fd(fd) : std::string{};
+            ::close(fd);
+            if (response.find("\r\n\r\nZ") == std::string::npos || !body_hijack_ok.load()) {
+                std::fprintf(stderr, "body hijack response mismatch: [%s]\n", response.c_str());
+                ok = false;
+            }
+        }
+    }
+    {
+        const int fd = connect_loopback(server.port());
+        if (fd < 0) {
+            std::fprintf(stderr, "close-pending connect failed\n");
+            ok = false;
+        } else {
+            const std::string request = "GET /close-pending HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\nTAIL";
+            const ssize_t sent = ::send(fd, request.data(), request.size(), 0);
+            (void)sent;
+            ::close(fd);
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            if (!close_pending_failed.load()) {
+                std::fprintf(stderr, "close-pending did not reject reads\n");
+                ok = false;
+            }
+        }
+    }
+    {
+        const int fd = connect_loopback(server.port());
+        if (fd < 0) {
+            std::fprintf(stderr, "etag-compressed hijack connect failed\n");
+            ok = false;
+        } else {
+            const std::string request = "GET /etag-compressed HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n"
+                                        "Connection: close\r\n\r\n";
+            const ssize_t sent = ::send(fd, request.data(), request.size(), 0);
+            std::string response = sent == static_cast<ssize_t>(request.size()) ? read_all_fd(fd) : std::string{};
+            ::close(fd);
+            const std::size_t head_end = response.find("\r\n\r\n");
+            std::string compressed;
+            bool parsed = head_end != std::string::npos;
+            if (parsed) {
+                std::size_t pos = head_end + 4;
+                while (pos < response.size() && response[pos] != '|') {
+                    const std::size_t line_end = response.find("\r\n", pos);
+                    if (line_end == std::string::npos) {
+                        parsed = false;
+                        break;
+                    }
+                    unsigned long chunk_size = 0;
+                    try {
+                        chunk_size = std::stoul(response.substr(pos, line_end - pos), nullptr, 16);
+                    } catch (...) {
+                        parsed = false;
+                        break;
+                    }
+                    pos = line_end + 2;
+                    if (chunk_size == 0 || pos + chunk_size + 2 > response.size()) {
+                        parsed = false;
+                        break;
+                    }
+                    compressed.append(response, pos, chunk_size);
+                    pos += chunk_size;
+                    if (response.compare(pos, 2, "\r\n") != 0) {
+                        parsed = false;
+                        break;
+                    }
+                    pos += 2;
+                }
+            }
+            std::string inflated;
+            if (!parsed || compressed.empty() || !inflate_gzip_prefix(compressed, inflated) ||
+                inflated.rfind("hello", 0) != 0) {
+                std::fprintf(stderr, "etag-compressed hijack mismatch: [%s]\n", response.c_str());
+                ok = false;
+            }
         }
     }
     {

@@ -29,87 +29,104 @@ inline capy::task<void> websocket_reverse_proxy_error(Response &res, int code, s
     co_await res.send(std::string(text));
 }
 
-} // namespace detail
-
-inline Handler make_websocket_reverse_proxy(WebSocketReverseProxyTarget target) {
-    return [target = std::move(target)](Request &req, Response &res) -> capy::task<void> {
-        WebSocketUpgradeOptions options;
-        options.compression = false; // the tunnel relays frames verbatim
+// Shared WebSocket exchange. `default_origin_check` preserves the standalone
+// make_websocket_reverse_proxy contract; the unified HTTP proxy leaves Origin
+// enforcement to the backend (or an explicit guard).
+inline capy::task<void> forward_websocket_request(Request &req, Response &res, WebSocketReverseProxyTarget target,
+                                                  bool default_origin_check = true,
+                                                  const Request *upstream_request = nullptr) {
+    WebSocketUpgradeOptions options;
+    options.compression = false; // the tunnel relays frames verbatim
+    if (default_origin_check) {
         if (target.guard) {
-            // The guard is an additional gate; the default same-origin Origin
-            // check still applies or a guard that only authenticates the
-            // caller would allow cross-site WebSocket hijacking.
             options.check_origin = [guard = target.guard](const Request &request) {
                 return websocket_default_origin_allowed(request) && guard(request);
             };
         }
+    } else {
+        options.check_origin = target.guard;
+    }
 
-        auto [upgrade_ec, prepared] = co_await WebSocketUpgrade::prepare(req, res, options);
-        if (upgrade_ec) {
-            if (upgrade_ec == WebSocketErrc::already_started) {
-                co_return;
+    auto [upgrade_ec, prepared] = co_await WebSocketUpgrade::prepare(req, res, options);
+    if (upgrade_ec) {
+        if (upgrade_ec == WebSocketErrc::already_started) {
+            co_return;
+        }
+        int code = status::bad_request;
+        if (upgrade_ec == WebSocketErrc::not_websocket) {
+            code = status::upgrade_required;
+            res.header(field::upgrade, "websocket");
+        } else if (upgrade_ec == WebSocketErrc::origin_denied) {
+            code = status::forbidden;
+        } else if (upgrade_ec == WebSocketErrc::unsupported_version) {
+            code = status::upgrade_required;
+            res.header(field::upgrade, "websocket");
+            res.header(field::sec_websocket_version, "13");
+        } else if (upgrade_ec == WebSocketErrc::unsupported) {
+            code = status::not_implemented;
+        }
+        co_await detail::websocket_reverse_proxy_error(res, code, reason_phrase(code));
+        co_return;
+    }
+    if (req.io_context() == nullptr) {
+        co_await detail::websocket_reverse_proxy_error(res, status::internal_server_error,
+                                                       "proxy requires a server context\n");
+        co_return;
+    }
+
+    auto tunnel =
+        co_await detail::open_websocket_tunnel(*req.io_context(), upstream_request != nullptr ? *upstream_request : req,
+                                               target, "websocket", upstream_request != nullptr);
+    if (tunnel.ec) {
+        SIMPLE_HTTP_ERROR_LOG("websocket reverse proxy {} -> {}:{} failed: {}", req.path(), target.host, target.port,
+                              tunnel.ec.message());
+        const bool bad_request = tunnel.ec == std::errc::invalid_argument;
+        co_await detail::websocket_reverse_proxy_error(res, bad_request ? status::bad_request : status::bad_gateway,
+                                                       bad_request ? "bad request\n" : "bad gateway\n");
+        co_return;
+    }
+
+    // The backend refused the upgrade: answer with its status and body
+    // before any protocol switch.
+    if (tunnel.status != status::switching_protocols) {
+        const int code = tunnel.status >= 200 && tunnel.status <= 599 ? tunnel.status : status::bad_gateway;
+        res.status(code);
+        // An upgrade attempt that ends in a final HTTP response does not share
+        // the connection with a subsequent request; close after the refusal.
+        res.header(field::connection, "close");
+        const auto nominated = connection_tokens(tunnel.headers);
+        for (const auto &[name, value] : tunnel.headers.fields()) {
+            if (std::find(nominated.begin(), nominated.end(), name) != nominated.end()) {
+                continue;
             }
-            int code = status::bad_request;
-            if (upgrade_ec == WebSocketErrc::not_websocket) {
-                code = status::upgrade_required;
-                res.header(field::upgrade, "websocket");
-            } else if (upgrade_ec == WebSocketErrc::origin_denied) {
-                code = status::forbidden;
-            } else if (upgrade_ec == WebSocketErrc::unsupported_version) {
-                code = status::upgrade_required;
-                res.header(field::upgrade, "websocket");
-                res.header(field::sec_websocket_version, "13");
-            } else if (upgrade_ec == WebSocketErrc::unsupported) {
-                code = status::not_implemented;
+            if (detail::websocket_tunnel_header_allowed(name, value)) {
+                res.header(name, value);
             }
-            co_await detail::websocket_reverse_proxy_error(res, code, reason_phrase(code));
-            co_return;
         }
-        if (req.io_context() == nullptr) {
-            co_await detail::websocket_reverse_proxy_error(res, status::internal_server_error,
-                                                           "proxy requires a server context\n");
-            co_return;
-        }
+        co_await res.send(std::move(tunnel.body));
+        co_return;
+    }
 
-        auto tunnel = co_await detail::open_websocket_tunnel(*req.io_context(), req, target);
-        if (tunnel.ec) {
-            SIMPLE_HTTP_ERROR_LOG("websocket reverse proxy {} -> {}:{} failed: {}", req.path(), target.host,
-                                  target.port, tunnel.ec.message());
-            const bool bad_request = tunnel.ec == std::errc::invalid_argument;
-            co_await detail::websocket_reverse_proxy_error(res, bad_request ? status::bad_request : status::bad_gateway,
-                                                           bad_request ? "bad request\n" : "bad gateway\n");
-            co_return;
-        }
+    // The tunnel-level watchdog in splice_websocket_tunnel owns idle_timeout;
+    // a per-direction read timeout on the frontend TunnelStream would tear
+    // down a one-way-active tunnel.
+    auto [accept_ec, front] = co_await prepared->accept_tunnel(tunnel.headers, TunnelOptions{});
+    if (accept_ec) {
+        co_return;
+    }
+    if (target.on_upgraded) {
+        target.on_upgraded("websocket");
+    }
+    co_await detail::splice_websocket_tunnel(*front, *tunnel.backend, {}, std::move(tunnel.initial),
+                                             target.idle_timeout);
+    (void)co_await front->finish();
+}
 
-        // The backend refused the upgrade: answer with its status and body
-        // before any protocol switch.
-        if (tunnel.status != status::switching_protocols) {
-            const int code = tunnel.status >= 200 && tunnel.status <= 599 ? tunnel.status : status::bad_gateway;
-            res.status(code);
-            const auto nominated = connection_tokens(tunnel.headers);
-            for (const auto &[name, value] : tunnel.headers.fields()) {
-                if (std::find(nominated.begin(), nominated.end(), name) != nominated.end()) {
-                    continue;
-                }
-                if (detail::websocket_tunnel_header_allowed(name, value)) {
-                    res.header(name, value);
-                }
-            }
-            co_await res.send(std::move(tunnel.body));
-            co_return;
-        }
+} // namespace detail
 
-        // The tunnel-level watchdog in splice_websocket_tunnel owns
-        // idle_timeout (any traffic in either direction refreshes it); a
-        // per-direction read timeout on the frontend TunnelStream would tear
-        // down a one-way-active tunnel.
-        auto [accept_ec, front] = co_await prepared->accept_tunnel(tunnel.headers, TunnelOptions{});
-        if (accept_ec) {
-            co_return;
-        }
-        co_await detail::splice_websocket_tunnel(*front, *tunnel.backend, {}, std::move(tunnel.initial),
-                                                 target.idle_timeout);
-        (void)co_await front->finish();
+inline Handler make_websocket_reverse_proxy(WebSocketReverseProxyTarget target) {
+    return [target = std::move(target)](Request &req, Response &res) -> capy::task<void> {
+        co_await detail::forward_websocket_request(req, res, target, true);
     };
 }
 

@@ -506,32 +506,28 @@ TEST_CASE("router: regex routes are scoped to a group prefix", "[router]") {
     CHECK(dispatch(router, "/api/raw-deal")->last_body == "raw");
 }
 
-TEST_CASE("router: a proxy route in a group keeps the prefix and group middleware", "[router]") {
+TEST_CASE("router: a streaming proxy handler mounted in a group keeps the prefix and middleware", "[router]") {
     Router router;
     std::size_t middleware_runs = 0;
     Middleware mw = [&](Request &, Response &, Next next) -> Task {
         ++middleware_runs;
         co_await next();
     };
-    HttpReverseProxyTarget target;
-    target.host = "127.0.0.1";
-    target.port = 9;
+    proxy::ProxyConfig cfg;
+    cfg.target.host = "127.0.0.1";
+    cfg.target.port = 9;
+    proxy::HttpReverseProxy proxy{cfg};
+    auto handler = proxy.handler();
 
-    router.group("/api", {mw}, [&](Router &api) {
-        api.http_reverse_proxy("/users", target);
-        api.http_reverse_proxy_regex(R"(/items/(\w+))", target);
-    });
+    router.group("/api", {mw}, [&](Router &api) { api.route(Method::Get, "/users", handler); });
     CHECK(middleware_runs == 0); // registration captured the chain, did not run it
 
     // No request context: the proxy answers 500, which proves it was selected.
     CHECK(dispatch(router, "/api/users")->last_status == status::internal_server_error);
     CHECK(middleware_runs == 1);
-    CHECK(dispatch(router, "/api/items/42")->last_status == status::internal_server_error);
-    CHECK(middleware_runs == 2);
     // The group prefix is not dropped.
     CHECK(dispatch(router, "/users")->last_status == status::not_found);
-    CHECK(dispatch(router, "/items/42")->last_status == status::not_found);
-    CHECK(middleware_runs == 2);
+    CHECK(middleware_runs == 1);
 }
 
 TEST_CASE("router: a websocket route is an ordinary two-method route", "[router]") {
@@ -545,28 +541,17 @@ TEST_CASE("router: a websocket route is an ordinary two-method route", "[router]
     CHECK(dispatch(router, "/ws", Method::Post)->last_status == status::method_not_allowed);
 }
 
-TEST_CASE("router: reverse-proxy routes take effect only after the local stages", "[router]") {
+TEST_CASE("router: a fallback proxy runs after local routes", "[router]") {
     Router router;
-    HttpReverseProxyTarget target;
-    target.host = "127.0.0.1";
-    target.port = 9;
-    router.http_reverse_proxy("/p", target);
-    router.http_reverse_proxy_regex(R"(/api/(\w+)/(\d+))", target);
+    proxy::ProxyConfig cfg;
+    cfg.target.host = "127.0.0.1";
+    cfg.target.port = 9;
+    proxy::HttpReverseProxy proxy{cfg};
+    router.fallback(proxy.handler());
+    router.route(Method::Get, "/p", body_handler("local"));
 
-    // Proxy-only paths reach the runner (500: no server context in this test).
-    CHECK(dispatch(router, "/p")->last_status == status::internal_server_error);
-    CHECK(dispatch(router, "/api/users/42")->last_status == status::internal_server_error);
-    // The regex needs both groups; a path neither stage knows is 404.
-    CHECK(dispatch(router, "/api/users")->last_status == status::not_found);
-    CHECK(dispatch(router, "/other")->last_status == status::not_found);
-
-    // A local exact route wins over the same-path proxy.
-    Router both;
-    both.http_reverse_proxy("/p", target);
-    both.route(Method::Get, "/p", body_handler("local"));
-    auto writer = dispatch(both, "/p");
-    CHECK(writer->last_status == status::ok);
-    CHECK(writer->last_body == "local");
+    CHECK(dispatch(router, "/p")->last_body == "local");
+    CHECK(dispatch(router, "/other")->last_status == status::internal_server_error);
 }
 
 TEST_CASE("router: a registered handler is found by path, first registration wins", "[router]") {

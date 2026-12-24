@@ -115,6 +115,7 @@ class H3Sink final : public ResponseSink {
     [[nodiscard]] bool head_request() const noexcept override { return m_head_request; }
     [[nodiscard]] bool keep_alive() const noexcept override;
     void close_after() noexcept override {}
+    capy::task<Error> abort() override;
     Error set_read_deadline(Deadline deadline) override;
     Error set_write_deadline(Deadline deadline) override;
 
@@ -595,6 +596,10 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
                 reject_stream(stream_id, stream, kH3MessageError);
                 return;
             }
+        }
+        if (is_forbidden_trailer_field(name) || is_connection_specific_field(name)) {
+            reject_stream(stream_id, stream, kH3MessageError);
+            return;
         }
     }
 
@@ -1493,6 +1498,13 @@ inline capy::task<Error> H3Sink::finish_body(std::string_view last, Headers trai
 inline bool H3Sink::keep_alive() const noexcept {
     auto engine = m_engine.lock();
     return engine && engine->alive();
+}
+
+inline capy::task<Error> H3Sink::abort() {
+    if (auto engine = m_engine.lock()) {
+        engine->cancel_stream(m_stream_id);
+    }
+    co_return Error{};
 }
 
 inline Error H3Sink::set_read_deadline(Deadline deadline) {

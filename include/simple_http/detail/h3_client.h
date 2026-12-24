@@ -240,6 +240,10 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
 
     void attach_udp(std::shared_ptr<QuicUdp> udp) { m_udp = std::move(udp); }
     void attach_connection(std::shared_ptr<quic::QuicConnection> conn) { m_conn = std::move(conn); }
+    void set_setup_deadline(simple_http::detail::Deadline deadline) {
+        m_setup_deadline = deadline;
+        m_has_setup_deadline = true;
+    }
 
     [[nodiscard]] quic::Endpoint local_endpoint() const { return quic::Endpoint::from(m_udp->local_endpoint()); }
 
@@ -252,6 +256,8 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
             }
         };
     }
+
+    [[nodiscard]] bool handshake_complete() const noexcept { return m_handshake_complete; }
 
     void begin() {
         auto self = shared_from_this();
@@ -268,7 +274,8 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     capy::task<Result<H3Response>> wait() {
         const auto setup_budget =
             simple_http::detail::min_positive(m_config.connect_timeout, m_config.tls_handshake_timeout);
-        const simple_http::detail::Deadline setup_deadline = simple_http::detail::deadline_after(setup_budget);
+        const simple_http::detail::Deadline setup_deadline =
+            m_has_setup_deadline ? m_setup_deadline : simple_http::detail::deadline_after(setup_budget);
         simple_http::detail::Deadline head_deadline;
         bool head_timer_armed = false;
         auto last_activity = std::chrono::steady_clock::now();
@@ -536,7 +543,14 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         if (!ensure_h3(/*early=*/true)) {
             return; // not enough stream credit yet; the handshake retries
         }
+        if (m_conn->streams_bidi_left() == 0) {
+            return; // 0-RTT bidi credit unavailable; retry on 1-RTT params
+        }
         if (const auto ec = submit_request()) {
+            if (m_submit_failed_credit) {
+                m_submit_failed_credit = false;
+                return; // retry after handshake completes with 1-RTT params
+            }
             SIMPLE_HTTP_ERROR_LOG("h3 client: could not submit the 0-RTT request: {}", ec.message());
             fail(ec);
             m_conn->close(NGHTTP3_H3_INTERNAL_ERROR, "submit failed");
@@ -631,6 +645,13 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
             return;
         }
         if (!h3_valid_response_field_name(name)) {
+            fail(make_error_code(std::errc::protocol_error));
+            return;
+        }
+        // RFC 9114 §4.2: connection-specific fields (including TE) are not
+        // valid in a response. nghttp3 already rejects most; TE: trailers slips
+        // through shared request/response validation.
+        if (is_connection_specific_field(name) || name == field::te) {
             fail(make_error_code(std::errc::protocol_error));
             return;
         }
@@ -999,7 +1020,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
                 name == field::content_length) {
                 continue;
             }
-            if (!is_http_token(name) || contains_invalid_field_value(value)) {
+            if (!is_http_token(name) || contains_invalid_field_value(value) || has_leading_or_trailing_ws(value)) {
                 return make_error_code(std::errc::invalid_argument);
             }
             owned.emplace_back(name);
@@ -1020,6 +1041,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         }
         const std::optional<std::int64_t> id = m_conn->open_bidi_stream();
         if (!id) {
+            m_submit_failed_credit = true;
             trace("wrote_request", false, make_error_code(std::errc::protocol_error));
             return make_error_code(std::errc::protocol_error);
         }
@@ -1114,8 +1136,11 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     bool m_head_seen{false};
     bool m_end{false};
     bool m_submitted{false};
+    bool m_submit_failed_credit{false};
     bool m_sent_early{false};
     bool m_early_rejected{false};
+    simple_http::detail::Deadline m_setup_deadline;
+    bool m_has_setup_deadline{false};
     std::string m_status_text;
     std::vector<std::pair<std::string, std::string>> m_header_tmp;
     std::size_t m_decoded_field_bytes{0};
@@ -1186,18 +1211,40 @@ inline quic::QuicConnectionConfig make_h3_client_quic_config(const H3ClientConfi
 // One buffered HTTP/3 exchange to `host:port`.
 inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std::string host, std::uint16_t port,
                                                H3Request request, H3ClientConfig config) {
-    const auto trace = [&config](std::string_view phase, bool reused = false, Error error = {}) noexcept {
-        if (!config.trace_phase) {
+    auto trace_fn = config.trace_phase;
+    const auto trace = [trace_fn = std::move(trace_fn)](std::string_view phase, bool reused = false,
+                                                        Error error = {}) noexcept {
+        if (!trace_fn) {
             return;
         }
         try {
-            config.trace_phase(phase, reused, error);
+            trace_fn(phase, reused, error);
         } catch (...) {
         }
     };
     trace("get_conn");
     trace("dns_start");
-    auto [resolve_ec, endpoints] = co_await resolve_endpoints(context, config.resolve, host, port);
+    const auto setup_budget = simple_http::detail::min_positive(config.connect_timeout, config.tls_handshake_timeout);
+    const simple_http::detail::Deadline setup_deadline = simple_http::detail::deadline_after(setup_budget);
+    Result<std::vector<corosio::endpoint>> resolved{Error{}, {}};
+    if (setup_deadline) {
+        if (simple_http::detail::expired(setup_deadline)) {
+            const auto ec = make_error_code(std::errc::timed_out);
+            trace("dns_done", false, ec);
+            co_return Result<H3Response>{ec, H3Response{}};
+        }
+        auto [resolve_ec, resolve_endpoints_value] =
+            co_await corosio::timeout(resolve_endpoints(context, config.resolve, host, port), *setup_deadline);
+        if (resolve_ec == capy::cond::timeout) {
+            const auto ec = make_error_code(std::errc::timed_out);
+            trace("dns_done", false, ec);
+            co_return Result<H3Response>{ec, H3Response{}};
+        }
+        resolved = Result<std::vector<corosio::endpoint>>{resolve_ec, std::move(resolve_endpoints_value)};
+    } else {
+        resolved = co_await resolve_endpoints(context, config.resolve, host, port);
+    }
+    auto [resolve_ec, endpoints] = std::move(resolved);
     trace("dns_done", false, resolve_ec);
     if (resolve_ec) {
         co_return Result<H3Response>{resolve_ec, H3Response{}};
@@ -1223,13 +1270,20 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
 
     trace("connect_start");
     trace("tls_handshake_start");
+    const auto trace_connect_failed = [&trace](Error ec) {
+        trace("tls_handshake_done", false, ec);
+        trace("connect_done", false, ec);
+    };
     std::shared_ptr<QuicUdp> udp;
     try {
         udp = std::make_shared<QuicUdp>(context, local, /*reuse_port=*/false);
     } catch (const std::system_error &error) {
+        trace_connect_failed(error.code());
         co_return Result<H3Response>{error.code(), H3Response{}};
     } catch (const std::exception &) {
-        co_return Result<H3Response>{make_errc_code(std::errc::io_error), H3Response{}};
+        const auto ec = make_errc_code(std::errc::io_error);
+        trace_connect_failed(ec);
+        co_return Result<H3Response>{ec, H3Response{}};
     }
 
     // A client is the receiver: the windows below pace a large response.
@@ -1285,13 +1339,16 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
 
     const auto timeout = config.timeout;
     auto engine = std::make_shared<detail::Exchange>(context, std::move(config), std::move(request));
+    engine->set_setup_deadline(setup_deadline);
     engine->attach_udp(udp);
     auto conn =
         std::make_shared<quic::QuicConnection>(context, ssl_ctx, qcfg, std::move(options), engine->local_endpoint(),
                                                quic::Endpoint::from(remote), engine->make_sink());
     if (conn->init_failed() || !conn->init()) {
         SIMPLE_HTTP_ERROR_LOG("h3 client: could not create the QUIC connection");
-        co_return Result<H3Response>{make_error_code(std::errc::protocol_error), H3Response{}};
+        const auto ec = make_error_code(std::errc::protocol_error);
+        trace_connect_failed(ec);
+        co_return Result<H3Response>{ec, H3Response{}};
     }
     engine->attach_connection(conn);
     conn->set_protocol(engine);
@@ -1308,12 +1365,22 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
     }
     engine->shutdown();
     if (wait_ec == capy::cond::timeout) {
-        co_return Result<H3Response>{make_error_code(std::errc::timed_out), std::move(response)};
+        const auto ec = make_error_code(std::errc::timed_out);
+        if (!engine->handshake_complete()) {
+            trace_connect_failed(ec);
+        }
+        co_return Result<H3Response>{ec, std::move(response)};
     }
     if (wait_ec) {
+        if (!engine->handshake_complete()) {
+            trace_connect_failed(wait_ec);
+        }
         co_return Result<H3Response>{wait_ec, std::move(response)};
     }
     if (engine_error) {
+        if (!engine->handshake_complete()) {
+            trace_connect_failed(engine_error);
+        }
         co_return Result<H3Response>{engine_error, std::move(response)};
     }
     co_return Result<H3Response>{Error{}, std::move(response)};

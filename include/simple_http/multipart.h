@@ -27,12 +27,14 @@
 namespace simple_http {
 
 // One parsed part. A plain text field has an empty `filename`; a file upload
-// has `filename` set.
+// has `filename` set. `is_file` distinguishes a file part with filename=""
+// from a plain field.
 struct MultipartPart {
     std::string name;         // Content-Disposition: form-data; name="..."
     std::string filename;     // ...; filename="..." — empty for a plain field
     std::string content_type; // the part's own Content-Type, "" = none
     std::string data;         // the decoded part body
+    bool is_file = false;     // a filename parameter was present
 };
 
 namespace multipart_detail {
@@ -56,6 +58,15 @@ inline bool valid_boundary_token(std::string_view value) noexcept {
         return false;
     }
     return true;
+}
+
+// RFC 2045 §5.1: a boundary containing MIME tspecials (e.g. '=', '/', '(')
+// must be emitted as a quoted-string parameter value.
+inline std::string multipart_content_type(std::string_view boundary) {
+    if (is_http_token(boundary)) {
+        return "multipart/form-data; boundary=" + std::string{boundary};
+    }
+    return "multipart/form-data; boundary=\"" + std::string{boundary} + "\"";
 }
 
 // A quoted boundary may hold interior SP (RFC 2046 bchars) but still not
@@ -94,8 +105,17 @@ inline std::string unquote(std::string_view s) {
 }
 
 // Fills `part` from the header block of one part. Lines are separated by CRLF.
-inline void parse_part_head(std::string_view head, MultipartPart &part) {
+// Duplicate Content-Disposition fields or duplicate parameters are rejected
+// (written to `error`) rather than resolved last-wins, matching Go's parser
+// differential expectations.
+inline void parse_part_head(std::string_view head, MultipartPart &part, bool *error = nullptr) {
     std::size_t pos = 0;
+    bool saw_disposition = false;
+    auto fail = [error]() noexcept {
+        if (error != nullptr) {
+            *error = true;
+        }
+    };
     for (;;) {
         const std::size_t nl = head.find('\n', pos);
         std::string_view line = head.substr(pos, nl == std::string_view::npos ? std::string_view::npos : nl - pos);
@@ -107,6 +127,13 @@ inline void parse_part_head(std::string_view head, MultipartPart &part) {
             const std::string_view name = trim_ows(line.substr(0, colon));
             std::string_view value = trim_ows(line.substr(colon + 1));
             if (iequals_ci(name, field::content_disposition)) {
+                if (saw_disposition) {
+                    fail();
+                    return;
+                }
+                saw_disposition = true;
+                bool saw_name = false;
+                bool saw_filename = false;
                 // form-data; name="field"; filename="f.txt" — split on
                 // semicolons *outside* quoted strings, since a legal filename
                 // may contain ';'.
@@ -140,9 +167,25 @@ inline void parse_part_head(std::string_view head, MultipartPart &part) {
                         std::string pvalue = unquote(trim_ows(param.substr(peq + 1)));
                         const std::string_view pname = trim_ows(param.substr(0, peq));
                         if (iequals_ci(pname, "name")) {
+                            if (saw_name) {
+                                fail();
+                                return;
+                            }
+                            saw_name = true;
                             part.name = std::move(pvalue);
                         } else if (iequals_ci(pname, "filename")) {
+                            if (saw_filename) {
+                                fail();
+                                return;
+                            }
+                            saw_filename = true;
+                            // Match Go's Part.FileName: drop directory components.
+                            const std::size_t slash = pvalue.find_last_of("/\\");
+                            if (slash != std::string::npos) {
+                                pvalue.erase(0, slash + 1);
+                            }
                             part.filename = std::move(pvalue);
+                            part.is_file = true;
                         }
                     }
                 }
@@ -330,8 +373,9 @@ inline std::optional<std::vector<MultipartPart>> parse_multipart(std::string_vie
         }
 
         MultipartPart part;
-        multipart_detail::parse_part_head(head, part);
-        if (!multipart_detail::valid_param(part.name) || !multipart_detail::valid_param(part.filename) ||
+        bool head_error = false;
+        multipart_detail::parse_part_head(head, part, &head_error);
+        if (head_error || !multipart_detail::valid_param(part.name) || !multipart_detail::valid_param(part.filename) ||
             !multipart_detail::valid_param(part.content_type)) {
             return std::nullopt;
         }
@@ -365,7 +409,7 @@ class MultipartForm {
 
     MultipartForm &field(std::string name, std::string value) {
         validate_param(name, "field name");
-        m_parts.push_back(Part{std::move(name), {}, {}, std::move(value)});
+        m_parts.push_back(Part{std::move(name), {}, {}, std::move(value), false});
         m_built = false;
         return *this;
     }
@@ -374,7 +418,7 @@ class MultipartForm {
         validate_param(name, "field name");
         validate_param(filename, "filename");
         std::string content_type{mime::by_extension(filename)};
-        m_parts.push_back(Part{std::move(name), std::move(filename), std::move(content_type), std::move(data)});
+        m_parts.push_back(Part{std::move(name), std::move(filename), std::move(content_type), std::move(data), true});
         m_built = false;
         return *this;
     }
@@ -383,7 +427,7 @@ class MultipartForm {
         validate_param(name, "field name");
         validate_param(filename, "filename");
         validate_param(content_type, "content type");
-        m_parts.push_back(Part{std::move(name), std::move(filename), std::move(content_type), std::move(data)});
+        m_parts.push_back(Part{std::move(name), std::move(filename), std::move(content_type), std::move(data), true});
         m_built = false;
         return *this;
     }
@@ -392,7 +436,7 @@ class MultipartForm {
     [[nodiscard]] std::size_t part_count() const { return m_parts.size(); }
     [[nodiscard]] const std::string &boundary() const { return m_boundary; }
 
-    [[nodiscard]] std::string content_type() const { return "multipart/form-data; boundary=" + m_boundary; }
+    [[nodiscard]] std::string content_type() const { return multipart_detail::multipart_content_type(m_boundary); }
 
     const std::string &body() const {
         if (!m_built) {
@@ -423,6 +467,7 @@ class MultipartForm {
         std::string filename;
         std::string content_type; // "" => no per-part Content-Type header
         std::string data;
+        bool is_file{false};
     };
 
     static std::string make_boundary() {
@@ -463,7 +508,7 @@ class MultipartForm {
             out += "\r\nContent-Disposition: form-data; name=\"";
             out += quote(p.name);
             out.push_back('"');
-            if (!p.filename.empty()) {
+            if (p.is_file) {
                 out += "; filename=\"";
                 out += quote(p.filename);
                 out.push_back('"');

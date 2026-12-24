@@ -179,9 +179,10 @@ class MultipartStreamParser {
             return false;
         }
         MultipartPart part;
-        multipart_detail::parse_part_head(std::string_view{m_buf}.substr(0, head_end), part);
+        bool head_error = false;
+        multipart_detail::parse_part_head(std::string_view{m_buf}.substr(0, head_end), part, &head_error);
         m_buf.erase(0, head_end + 4);
-        if (!multipart_detail::valid_param(part.name) || !multipart_detail::valid_param(part.filename) ||
+        if (head_error || !multipart_detail::valid_param(part.name) || !multipart_detail::valid_param(part.filename) ||
             !multipart_detail::valid_param(part.content_type)) {
             m_phase = Phase::Error;
             return false;

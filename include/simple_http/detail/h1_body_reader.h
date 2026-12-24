@@ -208,8 +208,7 @@ class H1BodyReader {
                 }
                 const bool empty = line_end == 0;
                 if (!empty) {
-                    if (trailers != nullptr && max_trailer_bytes != 0 &&
-                        m_trailer_bytes + line_end + 2 > max_trailer_bytes) {
+                    if (max_trailer_bytes != 0 && m_trailer_bytes + line_end + 2 > max_trailer_bytes) {
                         co_return Result<Chunk>{make_error_code(std::errc::message_size), {}};
                     }
                     m_trailer_bytes += line_end + 2;

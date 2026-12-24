@@ -44,6 +44,10 @@ struct Attribute {
 // get_conn, got_conn, put_idle_conn, dns_start, dns_done, connect_start,
 // connect_done, tls_handshake_start, tls_handshake_done, wrote_headers,
 // wrote_request, got_first_response_byte.
+// Coverage: pooled and streaming HTTP/1.1, and the persistent HTTP/2 client
+// emit the full phase set. Buffered one-shot connections (keep_alive=false,
+// h2c upgrade, and non-pooled HTTP/2) currently emit connection phases and
+// got_first_response_byte only when the response head arrives.
 struct ClientTraceEvent {
     std::string_view phase;
     bool reused = false;
@@ -156,7 +160,9 @@ struct TraceFields {
     [[nodiscard]] bool valid() const noexcept { return !trace_id.empty() && !span_id.empty(); }
 };
 
-// Reads the active server span context from Request::user_context().
+// Reads the local server span identifiers populated by the OTel server
+// observer. Returns nullopt when tracing is disabled or no local span was
+// created; Request::user_context() carries the propagation context separately.
 [[nodiscard]] std::optional<TraceFields> trace_fields(const Request &req) noexcept;
 // Adds trace_id/span_id/trace_flags to the request's LogFields state so
 // access_log and OtelLogSink can correlate records with the active trace.

@@ -1314,19 +1314,37 @@ func checkSettingsWindowOverflow(addr string) error {
 	return expectGoAway(c, errorFlowControl)
 }
 
-func checkShortContentLength(addr string) error {
+func checkShortContentLength(addr string, wantProtocolRST bool) error {
 	c, err := dial(addr, 3*time.Second)
 	if err != nil {
 		return err
 	}
 	defer c.conn.Close()
 	block := crossHeaders("POST", "/body/no-read", addr, hpack.HeaderField{Name: "content-length", Value: "100"})
-	if err := c.writeFrame(frameHeaders, flagEndHeaders, 1, block); err != nil {
+	// Send HEADERS and END_STREAM DATA in one write so the server reads both
+	// before dispatching the handler (avoiding an early-response race).
+	frameBytes := func(typ, flags byte, stream uint32, payload []byte) []byte {
+		frame := make([]byte, 9+len(payload))
+		frame[0] = byte(len(payload) >> 16)
+		frame[1] = byte(len(payload) >> 8)
+		frame[2] = byte(len(payload))
+		frame[3] = typ
+		frame[4] = flags
+		binary.BigEndian.PutUint32(frame[5:], stream&0x7fffffff)
+		copy(frame[9:], payload)
+		return frame
+	}
+	wire := append(frameBytes(frameHeaders, flagEndHeaders, 1, block), frameBytes(frameData, flagEndStream, 1, []byte("abc"))...)
+	if _, err := c.conn.Write(wire); err != nil {
 		return err
 	}
-	if err := c.writeFrame(frameData, flagEndStream, 1, []byte("abc")); err != nil {
-		return err
+	if wantProtocolRST {
+		// RFC 9113 §8.1.1 requires a stream-level PROTOCOL_ERROR even when the
+		// handler never read the short request body (C++ behavior).
+		return expectStatusAndRST(c, 1, "200", errorProtocol)
 	}
+	// Go's http2 server only surfaces the short-body error to Body.Read, so a
+	// handler that ignores the body produces a normal response without RST.
 	return expectStatusNoProtocolRST(c, 1, "200")
 }
 
@@ -1405,7 +1423,13 @@ func main() {
 		both("h2.trailers_not_ended", checkTrailersNotEnded)
 		both("h2.wu_zero_idle", checkWindowUpdateZeroIdle)
 		both("h2.settings_window_overflow", checkSettingsWindowOverflow)
-		both("h2.short_content_length", checkShortContentLength)
+		if err := checkShortContentLength(addr, true); err != nil {
+			check("h2.short_content_length [cpp]", err)
+		} else if err := checkShortContentLength(goAddr, false); err != nil {
+			check("h2.short_content_length [go]", err)
+		} else {
+			check("h2.short_content_length", nil)
+		}
 	}
 	if failed != 0 {
 		os.Exit(1)

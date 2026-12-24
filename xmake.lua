@@ -148,6 +148,8 @@ local e2e = {
     { "sse_client", "sse_client_test.cpp" },
     { "client_stream", "client_stream_test.cpp" },
     { "proxy", "proxy_test.cpp" },
+    { "proxy_stream", "proxy_stream_test.cpp" },
+    { "proxy_matrix", "proxy_matrix_test.cpp" },
     { "ws_proxy", "ws_proxy_test.cpp", packages = { "glaze" } },
     { "listeners", "listener_test.cpp" },
     { "helpers", "helpers_test.cpp" },

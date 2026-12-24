@@ -79,6 +79,7 @@ class ClientObservation {
     void note_got_conn(bool reused) {
         if (!m_active || m_finished)
             return;
+        m_info.reused_connection = reused;
         invoke([&] { m_observer->on_got_conn(m_info, reused); });
     }
     void note_put_idle_conn(Error ec) {
@@ -93,7 +94,13 @@ class ClientObservation {
     void note_tls_handshake_start() { invoke_phase(&ClientObserver::on_tls_handshake_start); }
     void note_tls_handshake_done(Error ec) { invoke_error_phase(&ClientObserver::on_tls_handshake_done, ec); }
     void note_wrote_headers() { invoke_phase(&ClientObserver::on_wrote_headers); }
-    void note_wrote_request(Error ec) { invoke_error_phase(&ClientObserver::on_wrote_request, ec); }
+    void note_wrote_request(Error ec) {
+        if (!m_active || m_finished || m_wrote_request_noted) {
+            return;
+        }
+        m_wrote_request_noted = true;
+        invoke_error_phase(&ClientObserver::on_wrote_request, ec);
+    }
     void note_got_first_response_byte() {
         if (!m_active || m_finished || m_first_byte_noted)
             return;
@@ -210,6 +217,7 @@ class ClientObservation {
     bool m_finished = false;
     bool m_head_noted = false;
     bool m_first_byte_noted = false;
+    bool m_wrote_request_noted = false;
     bool m_wants_body_events = false;
 };
 

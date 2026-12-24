@@ -185,6 +185,7 @@ class EtagSink final : public ResponseSink {
         }
         return inner;
     }
+    capy::task<Error> flush() override { co_return co_await m_inner.flush(); }
     [[nodiscard]] bool keep_alive() const noexcept override { return m_inner.keep_alive(); }
     void close_after() noexcept override { m_inner.close_after(); }
     [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_inner.upgrade_capability(); }

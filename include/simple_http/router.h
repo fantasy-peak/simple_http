@@ -21,6 +21,10 @@
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -51,35 +55,6 @@ namespace simple_http {
 using Handler = std::function<capy::task<void>(Request &, Response &)>;
 using Next = std::function<capy::task<void>()>;
 using Middleware = std::function<capy::task<void>(Request &, Response &, Next)>;
-
-struct HttpReverseProxyHooks {
-    std::function<void(const Request &, Request &)> rewrite;
-    std::function<std::error_code(int &, Headers &, const Request &)> modify_response;
-    std::function<capy::task<void>(Response &, const Request &, std::error_code)> error_handler;
-};
-
-struct HttpReverseProxyTarget {
-    std::string host;
-    std::uint16_t port{0};
-    std::string rewrite_path;
-    bool tls{false};
-    bool preserve_host{false};
-    std::string host_header;
-    bool preserve_inbound_forwarding{false};
-    bool verify_peer{true};
-    std::string ca_file;
-    ResolveFn resolve;
-    // Whole-request deadline for the upstream hop (0 = no deadline). Without
-    // one an unresponsive backend parks the inbound request forever and the
-    // failure surfaces as whatever an outer proxy decides, not as a logged 502.
-    std::chrono::milliseconds request_timeout{0};
-    HttpReverseProxyHooks hooks;
-};
-
-namespace detail {
-// Defined in http_reverse_proxy.h (pulls in the client stack).
-capy::task<void> forward_http_request(Request &, Response &, const HttpReverseProxyTarget &);
-} // namespace detail
 
 class Router {
   public:
@@ -236,31 +211,6 @@ class Router {
         return *this;
     }
 
-    // Reverse-proxy stage: exact first, then regex, after local routes and
-    // before static.
-    Router &http_reverse_proxy(std::string path, HttpReverseProxyTarget target) {
-        m_http_reverse_proxy_runner = &detail::forward_http_request;
-        auto [full, middleware] = scoped(std::move(path));
-        std::string route_pattern = full;
-        m_http_reverse_proxy_exact.emplace(
-            std::move(full), HttpReverseProxyRoute{std::move(target), std::move(middleware), std::move(route_pattern)});
-        return *this;
-    }
-
-    Router &http_reverse_proxy_regex(std::string pattern, HttpReverseProxyTarget target) {
-        m_http_reverse_proxy_runner = &detail::forward_http_request;
-        auto [full, middleware] = scoped(std::move(pattern));
-        try {
-            std::string route_pattern = full;
-            m_http_reverse_proxy_regex.emplace_back(
-                std::regex(full),
-                HttpReverseProxyRoute{std::move(target), std::move(middleware), std::move(route_pattern)});
-        } catch (const std::regex_error &error) {
-            throw std::runtime_error("simple_http: invalid reverse-proxy regex [" + full + "]: " + error.what());
-        }
-        return *this;
-    }
-
     // --- OpenAPI document ---
     [[nodiscard]] openapi::OpenApiSpec &openapi() { return *m_openapi; }
 
@@ -353,14 +303,6 @@ class Router {
         const CounterGuard guard{m_request_counter};
         req.set_matched_route({});
         req.clear_path_params();
-        // RFC 9110 §9.3.7: asterisk-form OPTIONS addresses the server itself,
-        // not a resource. Answer before routing and middleware, as Go's
-        // serverHandler does, so `OPTIONS *` never turns into a 404.
-        if (req.method() == Method::Options && req.path() == "*") {
-            res.status(status::ok);
-            co_await res.send({});
-            co_return;
-        }
         std::optional<detail::RouterObservationGuard> observation;
         std::shared_ptr<ServerObserver> effective_observer;
         if (const auto &override_observer = req.server_observer_override(); override_observer) {
@@ -370,6 +312,14 @@ class Router {
         }
         if (effective_observer && detail::start_server_observation(std::move(effective_observer), req, res)) {
             observation.emplace(req, res);
+        }
+        // RFC 9110 §9.3.7: asterisk-form OPTIONS addresses the server itself,
+        // not a resource. Answer before routing and middleware, as Go's
+        // serverHandler does, so `OPTIONS *` never turns into a 404.
+        if (req.method() == Method::Options && req.path() == "*") {
+            res.status(status::ok);
+            co_await res.send({});
+            co_return;
         }
         // Go's ServeMux matches percent-unescaped segments, and global
         // middleware runs against the same path. Canonicalize once before the
@@ -793,17 +743,6 @@ class Router {
                 co_return;
             }
         }
-        if (const HttpReverseProxyRoute *proxy = find_http_reverse_proxy(req.path()); proxy != nullptr) {
-            if (m_http_reverse_proxy_runner != nullptr) {
-                req.set_matched_route(proxy->pattern);
-                const auto runner = m_http_reverse_proxy_runner;
-                Handler handler = [runner, proxy](Request &request, Response &response) -> capy::task<void> {
-                    co_await runner(request, response, proxy->target);
-                };
-                co_await run_route_chain(proxy->middleware, 0, req, res, handler);
-                co_return;
-            }
-        }
         std::optional<std::vector<std::string>> allow = allowed(req.path());
         const bool static_cover = static_covers(req.path());
         // An extended CONNECT is a tunnel setup, not a request for a mounted
@@ -861,12 +800,22 @@ class Router {
         if (!host) {
             return nullptr;
         }
+        const HostRoute *best = nullptr;
+        bool best_wildcard = false;
+        std::size_t best_len = 0;
         for (const auto &route : m_hosts) {
-            if (route.router && match_host(route.pattern, *host)) {
-                return route.router.get();
+            if (!route.router || !match_host(route.pattern, *host)) {
+                continue;
+            }
+            const bool wildcard = route.pattern.size() > 2 && route.pattern.front() == '*' && route.pattern[1] == '.';
+            if (best == nullptr || (best_wildcard && !wildcard) ||
+                (best_wildcard == wildcard && wildcard && route.pattern.size() > best_len)) {
+                best = &route;
+                best_wildcard = wildcard;
+                best_len = route.pattern.size();
             }
         }
-        return nullptr;
+        return best != nullptr ? best->router.get() : nullptr;
     }
 
     // Case-insensitive host match with an optional port and a leading "*."
@@ -928,27 +877,35 @@ class Router {
             co_return false;
         }
         req.set_matched_route(m_static->pattern);
-        const bool mount_root_slash =
-            key == m_static->prefix && raw_path.size() == key.size() + 1 && raw_path.back() == '/';
-        if (key != raw_path && !mount_root_slash) {
-            co_return false;
-        }
+        const bool trailing_slash = raw_path.size() > 1 && raw_path.back() == '/';
         if (m_static->middleware.empty()) {
-            co_return co_await serve_static_inner(req, res, key);
+            const bool served = co_await serve_static_inner(req, res, key, trailing_slash);
+            if (!served && !res.started()) {
+                req.set_matched_route({});
+            }
+            co_return served;
         }
         bool served = false;
         const std::string path{key};
-        Handler handler = [this, &served, &path](Request &inner_req, Response &inner_res) -> capy::task<void> {
-            served = co_await serve_static_inner(inner_req, inner_res, path);
+        Handler handler = [this, &served, &path, trailing_slash](Request &inner_req,
+                                                                 Response &inner_res) -> capy::task<void> {
+            served = co_await serve_static_inner(inner_req, inner_res, path, trailing_slash);
         };
         co_await run_route_chain(m_static->middleware, 0, req, res, handler);
-        co_return served || res.started();
+        const bool result = served || res.started();
+        if (!result) {
+            req.set_matched_route({});
+        }
+        co_return result;
     }
 
-    capy::task<bool> serve_static_inner(Request &req, Response &res, std::string_view normalized) {
+    capy::task<bool> serve_static_inner(Request &req, Response &res, std::string_view normalized, bool trailing_slash) {
         std::string relative{normalized.substr(m_static->prefix.size())};
+        const bool directory_request = relative.empty() || relative == "/" || trailing_slash;
         if (relative.empty() || relative == "/") {
             relative = "/index.html";
+        } else if (trailing_slash) {
+            relative += "/index.html";
         }
         // The canonical root is computed at registration; fall back only when
         // it could not be resolved then.
@@ -978,7 +935,7 @@ class Router {
         auto file_text = file.string();
         // A bare string prefix lets a symlink escape into a sibling whose path
         // merely starts with the root's text ("/srv/www" vs "/srv/www2").
-        const auto is_under_root = [root_text](const std::string &text) {
+        const auto is_under_root = [root_text](std::string_view text) {
             const auto separator = std::filesystem::path::preferred_separator;
             return text == *root_text ||
                    (text.size() > root_text->size() && text.compare(0, root_text->size(), *root_text) == 0 &&
@@ -991,10 +948,14 @@ class Router {
         struct stat original{};
         if (::stat(file_text.c_str(), &original) != 0 || !S_ISREG(original.st_mode)) {
             // SPA fallback: an extensionless path that names no file serves
-            // index.html (the Go reference's staticHandler rule).
-            const std::filesystem::path base = std::filesystem::path(relative).filename();
-            if (base.string().find('.') != std::string::npos) {
-                co_return false;
+            // index.html (the Go reference's staticHandler rule). A trailing
+            // slash is a directory request appended with index.html, not a
+            // literal ".html" file path.
+            if (!directory_request) {
+                const std::filesystem::path base = std::filesystem::path(relative).filename();
+                if (base.string().find('.') != std::string::npos) {
+                    co_return false;
+                }
             }
             file = std::filesystem::weakly_canonical(*root / "index.html", ec);
             if (ec) {
@@ -1013,6 +974,7 @@ class Router {
         // actually served, so a later miss/416/fallback cannot inherit
         // Content-Encoding for a body that never carried that representation.
         const auto accept_values = req.headers().get_all(field::accept_encoding);
+        const bool vary_accept_encoding = !accept_values.empty();
         std::string selected_encoding;
         bool refuse_identity = false;
         if (!accept_values.empty()) {
@@ -1052,13 +1014,32 @@ class Router {
             }
         }
         const bool encoding_chosen = !selected_encoding.empty();
+        bool has_encoded_variant = false;
+        if (vary_accept_encoding && !encoding_chosen && !refuse_identity) {
+            const auto sibling_exists = [&](std::string_view suffix) {
+                std::string sibling_text = file_text;
+                sibling_text.append(suffix);
+                std::error_code sibling_ec;
+                const auto sibling = std::filesystem::weakly_canonical(sibling_text, sibling_ec);
+                if (sibling_ec || !is_under_root(sibling.string())) {
+                    return false;
+                }
+                struct stat st{};
+                return ::stat(sibling.string().c_str(), &st) == 0 && S_ISREG(st.st_mode);
+            };
+            has_encoded_variant = sibling_exists(".br") || sibling_exists(".gz");
+        }
+        const bool should_vary = encoding_chosen || (vary_accept_encoding && (refuse_identity || has_encoded_variant));
         if (!encoding_chosen && refuse_identity) {
+            if (should_vary) {
+                res.header(std::string{field::vary}, "Accept-Encoding");
+            }
             res.status(status::not_acceptable).content_type("text/plain; charset=utf-8");
             co_await res.send("Not Acceptable\n");
             co_return true;
         }
         const auto add_vary = [&] {
-            if (encoding_chosen) {
+            if (should_vary) {
                 res.header(std::string{field::vary}, "Accept-Encoding");
             }
         };
@@ -1069,10 +1050,18 @@ class Router {
         }
 
         const auto modified = static_cast<std::int64_t>(original.st_mtime);
-        std::vector<std::string> prior_last_modified;
-        for (const auto value : res.headers().get_all(field::last_modified)) {
-            prior_last_modified.emplace_back(value);
-        }
+        const int prior_status = res.status_code();
+        const auto snapshot_header = [&res](std::string_view name) {
+            std::vector<std::string> values;
+            for (const auto value : res.headers().get_all(name)) {
+                values.emplace_back(value);
+            }
+            return values;
+        };
+        const std::vector<std::string> prior_last_modified = snapshot_header(field::last_modified);
+        const std::vector<std::string> prior_content_type = snapshot_header(field::content_type);
+        const std::vector<std::string> prior_accept_ranges = snapshot_header(field::accept_ranges);
+        const std::vector<std::string> prior_content_range = snapshot_header(field::content_range);
 
         // Go's ServeContent sets Last-Modified before evaluating preconditions.
         res.replace_header(field::last_modified, http_date(modified));
@@ -1153,26 +1142,96 @@ class Router {
         const bool had_vary = res.headers().contains(field::vary);
         if (encoding_chosen) {
             res.header(std::string{field::content_encoding}, selected_encoding);
+        }
+        if (should_vary) {
             add_vary();
         }
 
-        // async_send_file owns the status, Content-Type, Accept-Ranges and
-        // Content-Range, and streams the body from corosio's file backend.
-        const auto send_ec = co_await async_send_file(res, file_text, content_type, range);
-        if (send_ec && !res.started()) {
-            res.remove_header(field::last_modified);
-            for (const auto &value : prior_last_modified) {
-                res.header(field::last_modified, value);
+        // Open and verify the descriptor once, then stream that fd: checking a
+        // path and reopening it later is a symlink TOCTOU window.
+        Error send_ec{};
+#if !defined(_WIN32)
+        {
+            const int fd = open_under_root_nofollow(*root_text, file_text);
+            if (fd < 0) {
+                send_ec = make_error_code(std::errc::no_such_file_or_directory);
+            } else {
+                send_ec = co_await async_send_file_fd(res, fd, file_text, content_type, range);
             }
+        }
+#else
+        send_ec = co_await async_send_file(res, file_text, content_type, range);
+#endif
+        if (send_ec && !res.started()) {
+            const auto restore_header = [&res](std::string_view name, const std::vector<std::string> &values) {
+                res.remove_header(name);
+                for (const auto &value : values) {
+                    res.header(std::string{name}, value);
+                }
+            };
+            restore_header(field::last_modified, prior_last_modified);
+            restore_header(field::content_type, prior_content_type);
+            restore_header(field::accept_ranges, prior_accept_ranges);
+            restore_header(field::content_range, prior_content_range);
             if (encoding_chosen) {
                 res.remove_header(field::content_encoding);
-                if (!had_vary) {
-                    res.remove_header(field::vary);
-                }
             }
+            if (should_vary && !had_vary) {
+                res.remove_header(field::vary);
+            }
+            res.status(prior_status);
             co_return false;
         }
         co_return true;
+    }
+
+    // Opens `file_text` beneath `root_text` component by component with
+    // O_NOFOLLOW, so a symlink swapped in after canonicalization cannot escape
+    // the root on any POSIX platform.
+    static int open_under_root_nofollow(const std::string &root_text, const std::string &file_text) noexcept {
+#if defined(_WIN32)
+        (void)root_text;
+        (void)file_text;
+        return -1;
+#else
+        if (file_text.size() <= root_text.size() || !file_text.starts_with(root_text)) {
+            return -1;
+        }
+        std::string_view rel{file_text};
+        rel.remove_prefix(root_text.size());
+        while (!rel.empty() && rel.front() == '/') {
+            rel.remove_prefix(1);
+        }
+        if (rel.empty()) {
+            return -1;
+        }
+        int dir = ::open(root_text.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dir < 0) {
+            return -1;
+        }
+        while (!rel.empty()) {
+            const std::size_t slash = rel.find('/');
+            const bool last = slash == std::string_view::npos;
+            const std::string part{rel.substr(0, last ? rel.size() : slash)};
+            if (part.empty() || part == "." || part == "..") {
+                ::close(dir);
+                return -1;
+            }
+            const int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (last ? 0 : O_DIRECTORY);
+            const int next = ::openat(dir, part.c_str(), flags);
+            ::close(dir);
+            dir = next;
+            if (dir < 0) {
+                return -1;
+            }
+            if (last) {
+                return dir;
+            }
+            rel.remove_prefix(slash + 1);
+        }
+        ::close(dir);
+        return -1;
+#endif
     }
 
     struct CounterGuard {
@@ -1225,29 +1284,6 @@ class Router {
 
     std::shared_ptr<ServerObserver> m_server_observer;
     std::optional<StaticMount> m_static;
-    using HttpReverseProxyRunner = capy::task<void> (*)(Request &, Response &, const HttpReverseProxyTarget &);
-    struct HttpReverseProxyRoute {
-        HttpReverseProxyTarget target;
-        std::vector<Middleware> middleware;
-        std::string pattern;
-    };
-    std::unordered_map<std::string, HttpReverseProxyRoute> m_http_reverse_proxy_exact;
-    std::vector<std::pair<std::regex, HttpReverseProxyRoute>> m_http_reverse_proxy_regex;
-    HttpReverseProxyRunner m_http_reverse_proxy_runner{nullptr};
-
-    const HttpReverseProxyRoute *find_http_reverse_proxy(std::string_view path) const {
-        if (const auto it = m_http_reverse_proxy_exact.find(std::string{path});
-            it != m_http_reverse_proxy_exact.end()) {
-            return &it->second;
-        }
-        for (const auto &[regex, route] : m_http_reverse_proxy_regex) {
-            if (std::regex_match(path.begin(), path.end(), regex)) {
-                return &route;
-            }
-        }
-        return nullptr;
-    }
-
     std::vector<Route> m_exact;
     std::vector<Route> m_templated;
     std::vector<RegexRoute> m_regex;

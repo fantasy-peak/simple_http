@@ -72,7 +72,8 @@ class MultipartStreamWriter {
         const std::size_t chunk = options.file_chunk_bytes == 0 ? 64 * 1024 : options.file_chunk_bytes;
         StreamOptions spec = std::move(options.spec);
         spec.headers.erase(simple_http::field::content_type);
-        spec.headers.add(std::string{simple_http::field::content_type}, "multipart/form-data; boundary=" + boundary);
+        spec.headers.add(std::string{simple_http::field::content_type},
+                         multipart_detail::multipart_content_type(boundary));
 
         auto [ec, stream] = co_await client.open_stream(std::move(url), std::move(spec));
         if (ec) {
@@ -93,7 +94,7 @@ class MultipartStreamWriter {
         if (!multipart_detail::valid_param(name)) {
             co_return make_error_code(std::errc::invalid_argument);
         }
-        if (auto ec = co_await write_head(name, {}, {})) {
+        if (auto ec = co_await write_head(name, {}, {}, false)) {
             co_return ec;
         }
         co_return co_await m_stream->write(value);
@@ -104,7 +105,7 @@ class MultipartStreamWriter {
             !multipart_detail::valid_param(content_type)) {
             co_return make_error_code(std::errc::invalid_argument);
         }
-        if (auto ec = co_await write_head(name, filename, content_type)) {
+        if (auto ec = co_await write_head(name, filename, content_type, true)) {
             co_return ec;
         }
         co_return co_await m_stream->write(data);
@@ -155,7 +156,7 @@ class MultipartStreamWriter {
             co_return open_ec;
         }
 #endif
-        if (auto ec = co_await write_head(name, filename, content_type)) {
+        if (auto ec = co_await write_head(name, filename, content_type, true)) {
             co_return ec;
         }
         std::vector<char> buffer(m_chunk_bytes);
@@ -203,7 +204,8 @@ class MultipartStreamWriter {
     }
 
   private:
-    capy::task<Error> write_head(std::string_view name, std::string_view filename, std::string_view content_type) {
+    capy::task<Error> write_head(std::string_view name, std::string_view filename, std::string_view content_type,
+                                 bool is_file) {
         if (m_finished || m_closing_sent || m_finish_error.has_value()) {
             co_return make_error_code(std::errc::operation_not_permitted);
         }
@@ -216,7 +218,7 @@ class MultipartStreamWriter {
         out += "Content-Disposition: form-data; name=\"";
         out += quote(name);
         out.push_back('"');
-        if (!filename.empty()) {
+        if (is_file) {
             out += "; filename=\"";
             out += quote(filename);
             out.push_back('"');

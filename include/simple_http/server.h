@@ -109,8 +109,6 @@ struct TcpListenerConfig {
 
 struct ServerConfig {
     corosio::endpoint listen{};
-    // Optional HTTP exchange observer; null means no observability work.
-    std::shared_ptr<ServerObserver> observer;
     H1Limits h1_limits{};
     H2Limits h2_limits{};
     bool tcp_no_delay = true;
@@ -129,6 +127,8 @@ struct ServerConfig {
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
     QuicServerConfig quic{};
 #endif
+    // Optional HTTP exchange observer; null means no observability work.
+    std::shared_ptr<ServerObserver> observer;
 };
 
 struct ServerRuntime {
@@ -259,29 +259,54 @@ inline capy::task<> accept_loop(corosio::io_context &context, corosio::tcp_accep
                                 ListenerRuntime &listener, Router &router, ServerRuntime &runtime) {
     const std::stop_token token = runtime.stop.get_token();
     const auto executor = context.get_executor();
+    std::chrono::milliseconds backoff{5};
     for (;;) {
         auto [ec, peer] = co_await acceptor.accept();
         if (ec) {
-            co_return;
+            if (token.stop_requested() || ec == std::errc::operation_canceled || ec == std::errc::bad_file_descriptor) {
+                co_return;
+            }
+            // Transient accept errors (EMFILE/ENFILE, ECONNABORTED, ...) must
+            // not permanently disable this worker's listener.
+            (void)co_await corosio::delay(backoff);
+            backoff = std::min(backoff * 2, std::chrono::milliseconds{1000});
+            continue;
         }
+        backoff = std::chrono::milliseconds{5};
         if (runtime.draining.load(std::memory_order_relaxed)) {
             (void)peer.close();
             continue;
         }
-        if (listener.config.max_connections != 0 &&
-            listener.active->load(std::memory_order_relaxed) >= listener.config.max_connections) {
-            (void)peer.close();
-            continue;
+        if (listener.config.max_connections != 0) {
+            std::size_t current = listener.active->load(std::memory_order_relaxed);
+            bool reserved = false;
+            while (current < listener.config.max_connections) {
+                if (listener.active->compare_exchange_weak(current, current + 1, std::memory_order_relaxed)) {
+                    reserved = true;
+                    break;
+                }
+            }
+            if (!reserved) {
+                (void)peer.close();
+                continue;
+            }
+        } else {
+            listener.active->fetch_add(1, std::memory_order_relaxed);
         }
         if (listener.config.tcp_no_delay) {
             (void)peer.set_option(corosio::socket_option::no_delay{true});
         }
         if (listener.config.socket_setup) {
-            listener.config.socket_setup(peer);
+            try {
+                listener.config.socket_setup(peer);
+            } catch (...) {
+                listener.active->fetch_sub(1, std::memory_order_relaxed);
+                (void)peer.close();
+                continue;
+            }
         }
         auto peer_text = h1::detail::peer_string(peer);
         runtime.active_connections.fetch_add(1, std::memory_order_relaxed);
-        listener.active->fetch_add(1, std::memory_order_relaxed);
         capy::run_async(executor, token)(
             counted_session(dispatch_session(std::move(peer), router, listener, std::move(peer_text), context), runtime,
                             *listener.active));
@@ -438,6 +463,12 @@ class Server {
         } catch (const std::system_error &error) {
             cleanup_workers();
             return error.code();
+        } catch (const std::exception &) {
+            cleanup_workers();
+            return make_error_code(std::errc::io_error);
+        } catch (...) {
+            cleanup_workers();
+            return make_error_code(std::errc::io_error);
         }
         return Error{};
     }
@@ -587,17 +618,6 @@ class Server {
         return *this;
     }
 
-    // Needs simple_http/http_reverse_proxy.h included for the runtime.
-    Server &http_reverse_proxy(std::string path, HttpReverseProxyTarget target) {
-        m_router.http_reverse_proxy(std::move(path), std::move(target));
-        return *this;
-    }
-
-    Server &http_reverse_proxy_regex(std::string pattern, HttpReverseProxyTarget target) {
-        m_router.http_reverse_proxy_regex(std::move(pattern), std::move(target));
-        return *this;
-    }
-
     // The first worker's io_context. Valid after start(); with
     // worker_threads == 1 this is the executor handlers run on, which is what
     // a handler needs to construct a Client or timer without hopping threads.
@@ -726,6 +746,9 @@ class Server {
 
     void cleanup_workers() noexcept {
         stop_workers();
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3)
+        cleanup_quic();
+#endif
         cleanup_extensions();
         m_workers.clear();
     }
@@ -796,6 +819,11 @@ class Server {
             m_listeners.push_back(std::move(listener));
         }
         for (auto &listener : m_listeners) {
+            if (listener.config.max_connections == 0) {
+                listener.config.max_connections = m_config.max_connections;
+            } else if (m_config.max_connections != 0) {
+                listener.config.max_connections = std::min(listener.config.max_connections, m_config.max_connections);
+            }
             if (!listener.config.observer) {
                 listener.config.observer = m_config.observer;
             }

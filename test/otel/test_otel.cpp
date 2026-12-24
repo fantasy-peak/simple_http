@@ -109,6 +109,8 @@ struct CapturedLog {
     ot::logs::Severity severity = ot::logs::Severity::kInvalid;
     std::string severity_text;
     std::string body;
+    std::string scope_name;
+    std::string scope_version;
     std::unordered_map<std::string, ot::sdk::common::OwnedAttributeValue> attributes;
     ot::trace::TraceId trace_id;
     ot::trace::SpanId span_id;
@@ -134,6 +136,8 @@ class CaptureLogExporter final : public ot::sdk::logs::LogRecordExporter {
             }
             CapturedLog out;
             out.severity = record->GetSeverity();
+            out.scope_name = record->GetInstrumentationScope().GetName();
+            out.scope_version = record->GetInstrumentationScope().GetVersion();
             const auto text = record->GetSeverityText();
             out.severity_text.assign(text.data(), text.size());
             const auto &body = record->GetBody();
@@ -999,6 +1003,8 @@ TEST_CASE("otel: log sink maps severity, attrs, source and trace fields", "[otel
     CHECK(captured.severity == ot::logs::Severity::kWarn);
     CHECK(captured.severity_text == "WARN");
     CHECK(captured.body == "hello log");
+    CHECK(captured.scope_name == "simple_http");
+    CHECK(captured.scope_version == SIMPLE_HTTP_VERSION_STR);
     CHECK(span_hex(captured.span_id) == span_id);
     CHECK(trace_hex(captured.trace_id) == trace_id);
     CHECK(captured.trace_flags.flags() == 0x01);
@@ -1175,4 +1181,188 @@ TEST_CASE("otel: client trace emits H2 semantic phases once per stream", "[otel]
     CHECK(headers_it < request_it);
     CHECK(request_it < first_byte_it);
     harness.runtime->shutdown();
+}
+
+// 模块: otel；层级: 错误路径与客户端/dev 细节回归（2026-12-22 review）
+TEST_CASE("otel: client body error keeps error.type and failed request omits body size", "[otel][client]") {
+    OTelOptions options;
+    TestHarness harness{options};
+
+    ServerConfig server_cfg;
+    server_cfg.listen = simple_http::corosio::endpoint{simple_http::corosio::ipv4_address::loopback(), 0};
+    server_cfg.shutdown_grace = 100ms;
+    Server server{server_cfg};
+    server.router().get("/trunc", [](Request &, Response &res) -> Task {
+        co_await res.begin();
+        co_await res.write("partial");
+        throw std::runtime_error("abort");
+    });
+    REQUIRE(server.start() == Error{});
+    const std::string base_url = "http://127.0.0.1:" + std::to_string(server.port());
+
+    simple_http::corosio::io_context ioc{1};
+    ClientConfig cfg;
+    cfg.observer = harness.runtime->client_observer();
+    cfg.default_version = simple_http::HttpVersionPolicy::Http11;
+    Error trunc_ec;
+    int trunc_status = 0;
+    run_client(ioc, [&]() -> Task {
+        Client client{ioc, cfg};
+        auto [ec, response] = co_await client.get(base_url + "/trunc").send();
+        trunc_ec = ec;
+        trunc_status = response.status;
+        client.shutdown();
+        co_return;
+    });
+    server.stop();
+    CHECK(static_cast<bool>(trunc_ec));
+    CHECK(trunc_status == 200);
+
+    auto spans = harness.take_spans();
+    REQUIRE(spans.size() == 1);
+    const auto *span = spans.front().get();
+    REQUIRE(span != nullptr);
+    CHECK(span->GetStatus() == ot::trace::StatusCode::kError);
+    CHECK(has_attr(*span, "error.type"));
+    CHECK(int_attr(*span, "http.response.status_code") == 200);
+
+    server.stop();
+    // A dial failure before any response must not report the full request body.
+    ServerConfig dead_cfg;
+    dead_cfg.listen = simple_http::corosio::endpoint{simple_http::corosio::ipv4_address::loopback(), 0};
+    Server dead_server{dead_cfg};
+    REQUIRE(dead_server.start() == Error{});
+    const std::string dead_url = "http://127.0.0.1:" + std::to_string(dead_server.port()) + "/down";
+    dead_server.stop();
+    simple_http::corosio::io_context ioc2{1};
+    run_client(ioc2, [&]() -> Task {
+        Client client{ioc2, cfg};
+        auto [ec, response] = co_await client.post(dead_url).body(std::string(4096, 'x')).send();
+        (void)ec;
+        (void)response;
+        client.shutdown();
+        co_return;
+    });
+    auto spans2 = harness.take_spans();
+    for (const auto &candidate : spans2) {
+        if (candidate && candidate->GetSpanKind() == ot::trace::SpanKind::kClient) {
+            CHECK_FALSE(has_attr(*candidate, "http.request.body.size"));
+        }
+    }
+    harness.runtime->shutdown();
+}
+
+TEST_CASE("otel: cancelled server exchange without response is not an invalid status", "[otel][server]") {
+    OTelOptions options;
+    TestHarness harness{options};
+
+    ServerConfig server_cfg;
+    server_cfg.observer = harness.runtime->server_observer();
+    server_cfg.listen = simple_http::corosio::endpoint{simple_http::corosio::ipv4_address::loopback(), 0};
+    server_cfg.shutdown_grace = 100ms;
+    Server server{server_cfg};
+    server.router().get("/cancel", [](Request &req, Response &) -> Task {
+        req.cancel();
+        throw std::runtime_error("cancelled");
+    });
+    REQUIRE(server.start() == Error{});
+    const std::string base_url = "http://127.0.0.1:" + std::to_string(server.port());
+    auto response = external_get(base_url + "/cancel");
+    CHECK(static_cast<bool>(response.ec));
+    server.stop();
+
+    auto spans = harness.take_spans();
+    auto *span = find_span(spans, ot::trace::SpanKind::kServer, "GET /cancel");
+    REQUIRE(span != nullptr);
+    CHECK(span->GetStatus() == ot::trace::StatusCode::kError);
+    CHECK_FALSE(has_attr(*span, "http.response.status_code"));
+    harness.runtime->shutdown();
+}
+
+// 模块: otel；层级: trace_fields 与传播上下文解耦（2026-12-22 review U2）
+TEST_CASE("otel: disabled tracing keeps propagation but exposes no local trace_fields", "[otel][server]") {
+    OTelOptions options;
+    options.enable_trace = false;
+    options.propagate_trace_context = true;
+    options.propagate_baggage = true;
+    TestHarness harness{options};
+
+    std::mutex mutex;
+    bool handler_had_local_fields = true;
+    bool handler_log_fields_had_trace = true;
+    std::string leaf_traceparent;
+    bool leaf_had_local_fields = true;
+
+    ServerConfig server_cfg;
+    server_cfg.observer = harness.runtime->server_observer();
+    server_cfg.listen = simple_http::corosio::endpoint{simple_http::corosio::ipv4_address::loopback(), 0};
+    server_cfg.shutdown_grace = 100ms;
+    Server server{server_cfg};
+    server.router().get("/leaf", [&](Request &req, Response &res) -> Task {
+        std::lock_guard lock(mutex);
+        leaf_traceparent = std::string(req.header("traceparent").value_or(""));
+        leaf_had_local_fields = simple_http::otel::trace_fields(req).has_value();
+        res.status(200);
+        co_await res.send("leaf");
+    });
+    server.router().get("/handler", [&](Request &req, Response &res) -> Task {
+        const auto fields = simple_http::otel::trace_fields(req);
+        simple_http::otel::attach_trace_log_fields(req);
+        {
+            std::lock_guard lock(mutex);
+            handler_had_local_fields = fields.has_value();
+            handler_log_fields_had_trace = false;
+            if (const auto log_fields = req.get_request_state<simple_http::LogFields>()) {
+                for (const auto &[key, value] : log_fields->kv) {
+                    if (key == "trace_id" || key == "span_id" || key == "trace_flags") {
+                        handler_log_fields_had_trace = true;
+                    }
+                }
+            }
+        }
+        ClientConfig downstream_cfg;
+        downstream_cfg.observer = harness.runtime->client_observer();
+        Client downstream{*req.io_context(), downstream_cfg};
+        const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+        auto [ec, response] = co_await downstream.get(base + "/leaf").user_context(req.user_context()).send();
+        downstream.shutdown();
+        res.status(ec ? 502 : response.status);
+        co_await res.send("handler");
+    });
+    REQUIRE(server.start() == Error{});
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+    const std::string incoming_trace = "0123456789abcdef0123456789abcdef";
+    const std::string incoming_span = "0123456789abcdef";
+    const std::string traceparent = "00-" + incoming_trace + "-" + incoming_span + "-01";
+    auto response = external_get(base + "/handler", make_headers("traceparent", traceparent));
+    CHECK(response.status == 200);
+    server.stop();
+
+    CHECK_FALSE(handler_had_local_fields);
+    CHECK_FALSE(handler_log_fields_had_trace);
+    CHECK_FALSE(leaf_had_local_fields);
+    CHECK(leaf_traceparent.find(incoming_trace) != std::string::npos);
+    CHECK(harness.take_spans().empty());
+    harness.runtime->shutdown();
+}
+
+// 模块: otel；层级: 适配层单元测试
+TEST_CASE("otel: manual propagation headers survive when nothing is injected", "[otel]") {
+    simple_http::otel::OTelOptions options;
+    options.enable_trace = false;
+    auto observer = simple_http::otel::make_client_observer(options);
+    Headers headers;
+    const std::string manual_traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    headers.add("traceparent", manual_traceparent);
+    headers.add("baggage", "tenant=abc");
+    simple_http::ClientExchangeInfo info;
+    info.method = Method::Get;
+    info.method_token = "GET";
+    info.scheme = "http";
+    info.authority = "example.test";
+    info.path_query = "/";
+    info.request_headers = &headers;
+    REQUIRE(observer->on_exchange_start(info));
+    CHECK(headers.get("traceparent").value_or("") == manual_traceparent);
+    CHECK(headers.get("baggage").value_or("") == "tenant=abc");
 }

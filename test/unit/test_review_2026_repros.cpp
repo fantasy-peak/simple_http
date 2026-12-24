@@ -2390,6 +2390,7 @@ TEST_CASE("client: h1 streaming retry keeps the original request_timeout budget"
         int listen_fd = -1;
         std::uint16_t port = 0;
         std::atomic<bool> stop{false};
+        std::atomic<int> accepted{0};
         std::thread thread;
 
         RawServer() {
@@ -2451,6 +2452,7 @@ TEST_CASE("client: h1 streaming retry keeps the original request_timeout budget"
                 if (fd < 0) {
                     continue;
                 }
+                accepted.fetch_add(1);
                 handle(fd, index++);
                 ::close(fd);
             }
@@ -2486,6 +2488,7 @@ TEST_CASE("client: h1 streaming retry keeps the original request_timeout budget"
     http::corosio::io_context ioc(1);
     http::Error first_ec{};
     http::Error second_ec{};
+    const auto started = std::chrono::steady_clock::now();
     auto task = [&]() -> http::Task {
         http::Client client(ioc, http::ClientConfig{});
         {
@@ -2520,8 +2523,16 @@ TEST_CASE("client: h1 streaming retry keeps the original request_timeout budget"
     http::capy::run_async(ioc.get_executor())(task());
     ioc.run();
 
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+
     CHECK(first_ec == http::Error{});
     CHECK(second_ec == std::errc::timed_out);
+    // The stale reused connection failed after ~150ms; the retry dial must
+    // actually happen and inherit the remaining budget (~50ms), not reset it.
+    CHECK(server.accepted.load() == 2);
+    CHECK(elapsed >= std::chrono::milliseconds{190});
+    CHECK(elapsed < std::chrono::milliseconds{290});
 }
 
 TEST_CASE("client: h1 streaming pools the ALPN http/1.1 fallback connection", "[review2026][h1][stream][pool]") {

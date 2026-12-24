@@ -66,6 +66,9 @@ inline bool is_loopback(std::string_view text) noexcept {
     }
     in6_addr v6{};
     if (inet_pton_view(AF_INET6, text, &v6)) {
+        if (IN6_IS_ADDR_V4MAPPED(&v6)) {
+            return v6.s6_addr[12] == 127;
+        }
         return IN6_IS_ADDR_LOOPBACK(&v6);
     }
     return false;

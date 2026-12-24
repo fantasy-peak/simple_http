@@ -293,6 +293,13 @@ class H1Parser {
         const std::size_t end = term.pos;
         const std::size_t sep = term.sep;
         std::string_view block{bytes.data(), end};
+        // A block ending in a bare CR means the first line carried an extra CR
+        // before the real line ending (e.g. "\r\r\n"); next_line() would strip
+        // it and accept a malformed request line.
+        if (!block.empty() && block.back() == '\r') {
+            m_error = 40007;
+            return State::Error;
+        }
         if (!parse_block(block)) {
             return State::Error;
         }
@@ -549,6 +556,9 @@ class H1ResponseParser {
             return State::Error;
         }
         std::string_view block{bytes.data(), term.pos};
+        if (!block.empty() && block.back() == '\r') {
+            return State::Error;
+        }
         if (!parse_block(block))
             return State::Error;
         m_consumed = term.pos + term.sep;
@@ -623,6 +633,16 @@ class H1ResponseParser {
         }
         if (status < 100 || status > (m_accept_any_status ? 999 : 599))
             return false;
+        // RFC 9112 §4.1 reason-phrase: only HTAB/SP/VCHAR/obs-text; a bare CR
+        // or other control byte lets a front end split the head elsewhere.
+        if (sp2 != std::string_view::npos) {
+            for (char c : line.substr(sp2 + 1)) {
+                const auto u = static_cast<unsigned char>(c);
+                if ((u < 0x20 && c != '\t') || u == 0x7F) {
+                    return false;
+                }
+            }
+        }
         m_head.status = status;
         return true;
     }

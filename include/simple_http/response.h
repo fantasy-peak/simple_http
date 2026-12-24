@@ -102,6 +102,20 @@ class ResponseSink {
     // Push any held response bytes (compression buffers) to the wire without
     // finishing the message. Used by Hijack to match Go's flush-then-hijack.
     virtual capy::task<Error> flush() { co_return Error{}; }
+    // Abort a response that has already started: no terminating chunk/trailer
+    // is written. HTTP/1 closes the connection; HTTP/2 and HTTP/3 reset the
+    // stream. Idempotent.
+    virtual capy::task<Error> abort() {
+        close_after();
+        co_return Error{};
+    }
+    // Forward an informational response (100/103) before the final head.
+    // Protocols that cannot express it report operation_not_supported.
+    virtual capy::task<Error> send_informational(int status, Headers headers) {
+        (void)status;
+        (void)headers;
+        co_return make_error_code(std::errc::operation_not_supported);
+    }
 
     // Go's ResponseController.SetReadDeadline/SetWriteDeadline. Returning
     // operation_not_supported lets a protocol that cannot express the deadline
@@ -151,6 +165,10 @@ class ForwardingSink : public ResponseSink {
     [[nodiscard]] bool keep_alive() const noexcept override { return m_inner.keep_alive(); }
     void close_after() noexcept override { m_inner.close_after(); }
     capy::task<Error> flush() override { co_return co_await m_inner.flush(); }
+    capy::task<Error> abort() override { co_return co_await m_inner.abort(); }
+    capy::task<Error> send_informational(int status, Headers headers) override {
+        co_return co_await m_inner.send_informational(status, std::move(headers));
+    }
     [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_inner.upgrade_capability(); }
     Error set_read_deadline(Deadline deadline) override { return m_inner.set_read_deadline(deadline); }
     Error set_write_deadline(Deadline deadline) override { return m_inner.set_write_deadline(deadline); }
@@ -306,20 +324,54 @@ class Response {
         co_return Error{};
     }
 
-    capy::task<Error> begin() {
+    capy::task<Error> begin() { co_return co_await begin(std::nullopt); }
+
+    capy::task<Error> begin(std::optional<std::size_t> content_length) {
         if (m_started || m_bad_status)
             co_return make_error_code(std::errc::invalid_argument);
         if (m_status == 204 || m_status == 304 || (m_status >= 100 && m_status < 200))
             co_return make_error_code(std::errc::invalid_argument);
         m_started = true;
         const bool bodyless = m_head_request;
-        if (auto ec = co_await sink().send_head(m_status, std::move(m_headers), std::nullopt, bodyless,
+        if (auto ec = co_await sink().send_head(m_status, std::move(m_headers), content_length, bodyless,
                                                 bodyless ? Headers{} : m_trailers))
             co_return ec;
         if (bodyless)
             m_finished = true;
         co_return Error{};
     }
+
+    // Push held response bytes (compression buffers) to the wire.
+    capy::task<Error> flush() {
+        if (!m_started || m_finished)
+            co_return Error{};
+        co_return co_await sink().flush();
+    }
+
+    // Abort a started response without a terminating frame. Never sends a
+    // valid chunked terminator; the protocol closes or resets.
+    capy::task<Error> abort() {
+        if (m_finished)
+            co_return Error{};
+        m_finished = true;
+        m_aborted = true;
+        co_return co_await sink().abort();
+    }
+
+    // Forward 100/103 before the final response head.
+    capy::task<Error> send_informational(int status, Headers headers) {
+        if (m_started || m_bad_status || status < 100 || status >= 200 || status == 101)
+            co_return make_error_code(std::errc::invalid_argument);
+        co_return co_await sink().send_informational(status, std::move(headers));
+    }
+
+    // Replace trailers after begin(); values sent by finish() on protocols
+    // that support trailing fields.
+    void replace_trailers(Headers trailers) { m_trailers = std::move(trailers); }
+
+    // Explicit failure flag; keeps a started response from being finished
+    // normally after a mid-stream error.
+    [[nodiscard]] bool aborted() const noexcept { return m_aborted; }
 
     capy::task<Error> write(std::string_view chunk) {
         if (!m_started || m_finished)
@@ -352,6 +404,7 @@ class Response {
     bool m_finished = false;
     bool m_upgraded = false;
     bool m_bad_status = false;
+    bool m_aborted = false;
 };
 
 } // namespace simple_http

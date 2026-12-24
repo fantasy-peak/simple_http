@@ -92,12 +92,17 @@ int main() {
     http::ServerConfig front_cfg;
     front_cfg.listen = corosio::endpoint(corosio::ipv4_address::loopback(), 0);
     http::Server front{front_cfg};
-    const http::HttpReverseProxyTarget target{.host = "backend.invalid", .rewrite_path = "/hello", .resolve = resolve};
-    const http::HttpReverseProxyTarget dup_target{
-        .host = "backend.invalid", .rewrite_path = "/dup-cookie", .resolve = resolve};
-    front.router().http_reverse_proxy("/up", target);
-    front.router().http_reverse_proxy("/dup", dup_target);
-    front.router().http_reverse_proxy_regex("/api/.*", target);
+    http::proxy::ProxyConfig target;
+    target.target.host = "backend.invalid";
+    target.target.resolve = resolve;
+    target.rewrite_path = "/hello";
+    http::proxy::ProxyConfig dup_target = target;
+    dup_target.rewrite_path = "/dup-cookie";
+    http::proxy::HttpReverseProxy up_proxy{target};
+    http::proxy::HttpReverseProxy dup_proxy{dup_target};
+    front.router().route(http::Method::Get, "/up", up_proxy.handler());
+    front.router().route(http::Method::Get, "/dup", dup_proxy.handler());
+    front.router().route_regex(http::Method::Get, "/api/.*", up_proxy.handler());
 
     const http::Middleware tag = [](http::Request &, http::Response &res, http::Next next) -> http::Task {
         res.header("x-group", "yes");
@@ -106,7 +111,9 @@ int main() {
     front.router().group("/api", {tag}, [](http::Router &router) {
         router.get("/ping", [](http::Request &, http::Response &res) -> http::Task { co_await res.send("pong"); });
     });
-    front.router().group("/v1", {tag}, [target](http::Router &router) { router.http_reverse_proxy("/up2", target); });
+    front.router().group("/v1", {tag}, [&up_proxy](http::Router &router) {
+        router.route(http::Method::Get, "/up2", up_proxy.handler());
+    });
     front.state(std::make_shared<AppState>(AppState{"petshop"}));
     front.router().route(http::Method::Get, "/mw",
                          {[](http::Request &, http::Response &res, http::Next next) -> http::Task {
@@ -129,8 +136,10 @@ int main() {
         capy::run_async(ioc.get_executor())(run_client(ioc, front.port(), ok));
         ioc.run();
     }
-    if (resolve_calls != 4) {
-        std::fprintf(stderr, "ResolveFn calls: %d, want 4\n", resolve_calls.load());
+    // One pooled upstream Client per proxy object and worker: /up, /api/* and
+    // /v1/up2 share up_proxy (1 dial); /dup has its own config (1 dial).
+    if (resolve_calls != 2) {
+        std::fprintf(stderr, "ResolveFn calls: %d, want 2\n", resolve_calls.load());
         ok = false;
     }
 

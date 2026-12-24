@@ -1,10 +1,5 @@
-// reverse proxy: the Router's exact/regex proxy stages and the WebSocket proxy
-// lookup/rewrite. Selection is observed by dispatching: with no request context
-// the HTTP runner fails closed with 500, which proves the route was chosen.
-//
-// The old test_proxy_units.cpp exercised client-side proxy URL/env/CONNECT
-// helpers that the coroutine client does not have; those cases are retired in
-// the migration report.
+// Streaming reverse proxy: request planning/header policy and route binding
+// (unit level; wire behaviour is covered by test/e2e/proxy_test.cpp).
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -61,9 +56,10 @@ class CaptureSink final : public ResponseSink {
     }
 };
 
-std::shared_ptr<Request> make_request(std::string path, Method method = Method::Get) {
+std::shared_ptr<Request> make_request(std::string path, Method method = Method::Get, Headers headers = {},
+                                      std::string peer = "203.0.113.9:5555") {
     return std::make_shared<Request>(method, std::string(to_string(method)), Version::Http11, std::move(path),
-                                     Headers{}, Body(Body::Reader{}), "", true);
+                                     std::move(headers), Body(Body::Reader{}), std::move(peer), true);
 }
 
 capy::task<> run_dispatch(Router &router, Request &req, Response &res) { co_await router.dispatch(req, res); }
@@ -85,60 +81,78 @@ Handler local_handler(std::string body) {
     };
 }
 
-} // namespace
-
-TEST_CASE("proxy: exact and regex routes are selected after the local stages", "[proxy]") {
-    Router router;
-    HttpReverseProxyTarget target;
-    target.host = "127.0.0.1";
-    target.port = 9;
-    router.http_reverse_proxy("/p", target);
-    router.http_reverse_proxy_regex(R"(/api/(\w+)/(\d+))", target);
-
-    // Proxy-only paths reach the runner (500: the unit request has no server
-    // context, so the runner fails closed before dialing).
-    CHECK(dispatch(router, "/p")->last_status == status::internal_server_error);
-    CHECK(dispatch(router, "/api/users/42")->last_status == status::internal_server_error);
-    // The regex needs both groups; a path neither stage knows is 404.
-    CHECK(dispatch(router, "/api/users")->last_status == status::not_found);
-    CHECK(dispatch(router, "/other")->last_status == status::not_found);
-
-    // Nginx-style precedence: a local exact route wins over the same-path proxy.
-    Router both;
-    both.http_reverse_proxy("/p", target);
-    both.route(Method::Get, "/p", local_handler("local"));
-    auto writer = dispatch(both, "/p");
-    CHECK(writer->last_status == status::ok);
-    CHECK(writer->last_body == "local");
+proxy::ProxyConfig make_config() {
+    proxy::ProxyConfig cfg;
+    cfg.target.host = "backend.invalid";
+    cfg.target.port = 8080;
+    return cfg;
 }
 
-TEST_CASE("proxy: a group keeps its prefix and middleware on proxy routes", "[proxy]") {
+} // namespace
+
+TEST_CASE("proxy: request planning filters hop-by-hop headers and authors forwarding fields", "[proxy]") {
+    Headers headers;
+    headers.add("host", "front.example");
+    headers.add("connection", "keep-alive, x-drop");
+    headers.add("keep-alive", "timeout=5");
+    headers.add("x-drop", "gone");
+    headers.add("x-test", "kept");
+    headers.add("x-forwarded-for", "198.51.100.1");
+    headers.add("content-length", "5");
+    auto req = make_request("/old?a=1", Method::Post, headers);
+
+    auto cfg = make_config();
+    cfg.rewrite_path = "/new";
+    auto plan = detail::proxy_plan_request(*req, cfg);
+    CHECK_FALSE(plan.ec);
+    CHECK(plan.path_query == "/new?a=1");
+    CHECK(plan.has_body);
+    CHECK(plan.request_content_length == 5);
+    CHECK_FALSE(plan.headers.contains("x-drop"));
+    CHECK_FALSE(plan.headers.contains("keep-alive"));
+    CHECK_FALSE(plan.headers.contains("connection"));
+    CHECK_FALSE(plan.headers.contains("content-length"));
+    CHECK(plan.headers.get("x-test") == std::optional<std::string_view>{"kept"});
+    CHECK(plan.headers.get("host") == std::optional<std::string_view>{"backend.invalid:8080"});
+    CHECK(plan.headers.get("x-forwarded-for") == std::optional<std::string_view>{"203.0.113.9"});
+    CHECK(plan.headers.get("x-forwarded-host") == std::optional<std::string_view>{"front.example"});
+    CHECK(plan.headers.get("x-forwarded-proto") == std::optional<std::string_view>{"http"});
+
+    cfg.forwarded = proxy::ForwardedPolicy::Append;
+    auto appended = detail::proxy_plan_request(*req, cfg);
+    CHECK(appended.headers.get("x-forwarded-for") == std::optional<std::string_view>{"198.51.100.1, 203.0.113.9"});
+
+    cfg.forwarded = proxy::ForwardedPolicy::Rewrite;
+    cfg.preserve_host = true;
+    auto preserved = detail::proxy_plan_request(*req, cfg);
+    CHECK(preserved.headers.get("host") == std::optional<std::string_view>{"front.example"});
+}
+
+TEST_CASE("proxy: duplicate or malformed Content-Length rejects the plan", "[proxy]") {
+    Headers headers;
+    headers.add("content-length", "1");
+    headers.add("content-length", "2");
+    auto req = make_request("/x", Method::Post, headers);
+    auto plan = detail::proxy_plan_request(*req, make_config());
+    CHECK(plan.ec == make_error_code(std::errc::protocol_error));
+}
+
+TEST_CASE("proxy: the streaming proxy handler is an ordinary route", "[proxy]") {
     Router router;
     std::size_t middleware_runs = 0;
     Middleware mw = [&](Request &, Response &, Next next) -> Task {
         ++middleware_runs;
         co_await next();
     };
-    HttpReverseProxyTarget target;
-    target.host = "127.0.0.1";
-    target.port = 9;
+    proxy::HttpReverseProxy proxy{make_config()};
+    auto handler = proxy.handler();
+    router.group("/api", {mw}, [&](Router &api) { api.route(Method::Get, "/p", handler); });
 
-    router.group("/api", {mw}, [&](Router &api) {
-        api.http_reverse_proxy("/users", target);
-        api.http_reverse_proxy_regex(R"(/items/(\w+))", target);
-    });
-    CHECK(middleware_runs == 0); // registration captured the chain, did not run it
-
-    CHECK(dispatch(router, "/api/users")->last_status == status::internal_server_error);
+    // No server context: fail closed with 500, proving the route + middleware ran.
+    CHECK(dispatch(router, "/api/p")->last_status == status::internal_server_error);
     CHECK(middleware_runs == 1);
-    CHECK(dispatch(router, "/api/items/42")->last_status == status::internal_server_error);
-    CHECK(middleware_runs == 2);
-
-    // The prefix is not dropped: the un-prefixed paths never reach the proxy
-    // or its group chain.
-    CHECK(dispatch(router, "/users")->last_status == status::not_found);
-    CHECK(dispatch(router, "/items/42")->last_status == status::not_found);
-    CHECK(middleware_runs == 2);
+    CHECK(dispatch(router, "/p")->last_status == status::not_found);
+    CHECK(middleware_runs == 1);
 }
 
 TEST_CASE("proxy: the WebSocket reverse proxy is a normal route, scoped by its group", "[proxy][ws]") {

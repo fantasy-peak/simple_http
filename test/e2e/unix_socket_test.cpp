@@ -49,9 +49,9 @@ struct DialProbe {
 };
 
 http::DialContext unix_dial(corosio::io_context &ioc, std::string path, DialProbe *probe = nullptr) {
-    return [&ioc, path = std::move(path), probe](
-               std::string_view network,
-               std::string_view address) -> http::capy::task<http::Result<std::unique_ptr<http::capy::any_stream>>> {
+    return [&ioc, path = std::move(path),
+            probe](std::string_view network,
+                   std::string_view address) -> http::capy::task<http::Result<http::ClientByteStream>> {
         if (probe != nullptr) {
             probe->network.assign(network);
             probe->address.assign(address);
@@ -66,15 +66,14 @@ http::DialContext unix_dial(corosio::io_context &ioc, std::string path, DialProb
 #endif
         auto [ep_ec, endpoint] = corosio::make_local_endpoint(endpoint_path);
         if (ep_ec) {
-            co_return http::Result<std::unique_ptr<http::capy::any_stream>>{ep_ec, nullptr};
+            co_return http::Result<http::ClientByteStream>{ep_ec, nullptr};
         }
         corosio::local_stream_socket socket(ioc);
         auto [connect_ec] = co_await socket.connect(endpoint);
         if (connect_ec) {
-            co_return http::Result<std::unique_ptr<http::capy::any_stream>>{connect_ec, nullptr};
+            co_return http::Result<http::ClientByteStream>{connect_ec, http::ClientByteStream{}};
         }
-        co_return http::Result<std::unique_ptr<http::capy::any_stream>>{
-            http::Error{}, std::make_unique<http::capy::any_stream>(std::move(socket))};
+        co_return http::Result<http::ClientByteStream>{http::Error{}, http::ClientByteStream{std::move(socket)}};
     };
 }
 
@@ -324,11 +323,10 @@ http::capy::task<> run_client(corosio::io_context &ioc, const std::string &sock_
     }
     {
         http::ClientConfig failing;
-        failing.dial_context =
-            [](std::string_view,
-               std::string_view) -> http::capy::task<http::Result<std::unique_ptr<http::capy::any_stream>>> {
-            co_return http::Result<std::unique_ptr<http::capy::any_stream>>{
-                make_error_code(std::errc::connection_refused), nullptr};
+        failing.dial_context = [](std::string_view,
+                                  std::string_view) -> http::capy::task<http::Result<http::ClientByteStream>> {
+            co_return http::Result<http::ClientByteStream>{make_error_code(std::errc::connection_refused),
+                                                           http::ClientByteStream{}};
         };
         http::Client client{ioc, failing};
         auto [ec, response] = co_await client.get("http://localhost/ping").send();

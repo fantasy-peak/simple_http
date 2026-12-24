@@ -28,7 +28,7 @@ router.get("/hello", [](Request &, Response &res) -> Task {
   或回调重载。
 - **服务端**：HTTP/1.0 与 1.1、HTTP/2（TLS/ALPN）、h2c（prior knowledge 与
   Upgrade）、可选 HTTP/3 over QUIC、WebSocket（HTTP/1.1 与 RFC 8441 HTTP/2）、
-  SSE、静态文件、HTTP/WebSocket 反向代理。
+  SSE、静态文件、流式 HTTP/WebSocket 反向代理与统一 Upgrade。
 - **客户端**：HTTP/1.1 空闲连接池、HTTP/2 持久多流会话、可选 HTTP/3
   （GET/HEAD 0-RTT）、重定向、Cookie、状态码重试、自动 gzip/brotli 解压、
   HTTP 与 SOCKS5 代理。
@@ -229,14 +229,14 @@ int main() {
 
 ```cpp
 cfg.dial_context = [&ioc](std::string_view network, std::string_view address)
-    -> capy::task<Result<std::unique_ptr<capy::any_stream>>> {
+    -> capy::task<Result<ClientByteStream>> {
     // network 为 "tcp"；address 为 "host:port"（经代理时为代理地址）
     corosio::local_stream_socket socket(ioc);
     auto [ep_ec, ep] = corosio::make_local_endpoint("/run/app/http.sock");
-    if (ep_ec) co_return Result<std::unique_ptr<capy::any_stream>>{ep_ec, nullptr};
+    if (ep_ec) co_return Result<ClientByteStream>{ep_ec, ClientByteStream{}};
     auto [ec] = co_await socket.connect(ep);
-    co_return Result<std::unique_ptr<capy::any_stream>>{
-        ec, ec ? nullptr : std::make_unique<capy::any_stream>(std::move(socket))};
+    co_return Result<ClientByteStream>{
+        ec, ec ? ClientByteStream{} : ClientByteStream{std::move(socket)}};
 };
 ```
 
@@ -312,6 +312,47 @@ permessage-deflate：客户端用 `WebSocketOptions{.deflate.enabled = true}` �
 放行）。用 `WebSocketUpgradeOptions::check_origin` 覆盖；WebSocket 反向代理用
 `make_websocket_reverse_proxy(target)`。和 Go 的普通 HTTP handler 一样，升级前会先运行 `use()` /
 group 中间件；中间件可以用普通响应短路拒绝，未短路才写 101/200。
+
+### 反向代理
+
+`simple_http/http_reverse_proxy.h` 提供流式 HTTP 反向代理与统一 Upgrade 处理器
+（HTTP/1.1 与 HTTP/2 前端，包括 WebSocket / RFC 8441）。请求体与响应体增量转发，
+内存有界且具备端到端反压：
+
+```cpp
+#include <simple_http/http_reverse_proxy.h>
+
+simple_http::proxy::ProxyConfig cfg;
+cfg.target.host = "backend.internal";
+cfg.target.port = 8080;
+cfg.max_response_body_bytes = 64 * 1024 * 1024; // 0 表示不限
+
+simple_http::proxy::HttpReverseProxy proxy{cfg};
+server.router().route_regex(simple_http::Method::Get, "/api/.*", proxy.handler());
+// 也可作为兜底（本地路由仍然优先）：
+// server.router().fallback(proxy.handler());
+```
+
+- `UpstreamTarget` 控制上游 scheme/host/port/`base_path`、TLS（可选 mTLS）、
+  HTTP/1.1 或 HTTP/2（`HttpVersionPolicy`）、自定义 `resolve` 与 `dial_context`，
+  以及分阶段超时（`connect_timeout`、`tls_handshake_timeout`、
+  `response_header_timeout`、`body_idle_timeout`、`write_byte_timeout`、`total_timeout`）。
+- 流式参数：`copy_buffer_bytes`、`max_request_body_bytes`、`max_response_body_bytes`、
+  `flush_interval`，以及上游连接池（`PoolConfig`：空闲/每主机上限、`enable_http2`、
+  `max_inflight_exchanges`、`max_active_tunnels`）。
+- 转发与钩子：`ForwardedPolicy::{Rewrite, Append, Preserve}`、`preserve_host` /
+  `host_header`、`rewrite_path`、`forward_trailers`、`forward_informational`、
+  `rewrite_request`、`modify_response`、`modify_trailers`、`modify_response_chunk`
+  与 `error_response`。hop-by-hop 字段、Connection 指定的字段以及客户端传入的
+  `X-Real-IP` 会被过滤。
+- 升级：`UpgradePolicy::{Forward, Allowlist, Reject}`、`allowed_upgrades`、
+  `UpgradeTransport::{Auto, Http1, Http2}`、`upgrade_guard` 与 `upgrade_idle_timeout`。
+  来自 HTTP/1.1 或 HTTP/2 extended CONNECT 前端的 WebSocket 升级会以字节透明方式
+  隧道到 HTTP/1.1 上游。
+- 观测与重试：`ProxyObserver` 生命周期事件、可注入的 `ProxyTransportFactory`
+  （`transport_factory`）以及用于陈旧 keep-alive 连接和幂等连接失败重试的
+  `RetryPolicy`。响应头发出前的错误映射为 502/504；响应头发出后的失败会中止下游
+  连接/流。服务端停止时调用 `proxy.shutdown()` 关闭池化上游连接。
 
 ### 路由与中间件
 
@@ -538,7 +579,7 @@ cfg.observer = std::make_shared<MyObserver>();
     `LogFields`，供 `access_log` 与 `OtelLogSink` 关联；`trace_fields(req)` 可直接读取这些值。
   - OTLP/HTTP 导出是显式可选项：定义 `SIMPLE_HTTP_OTEL_OTLP_HTTP=1` 并链接 OTel OTLP HTTP
     导出器库；否则通过 `otel_sdk.h` 注入 provider。
-  - 核心伞形头不包含任何 OTel 头，默认构建不依赖 OTel；详见 `OTEL_IMPLEMENTATION_PLAN.md`。
+  - 核心伞形头不包含任何 OTel 头，默认构建不依赖 OTel；详见 `include/simple_http/otel/` 下的适配器头文件。
 
 ## 协议支持
 
@@ -595,9 +636,9 @@ target_link_libraries(app PRIVATE simple_http::simple_http)
 唯一入口是 `test/run.sh`：
 
 ```sh
-test/run.sh fast        # Catch2 单测（840 个用例，60,897 条断言）
+test/run.sh fast        # Catch2 单测（922 个用例，61,239 条断言）
 test/run.sh standard    # unit + 端到端 + OpenAPI
-test/run.sh full        # + 差分、0-RTT、合规、压力
+test/run.sh full        # + 差分、0-RTT、并发、OTel、合规、压力
 test/run.sh list
 test/run.sh doctor
 test/run.sh unit '[h2]'
@@ -605,12 +646,13 @@ test/run.sh unit '[h2]'
 
 | 套件 | 内容 |
 |---|---|
-| `unit` | Catch2 纯逻辑测试（840 个用例，60,897 条断言） |
+| `unit` | Catch2 纯逻辑测试（922 个用例，61,239 条断言） |
 | `e2e` | HTTP/1、h2、WebSocket、TLS、client、h3、proxy、static、helpers |
 | `openapi` | OAS 3.1 文档/路由契约与 Swagger UI |
 | `client-diff` / `server-diff` | 与 Go `net/http` 及 Go 参考服务端的差分 |
 | `0rtt` | C++ ↔ quic-go 0-RTT 交叉验证 |
 | `concurrency` | 多客户端/多线程拆卸 harness |
+| `otel` | 可选 OpenTelemetry 适配器测试（通过 `--otel=y` 启用） |
 | `conformance` | h2spec / h1spec / h3spec / Autobahn |
 | `stress` | h2load / k6 |
 

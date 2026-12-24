@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <sys/stat.h>
 #include <utility>
 #include <vector>
 
@@ -52,7 +53,29 @@ struct UnixListenerRuntime {
     std::shared_ptr<corosio::tls_context> tls;
     std::shared_ptr<std::atomic<std::size_t>> active{std::make_shared<std::atomic<std::size_t>>(0)};
     bool bound{false};
+    bool has_identity{false};
+    std::uint64_t bound_dev{0};
+    std::uint64_t bound_ino{0};
 };
+
+inline bool unix_path_is_bound_socket(std::string_view path, std::uint64_t dev, std::uint64_t ino) noexcept {
+    struct stat st{};
+#if defined(_WIN32)
+    if (::stat(std::string{path}.c_str(), &st) != 0) {
+        return false;
+    }
+#else
+    if (::lstat(std::string{path}.c_str(), &st) != 0) {
+        return false;
+    }
+#endif
+#if defined(S_ISSOCK)
+    if (!S_ISSOCK(st.st_mode)) {
+        return false;
+    }
+#endif
+    return static_cast<std::uint64_t>(st.st_dev) == dev && static_cast<std::uint64_t>(st.st_ino) == ino;
+}
 
 inline void close_unix_handle(corosio::native_handle_type handle) noexcept {
 #if defined(_WIN32)
@@ -109,7 +132,15 @@ struct UnixActiveCounter {
 inline std::string unix_peer_string(const corosio::local_stream_socket &socket) {
     const auto endpoint = socket.remote_endpoint();
     const auto path = endpoint.path();
-    return path.empty() ? std::string{"@"} : std::string{path};
+    if (path.empty()) {
+        return "@";
+    }
+#if defined(__linux__)
+    if (path.front() == '\0') {
+        return "@" + std::string{path.substr(1)};
+    }
+#endif
+    return std::string{path};
 }
 
 inline capy::task<> dispatch_unix_session(corosio::local_stream_socket peer, Router &router,
@@ -149,11 +180,18 @@ inline capy::task<> unix_accept_loop(corosio::io_context &context, corosio::loca
     const std::stop_token token = runtime.stop.get_token();
     const auto executor = context.get_executor();
     std::size_t next_target = 0;
+    std::chrono::milliseconds backoff{5};
     for (;;) {
         auto [ec, peer] = co_await acceptor.accept();
         if (ec) {
-            co_return;
+            if (token.stop_requested() || ec == std::errc::operation_canceled || ec == std::errc::bad_file_descriptor) {
+                co_return;
+            }
+            (void)co_await corosio::delay(backoff);
+            backoff = std::min(backoff * 2, std::chrono::milliseconds{1000});
+            continue;
         }
+        backoff = std::chrono::milliseconds{5};
         if (runtime.draining.load(std::memory_order_relaxed)) {
             peer.close();
             continue;
@@ -164,7 +202,12 @@ inline capy::task<> unix_accept_loop(corosio::io_context &context, corosio::loca
             continue;
         }
         if (listener.config.socket_setup) {
-            listener.config.socket_setup(peer);
+            try {
+                listener.config.socket_setup(peer);
+            } catch (...) {
+                peer.close();
+                continue;
+            }
         }
         auto peer_text = unix_peer_string(peer);
         runtime.active_connections.fetch_add(1, std::memory_order_relaxed);
@@ -202,6 +245,9 @@ class UnixListenerExtension final : public ServerListenerExtension {
         runtime.endpoint = {};
         runtime.tls.reset();
         runtime.bound = false;
+        runtime.has_identity = false;
+        runtime.bound_dev = 0;
+        runtime.bound_ino = 0;
         runtime.active->store(0, std::memory_order_relaxed);
         m_acceptor.reset();
         if (runtime.config.path.empty()) {
@@ -214,11 +260,26 @@ class UnixListenerExtension final : public ServerListenerExtension {
             endpoint_path.front() = '\0';
         }
 #endif
+        if (!endpoint_path.empty() && endpoint_path.front() != '\0') {
+            const std::filesystem::path configured{endpoint_path};
+            if (configured.is_relative()) {
+                std::error_code abs_ec;
+                const auto absolute = std::filesystem::absolute(configured, abs_ec);
+                if (!abs_ec) {
+                    endpoint_path = absolute.string();
+                }
+            }
+        }
         auto [ec, endpoint] = corosio::make_local_endpoint(endpoint_path);
         if (ec) {
             return ec;
         }
         runtime.endpoint = endpoint;
+        if (runtime.config.max_connections == 0) {
+            runtime.config.max_connections = server.m_config.max_connections;
+        } else if (server.m_config.max_connections != 0) {
+            runtime.config.max_connections = std::min(runtime.config.max_connections, server.m_config.max_connections);
+        }
         if (!runtime.config.observer) {
             runtime.config.observer = server.m_config.observer;
         }
@@ -257,6 +318,17 @@ class UnixListenerExtension final : public ServerListenerExtension {
             return ec;
         }
         runtime.bound = true;
+#if !defined(_WIN32)
+        {
+            struct stat st{};
+            if (!runtime.endpoint.is_abstract() && !runtime.endpoint.empty() &&
+                ::lstat(std::string{runtime.endpoint.path()}.c_str(), &st) == 0) {
+                runtime.has_identity = true;
+                runtime.bound_dev = static_cast<std::uint64_t>(st.st_dev);
+                runtime.bound_ino = static_cast<std::uint64_t>(st.st_ino);
+            }
+        }
+#endif
         const int backlog = runtime.config.backlog > 0 ? runtime.config.backlog : 128;
         if (auto ec = acceptor.listen(backlog)) {
             return ec;
@@ -296,9 +368,12 @@ class UnixListenerExtension final : public ServerListenerExtension {
         if (!m_runtime.config.unlink_on_stop || m_runtime.endpoint.empty() || m_runtime.endpoint.is_abstract()) {
             return;
         }
+        if (!m_runtime.has_identity) {
+            return;
+        }
         const std::string path{m_runtime.endpoint.path()};
-        if (!path.empty()) {
-            (void)std::remove(path.c_str());
+        if (!path.empty() && unix_path_is_bound_socket(path, m_runtime.bound_dev, m_runtime.bound_ino)) {
+            (void)::unlink(path.c_str());
         }
     }
 

@@ -29,7 +29,9 @@ namespace simple_http::detail {
 // complete JSON text (RFC 8259); keep glaze's default unknown-key policy.
 struct StrictJsonOpts : glz::opts {
     bool validate_trailing_whitespace = true;
-    constexpr StrictJsonOpts() : glz::opts{} {}
+    // Callers pass string_views (query/header/cookie/path values) that are not
+    // guaranteed NUL-terminated; never let glaze read past the view.
+    constexpr StrictJsonOpts() : glz::opts{.null_terminated = false} {}
 };
 
 } // namespace simple_http::detail

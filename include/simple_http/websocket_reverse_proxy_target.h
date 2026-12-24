@@ -38,6 +38,8 @@ struct WebSocketReverseProxyTarget {
     // Tunnel-wide inactivity budget (any traffic in either direction resets
     // it; <= 0 disables it).
     std::chrono::milliseconds idle_timeout{120000};
+    // Optional notification once the downstream upgrade response is committed.
+    std::function<void(std::string_view protocol)> on_upgraded;
 };
 
 } // namespace simple_http

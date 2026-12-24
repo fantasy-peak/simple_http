@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -19,6 +20,15 @@
 #include "simple_http/proto/headers.h"
 
 namespace simple_http {
+
+// Identifiers of the local server span created by an observability adapter.
+// Empty when tracing is disabled or no local span was created; this is kept
+// separate from user_context(), which carries the propagation context.
+struct ServerLocalSpan {
+    std::string trace_id;
+    std::string span_id;
+    std::string trace_flags;
+};
 
 struct ServerExchangeInfo {
     Method method = Method::Get;
@@ -34,6 +44,8 @@ struct ServerExchangeInfo {
     const Headers *request_headers = nullptr;
     std::string_view route_pattern;
     std::shared_ptr<void> user_context;
+    // Local span identity for log correlation (not propagation).
+    std::shared_ptr<ServerLocalSpan> local_span;
     // Adapter-owned exchange state, set during on_server_start and returned
     // unchanged on finish/body hooks.
     std::shared_ptr<void> observer_state;

@@ -29,7 +29,7 @@ Headers and compile time:
   there are no completion tokens or callback overloads.
 - **Server:** HTTP/1.0 and 1.1, HTTP/2 over TLS/ALPN, h2c (prior knowledge and
   Upgrade), optional HTTP/3 over QUIC, WebSocket over HTTP/1.1 and HTTP/2
-  (RFC 8441), SSE, static files, HTTP/WebSocket reverse proxy.
+  (RFC 8441), SSE, static files, streaming HTTP/WebSocket reverse proxy and unified Upgrade.
 - **Client:** HTTP/1.1 keep-alive pool, multiplexed persistent HTTP/2 sessions,
   optional HTTP/3 with 0-RTT for GET/HEAD, redirects, cookies, status-code
   retries, transparent gzip/brotli decoding, HTTP and SOCKS5 proxies.
@@ -236,14 +236,14 @@ the context is still running to close pooled connections.
 
 ```cpp
 cfg.dial_context = [&ioc](std::string_view network, std::string_view address)
-    -> capy::task<Result<std::unique_ptr<capy::any_stream>>> {
+    -> capy::task<Result<ClientByteStream>> {
     // network is "tcp"; address is "host:port" (proxy address when proxied).
     corosio::local_stream_socket socket(ioc);
     auto [ep_ec, ep] = corosio::make_local_endpoint("/run/app/http.sock");
-    if (ep_ec) co_return Result<std::unique_ptr<capy::any_stream>>{ep_ec, nullptr};
+    if (ep_ec) co_return Result<ClientByteStream>{ep_ec, ClientByteStream{}};
     auto [ec] = co_await socket.connect(ep);
-    co_return Result<std::unique_ptr<capy::any_stream>>{
-        ec, ec ? nullptr : std::make_unique<capy::any_stream>(std::move(socket))};
+    co_return Result<ClientByteStream>{
+        ec, ec ? ClientByteStream{} : ClientByteStream{std::move(socket)}};
 };
 ```
 
@@ -334,6 +334,53 @@ a missing `Origin` is allowed). Override `check_origin` in
 WebSocket. Like a normal Go HTTP handler, the upgrade runs the global and group
 middleware chain first; a middleware can reject with a plain response before
 the 101/200.
+
+### Reverse proxy
+
+`simple_http/http_reverse_proxy.h` provides a streaming HTTP reverse proxy and
+unified Upgrade handler (HTTP/1.1 and HTTP/2 frontends, including WebSocket /
+RFC 8441). Request and response bodies are forwarded incrementally with bounded
+copy buffers and end-to-end backpressure:
+
+```cpp
+#include <simple_http/http_reverse_proxy.h>
+
+simple_http::proxy::ProxyConfig cfg;
+cfg.target.host = "backend.internal";
+cfg.target.port = 8080;
+cfg.max_response_body_bytes = 64 * 1024 * 1024; // 0 = unlimited
+
+simple_http::proxy::HttpReverseProxy proxy{cfg};
+server.router().route_regex(simple_http::Method::Get, "/api/.*", proxy.handler());
+// or as a catch-all (local routes still take precedence):
+// server.router().fallback(proxy.handler());
+```
+
+- `UpstreamTarget` controls the upstream scheme/host/port/`base_path`, TLS
+  (optional mTLS), HTTP/1.1 or HTTP/2 (`HttpVersionPolicy`), custom `resolve`
+  and `dial_context`, and per-stage timeouts (`connect_timeout`,
+  `tls_handshake_timeout`, `response_header_timeout`, `body_idle_timeout`,
+  `write_byte_timeout`, `total_timeout`).
+- Streaming controls: `copy_buffer_bytes`, `max_request_body_bytes`,
+  `max_response_body_bytes`, `flush_interval`, and upstream connection pooling
+  (`PoolConfig`: idle/per-host limits, `enable_http2`, `max_inflight_exchanges`,
+  `max_active_tunnels`).
+- Forwarding and hooks: `ForwardedPolicy::{Rewrite, Append, Preserve}`,
+  `preserve_host` / `host_header`, `rewrite_path`, `forward_trailers`,
+  `forward_informational`, `rewrite_request`, `modify_response`,
+  `modify_trailers`, `modify_response_chunk`, and `error_response`. Hop-by-hop
+  fields, connection-nominated headers and client-supplied `X-Real-IP` are
+  filtered.
+- Upgrades: `UpgradePolicy::{Forward, Allowlist, Reject}`, `allowed_upgrades`,
+  `UpgradeTransport::{Auto, Http1, Http2}`, `upgrade_guard`, and
+  `upgrade_idle_timeout`. WebSocket upgrades from HTTP/1.1 or HTTP/2 extended
+  CONNECT frontends are tunneled byte-transparently to HTTP/1.1 upstreams.
+- Observability and retries: `ProxyObserver` lifecycle events, an injectable
+  `ProxyTransportFactory` (`transport_factory`), and `RetryPolicy` for stale
+  keep-alive connections and idempotent connect failures. Errors before the
+  response head map to 502/504; failures after the head abort the downstream
+  connection/stream. Call `proxy.shutdown()` when the server is stopping to
+  close pooled upstream connections.
 
 ### Routing and middleware
 
@@ -575,7 +622,7 @@ cfg.observer = std::make_shared<MyObserver>();
   - OTLP/HTTP export is opt-in via `SIMPLE_HTTP_OTEL_OTLP_HTTP=1` plus the OTel OTLP HTTP
     exporter libraries; otherwise pass providers through `otel_sdk.h`.
   - The core umbrella headers never include OTel and default builds do not depend on it.
-    See `OTEL_IMPLEMENTATION_PLAN.md` for the phase status.
+    See the headers under `include/simple_http/otel/` for the adapter API.
 
 ## Protocol support
 
@@ -633,9 +680,9 @@ Client-side Unix dialing uses `dial_context`.
 `test/run.sh` is the only entry point:
 
 ```sh
-test/run.sh fast        # Catch2 unit suite (840 cases, 60,897 assertions)
+test/run.sh fast        # Catch2 unit suite (922 cases, 61,239 assertions)
 test/run.sh standard    # unit + end-to-end + OpenAPI
-test/run.sh full        # + differential, 0-RTT, conformance, stress
+test/run.sh full        # + differential, 0-RTT, concurrency, otel, conformance, stress
 test/run.sh list
 test/run.sh doctor
 test/run.sh unit '[h2]'
@@ -643,12 +690,13 @@ test/run.sh unit '[h2]'
 
 | Suite | Covers |
 |---|---|
-| `unit` | Catch2 logic suite (840 cases, 60,897 assertions) |
+| `unit` | Catch2 logic suite (922 cases, 61,239 assertions) |
 | `e2e` | HTTP/1, h2, WebSocket, TLS, client, h3, proxy, static, helpers |
 | `openapi` | OAS 3.1 document/route contract and Swagger UI |
 | `client-diff` / `server-diff` | Differential tests against Go `net/http` and a Go reference server |
 | `0rtt` | C++ ↔ quic-go 0-RTT cross-checks |
 | `concurrency` | Multi-client/thread teardown harness |
+| `otel` | Optional OpenTelemetry adapter tests (enabled with `--otel=y`) |
 | `conformance` | h2spec / h1spec / h3spec / Autobahn |
 | `stress` | h2load / k6 |
 

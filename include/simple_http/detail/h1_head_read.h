@@ -36,10 +36,18 @@ template <ByteStream Stream>
 capy::task<Error> read_h1_response_head(Stream &stream, h1::H1ResponseParser &parser, H1HeadReadOptions options) {
     const Deadline deadline =
         options.absolute_deadline.has_value() ? options.absolute_deadline : deadline_after(options.head_timeout);
+    std::size_t total_header_bytes = 0;
+    const auto head_exceeds = [&](std::size_t extra) {
+        if (options.max_header_bytes == 0) {
+            return false;
+        }
+        return total_header_bytes >= options.max_header_bytes || extra > options.max_header_bytes - total_header_bytes;
+    };
     for (;;) {
         auto state = parser.parse_head();
         while (state == h1::H1ResponseParser::State::NeedMore) {
-            if (options.max_header_bytes != 0 && parser.buffered() >= options.max_header_bytes) {
+            if (options.max_header_bytes != 0 && (total_header_bytes >= options.max_header_bytes ||
+                                                  parser.buffered() >= options.max_header_bytes - total_header_bytes)) {
                 co_return make_error_code(std::errc::message_size);
             }
             std::array<char, 8192> buffer{};
@@ -67,16 +75,18 @@ capy::task<Error> read_h1_response_head(Stream &stream, h1::H1ResponseParser &pa
             parser.feed(std::string_view(buffer.data(), n));
             state = parser.parse_head();
         }
-        if (options.max_header_bytes != 0 && parser.consumed() > options.max_header_bytes) {
+        if (head_exceeds(parser.consumed())) {
             co_return make_error_code(std::errc::message_size);
         }
         if (state == h1::H1ResponseParser::State::Error) {
             co_return make_error_code(std::errc::protocol_error);
         }
-        if (!options.skip_informational || parser.head().status >= 200 || parser.head().status == 101) {
-            co_return Error{};
+        if (options.skip_informational && parser.head().status < 200 && parser.head().status != 101) {
+            total_header_bytes += parser.consumed();
+            parser.reset_after_head();
+            continue;
         }
-        parser.reset_after_head();
+        co_return Error{};
     }
 }
 

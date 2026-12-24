@@ -93,6 +93,36 @@
       "fields": ["outcome"],
       "verdict": "tracked",
       "reason": "nghttp3 silently removes a regular field whose name is not a token (e.g. `x(y`) and lets the request through, so C++ answers 200; quic-go treats it as malformed and resets the stream, while aioquic's server also serves the request. RFC 9110 §5.1 defines field-name = token and RFC 9114 §4.1.2 treats an invalid field name as malformed, so C++ accepting the request is a residual compliance gap shared with aioquic, not an RFC-valid choice: nghttp3 does not hand the field to the application, so the library's own token check cannot fire. Upstream limitation."
+    },
+    "static.file": {
+      "fields": ["headers.vary"],
+      "verdict": "acceptable",
+      "reason": "simple_http negotiates precompressed .br/.gz siblings for static files and adds Vary: Accept-Encoding on the identity representation when an encoded variant exists (RFC 9110 §12.5.5). Go's http.FileServer reference ignores sibling .gz/.br files and serves identity without Vary, so the C++ behavior is the RFC-aligned one and preserves cache correctness."
+    },
+    "static.file_h2": {
+      "fields": ["headers.vary"],
+      "verdict": "acceptable",
+      "reason": "simple_http negotiates precompressed .br/.gz siblings for static files and adds Vary: Accept-Encoding on the identity representation when an encoded variant exists (RFC 9110 §12.5.5). Go's http.FileServer reference ignores sibling .gz/.br files and serves identity without Vary, so the C++ behavior is the RFC-aligned one and preserves cache correctness."
+    },
+    "static.file_h3": {
+      "fields": ["headers.vary"],
+      "verdict": "acceptable",
+      "reason": "simple_http negotiates precompressed .br/.gz siblings for static files and adds Vary: Accept-Encoding on the identity representation when an encoded variant exists (RFC 9110 §12.5.5). Go's http.FileServer reference ignores sibling .gz/.br files and serves identity without Vary, so the C++ behavior is the RFC-aligned one and preserves cache correctness."
+    },
+    "static.no_etag": {
+      "fields": ["headers.vary"],
+      "verdict": "acceptable",
+      "reason": "simple_http negotiates precompressed .br/.gz siblings for static files and adds Vary: Accept-Encoding on the identity representation when an encoded variant exists (RFC 9110 §12.5.5). Go's http.FileServer reference ignores sibling .gz/.br files and serves identity without Vary, so the C++ behavior is the RFC-aligned one and preserves cache correctness."
+    },
+    "static.range": {
+      "fields": ["headers.vary"],
+      "verdict": "acceptable",
+      "reason": "simple_http negotiates precompressed .br/.gz siblings for static files and adds Vary: Accept-Encoding on the identity representation when an encoded variant exists (RFC 9110 §12.5.5). Go's http.FileServer reference ignores sibling .gz/.br files and serves identity without Vary, so the C++ behavior is the RFC-aligned one and preserves cache correctness."
+    },
+    "static.range_h2": {
+      "fields": ["headers.vary"],
+      "verdict": "acceptable",
+      "reason": "simple_http negotiates precompressed .br/.gz siblings for static files and adds Vary: Accept-Encoding on the identity representation when an encoded variant exists (RFC 9110 §12.5.5). Go's http.FileServer reference ignores sibling .gz/.br files and serves identity without Vary, so the C++ behavior is the RFC-aligned one and preserves cache correctness."
     }
   }
 }

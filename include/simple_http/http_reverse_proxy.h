@@ -1,224 +1,1522 @@
 #pragma once
 
-// Buffered HTTP reverse proxy (not a CONNECT tunnel).
+// Streaming HTTP/1.1 + HTTP/2 reverse proxy (with unified WebSocket Upgrade).
+//
+// Request and response bodies are forwarded incrementally with bounded
+// per-exchange memory and end-to-end backpressure. Errors before the response
+// head map to 502/504; errors after it abort the downstream connection/stream.
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <charconv>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <boost/capy/ex/async_event.hpp>
+#include <boost/capy/when_any.hpp>
 
 #include "simple_http/client.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/url_parse.h"
+#include "simple_http/hijack.h"
+#include "simple_http/proxy/config.h"
 #include "simple_http/request.h"
 #include "simple_http/response.h"
 #include "simple_http/router.h"
+#include "simple_http/websocket_reverse_proxy.h"
 
-namespace simple_http {
-
-inline constexpr std::size_t http_reverse_proxy_max_request_body = 64u * 1024 * 1024;
-inline constexpr std::size_t http_reverse_proxy_max_response_body = 64u * 1024 * 1024;
-
-namespace detail {
+namespace simple_http::detail {
 
 inline bool proxy_drops_request_field(std::string_view name) {
     return is_hop_by_hop_field(name) || name == field::forwarded || name == field::x_forwarded_for ||
-           name == field::x_forwarded_host || name == field::x_forwarded_proto || name == field::host;
+           name == field::x_forwarded_host || name == field::x_forwarded_proto || name == field::host ||
+           name == field::x_real_ip;
 }
 
 inline bool proxy_drops_response_field(std::string_view name) {
     return is_hop_by_hop_field(name) || name == field::content_length || name == field::transfer_encoding;
 }
 
-inline bool drops_by_token(std::string_view name, const std::vector<std::string> &tokens) {
+inline bool proxy_drops_by_token(std::string_view name, const std::vector<std::string> &tokens) {
     return std::find(tokens.begin(), tokens.end(), name) != tokens.end();
 }
 
-inline capy::task<void> forward_http_request(Request &req, Response &res, const HttpReverseProxyTarget &target) {
-    const auto fail = [&req, &res, &target](int code, Error ec, std::string_view text) -> capy::task<void> {
-        if (res.started()) {
-            co_return;
-        }
-        if (target.hooks.error_handler) {
-            co_await target.hooks.error_handler(res, req, ec);
-            co_return;
-        }
-        res.status(code).content_type("text/plain");
-        co_await res.send(std::string(text));
-    };
+inline bool proxy_is_timeout(Error ec) {
+    return ec == std::errc::timed_out || ec == capy::cond::timeout ||
+           is_client_error(ec, ClientErrc::response_head_timeout) || is_client_error(ec, ClientErrc::body_idle_timeout);
+}
 
-    if (req.method() == Method::Connect) {
-        co_await fail(status::method_not_allowed, make_error_code(std::errc::operation_not_supported),
-                      "method not allowed");
+inline std::optional<std::size_t> proxy_parse_content_length(const Headers &headers, Error &ec) {
+    ec.clear();
+    const auto value = headers.get(field::content_length);
+    if (!value.has_value()) {
+        return std::nullopt;
+    }
+    if (headers.count(field::content_length) != 1 || value->empty()) {
+        ec = make_error_code(std::errc::protocol_error);
+        return std::nullopt;
+    }
+    std::size_t parsed = 0;
+    const auto [ptr, parse_ec] = std::from_chars(value->data(), value->data() + value->size(), parsed);
+    if (parse_ec != std::errc{} || ptr != value->data() + value->size()) {
+        ec = make_error_code(std::errc::protocol_error);
+        return std::nullopt;
+    }
+    return parsed;
+}
+
+inline std::string proxy_authority(std::string_view host, std::uint16_t port) {
+    std::string out;
+    if (host.find(':') != std::string_view::npos && (host.empty() || host.front() != '[')) {
+        out.push_back('[');
+        out.append(host);
+        out.push_back(']');
+    } else {
+        out.append(host);
+    }
+    out.push_back(':');
+    out.append(std::to_string(port));
+    return out;
+}
+
+inline std::string proxy_join_path(std::string_view base, std::string_view path) {
+    if (base.empty()) {
+        return std::string(path);
+    }
+    std::string out(base);
+    while (out.size() > 1 && out.back() == '/') {
+        out.pop_back();
+    }
+    if (out == "/") {
+        out.clear();
+    }
+    if (path.empty() || path.front() != '/') {
+        out.push_back('/');
+    }
+    out.append(path);
+    return out;
+}
+
+inline std::optional<std::string> proxy_upgrade_protocol(const Request &req) {
+    if (req.is_websocket() && req.method() == Method::Connect) {
+        return std::string{"websocket"};
+    }
+    if (req.version() != Version::Http11 && req.version() != Version::Http1) {
+        return std::nullopt;
+    }
+    if (!header_has_token(req.headers(), field::connection, "upgrade")) {
+        return std::nullopt;
+    }
+    const auto value = req.header(field::upgrade);
+    if (!value.has_value()) {
+        return std::nullopt;
+    }
+    const std::string_view token = trim_ows(*value);
+    if (token.empty() || !is_http_token(token)) {
+        return std::nullopt;
+    }
+    return std::string(token);
+}
+
+inline bool proxy_upgrade_allowed(const proxy::ProxyConfig &cfg, std::string_view protocol) {
+    switch (cfg.upgrade) {
+    case proxy::UpgradePolicy::Reject:
+        return false;
+    case proxy::UpgradePolicy::Forward:
+        return true;
+    case proxy::UpgradePolicy::Allowlist:
+        for (const auto &item : cfg.allowed_upgrades) {
+            if (iequals_ci(item, protocol)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+inline ClientConfig proxy_client_config(const proxy::ProxyConfig &cfg) {
+    const auto &t = cfg.target;
+    ClientConfig cc;
+    cc.verify_peer = t.verify_peer;
+    cc.ca_file = t.ca_file;
+    cc.certificate_chain_file = t.certificate_chain_file;
+    cc.private_key_file = t.private_key_file;
+    cc.max_redirects = 0;
+    cc.default_version = t.version;
+    cc.enable_http2 =
+        cfg.pool.enable_http2 || t.version == HttpVersionPolicy::Http2 || t.version == HttpVersionPolicy::Auto;
+    cc.auto_decompress = false;
+    cc.cookies = false;
+    cc.max_retries = 0;
+    cc.retry_statuses.clear();
+    cc.request_timeout = t.total_timeout;
+    cc.response_header_timeout = t.response_header_timeout;
+    cc.connect_timeout = t.connect_timeout;
+    cc.tls_handshake_timeout = t.tls_handshake_timeout;
+    cc.read_idle_timeout = t.body_idle_timeout;
+    cc.write_byte_timeout = t.write_byte_timeout;
+    cc.max_header_bytes = t.max_response_header_bytes;
+    cc.keep_alive = true;
+    cc.max_idle_connections_per_host = cfg.pool.max_idle_connections_per_host;
+    cc.max_connections_per_host = cfg.pool.max_connections_per_host;
+    cc.idle_connection_timeout = cfg.pool.idle_connection_timeout;
+    cc.tcp_no_delay = true;
+    cc.resolve = t.resolve;
+    cc.dial_context = t.dial_context;
+    return cc;
+}
+
+inline capy::task<void> proxy_send_error(Request &req, Response &res, const proxy::ProxyConfig &cfg, int code,
+                                         Error ec) {
+    if (res.started() || res.finished()) {
         co_return;
     }
-    if (req.io_context() == nullptr) {
-        co_await fail(status::internal_server_error, make_error_code(std::errc::invalid_argument),
-                      "proxy requires a server context");
+    if (cfg.error_response) {
+        co_await cfg.error_response(res, req, ec ? ec : make_error_code(std::errc::io_error));
         co_return;
     }
+    res.status(code).content_type("text/plain; charset=utf-8");
+    std::string text{reason_phrase(code)};
+    text.push_back('\n');
+    co_await res.send(std::move(text));
+}
 
-    std::string forwarded = target.rewrite_path.empty() ? std::string(req.target()) : target.rewrite_path;
-    if (!target.rewrite_path.empty() && forwarded.find('?') == std::string::npos && !req.query().empty()) {
-        forwarded.push_back('?');
-        forwarded.append(req.query());
+struct ProxyRequestPlan {
+    Headers headers;
+    std::string path_query;
+    std::string method_token;
+    Method method = Method::Get;
+    std::string host;
+    std::size_t request_content_length = 0;
+    bool has_body = false;
+    bool expect_continue = false;
+    bool te_trailers = false;
+    Error ec;
+};
+
+inline ProxyRequestPlan proxy_plan_request(Request &req, const proxy::ProxyConfig &cfg) {
+    ProxyRequestPlan plan;
+    plan.method = req.method();
+    plan.method_token = std::string(req.method_token());
+    if (cfg.target.tls || cfg.target.scheme == "https") {
+        // TLS is driven by UpstreamTarget::tls / scheme; keep both accepted.
     }
-    if (contains_ctl(req.method_token()) || contains_ctl(forwarded)) {
-        co_await fail(status::bad_request, make_error_code(std::errc::invalid_argument), "bad request");
-        co_return;
+    const std::uint16_t default_port = (cfg.target.tls || cfg.target.scheme == "https") ? https_port : http_port;
+    const std::uint16_t port = cfg.target.port == 0 ? default_port : cfg.target.port;
+    plan.host = cfg.host_header;
+    if (plan.host.empty() && cfg.preserve_host) {
+        if (const auto inbound = req.header(field::host); inbound.has_value()) {
+            plan.host.assign(*inbound);
+        }
+    }
+    if (plan.host.empty()) {
+        plan.host = proxy_authority(cfg.target.host, port);
     }
 
-    const auto inbound_tokens = connection_tokens(req.headers());
-    Headers out_headers;
-    for (const auto &[name, value] : req.headers()) {
-        if (proxy_drops_request_field(name) || drops_by_token(name, inbound_tokens)) {
-            continue;
+    std::string target_path;
+    if (!cfg.rewrite_path.empty()) {
+        target_path = cfg.rewrite_path;
+        if (target_path.find('?') == std::string::npos && !req.query().empty()) {
+            target_path.push_back('?');
+            target_path.append(req.query());
         }
-        out_headers.add(name, value);
-    }
-    std::string xff;
-    if (target.preserve_inbound_forwarding) {
-        for (const auto inbound : req.headers().get_all(field::x_forwarded_for)) {
-            if (inbound.empty()) {
-                continue;
-            }
-            if (!xff.empty()) {
-                xff.append(", ");
-            }
-            xff.append(inbound);
+    } else if (!cfg.target.base_path.empty()) {
+        // req.path() is already decoded; joining it would turn an encoded
+        // %252e into %2e and let the upstream re-decode a traversal. Keep the
+        // wire-escaped path from target instead.
+        std::string_view escaped_path = req.target();
+        if (const auto q = escaped_path.find('?'); q != std::string_view::npos) {
+            escaped_path = escaped_path.substr(0, q);
         }
-    }
-    if (!req.peer_address().empty()) {
-        const std::string_view peer_host = detail::split_host_port(req.peer_address()).host;
-        if (!peer_host.empty()) {
-            if (!xff.empty()) {
-                xff.append(", ");
-            }
-            xff.append(peer_host);
+        if (escaped_path.empty() || escaped_path.front() != '/') {
+            escaped_path = req.path();
         }
-    }
-    if (!xff.empty()) {
-        out_headers.add_lower(field::x_forwarded_for, std::move(xff));
-    }
-    out_headers.add_lower(field::x_forwarded_proto, req.secure() ? "https" : "http");
-    if (const auto host = req.header(field::host)) {
-        out_headers.add_lower(field::x_forwarded_host, std::string(*host));
-    }
-    if (!target.host_header.empty()) {
-        if (contains_ctl(target.host_header)) {
-            co_await fail(status::bad_request, make_error_code(std::errc::invalid_argument), "bad request");
-            co_return;
-        }
-        out_headers.add_lower(field::host, target.host_header);
-    } else if (target.preserve_host) {
-        if (const auto host = req.header(field::host)) {
-            out_headers.add_lower(field::host, std::string(*host));
+        target_path = proxy_join_path(cfg.target.base_path, escaped_path);
+        if (!req.query().empty()) {
+            target_path.push_back('?');
+            target_path.append(req.query());
         }
     } else {
-        out_headers.add_lower(field::host,
-                              target.port == 0 ? target.host : target.host + ":" + std::to_string(target.port));
+        target_path.assign(req.target());
     }
+    plan.path_query = std::move(target_path);
 
-    Request outbound(req.method(), std::string(req.method_token()), Version::Http11, forwarded, std::move(out_headers),
-                     Body(Body::Reader{}), std::string(req.peer_address()), true, req.secure(), req.io_context());
-    if (target.hooks.rewrite) {
-        target.hooks.rewrite(req, outbound);
-    }
-
-    auto [body_ec, body] = co_await req.body().read_all(http_reverse_proxy_max_request_body);
-    if (body_ec) {
-        const int code = body_ec == std::errc::message_size ? status::payload_too_large : status::bad_request;
-        co_await fail(code, body_ec, reason_phrase(code));
-        co_return;
-    }
-
-    ClientConfig config;
-    config.verify_peer = target.verify_peer;
-    config.ca_file = target.ca_file;
-    config.resolve = target.resolve;
-    config.auto_decompress = false;
-    config.cookies = false;
-    config.max_redirects = 0;
-    config.max_body_bytes = http_reverse_proxy_max_response_body;
-    config.request_timeout = target.request_timeout;
-
-    const std::uint16_t port = target.port == 0 ? (target.tls ? https_port : http_port) : target.port;
-    std::string url = target.tls ? "https://" : "http://";
-    url.append(target.host);
-    url.push_back(':');
-    url.append(std::to_string(port));
-    url.append(outbound.target());
-
-    Client client{*req.io_context(), std::move(config)};
-    RequestOptions send_options;
-    send_options.method_token = outbound.method_token();
-    auto [ec, upstream] = co_await client.send(outbound.method(), std::move(url), std::move(outbound.headers()),
-                                               std::move(body), std::move(send_options));
-    if (ec) {
-        const bool timeout = ec == std::errc::timed_out || ec == capy::cond::timeout ||
-                             is_client_error(ec, ClientErrc::response_head_timeout) ||
-                             is_client_error(ec, ClientErrc::body_idle_timeout);
-        const int code = timeout ? status::gateway_timeout : status::bad_gateway;
-        co_await fail(code, ec, reason_phrase(code));
-        co_return;
-    }
-
-    int code = upstream.status;
-    Headers headers = std::move(upstream.headers);
-    if (target.hooks.modify_response) {
-        if (const auto hook_ec = target.hooks.modify_response(code, headers, req)) {
-            co_await fail(status::bad_gateway, hook_ec, reason_phrase(status::bad_gateway));
-            co_return;
-        }
-    }
-    if (code < 100 || code > 599) {
-        co_await fail(status::bad_gateway, make_error_code(std::errc::protocol_error), "bad gateway");
-        co_return;
-    }
-
-    const auto outbound_tokens = connection_tokens(headers);
-    std::set<std::pair<std::string_view, std::string_view>> seen;
-    for (const auto &[name, value] : headers.fields()) {
-        if (proxy_drops_response_field(name) || drops_by_token(name, outbound_tokens)) {
-            continue;
-        }
-        // Two identical Set-Cookie fields are still two cookies to a browser;
-        // deduplicating them would silently drop one. Dedupe only the rest (a
-        // duplicated singleton field from upstream is not worth forwarding).
-        if (name != field::set_cookie && !seen.emplace(name, value).second) {
-            continue;
-        }
-        res.header(name, value);
-    }
-    res.status(code);
-    if (req.method() == Method::Head) {
-        std::optional<std::size_t> length;
-        if (const auto cl = headers.get(field::content_length); cl.has_value()) {
-            std::size_t parsed = 0;
-            const auto [ptr, parse_ec] = std::from_chars(cl->data(), cl->data() + cl->size(), parsed);
-            if (parse_ec == std::errc{} && ptr == cl->data() + cl->size()) {
-                length = parsed;
+    const auto inbound_tokens = connection_tokens(req.headers());
+    const bool rewrite_forwarded = cfg.forwarded == proxy::ForwardedPolicy::Rewrite;
+    const bool preserve_forwarded = cfg.forwarded == proxy::ForwardedPolicy::Preserve;
+    const auto is_forwarding_field = [](std::string_view name) {
+        return name == field::forwarded || name == field::x_forwarded_for || name == field::x_forwarded_host ||
+               name == field::x_forwarded_proto;
+    };
+    for (const auto &[name, value] : req.headers().fields()) {
+        if (proxy_drops_request_field(name)) {
+            if (!(preserve_forwarded && is_forwarding_field(name))) {
+                continue;
             }
         }
-        co_await res.send_head_only(length);
+        if (name == field::content_length || name == field::transfer_encoding || name == field::expect) {
+            continue;
+        }
+        if (proxy_drops_by_token(name, inbound_tokens)) {
+            continue;
+        }
+        if (rewrite_forwarded && (name == field::forwarded || name == field::x_forwarded_for ||
+                                  name == field::x_forwarded_host || name == field::x_forwarded_proto)) {
+            continue;
+        }
+        if (!is_http_token(name) || contains_invalid_field_value(value)) {
+            continue;
+        }
+        plan.headers.add(name, value);
+    }
+    plan.headers.add_lower(field::host, plan.host);
+    if (!preserve_forwarded) {
+        std::string xff;
+        if (cfg.forwarded == proxy::ForwardedPolicy::Append) {
+            for (const auto prior : req.headers().get_all(field::x_forwarded_for)) {
+                if (prior.empty()) {
+                    continue;
+                }
+                if (!xff.empty()) {
+                    xff.append(", ");
+                }
+                xff.append(prior);
+            }
+        }
+        if (!req.peer_address().empty()) {
+            const std::string_view peer_host = split_host_port(req.peer_address()).host;
+            if (!peer_host.empty()) {
+                if (!xff.empty()) {
+                    xff.append(", ");
+                }
+                xff.append(peer_host);
+            }
+        }
+        if (!xff.empty()) {
+            plan.headers.add_lower(field::x_forwarded_for, std::move(xff));
+        }
+        plan.headers.add_lower(field::x_forwarded_proto, req.secure() ? "https" : "http");
+        if (const auto original_host = req.header(field::host); original_host.has_value()) {
+            plan.headers.add_lower(field::x_forwarded_host, std::string(*original_host));
+        }
+    }
+
+    bool expects_continue = false;
+    req.headers().for_each(field::expect, [&expects_continue](std::string_view value) {
+        expects_continue = expects_continue || value_has_token(value, "100-continue");
+    });
+    plan.expect_continue = expects_continue;
+    req.headers().for_each(field::te, [&plan](std::string_view value) {
+        plan.te_trailers = plan.te_trailers || value_has_token(value, "trailers");
+    });
+
+    Error cl_ec;
+    const auto declared_cl = proxy_parse_content_length(req.headers(), cl_ec);
+    if (cl_ec) {
+        plan.ec = cl_ec;
+        return plan;
+    }
+    const bool has_te = req.headers().contains(field::transfer_encoding);
+    if (has_te) {
+        plan.has_body = true;
+    } else if (declared_cl.has_value()) {
+        plan.request_content_length = *declared_cl;
+        plan.has_body = *declared_cl > 0;
+    } else if (req.version() == Version::Http2 || req.version() == Version::Http3) {
+        plan.has_body = req.method() != Method::Get && req.method() != Method::Head &&
+                        req.method() != Method::Options && req.method() != Method::Trace;
+    }
+
+    if (cfg.rewrite_request) {
+        Request outbound(plan.method, plan.method_token, Version::Http11, plan.path_query, plan.headers,
+                         Body(Body::Reader{}), std::string(req.peer_address()), true, req.secure(), req.io_context());
+        cfg.rewrite_request(req, outbound);
+        plan.method = outbound.method();
+        plan.method_token = std::string(outbound.method_token());
+        plan.path_query = std::string(outbound.target());
+        plan.headers = outbound.headers();
+        if (!plan.headers.contains(field::host)) {
+            plan.headers.add_lower(field::host, plan.host);
+        }
+    }
+    if (contains_ctl(plan.method_token) || contains_ctl(plan.path_query)) {
+        plan.ec = make_error_code(std::errc::invalid_argument);
+    }
+    return plan;
+}
+
+class ClientTransport final : public proxy::ProxyTransport {
+  public:
+    ClientTransport(corosio::io_context &context, ClientConfig config) : m_client(context, std::move(config)) {}
+
+    capy::task<Result<std::unique_ptr<ClientStream>>> open_stream(std::string url, StreamOptions options) override {
+        co_return co_await m_client.open_stream(std::move(url), std::move(options));
+    }
+
+    void shutdown() noexcept override { m_client.shutdown(); }
+
+  private:
+    Client m_client;
+};
+
+class ProxyRuntime {
+  public:
+    explicit ProxyRuntime(proxy::ProxyConfig config) : m_config(std::move(config)) {}
+    ~ProxyRuntime() { shutdown(); }
+
+    ProxyRuntime(const ProxyRuntime &) = delete;
+    ProxyRuntime &operator=(const ProxyRuntime &) = delete;
+
+    std::shared_ptr<proxy::ProxyTransport> transport_for(corosio::io_context &context) {
+        const auto cc = proxy_client_config(m_config);
+        std::lock_guard lock(m_mu);
+        auto &slot = m_clients[&context];
+        if (!slot) {
+            if (m_config.transport_factory) {
+                slot = std::shared_ptr<proxy::ProxyTransport>(m_config.transport_factory(context).release());
+            }
+            if (!slot) {
+                slot = std::make_shared<ClientTransport>(context, cc);
+            }
+        }
+        return slot;
+    }
+
+    bool try_enter_exchange(corosio::io_context &context) {
+        std::lock_guard lock(m_mu);
+        auto &count = m_inflight[&context];
+        if (m_config.pool.max_inflight_exchanges != 0 && count >= m_config.pool.max_inflight_exchanges) {
+            return false;
+        }
+        ++count;
+        return true;
+    }
+
+    void leave_exchange(corosio::io_context &context) noexcept {
+        std::lock_guard lock(m_mu);
+        if (const auto it = m_inflight.find(&context); it != m_inflight.end() && it->second > 0) {
+            if (--it->second == 0) {
+                m_inflight.erase(it);
+            }
+        }
+    }
+
+    bool try_enter_tunnel(corosio::io_context &context) {
+        std::lock_guard lock(m_mu);
+        auto &count = m_tunnels[&context];
+        if (m_config.pool.max_active_tunnels != 0 && count >= m_config.pool.max_active_tunnels) {
+            return false;
+        }
+        ++count;
+        return true;
+    }
+
+    void leave_tunnel(corosio::io_context &context) noexcept {
+        std::lock_guard lock(m_mu);
+        if (const auto it = m_tunnels.find(&context); it != m_tunnels.end() && it->second > 0) {
+            if (--it->second == 0) {
+                m_tunnels.erase(it);
+            }
+        }
+    }
+
+    void shutdown() noexcept {
+        std::lock_guard lock(m_mu);
+        for (auto &[context, client] : m_clients) {
+            (void)context;
+            if (client) {
+                client->shutdown();
+            }
+        }
+        // Do not destroy transports here: in-flight handlers may still hold a
+        // shared_ptr obtained from transport_for(). They release it on return.
+    }
+
+  private:
+    proxy::ProxyConfig m_config;
+    std::mutex m_mu;
+    std::unordered_map<corosio::io_context *, std::shared_ptr<proxy::ProxyTransport>> m_clients;
+    std::unordered_map<corosio::io_context *, std::size_t> m_inflight;
+    std::unordered_map<corosio::io_context *, std::size_t> m_tunnels;
+};
+
+inline capy::task<void> splice_client_stream_tunnel(TunnelStream &front, ClientStream &backend,
+                                                    std::chrono::milliseconds idle) {
+    std::chrono::steady_clock::time_point last_activity = std::chrono::steady_clock::now();
+    const auto touch = [&last_activity] { last_activity = std::chrono::steady_clock::now(); };
+    auto up = [&]() -> capy::task<capy::results<>> {
+        std::array<char, 32 * 1024> buffer{};
+        for (;;) {
+            auto [ec, n] = co_await front.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+            if (ec || n == 0) {
+                break;
+            }
+            touch();
+            if (const Error wec = co_await backend.write(std::string_view(buffer.data(), n))) {
+                (void)wec;
+                break;
+            }
+            touch();
+        }
+        co_return capy::results<>{};
+    };
+    auto down = [&]() -> capy::task<capy::results<>> {
+        for (;;) {
+            auto [ec, chunk] = co_await backend.read();
+            if (ec || chunk.eof) {
+                break;
+            }
+            if (chunk.data.empty()) {
+                continue;
+            }
+            touch();
+            std::string_view data = chunk.data;
+            while (!data.empty()) {
+                auto [wec, n] = co_await front.write_some(capy::const_buffer(data.data(), data.size()));
+                if (wec || n == 0) {
+                    co_return capy::results<>{};
+                }
+                data.remove_prefix(n);
+            }
+            touch();
+        }
+        co_return capy::results<>{};
+    };
+    if (idle.count() <= 0) {
+        (void)co_await capy::when_any(up(), down());
         co_return;
     }
-    co_await res.send(std::move(upstream.body));
-}
-
-} // namespace detail
-
-// Handler factory for composing an HTTP reverse proxy with other routes, the
-// symmetric counterpart of make_websocket_reverse_proxy().
-inline Handler make_http_reverse_proxy(HttpReverseProxyTarget target) {
-    return [target = std::move(target)](Request &req, Response &res) -> capy::task<void> {
-        co_await detail::forward_http_request(req, res, target);
+    auto watchdog = [&]() -> capy::task<capy::results<>> {
+        for (;;) {
+            const auto elapsed = std::chrono::steady_clock::now() - last_activity;
+            if (elapsed >= idle) {
+                co_return capy::results<>{};
+            }
+            auto [ec] = co_await corosio::delay(idle - elapsed);
+            if (ec) {
+                co_return capy::results<>{};
+            }
+        }
     };
+    (void)co_await capy::when_any(up(), down(), watchdog());
 }
 
+inline int proxy_ws_upgrade_error_status(Error ec) {
+    if (ec == WebSocketErrc::not_websocket) {
+        return status::upgrade_required;
+    }
+    if (ec == WebSocketErrc::origin_denied) {
+        return status::forbidden;
+    }
+    if (ec == WebSocketErrc::unsupported_version) {
+        return status::upgrade_required;
+    }
+    if (ec == WebSocketErrc::unsupported) {
+        return status::not_implemented;
+    }
+    return status::bad_request;
+}
+
+template <typename Fn> inline void proxy_notify(const proxy::ProxyConfig &cfg, Fn &&fn) noexcept {
+    if (!cfg.observer) {
+        return;
+    }
+    try {
+        fn(*cfg.observer);
+    } catch (...) {
+    }
+}
+
+inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, const proxy::ProxyConfig &cfg,
+                                               proxy::ProxyTransport &transport, ProxyRuntime *runtime = nullptr) {
+    if (req.io_context() == nullptr) {
+        co_await proxy_send_error(req, res, cfg, status::internal_server_error,
+                                  make_error_code(std::errc::invalid_argument));
+        co_return;
+    }
+
+    const bool cfg_tls = cfg.target.tls || cfg.target.scheme == "https";
+    const std::uint16_t cfg_port = cfg.target.port == 0 ? (cfg_tls ? https_port : http_port) : cfg.target.port;
+    proxy::ProxyExchangeInfo info;
+    info.method = req.method();
+    info.method_token = std::string(req.method_token());
+    info.target = std::string(req.target());
+    info.peer = std::string(req.peer_address());
+    info.version = req.version();
+    info.secure = req.secure();
+    info.upstream_host = cfg.target.host;
+    info.upstream_port = cfg_port;
+    proxy::ProxyExchangeResult observe_result;
+    const auto observe_start = std::chrono::steady_clock::now();
+    proxy_notify(cfg, [&](proxy::ProxyObserver &observer) { observer.on_exchange_start(info); });
+    struct FinishObserver {
+        const proxy::ProxyConfig &cfg;
+        const proxy::ProxyExchangeInfo &info;
+        proxy::ProxyExchangeResult &result;
+        std::chrono::steady_clock::time_point started;
+        ~FinishObserver() {
+            result.duration =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+            proxy_notify(cfg, [&](proxy::ProxyObserver &observer) { observer.on_exchange_finish(info, result); });
+        }
+    } finish_observer{cfg, info, observe_result, observe_start};
+
+    // Unified Upgrade: WebSocket (h1 Upgrade or h2 RFC 8441 extended CONNECT)
+    // is relayed through a dedicated h1 socket or an upstream h2 extended
+    // CONNECT stream (never the ordinary HTTP connection pool for h1).
+    if (const auto upgrade = proxy_upgrade_protocol(req); upgrade.has_value()) {
+        if (!proxy_upgrade_allowed(cfg, *upgrade)) {
+            res.header(field::upgrade, "websocket");
+            observe_result.error = make_error_code(std::errc::operation_not_supported);
+            observe_result.status = status::upgrade_required;
+            co_await proxy_send_error(req, res, cfg, status::upgrade_required,
+                                      make_error_code(std::errc::operation_not_supported));
+            co_return;
+        }
+        if (cfg.upgrade_guard && !cfg.upgrade_guard(req)) {
+            observe_result.error = make_error_code(std::errc::permission_denied);
+            observe_result.status = status::forbidden;
+            co_await proxy_send_error(req, res, cfg, status::forbidden, make_error_code(std::errc::permission_denied));
+            co_return;
+        }
+        // Upgrade requests are bodyless; a body would race the protocol switch.
+        Error upgrade_cl_ec;
+        const auto upgrade_cl = proxy_parse_content_length(req.headers(), upgrade_cl_ec);
+        if (upgrade_cl_ec || (upgrade_cl.has_value() && *upgrade_cl > 0) ||
+            req.headers().contains(field::transfer_encoding)) {
+            observe_result.error = make_error_code(std::errc::invalid_argument);
+            observe_result.status = status::bad_request;
+            co_await proxy_send_error(req, res, cfg, status::bad_request, make_error_code(std::errc::invalid_argument));
+            co_return;
+        }
+        if (!iequals_ci(*upgrade, "websocket")) {
+            if (req.version() != Version::Http11 && req.version() != Version::Http1) {
+                res.header(field::upgrade, std::string(*upgrade));
+                observe_result.error = make_error_code(std::errc::operation_not_supported);
+                observe_result.status = status::upgrade_required;
+                co_await proxy_send_error(req, res, cfg, status::upgrade_required,
+                                          make_error_code(std::errc::operation_not_supported));
+                co_return;
+            }
+        }
+
+        auto up_plan = proxy_plan_request(req, cfg);
+        if (up_plan.ec) {
+            observe_result.error = up_plan.ec;
+            observe_result.status = status::bad_request;
+            co_await proxy_send_error(req, res, cfg, status::bad_request, up_plan.ec);
+            co_return;
+        }
+        if (up_plan.path_query.empty() || up_plan.path_query.front() != '/') {
+            up_plan.path_query.insert(up_plan.path_query.begin(), '/');
+        }
+        Request outbound(up_plan.method, up_plan.method_token, Version::Http11, up_plan.path_query, up_plan.headers,
+                         Body(Body::Reader{}), std::string(req.peer_address()), true, req.secure(), req.io_context());
+
+        struct TunnelLimiter {
+            ProxyRuntime *runtime = nullptr;
+            corosio::io_context *context = nullptr;
+            bool active = false;
+            ~TunnelLimiter() {
+                if (active) {
+                    runtime->leave_tunnel(*context);
+                }
+            }
+        } tunnel_limiter;
+        if (runtime != nullptr) {
+            if (!runtime->try_enter_tunnel(*req.io_context())) {
+                observe_result.error = make_error_code(std::errc::device_or_resource_busy);
+                observe_result.status = status::service_unavailable;
+                co_await proxy_send_error(req, res, cfg, status::service_unavailable,
+                                          make_error_code(std::errc::device_or_resource_busy));
+                co_return;
+            }
+            tunnel_limiter.runtime = runtime;
+            tunnel_limiter.context = req.io_context();
+            tunnel_limiter.active = true;
+        }
+
+        const bool ws_protocol = iequals_ci(*upgrade, "websocket");
+        if (ws_protocol) {
+            WebSocketReverseProxyTarget wt;
+            wt.host = cfg.target.host;
+            wt.port = cfg_port;
+            wt.tls = cfg_tls;
+            wt.preserve_host = cfg.preserve_host;
+            wt.host_header = cfg.host_header;
+            wt.preserve_inbound_forwarding = cfg.forwarded != proxy::ForwardedPolicy::Rewrite;
+            wt.verify_peer = cfg.target.verify_peer;
+            wt.ca_file = cfg.target.ca_file;
+            wt.guard = cfg.upgrade_guard;
+            wt.resolve = cfg.target.resolve;
+            wt.connect_timeout = cfg.target.connect_timeout;
+            wt.handshake_timeout = cfg.target.response_header_timeout.count() > 0 ? cfg.target.response_header_timeout
+                                                                                  : std::chrono::milliseconds{10000};
+            wt.idle_timeout = cfg.upgrade_idle_timeout;
+            wt.on_upgraded = [&](std::string_view proto) {
+                observe_result.upgraded = true;
+                observe_result.status = res.status_code();
+                proxy_notify(cfg, [&](proxy::ProxyObserver &observer) { observer.on_upgraded(info, proto); });
+            };
+
+            const bool h2_forced = cfg.upgrade_transport == proxy::UpgradeTransport::Http2;
+            const bool h2_auto =
+                cfg.upgrade_transport == proxy::UpgradeTransport::Auto &&
+                (cfg.target.version == HttpVersionPolicy::Http2 || cfg.target.version == HttpVersionPolicy::Auto);
+            bool attempted_h2 = false;
+            if (h2_forced || h2_auto) {
+                attempted_h2 = true;
+                WebSocketUpgradeOptions ws_options;
+                ws_options.compression = false;
+                ws_options.check_origin = cfg.upgrade_guard;
+                auto [upgrade_ec, prepared] = co_await WebSocketUpgrade::prepare(req, res, ws_options);
+                if (upgrade_ec) {
+                    if (upgrade_ec == WebSocketErrc::already_started) {
+                        co_return;
+                    }
+                    const int code = proxy_ws_upgrade_error_status(upgrade_ec);
+                    if (code == status::upgrade_required) {
+                        res.header(field::upgrade, "websocket");
+                        if (upgrade_ec == WebSocketErrc::unsupported_version) {
+                            res.header(field::sec_websocket_version, "13");
+                        }
+                    }
+                    observe_result.error = upgrade_ec;
+                    observe_result.status = code;
+                    co_await proxy_send_error(req, res, cfg, code, upgrade_ec);
+                    co_return;
+                }
+                std::string url = cfg_tls ? "https://" : "http://";
+                if (cfg.target.host.find(':') != std::string::npos &&
+                    (cfg.target.host.empty() || cfg.target.host.front() != '[')) {
+                    url.push_back('[');
+                    url.append(cfg.target.host);
+                    url.push_back(']');
+                } else {
+                    url.append(cfg.target.host);
+                }
+                url.push_back(':');
+                url.append(std::to_string(cfg_port));
+                url.append(up_plan.path_query);
+                StreamOptions h2_options;
+                h2_options.method = Method::Connect;
+                h2_options.method_token = "CONNECT";
+                h2_options.connect_protocol = "websocket";
+                h2_options.host_header = up_plan.host;
+                h2_options.headers = up_plan.headers;
+                if (!h2_options.headers.contains(field::sec_websocket_version)) {
+                    h2_options.headers.add(field::sec_websocket_version, "13");
+                }
+                h2_options.request_has_body = false;
+                h2_options.version = h2_forced ? HttpVersionPolicy::Http2 : cfg.target.version;
+                h2_options.auto_decompress = false;
+                h2_options.request_timeout = cfg.target.total_timeout;
+                h2_options.body_idle_timeout = cfg.target.body_idle_timeout;
+                h2_options.user_context = req.user_context();
+                auto [open_ec, h2_stream] = co_await transport.open_stream(url, std::move(h2_options));
+                if (open_ec) {
+                    if (h2_auto && (open_ec == std::errc::operation_not_supported ||
+                                    (open_ec != std::errc::timed_out && open_ec != std::errc::connection_refused &&
+                                     open_ec != std::errc::host_unreachable))) {
+                        attempted_h2 = false;
+                    } else {
+                        observe_result.error = open_ec;
+                        observe_result.status = status::bad_gateway;
+                        co_await proxy_send_error(req, res, cfg, status::bad_gateway, open_ec);
+                        co_return;
+                    }
+                } else {
+                    proxy_notify(cfg,
+                                 [&](proxy::ProxyObserver &observer) { observer.on_upstream_attempt(info, false); });
+                    if (const Error head_ec = co_await h2_stream->read_head()) {
+                        observe_result.error = head_ec;
+                        observe_result.status = status::bad_gateway;
+                        co_await proxy_send_error(req, res, cfg, status::bad_gateway, head_ec);
+                        co_return;
+                    }
+                    const int upstream_status = h2_stream->status();
+                    if (upstream_status >= 200 && upstream_status < 300) {
+                        Headers response_headers = h2_stream->head().headers;
+                        auto [accept_ec, front] =
+                            co_await prepared->accept_tunnel(std::move(response_headers), TunnelOptions{});
+                        if (accept_ec || !front) {
+                            observe_result.error = accept_ec;
+                            co_return;
+                        }
+                        wt.on_upgraded("websocket");
+                        observe_result.status = res.status_code();
+                        co_await splice_client_stream_tunnel(*front, *h2_stream, cfg.upgrade_idle_timeout);
+                        (void)co_await front->finish();
+                        (void)co_await h2_stream->finish();
+                        co_return;
+                    }
+                    // Refusal response (401/403/302 etc): relay as normal HTTP.
+                    const int code =
+                        upstream_status >= 200 && upstream_status <= 599 ? upstream_status : status::bad_gateway;
+                    res.status(code);
+                    res.header(field::connection, "close");
+                    const auto nominated = connection_tokens(h2_stream->head().headers);
+                    std::set<std::pair<std::string, std::string>> seen;
+                    for (const auto &[name, value] : h2_stream->head().headers.fields()) {
+                        if (proxy_drops_response_field(name) || proxy_drops_by_token(name, nominated)) {
+                            continue;
+                        }
+                        if (name != field::set_cookie && !seen.emplace(name, value).second) {
+                            continue;
+                        }
+                        res.header(name, value);
+                    }
+                    if (const Error begin_ec = co_await res.begin()) {
+                        observe_result.error = begin_ec;
+                        co_return;
+                    }
+                    observe_result.status = code;
+                    proxy_notify(cfg, [&](proxy::ProxyObserver &observer) { observer.on_response_committed(info); });
+                    for (;;) {
+                        auto [rec, chunk] = co_await h2_stream->read();
+                        if (rec || chunk.eof) {
+                            if (rec) {
+                                observe_result.error = rec;
+                            }
+                            break;
+                        }
+                        if (chunk.data.empty()) {
+                            continue;
+                        }
+                        if (const Error write_ec = co_await res.write(chunk.data)) {
+                            observe_result.error = write_ec;
+                            break;
+                        }
+                        observe_result.response_bytes += chunk.data.size();
+                    }
+                    if (const Error finish_ec = co_await res.finish()) {
+                        observe_result.error = finish_ec;
+                    }
+                    co_return;
+                }
+            }
+            if (!attempted_h2) {
+                co_await forward_websocket_request(req, res, std::move(wt), false, &outbound);
+                observe_result.upgraded = res.upgraded();
+                observe_result.status = res.status_code();
+                co_return;
+            }
+            co_return;
+        }
+
+        auto wt = WebSocketReverseProxyTarget{};
+        wt.host = cfg.target.host;
+        wt.port = cfg_port;
+        wt.tls = cfg_tls;
+        wt.preserve_host = cfg.preserve_host;
+        wt.host_header = cfg.host_header;
+        wt.preserve_inbound_forwarding = cfg.forwarded != proxy::ForwardedPolicy::Rewrite;
+        wt.verify_peer = cfg.target.verify_peer;
+        wt.ca_file = cfg.target.ca_file;
+        wt.resolve = cfg.target.resolve;
+        wt.connect_timeout = cfg.target.connect_timeout;
+        wt.handshake_timeout = cfg.target.response_header_timeout.count() > 0 ? cfg.target.response_header_timeout
+                                                                              : std::chrono::milliseconds{10000};
+        wt.idle_timeout = cfg.upgrade_idle_timeout;
+        auto tunnel = co_await open_websocket_tunnel(*req.io_context(), outbound, wt, *upgrade, true);
+        if (tunnel.ec) {
+            SIMPLE_HTTP_ERROR_LOG("http reverse proxy upgrade {} -> {}:{} failed: {}", req.path(), wt.host, wt.port,
+                                  tunnel.ec.message());
+            observe_result.error = tunnel.ec;
+            observe_result.status = status::bad_gateway;
+            co_await proxy_send_error(req, res, cfg, status::bad_gateway, tunnel.ec);
+            co_return;
+        }
+        if (tunnel.status != status::switching_protocols) {
+            const int code = tunnel.status >= 200 && tunnel.status <= 599 ? tunnel.status : status::bad_gateway;
+            res.status(code);
+            res.header(field::connection, "close");
+            const auto nominated = connection_tokens(tunnel.headers);
+            for (const auto &[name, value] : tunnel.headers.fields()) {
+                if (std::find(nominated.begin(), nominated.end(), name) != nominated.end()) {
+                    continue;
+                }
+                if (websocket_tunnel_header_allowed(name, value)) {
+                    res.header(name, value);
+                }
+            }
+            observe_result.status = code;
+            co_await res.send(std::move(tunnel.body));
+            co_return;
+        }
+        auto [hijack_ec, front] = co_await hijack(req, res);
+        if (hijack_ec || !front) {
+            observe_result.error = hijack_ec;
+            co_return;
+        }
+        std::string head = "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: ";
+        head.append(*upgrade);
+        head.append("\r\n");
+        const auto nominated = connection_tokens(tunnel.headers);
+        for (const auto &[name, value] : tunnel.headers.fields()) {
+            if (std::find(nominated.begin(), nominated.end(), name) != nominated.end()) {
+                continue;
+            }
+            if (!websocket_tunnel_header_allowed(name, value)) {
+                continue;
+            }
+            head += name;
+            head += ": ";
+            head += value;
+            head += "\r\n";
+        }
+        head += "\r\n";
+        if (const Error write_ec = co_await tunnel_write_all(*front, head)) {
+            observe_result.error = write_ec;
+            co_return;
+        }
+        observe_result.upgraded = true;
+        observe_result.status = status::switching_protocols;
+        proxy_notify(cfg, [&](proxy::ProxyObserver &observer) { observer.on_upgraded(info, *upgrade); });
+        co_await splice_websocket_tunnel(*front, *tunnel.backend, {}, std::move(tunnel.initial), wt.idle_timeout);
+        (void)co_await front->finish();
+        co_return;
+    }
+
+    auto plan = proxy_plan_request(req, cfg);
+    if (plan.ec) {
+        co_await proxy_send_error(req, res, cfg, status::bad_request, plan.ec);
+        co_return;
+    }
+    if (plan.path_query.empty() || plan.path_query.front() != '/') {
+        plan.path_query.insert(plan.path_query.begin(), '/');
+    }
+
+    const bool tls = cfg.target.tls || cfg.target.scheme == "https";
+    const std::uint16_t port = cfg.target.port == 0 ? (tls ? https_port : http_port) : cfg.target.port;
+    std::string url = tls ? "https://" : "http://";
+    if (cfg.target.host.find(':') != std::string::npos && (cfg.target.host.empty() || cfg.target.host.front() != '[')) {
+        url.push_back('[');
+        url.append(cfg.target.host);
+        url.push_back(']');
+    } else {
+        url.append(cfg.target.host);
+    }
+    url.push_back(':');
+    url.append(std::to_string(port));
+    url.append(plan.path_query);
+
+    StreamOptions options;
+    options.method = plan.method;
+    options.method_token = plan.method_token;
+    options.host_header = plan.host;
+    options.headers = plan.headers;
+    options.request_has_body = plan.has_body;
+    if (plan.has_body && plan.request_content_length > 0) {
+        options.request_content_length = plan.request_content_length;
+    }
+    options.auto_decompress = false;
+    options.auto_expect_continue = plan.expect_continue && plan.has_body;
+    options.te_trailers = plan.te_trailers;
+    options.version = cfg.target.version;
+    options.request_timeout = cfg.target.total_timeout;
+    options.body_idle_timeout = cfg.target.body_idle_timeout;
+    options.user_context = req.user_context();
+
+    auto [open_ec, upstream] = co_await transport.open_stream(url, std::move(options));
+    if (open_ec) {
+        SIMPLE_HTTP_ERROR_LOG("http reverse proxy {} -> {} failed: {}", req.path(), cfg.target.host, open_ec.message());
+        const int code = proxy_is_timeout(open_ec) ? status::gateway_timeout : status::bad_gateway;
+        observe_result.error = open_ec;
+        observe_result.status = code;
+        co_await proxy_send_error(req, res, cfg, code, open_ec);
+        co_return;
+    }
+    proxy_notify(cfg, [&](proxy::ProxyObserver &observer) { observer.on_upstream_attempt(info, false); });
+
+    struct ExchangeState {
+        capy::async_event download_done;
+        capy::async_event expect_resolved;
+        Error upload_error{};
+        Error download_error{};
+        bool upload_failed = false;
+        bool download_failed = false;
+        bool upload_error_from_body = false;
+        bool request_too_large = false;
+        bool response_too_large = false;
+        bool download_completed = false;
+        bool upload_finished = false;
+        bool expect_signal_sent = false;
+        bool response_busy = false;
+        int downstream_status = 0;
+    } state;
+
+    ClientStream &stream = *upstream;
+    const bool head_request = plan.method == Method::Head || plan.method_token == "HEAD";
+    struct BoolGuard {
+        bool &flag;
+        ~BoolGuard() { flag = false; }
+    };
+    auto notify_response_committed = [&](int status_code) {
+        observe_result.status = status_code;
+        proxy_notify(cfg, [&](proxy::ProxyObserver &observer) { observer.on_response_committed(info); });
+    };
+    if (cfg.forward_informational) {
+        stream.set_informational_handler([&res](int status, Headers headers) -> capy::task<Error> {
+            co_return co_await res.send_informational(status, std::move(headers));
+        });
+    }
+
+    bool request_committed_notified = false;
+    auto notify_request_committed = [&]() {
+        if (!request_committed_notified) {
+            request_committed_notified = true;
+            proxy_notify(cfg, [&](proxy::ProxyObserver &observer) { observer.on_request_committed(info); });
+        }
+    };
+    auto signal_expect_resolved = [&state]() {
+        if (!state.expect_signal_sent) {
+            state.expect_signal_sent = true;
+            state.expect_resolved.set();
+        }
+    };
+    auto upload_task = [&]() -> capy::task<capy::results<>> {
+        struct ExpectGuard {
+            decltype(signal_expect_resolved) &signal;
+            ~ExpectGuard() { signal(); }
+        } expect_guard{signal_expect_resolved};
+        try {
+            if (plan.has_body) {
+                std::size_t total = 0;
+                for (;;) {
+                    auto [bec, chunk] = co_await req.body().read();
+                    if (bec) {
+                        state.upload_error = bec;
+                        state.upload_error_from_body = true;
+                        state.upload_failed = true;
+                        co_return capy::results<>{};
+                    }
+                    if (chunk.eof) {
+                        break;
+                    }
+                    if (chunk.data.empty()) {
+                        continue;
+                    }
+                    if (cfg.max_request_body_bytes != 0 && (total > cfg.max_request_body_bytes ||
+                                                            chunk.data.size() > cfg.max_request_body_bytes - total)) {
+                        state.request_too_large = true;
+                        state.upload_error = make_error_code(std::errc::message_size);
+                        state.upload_error_from_body = true;
+                        state.upload_failed = true;
+                        co_return capy::results<>{};
+                    }
+                    total += chunk.data.size();
+                    if (const Error wec = co_await stream.write(chunk.data)) {
+                        if (is_client_error(wec, ClientErrc::expectation_failed)) {
+                            // The upstream answered with a final response
+                            // instead of 100 Continue; its head is already
+                            // stored in the stream, let download relay it.
+                            signal_expect_resolved();
+                            state.upload_finished = true;
+                            if (!state.download_completed) {
+                                (void)co_await state.download_done.wait();
+                            }
+                            co_return capy::results<>{};
+                        }
+                        state.upload_error = wec;
+                        state.upload_failed = true;
+                        co_return capy::results<>{};
+                    }
+                    observe_result.request_bytes += chunk.data.size();
+                    notify_request_committed();
+                }
+            }
+            Error finish_ec{};
+            if (plan.has_body && cfg.forward_trailers && !req.trailers().empty() && plan.request_content_length == 0) {
+                finish_ec = co_await stream.finish_trailers(req.trailers());
+            } else {
+                finish_ec = co_await stream.finish();
+            }
+            if (finish_ec) {
+                if (is_client_error(finish_ec, ClientErrc::expectation_failed)) {
+                    signal_expect_resolved();
+                    state.upload_finished = true;
+                    if (!state.download_completed) {
+                        (void)co_await state.download_done.wait();
+                    }
+                    co_return capy::results<>{};
+                }
+                state.upload_error = finish_ec;
+                state.upload_failed = true;
+                co_return capy::results<>{};
+            }
+            signal_expect_resolved();
+            notify_request_committed();
+            state.upload_finished = true;
+            if (!state.download_completed) {
+                (void)co_await state.download_done.wait();
+            }
+        } catch (const std::exception &) {
+            state.upload_error = make_error_code(std::errc::io_error);
+            state.upload_failed = true;
+        }
+        co_return capy::results<>{};
+    };
+
+    auto download_task = [&]() -> capy::task<capy::results<>> {
+        struct DoneGuard {
+            ExchangeState &state;
+            ~DoneGuard() {
+                state.download_completed = true;
+                state.download_done.set();
+            }
+        } done_guard{state};
+        try {
+            if (plan.expect_continue && plan.has_body && !state.expect_signal_sent) {
+                (void)co_await state.expect_resolved.wait();
+            }
+            if (const Error head_ec = co_await stream.read_head()) {
+                state.download_error = head_ec;
+                state.download_failed = true;
+                co_return capy::results<>{};
+            }
+            int code = stream.status();
+            if (code < 200 || code > 599) {
+                state.download_error = make_error_code(std::errc::protocol_error);
+                state.download_failed = true;
+                co_return capy::results<>{};
+            }
+            Headers headers = stream.head().headers;
+            Error cl_ec;
+            const auto upstream_cl = proxy_parse_content_length(headers, cl_ec);
+            if (cl_ec) {
+                state.download_error = cl_ec;
+                state.download_failed = true;
+                co_return capy::results<>{};
+            }
+            std::vector<std::string> announced_trailers;
+            if (cfg.forward_trailers) {
+                headers.for_each(field::trailer, [&announced_trailers](std::string_view value) {
+                    std::size_t pos = 0;
+                    while (pos <= value.size()) {
+                        const std::size_t comma = value.find(',', pos);
+                        const auto token = trim_ows(
+                            value.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos));
+                        if (!token.empty() && is_http_token(token) && !is_forbidden_trailer_field(token)) {
+                            announced_trailers.emplace_back(token);
+                        }
+                        pos = comma == std::string_view::npos ? value.size() + 1 : comma + 1;
+                    }
+                });
+            }
+            if (cfg.max_response_body_bytes != 0 && upstream_cl.has_value() && !head_request &&
+                code != status::no_content && code != status::not_modified &&
+                *upstream_cl > cfg.max_response_body_bytes) {
+                state.response_too_large = true;
+                state.download_error = make_error_code(std::errc::message_size);
+                state.download_failed = true;
+                co_return capy::results<>{};
+            }
+
+            // Go removes hop-by-hop fields before ModifyResponse so the hook
+            // sees the headers that would actually be forwarded.
+            Headers filtered_headers;
+            const auto outbound_tokens = connection_tokens(headers);
+            for (const auto &[name, value] : headers.fields()) {
+                if (proxy_drops_response_field(name) || proxy_drops_by_token(name, outbound_tokens)) {
+                    continue;
+                }
+                filtered_headers.add(name, value);
+            }
+            if (cfg.modify_response) {
+                if (const Error hook_ec = cfg.modify_response(code, filtered_headers, req)) {
+                    state.download_error = hook_ec;
+                    state.download_failed = true;
+                    co_return capy::results<>{};
+                }
+                if (code < 200 || code > 599) {
+                    state.download_error = make_error_code(std::errc::protocol_error);
+                    state.download_failed = true;
+                    co_return capy::results<>{};
+                }
+            }
+            res.status(code);
+            std::set<std::pair<std::string, std::string>> seen;
+            for (const auto &[name, value] : filtered_headers.fields()) {
+                if (name != field::set_cookie && !seen.emplace(name, value).second) {
+                    continue;
+                }
+                res.header(name, value);
+            }
+
+            if (head_request) {
+                state.response_busy = true;
+                Error send_ec{};
+                {
+                    BoolGuard busy{state.response_busy};
+                    send_ec = co_await res.send_head_only(upstream_cl);
+                }
+                if (send_ec) {
+                    state.download_error = send_ec;
+                    state.download_failed = true;
+                    co_return capy::results<>{};
+                }
+                notify_response_committed(code);
+                (void)co_await stream.read();
+                co_return capy::results<>{};
+            }
+            if (code == status::no_content || code == status::not_modified) {
+                state.response_busy = true;
+                Error send_ec{};
+                {
+                    BoolGuard busy{state.response_busy};
+                    send_ec = co_await res.send(std::string{});
+                }
+                if (send_ec) {
+                    state.download_error = send_ec;
+                    state.download_failed = true;
+                    co_return capy::results<>{};
+                }
+                notify_response_committed(code);
+                (void)co_await stream.read();
+                co_return capy::results<>{};
+            }
+
+            if (!announced_trailers.empty()) {
+                for (const auto &name : announced_trailers) {
+                    res.trailer(name, std::string{});
+                }
+            }
+            if (!state.upload_finished) {
+                // The upstream answered before the request body finished; close
+                // the downstream connection instead of blocking the response
+                // head on draining a body the client may still be sending.
+                res.header(field::connection, "close");
+            }
+            std::optional<std::size_t> downstream_cl;
+            if (upstream_cl.has_value() && announced_trailers.empty() && !cfg.modify_response_chunk) {
+                downstream_cl = upstream_cl;
+            }
+            {
+                state.response_busy = true;
+                BoolGuard busy{state.response_busy};
+                if (const Error begin_ec = co_await res.begin(downstream_cl)) {
+                    state.download_error = begin_ec;
+                    state.download_failed = true;
+                    co_return capy::results<>{};
+                }
+            }
+            state.downstream_status = code;
+            notify_response_committed(code);
+
+            std::size_t copied = 0;
+            std::string transformed;
+            for (;;) {
+                auto [rec, chunk] = co_await stream.read();
+                if (rec) {
+                    state.download_error = rec;
+                    state.download_failed = true;
+                    if (res.started() && !res.finished()) {
+                        (void)co_await res.abort();
+                    }
+                    co_return capy::results<>{};
+                }
+                if (chunk.eof) {
+                    break;
+                }
+                if (chunk.data.empty()) {
+                    continue;
+                }
+                if (cfg.max_response_body_bytes != 0 && (copied > cfg.max_response_body_bytes ||
+                                                         chunk.data.size() > cfg.max_response_body_bytes - copied)) {
+                    state.response_too_large = true;
+                    state.download_error = make_error_code(std::errc::message_size);
+                    state.download_failed = true;
+                    if (res.started() && !res.finished()) {
+                        (void)co_await res.abort();
+                    }
+                    co_return capy::results<>{};
+                }
+                copied += chunk.data.size();
+                std::string_view out_view = chunk.data;
+                if (cfg.modify_response_chunk) {
+                    transformed.clear();
+                    if (const Error transform_ec = cfg.modify_response_chunk(chunk.data, false, transformed, req)) {
+                        state.download_error = transform_ec;
+                        state.download_failed = true;
+                        if (res.started() && !res.finished()) {
+                            (void)co_await res.abort();
+                        }
+                        co_return capy::results<>{};
+                    }
+                    out_view = transformed;
+                }
+                if (!out_view.empty()) {
+                    state.response_busy = true;
+                    Error write_ec{};
+                    {
+                        BoolGuard busy{state.response_busy};
+                        write_ec = co_await res.write(out_view);
+                    }
+                    if (write_ec) {
+                        state.download_error = write_ec;
+                        state.download_failed = true;
+                        co_return capy::results<>{};
+                    }
+                    observe_result.response_bytes += out_view.size();
+                }
+                const bool streaming = !downstream_cl.has_value();
+                if (streaming || cfg.flush_interval.count() < 0) {
+                    state.response_busy = true;
+                    Error flush_ec{};
+                    {
+                        BoolGuard busy{state.response_busy};
+                        flush_ec = co_await res.flush();
+                    }
+                    if (flush_ec) {
+                        state.download_error = flush_ec;
+                        state.download_failed = true;
+                        co_return capy::results<>{};
+                    }
+                }
+            }
+            if (cfg.modify_response_chunk) {
+                transformed.clear();
+                if (const Error transform_ec = cfg.modify_response_chunk({}, true, transformed, req)) {
+                    state.download_error = transform_ec;
+                    state.download_failed = true;
+                    (void)co_await res.abort();
+                    co_return capy::results<>{};
+                }
+                if (!transformed.empty()) {
+                    state.response_busy = true;
+                    Error write_ec{};
+                    {
+                        BoolGuard busy{state.response_busy};
+                        write_ec = co_await res.write(transformed);
+                    }
+                    if (write_ec) {
+                        state.download_error = write_ec;
+                        state.download_failed = true;
+                        co_return capy::results<>{};
+                    }
+                    observe_result.response_bytes += transformed.size();
+                }
+            }
+            if (downstream_cl.has_value() && copied != *downstream_cl) {
+                state.download_error = make_error_code(std::errc::protocol_error);
+                state.download_failed = true;
+                (void)co_await res.abort();
+                co_return capy::results<>{};
+            }
+
+            Headers trailers_out;
+            if (cfg.forward_trailers) {
+                const Headers &up_trailers = stream.trailers();
+                if (!up_trailers.empty()) {
+                    const bool downstream_h1 = req.version() == Version::Http11 || req.version() == Version::Http1;
+                    if (!downstream_h1 || !announced_trailers.empty()) {
+                        for (const auto &[name, value] : up_trailers.fields()) {
+                            if (is_forbidden_trailer_field(name) || !is_http_token(name) ||
+                                contains_invalid_field_value(value)) {
+                                continue;
+                            }
+                            trailers_out.add(name, value);
+                        }
+                        if (cfg.modify_trailers) {
+                            if (const Error hook_ec = cfg.modify_trailers(trailers_out, req)) {
+                                state.download_error = hook_ec;
+                                state.download_failed = true;
+                                (void)co_await res.abort();
+                                co_return capy::results<>{};
+                            }
+                        }
+                        res.replace_trailers(std::move(trailers_out));
+                        proxy_notify(cfg, [&](proxy::ProxyObserver &observer) { observer.on_trailers(info); });
+                    }
+                } else {
+                    // Drop the empty placeholders announced for H1's Trailer
+                    // header when upstream sent no trailer section at all.
+                    res.replace_trailers(Headers{});
+                }
+            }
+            state.response_busy = true;
+            Error finish_ec{};
+            {
+                BoolGuard busy{state.response_busy};
+                finish_ec = co_await res.finish();
+            }
+            if (finish_ec) {
+                state.download_error = finish_ec;
+                state.download_failed = true;
+            }
+        } catch (const std::exception &) {
+            state.download_error = make_error_code(std::errc::io_error);
+            state.download_failed = true;
+        }
+        co_return capy::results<>{};
+    };
+
+    if (cfg.flush_interval.count() > 0) {
+        auto flush_task = [&]() -> capy::task<capy::results<>> {
+            try {
+                while (!state.download_completed) {
+                    auto delay_task = [&]() -> capy::task<capy::results<>> {
+                        auto [ec] = co_await corosio::delay(cfg.flush_interval);
+                        (void)ec;
+                        co_return capy::results<>{};
+                    };
+                    auto wait_task = [&]() -> capy::task<capy::results<>> {
+                        if (!state.download_completed) {
+                            (void)co_await state.download_done.wait();
+                        }
+                        co_return capy::results<>{};
+                    };
+                    (void)co_await capy::when_any(delay_task(), wait_task());
+                    if (state.download_completed) {
+                        break;
+                    }
+                    if (res.started() && !res.finished() && !state.response_busy) {
+                        state.response_busy = true;
+                        BoolGuard busy{state.response_busy};
+                        (void)co_await res.flush();
+                    }
+                }
+            } catch (...) {
+            }
+            co_return capy::results<>{};
+        };
+        (void)co_await capy::when_any(upload_task(), download_task(), flush_task());
+    } else {
+        (void)co_await capy::when_any(upload_task(), download_task());
+    }
+
+    if (!state.upload_finished) {
+        req.body().cancel();
+    }
+    if (state.download_completed && !state.download_failed && res.finished()) {
+        // Early upstream response may leave the upload incomplete; close the
+        // upstream stream instead of returning a half-written exchange to the pool.
+        if (!state.upload_finished) {
+            stream.cancel();
+        }
+        observe_result.status = state.downstream_status != 0 ? state.downstream_status : res.status_code();
+        co_return;
+    }
+    if (state.upload_failed && !res.started() && (state.request_too_large || state.upload_error_from_body)) {
+        stream.cancel();
+        const int code = state.request_too_large ? status::payload_too_large : status::bad_request;
+        observe_result.error = state.upload_error;
+        observe_result.status = code;
+        co_await proxy_send_error(req, res, cfg, code, state.upload_error);
+        co_return;
+    }
+    if (state.download_failed) {
+        stream.cancel();
+        if (res.started() && !res.finished()) {
+            observe_result.aborted = true;
+            (void)co_await res.abort();
+        }
+        observe_result.error = state.download_error;
+        if (!res.started()) {
+            int code = status::bad_gateway;
+            if (proxy_is_timeout(state.download_error)) {
+                code = status::gateway_timeout;
+            } else if (state.response_too_large) {
+                code = status::bad_gateway;
+            }
+            observe_result.status = code;
+            co_await proxy_send_error(req, res, cfg, code, state.download_error);
+        }
+        co_return;
+    }
+    if (state.upload_failed) {
+        stream.cancel();
+        if (res.started() && !res.finished()) {
+            observe_result.aborted = true;
+            (void)co_await res.abort();
+        }
+        observe_result.error = state.upload_error;
+        if (!res.started()) {
+            int code = status::bad_gateway;
+            if (state.request_too_large) {
+                code = status::payload_too_large;
+            } else if (state.upload_error_from_body) {
+                code = status::bad_request;
+            } else if (proxy_is_timeout(state.upload_error)) {
+                code = status::gateway_timeout;
+            }
+            observe_result.status = code;
+            co_await proxy_send_error(req, res, cfg, code, state.upload_error);
+        }
+        co_return;
+    }
+    if (res.started() && !res.finished()) {
+        observe_result.aborted = true;
+        (void)co_await res.abort();
+    }
+}
+
+} // namespace simple_http::detail
+
+namespace simple_http {
+namespace proxy {
+
+class HttpReverseProxy {
+  public:
+    explicit HttpReverseProxy(ProxyConfig config, std::shared_ptr<ProxyObserver> observer = {})
+        : m_config(std::move(config)), m_runtime(std::make_shared<detail::ProxyRuntime>(m_config)) {
+        if (observer) {
+            m_config.observer = std::move(observer);
+        }
+    }
+
+    Handler handler() {
+        auto config = m_config;
+        auto runtime = m_runtime;
+        return [config = std::move(config), runtime = std::move(runtime)](Request &req,
+                                                                          Response &res) -> capy::task<void> {
+            if (req.io_context() == nullptr) {
+                co_await simple_http::detail::proxy_send_error(req, res, config, status::internal_server_error,
+                                                               make_error_code(std::errc::invalid_argument));
+                co_return;
+            }
+            auto &context = *req.io_context();
+            if (!runtime->try_enter_exchange(context)) {
+                co_await simple_http::detail::proxy_send_error(req, res, config, status::service_unavailable,
+                                                               make_error_code(std::errc::device_or_resource_busy));
+                co_return;
+            }
+            struct ExchangeGuard {
+                detail::ProxyRuntime *runtime;
+                corosio::io_context *context;
+                ~ExchangeGuard() { runtime->leave_exchange(*context); }
+            } guard{runtime.get(), &context};
+            const auto transport = runtime->transport_for(context);
+            co_await simple_http::detail::proxy_forward_exchange(req, res, config, *transport, runtime.get());
+        };
+    }
+
+    void shutdown() { m_runtime->shutdown(); }
+
+  private:
+    ProxyConfig m_config;
+    std::shared_ptr<detail::ProxyRuntime> m_runtime;
+};
+
+inline HttpReverseProxy make_http_reverse_proxy(ProxyConfig config) { return HttpReverseProxy{std::move(config)}; }
+
+} // namespace proxy
 } // namespace simple_http

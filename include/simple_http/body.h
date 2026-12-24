@@ -104,6 +104,15 @@ class Body {
         }
     }
 
+    // Stops future reads (returns operation_canceled) without invalidating the
+    // response path. A pending provider read is woken by cancelling its
+    // coroutine; this only records the terminal state.
+    void cancel() noexcept {
+        m_cancelled = true;
+        m_invalid = true;
+        m_invalid_error = make_error_code(std::errc::operation_canceled);
+    }
+
     [[nodiscard]] bool valid() const noexcept { return static_cast<bool>(m_reader); }
 
   private:
@@ -111,6 +120,7 @@ class Body {
     mutable std::shared_ptr<Headers> m_trailers;
     std::function<void(Error, std::size_t)> m_on_read;
     bool m_invalid = false;
+    bool m_cancelled = false;
     Error m_invalid_error;
 };
 

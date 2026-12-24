@@ -305,11 +305,13 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
 
   private:
     void shutdown_connections_on_executor() {
+        // RFC 9114 §8.1: H3_NO_ERROR (0x0100) is the graceful application close.
+        static constexpr std::uint64_t kH3NoError = 0x100;
         // The CID table holds weak references, so each entry has to be promoted
         // — and a connection may legitimately be gone already.
         for (auto &[id, weak] : m_by_cid) {
             if (auto conn = weak.lock())
-                conn->close(0, "server stopping");
+                conn->close(kH3NoError, "server stopping");
         }
     }
 

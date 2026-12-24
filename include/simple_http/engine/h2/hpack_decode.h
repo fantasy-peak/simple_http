@@ -301,11 +301,9 @@ inline bool HpackDecoder::decode(std::string_view block, std::vector<HpackHeader
     std::size_t pos = 0;
     // Appends one decoded field, enforcing the decoded-size cap as it grows so a
     // small block cannot allocate an unbounded list. Once the cap is crossed we
-    // keep decoding the rest of the block but stop collecting fields: HPACK
-    // inserts into the dynamic table as it goes, so aborting here would leave
-    // the table out of sync with the peer's encoder and poison every later
-    // header block on the connection. The caller sees the failure (and resets
-    // the stream) after the block has been fully consumed.
+    // keep decoding the rest of the block (to keep HPACK dynamic-table state in
+    // sync) but skip all field materialization: indexed references must not
+    // copy dynamic-table entries once the cap is reached.
     auto emit = [&](std::string name, std::string value) {
         if (m_list_too_large)
             return;
@@ -316,6 +314,13 @@ inline bool HpackDecoder::decode(std::string_view block, std::vector<HpackHeader
             return;
         }
         out.push_back({std::move(name), std::move(value)});
+    };
+    auto valid_index = [&](uint64_t index) -> bool {
+        if (index == 0)
+            return false;
+        if (index <= detail::kStaticTableCount)
+            return true;
+        return index - detail::kStaticTableCount - 1 < m_dynamic.size();
     };
     // Whether any field representation has been decoded yet. Only a dynamic
     // table size update that opens the block is legal (RFC 7541 §4.2).
@@ -329,6 +334,14 @@ inline bool HpackDecoder::decode(std::string_view block, std::vector<HpackHeader
             uint64_t index = 0;
             if (!decode_integer(block, pos, 7, index))
                 return false;
+            if (!valid_index(index)) {
+                m_error = 40150;
+                return false;
+            }
+            if (m_list_too_large) {
+                seen_field = true;
+                continue;
+            }
             std::string name, value;
             if (!resolve_index(index, name, value)) {
                 m_error = 40150;
@@ -354,7 +367,9 @@ inline bool HpackDecoder::decode(std::string_view block, std::vector<HpackHeader
             }
             if (!decode_string(block, pos, value))
                 return false;
-            emit(name, value);
+            if (!m_list_too_large) {
+                emit(name, value);
+            }
             dynamic_insert(std::move(name), std::move(value));
             seen_field = true;
         } else if (c & 0x20) {
@@ -385,6 +400,17 @@ inline bool HpackDecoder::decode(std::string_view block, std::vector<HpackHeader
             uint64_t index = 0;
             if (!decode_integer(block, pos, 4, index))
                 return false;
+            if (m_list_too_large && index != 0) {
+                if (!valid_index(index)) {
+                    m_error = 40152;
+                    return false;
+                }
+                std::string skipped;
+                if (!decode_string(block, pos, skipped))
+                    return false;
+                seen_field = true;
+                continue;
+            }
             std::string name, value;
             if (index != 0) {
                 if (!resolve_index_name(index, name)) {

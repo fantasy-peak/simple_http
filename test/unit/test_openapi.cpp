@@ -249,7 +249,7 @@ TEST_CASE("openapi: a recursive type is documented without recursing forever", "
 
 TEST_CASE("openapi: enum, map, array, variant, shared_ptr and char get real schemas", "[openapi]") {
     const std::string schema = openapi::schema_json<openapi_types::CommonTypes>();
-    CHECK(schema.find(R"("color":{"type":"string"})") != std::string::npos);
+    CHECK(schema.find(R"("color":{"type":"integer","format":"int32"})") != std::string::npos);
     CHECK(schema.find(R"("counts":{"type":"object","additionalProperties":{"type":"integer","format":"int64"}})") !=
           std::string::npos);
     CHECK(schema.find(
@@ -259,7 +259,7 @@ TEST_CASE("openapi: enum, map, array, variant, shared_ptr and char get real sche
           std::string::npos);
     CHECK(
         schema.find(
-            R"("owner":{"anyOf":[{"type":"object","properties":{"error":{"type":"string"}},"required":["error"]},{"type":"null"}]})") !=
+            R"("owner":{"anyOf":[{"type":"object","properties":{"error":{"type":"string"}},"required":["error"],"additionalProperties":false},{"type":"null"}]})") !=
         std::string::npos);
     CHECK(schema.find(R"("letter":{"type":"string"})") != std::string::npos);
 }

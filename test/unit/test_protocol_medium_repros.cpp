@@ -840,7 +840,26 @@ TEST_CASE("repro M-506: max_header_bytes=0 means no h2 header-list limit", "[rep
     ScriptedStream scripted;
     scripted.hold_reads = std::make_shared<std::atomic<bool>>(true);
     scripted.in = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
-    scripted.in += h2_frame(1, 0x5, 1, block); // HEADERS END_HEADERS|END_STREAM
+    {
+        constexpr std::size_t kMaxFrame = 16384;
+        std::size_t offset = 0;
+        bool first = true;
+        while (offset < block.size()) {
+            const std::size_t chunk = std::min(kMaxFrame, block.size() - offset);
+            const bool last = offset + chunk == block.size();
+            std::uint8_t flags = 0;
+            if (first) {
+                flags |= 0x1; // END_STREAM on HEADERS
+            }
+            if (last) {
+                flags |= 0x4; // END_HEADERS
+            }
+            const auto type = first ? h2::H2FrameType::Headers : h2::H2FrameType::Continuation;
+            scripted.in += h2_frame(static_cast<std::uint8_t>(type), flags, 1, block.substr(offset, chunk));
+            first = false;
+            offset += chunk;
+        }
+    }
 
     corosio::io_context context{1};
     ClientConfig config;

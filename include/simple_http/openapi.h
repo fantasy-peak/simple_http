@@ -20,10 +20,12 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <glaze/json/schema.hpp>
+#include <iterator>
 #include <list>
 #include <map>
 #include <memory>
@@ -58,6 +60,12 @@ namespace openapi {
 // supply formats, bounds, examples and enum values.
 
 namespace schema_detail {
+// Glaze writes named/meta enums as strings and plain enums as underlying ints.
+template <typename T> consteval bool is_string_enum() noexcept {
+    return std::is_enum_v<std::remove_cvref_t<T>> &&
+           (glz::glaze_enum_t<std::remove_cvref_t<T>> || glz::meta_keys<std::remove_cvref_t<T>>);
+}
+
 template <typename T> struct is_optional : std::false_type {};
 template <typename U> struct is_optional<std::optional<U>> : std::true_type {};
 template <typename T> struct is_vector : std::false_type {};
@@ -65,6 +73,18 @@ template <typename U, typename A> struct is_vector<std::vector<U, A>> : std::tru
 
 inline void emit_schema_number(JsonOut &j, std::string_view key, const glz::schema::schema_number &value) {
     if (value.ptr == nullptr) {
+        return;
+    }
+    bool finite = true;
+    std::visit(
+        [&finite](auto number) {
+            using V = std::decay_t<decltype(number)>;
+            if constexpr (std::is_floating_point_v<V>) {
+                finite = std::isfinite(static_cast<double>(number));
+            }
+        },
+        *value.ptr);
+    if (!finite) {
         return;
     }
     j.key(key);
@@ -85,6 +105,9 @@ inline void emit_schema_number(JsonOut &j, std::string_view key, const glz::sche
 // defaultValue / constant accept any JSON scalar.
 inline void emit_schema_any(JsonOut &j, std::string_view key, const glz::schema::schema_any &value) {
     if (value.index() == 0) { // monostate = not set
+        return;
+    }
+    if (const auto *number = std::get_if<double>(&value); number != nullptr && !std::isfinite(*number)) {
         return;
     }
     j.key(key);
@@ -122,9 +145,9 @@ inline std::string_view defined_format_name(glz::detail::defined_formats format)
 // Mirrors the metadata/validation keywords glz::schema exposes; utoipa's field
 // attributes cover the same ground.
 template <typename T, typename F> void render_field_annotations(JsonOut &j, std::string_view field_name) {
-    if constexpr (requires { typename T::glaze_json_schema; }) {
-        using Ann = typename T::glaze_json_schema;
-        Ann ann{};
+    if constexpr (glz::json_schema_t<T>) {
+        using Ann = std::decay_t<decltype(glz::json_schema_v<T>)>;
+        Ann ann = glz::json_schema_v<T>;
         std::size_t i = 0;
         glz::for_each_field(ann, [&](auto &a) {
             if (std::string_view{glz::reflect<Ann>::keys[i]} != field_name) {
@@ -254,7 +277,7 @@ template <typename T, typename F> void render_field_annotations(JsonOut &j, std:
                 }
             }
             if constexpr (requires { a.enumeration; }) {
-                if (!glz::glaze_enum_t<F> && a.enumeration.ptr) {
+                if (a.enumeration.ptr) {
                     j.key("enum");
                     j.begin_array();
                     for (const auto value : *a.enumeration.ptr) {
@@ -301,6 +324,9 @@ template <typename T> struct is_sequence : std::false_type {};
 template <typename T, typename A> struct is_sequence<std::deque<T, A>> : std::true_type {};
 template <typename T, typename A> struct is_sequence<std::list<T, A>> : std::true_type {};
 
+template <typename T> struct is_pair : std::false_type {};
+template <typename A, typename B> struct is_pair<std::pair<A, B>> : std::true_type {};
+
 template <typename T> struct is_variant : std::false_type {};
 template <typename... A> struct is_variant<std::variant<A...>> : std::true_type {};
 
@@ -313,6 +339,13 @@ struct is_time_point<std::chrono::time_point<Clock, Duration>> : std::true_type 
 template <typename T, typename F> constexpr bool field_required(std::string_view key) {
     if constexpr (requires { glz::meta<T>::requires_key(key, glz::nullable_like<F>); }) {
         return glz::meta<T>::requires_key(key, glz::nullable_like<F>);
+    } else if constexpr (requires { glz::meta<T>::required; }) {
+        for (const auto value : glz::meta<T>::required) {
+            if (std::string_view{value} == key) {
+                return true;
+            }
+        }
+        return !glz::nullable_like<F>;
     } else {
         return !glz::nullable_like<F>;
     }
@@ -321,9 +354,9 @@ template <typename T, typename F> constexpr bool field_required(std::string_view
 // Whether a field's annotation declares `format`, so emit_type leaves its
 // type-derived format out and the annotation wins (no duplicate key).
 template <typename T> bool annotation_has_format(std::string_view field_name) {
-    if constexpr (requires { typename T::glaze_json_schema; }) {
-        using Ann = typename T::glaze_json_schema;
-        Ann ann{};
+    if constexpr (glz::json_schema_t<T>) {
+        using Ann = std::decay_t<decltype(glz::json_schema_v<T>)>;
+        Ann ann = glz::json_schema_v<T>;
         bool found = false;
         std::size_t i = 0;
         glz::for_each_field(ann, [&](auto &a) {
@@ -340,8 +373,29 @@ template <typename T> bool annotation_has_format(std::string_view field_name) {
     }
 }
 
+template <typename T> bool annotation_has_enumeration(std::string_view field_name) {
+    if constexpr (glz::json_schema_t<T>) {
+        using Ann = std::decay_t<decltype(glz::json_schema_v<T>)>;
+        Ann ann = glz::json_schema_v<T>;
+        bool found = false;
+        std::size_t i = 0;
+        glz::for_each_field(ann, [&](auto &a) {
+            if (std::string_view{glz::reflect<Ann>::keys[i]} == field_name) {
+                if constexpr (requires { a.enumeration; }) {
+                    found = a.enumeration.ptr != nullptr;
+                }
+            }
+            ++i;
+        });
+        return found;
+    } else {
+        return false;
+    }
+}
+
 template <typename T, typename... Seen>
-void emit_type(JsonOut &j, type_list<Seen...> seen = {}, std::size_t depth = 0, bool skip_default_format = false);
+void emit_type(JsonOut &j, type_list<Seen...> seen = {}, std::size_t depth = 0, bool skip_default_format = false,
+               bool skip_string_enum = false);
 
 // The value-or-null shape used by optional and the owning pointers.
 template <typename V, typename... Seen>
@@ -379,7 +433,7 @@ template <typename D> constexpr std::string_view integer_format() {
 // "type"/"anyOf"/"items"/"properties" keys, never the enclosing braces.
 // Nothing here relies on glaze's schema output — only its reflection.
 template <typename T, typename... Seen>
-void emit_type(JsonOut &j, type_list<Seen...>, std::size_t depth, bool skip_default_format) {
+void emit_type(JsonOut &j, type_list<Seen...>, std::size_t depth, bool skip_default_format, bool skip_string_enum) {
     using D = std::remove_cvref_t<T>;
     // A type already on this path is recursive: close it as "any" rather than
     // expanding forever. The depth check is a backstop for pathologically deep
@@ -417,32 +471,49 @@ void emit_type(JsonOut &j, type_list<Seen...>, std::size_t depth, bool skip_defa
                 j.key("format");
                 j.str(std::is_same_v<D, float> ? "float" : "double");
             }
-        } else if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::string_view>) {
+        } else if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::string_view> ||
+                             std::is_same_v<D, std::u8string>) {
             j.key("type");
             j.str("string");
         } else if constexpr (std::is_enum_v<D>) {
-            j.key("type");
-            j.str("string");
-            // glz::meta<T> enumerate(...) makes the wire values recoverable.
-            if constexpr (glz::glaze_enum_t<D>) {
-                j.key("enum");
-                j.begin_array();
-                for (std::size_t i = 0; i < glz::reflect<D>::size; ++i) {
-                    j.str(std::string_view{glz::reflect<D>::keys[i]});
+            if constexpr (is_string_enum<D>()) {
+                j.key("type");
+                j.str("string");
+                // glz::meta<T> enumerate(...) makes the wire values recoverable.
+                if constexpr (glz::glaze_enum_t<D> || glz::meta_keys<D>) {
+                    if (!skip_string_enum) {
+                        j.key("enum");
+                        j.begin_array();
+                        for (std::size_t i = 0; i < glz::reflect<D>::size; ++i) {
+                            j.str(std::string_view{glz::reflect<D>::keys[i]});
+                        }
+                        j.end_array();
+                    }
                 }
-                j.end_array();
+            } else {
+                // Glaze writes a plain enum through its underlying integer type.
+                emit_type<std::underlying_type_t<D>>(j, next_list{}, depth + 1, skip_default_format);
             }
         } else if constexpr (is_time_point<D>::value) {
-            j.key("type");
-            j.str("string");
-            if (!skip_default_format) {
-                j.key("format");
-                j.str("date-time");
+            if constexpr (glz::is_calendar_time_point<D>) {
+                j.key("type");
+                j.str("string");
+                if (!skip_default_format) {
+                    j.key("format");
+                    j.str("date-time");
+                }
+            } else {
+                // steady_clock/high_resolution_clock serialize as their count.
+                emit_type<typename D::rep>(j, next_list{}, depth + 1, skip_default_format);
             }
         } else if constexpr (is_optional<D>::value) {
             emit_nullable<typename D::value_type>(j, next_list{}, depth, skip_default_format);
         } else if constexpr (is_shared_ptr<D>::value || is_unique_ptr<D>::value) {
             emit_nullable<typename D::element_type>(j, next_list{}, depth, skip_default_format);
+        } else if constexpr (glz::array_char_t<D>) {
+            // std::array<char,N> is serialized as a JSON string by Glaze.
+            j.key("type");
+            j.str("string");
         } else if constexpr (is_vector<D>::value || is_std_array<D>::value) {
             j.key("type");
             j.str("array");
@@ -479,33 +550,64 @@ void emit_type(JsonOut &j, type_list<Seen...>, std::size_t depth, bool skip_defa
             j.begin_object();
             emit_type<typename D::mapped_type>(j, next_list{}, depth + 1);
             j.end_object();
+        } else if constexpr (is_pair<D>::value) {
+            j.key("type");
+            j.str("array");
+            j.key("prefixItems");
+            j.begin_array();
+            j.begin_object();
+            emit_type<typename D::first_type>(j, next_list{}, depth + 1);
+            j.end_object();
+            j.begin_object();
+            emit_type<typename D::second_type>(j, next_list{}, depth + 1);
+            j.end_object();
+            j.end_array();
+            j.key("minItems");
+            j.uinteger(2);
+            j.key("maxItems");
+            j.uinteger(2);
         } else if constexpr (is_variant<D>::value) {
             emit_variant<D>(j, next_list{}, depth, std::make_index_sequence<std::variant_size_v<D>>{});
-        } else if constexpr (std::is_aggregate_v<D>) {
+        } else if constexpr (std::is_aggregate_v<D> || glz::glaze_object_t<D>) {
             j.key("type");
             j.str("object");
             if constexpr (std::is_default_constructible_v<D>) {
-                // One property per reflected field; glaze's own requiredness
-                // rule is mirrored so the document matches
+                // One property per serialized reflected field; glaze's own
+                // requiredness rule is mirrored so the document matches
                 // error_on_missing_keys (non-nullable fields are required).
                 std::vector<std::string_view> required_fields;
                 j.key("properties");
                 j.begin_object();
                 D dummy{};
-                std::size_t field_index = 0;
-                glz::for_each_field(dummy, [&](auto &field) {
-                    using F = std::remove_cvref_t<decltype(field)>;
-                    const std::string_view field_name{glz::reflect<D>::keys[field_index]};
-                    j.key(field_name);
-                    j.begin_object();
-                    emit_type<F>(j, next_list{}, depth + 1, annotation_has_format<D>(field_name));
-                    render_field_annotations<D, F>(j, field_name);
-                    j.end_object();
-                    if (field_required<D, F>(field_name)) {
-                        required_fields.push_back(field_name);
-                    }
-                    ++field_index;
-                });
+                const auto visit = [&]<std::size_t... I>(std::index_sequence<I...>) {
+                    (([&] {
+                         if constexpr (!glz::skipped_by_meta<D, I, glz::operation::serialize>) {
+                             auto &field = [&]() -> decltype(auto) {
+                                 if constexpr (glz::glaze_object_t<D>) {
+                                     return glz::get_member(dummy, glz::get<I>(glz::reflect<D>::values));
+                                 } else {
+                                     auto tie = glz::to_tie(dummy);
+                                     return glz::get_member(dummy, glz::get<I>(tie));
+                                 }
+                             }();
+                             using F = std::remove_cvref_t<decltype(field)>;
+                             if constexpr (!glz::always_skipped<F>) {
+                                 const std::string_view field_name{glz::reflect<D>::keys[I]};
+                                 j.key(field_name);
+                                 j.begin_object();
+                                 emit_type<F>(j, next_list{}, depth + 1, annotation_has_format<D>(field_name),
+                                              annotation_has_enumeration<D>(field_name));
+                                 render_field_annotations<D, F>(j, field_name);
+                                 j.end_object();
+                                 if (field_required<D, F>(field_name)) {
+                                     required_fields.push_back(field_name);
+                                 }
+                             }
+                         }
+                     }()),
+                     ...);
+                };
+                visit(std::make_index_sequence<glz::reflect<D>::size>{});
                 j.end_object();
                 if (!required_fields.empty()) {
                     j.key("required");
@@ -515,6 +617,8 @@ void emit_type(JsonOut &j, type_list<Seen...>, std::size_t depth, bool skip_defa
                     }
                     j.end_array();
                 }
+                j.key("additionalProperties");
+                j.boolean(false);
             }
             // A non-default-constructible aggregate is documented as an open object:
             // reflection needs an instance, and refusing to compile would be worse.
@@ -860,7 +964,25 @@ inline Operation doc() { return {}; }
 // template (string schema), a declared one winning.
 inline void record_operation(OpenApiSpec &spec, const Operation &op, const std::vector<Method> &methods,
                              const std::string &path) {
-    std::vector<Param> params = op.params();
+    const std::vector<Param> template_params = template_path_params(path);
+    std::vector<Param> params;
+    for (const auto &param : op.params()) {
+        if (param.in == ParamIn::Path) {
+            const bool in_template = std::any_of(template_params.begin(), template_params.end(),
+                                                 [&](const Param &candidate) { return candidate.name == param.name; });
+            if (!in_template) {
+                continue; // path parameter that names no template segment is invalid
+            }
+        }
+        const auto existing = std::find_if(params.begin(), params.end(), [&](const Param &candidate) {
+            return candidate.name == param.name && candidate.in == param.in;
+        });
+        if (existing != params.end()) {
+            *existing = param; // last declaration wins, no duplicate parameters
+        } else {
+            params.push_back(param);
+        }
+    }
     merge_path_params(params, path);
     spec.add_operation(methods, path, op.info(), op.request_schema(), op.response_schema(), std::move(params),
                        op.extras(), op.request_schema_name(), op.response_schema_name());

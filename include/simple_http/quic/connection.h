@@ -194,31 +194,35 @@ inline constexpr std::uint32_t kQuicVersion1 = 0x00000001;
 // TLS handshake is complete, so a delayed 0-RTT packet accepted after the
 // handshake would lose the flag. Peek at the (unprotected) long-header type
 // while ngtcp2 parses the datagram instead.
-inline bool datagram_has_0rtt_packet(span<const std::uint8_t> datagram) noexcept {
-    const auto read_varint = [&datagram](std::size_t &pos, std::uint64_t &out) noexcept -> bool {
+struct QuicPacketSpan {
+    span<const std::uint8_t> bytes;
+    bool is_0rtt{false};
+    bool is_short{false};
+};
+
+inline bool split_quic_packets(span<const std::uint8_t> datagram, std::vector<QuicPacketSpan> &out) noexcept {
+    const auto read_varint = [&datagram](std::size_t &pos, std::uint64_t &out_value) noexcept -> bool {
         if (pos >= datagram.size()) {
             return false;
         }
         const std::uint8_t first = datagram[pos++];
         const std::size_t len = static_cast<std::size_t>(1) << (first >> 6);
-        if (len > datagram.size() - pos + 1) {
+        if (len - 1 > datagram.size() - pos) {
             return false;
         }
-        out = first & 0x3fU;
+        out_value = first & 0x3fU;
         for (std::size_t i = 1; i < len; ++i) {
-            if (pos >= datagram.size()) {
-                return false;
-            }
-            out = (out << 8) | datagram[pos++];
+            out_value = (out_value << 8) | datagram[pos++];
         }
         return true;
     };
     std::size_t pos = 0;
     while (pos < datagram.size()) {
+        const std::size_t start = pos;
         const std::uint8_t first = datagram[pos];
         if ((first & 0x80U) == 0) {
-            // A short header (1-RTT) consumes the rest of the datagram.
-            return false;
+            out.push_back(QuicPacketSpan{datagram.subspan(pos), false, true});
+            return true;
         }
         if ((first & 0x40U) == 0 || datagram.size() - pos < 5) {
             return false;
@@ -231,8 +235,8 @@ inline bool datagram_has_0rtt_packet(span<const std::uint8_t> datagram) noexcept
             return false;
         }
         const std::uint8_t type = (first >> 4) & 0x03U;
-        if (type == 1) {
-            return true; // 0-RTT
+        if (type == 3) {
+            return false; // Retry has no length field
         }
         pos += 5;
         if (pos >= datagram.size()) {
@@ -262,7 +266,37 @@ inline bool datagram_has_0rtt_packet(span<const std::uint8_t> datagram) noexcept
         if (!read_varint(pos, length) || length > datagram.size() - pos) {
             return false;
         }
+        const std::size_t packet_len = (pos - start) + static_cast<std::size_t>(length);
+        out.push_back(QuicPacketSpan{datagram.subspan(start, packet_len), type == 1, false});
         pos += static_cast<std::size_t>(length);
+    }
+    return !out.empty();
+}
+
+inline bool datagram_has_0rtt_packet(span<const std::uint8_t> datagram) noexcept {
+    std::vector<QuicPacketSpan> packets;
+    if (split_quic_packets(datagram, packets)) {
+        for (const auto &packet : packets) {
+            if (packet.is_0rtt) {
+                return true;
+            }
+        }
+        return false;
+    }
+    std::size_t pos = 0;
+    while (pos < datagram.size()) {
+        const std::uint8_t first = datagram[pos];
+        if ((first & 0x80U) == 0 || (first & 0x40U) == 0 || datagram.size() - pos < 5) {
+            return false;
+        }
+        const std::uint32_t version = (static_cast<std::uint32_t>(datagram[pos + 1]) << 24) |
+                                      (static_cast<std::uint32_t>(datagram[pos + 2]) << 16) |
+                                      (static_cast<std::uint32_t>(datagram[pos + 3]) << 8) |
+                                      static_cast<std::uint32_t>(datagram[pos + 4]);
+        if (version != kQuicVersion1) {
+            return false;
+        }
+        return ((first >> 4) & 0x03U) == 1;
     }
     return false;
 }
@@ -629,6 +663,9 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
     // needs three (control + the two QPACK streams) and asks before trying.
     [[nodiscard]] std::uint64_t streams_uni_left() const noexcept {
         return m_conn != nullptr ? ngtcp2_conn_get_streams_uni_left2(m_conn) : 0;
+    }
+    [[nodiscard]] std::uint64_t streams_bidi_left() const noexcept {
+        return m_conn != nullptr ? ngtcp2_conn_get_streams_bidi_left2(m_conn) : 0;
     }
 
     // Our advertised `initial_max_streams_bidi`, which nghttp3 needs to know so
@@ -1091,8 +1128,38 @@ inline void QuicConnection::on_datagram(span<const std::uint8_t> datagram, const
     // close_now); the terminal packet is built here, once ngtcp2 is no longer
     // inside the parse.
     m_in_read_pkt = true;
-    m_in_0rtt_packet = datagram_has_0rtt_packet(datagram);
-    const int rv = ngtcp2_conn_read_pkt(m_conn, &ps.path, &pi, datagram.data(), datagram.size(), now());
+    const auto ts = now();
+    int rv = 0;
+    const bool has_0rtt = datagram_has_0rtt_packet(datagram);
+    std::vector<QuicPacketSpan> packets;
+    bool split_0rtt_1rtt = false;
+    if (has_0rtt && split_quic_packets(datagram, packets)) {
+        bool has_short = false;
+        bool has_zero_rtt = false;
+        for (const auto &packet : packets) {
+            has_short = has_short || packet.is_short;
+            has_zero_rtt = has_zero_rtt || packet.is_0rtt;
+        }
+        split_0rtt_1rtt = packets.size() > 1 && has_short && has_zero_rtt;
+    }
+    if (split_0rtt_1rtt) {
+        // A coalesced datagram can carry a 0-RTT packet followed by a 1-RTT
+        // short-header packet. Feed each packet with its own 0-RTT flag so
+        // stream data from the 1-RTT packet is not misclassified. Always keep
+        // multi-packet 0-RTT/handshake datagrams (no short header) on the
+        // original single-read path so ngtcp2's protocol error handling is
+        // unchanged.
+        for (const auto &packet : packets) {
+            m_in_0rtt_packet = packet.is_0rtt;
+            rv = ngtcp2_conn_read_pkt(m_conn, &ps.path, &pi, packet.bytes.data(), packet.bytes.size(), ts);
+            if (rv != 0 || m_close_deferred) {
+                break;
+            }
+        }
+    } else {
+        m_in_0rtt_packet = has_0rtt;
+        rv = ngtcp2_conn_read_pkt(m_conn, &ps.path, &pi, datagram.data(), datagram.size(), ts);
+    }
     m_in_read_pkt = false;
     m_in_0rtt_packet = false;
     if (const ngtcp2_path *current = ngtcp2_conn_get_path(m_conn); current != nullptr) {

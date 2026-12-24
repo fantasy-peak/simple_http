@@ -270,10 +270,11 @@ inline bool headers_accepted(const CorsPolicy &policy, const std::vector<std::st
                     return false;
                 }
             } else {
-                const auto it = std::lower_bound(
-                    policy.allowed_headers.begin(), policy.allowed_headers.end(), name,
-                    [](const std::string &entry, std::string_view value) { return std::string_view{entry} < value; });
-                if (it == policy.allowed_headers.end() || *it != name) {
+                const std::string lowered = ascii_lower_copy(name);
+                const auto it =
+                    std::lower_bound(policy.allowed_headers.begin(), policy.allowed_headers.end(), lowered,
+                                     [](const std::string &entry, std::string_view value) { return entry < value; });
+                if (it == policy.allowed_headers.end() || *it != lowered) {
                     return false;
                 }
                 const auto index = static_cast<std::size_t>(it - policy.allowed_headers.begin());

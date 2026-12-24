@@ -89,18 +89,24 @@ inline capy::task<Result<std::size_t>> async_read_body_to_file(Request &request,
     // Removes the partial file unless committed; stream_file owns the handle.
     struct TempFileGuard {
         std::string path;
+        corosio::stream_file *owner{nullptr};
         bool committed{false};
 
-        explicit TempFileGuard(std::string file_path) : path(std::move(file_path)) {}
+        TempFileGuard(std::string file_path, corosio::stream_file *file_ptr)
+            : path(std::move(file_path)), owner(file_ptr) {}
         TempFileGuard(const TempFileGuard &) = delete;
         TempFileGuard &operator=(const TempFileGuard &) = delete;
 
         ~TempFileGuard() {
+            // Windows cannot unlink a file with an open handle; close first.
+            if (owner != nullptr) {
+                owner->close();
+            }
             if (!committed) {
                 ::_unlink(path.c_str());
             }
         }
-    } guard{temp_path};
+    } guard{temp_path, &file};
 #endif
 
     std::size_t written = 0;

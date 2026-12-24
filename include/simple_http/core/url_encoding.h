@@ -42,8 +42,10 @@ inline std::string percent_encode_bytes(std::string_view s, std::string_view esc
     std::string out;
     out.reserve(s.size());
     constexpr std::string_view kHex = "0123456789ABCDEF";
+    static constexpr std::string_view kUnsafe = "\"<>\\^`{|}[]";
     for (const unsigned char c : s) {
-        if (c < 0x21 || c == 0x7F || escape.find(static_cast<char>(c)) != std::string_view::npos) {
+        if (c < 0x21 || c >= 0x7F || escape.find(static_cast<char>(c)) != std::string_view::npos ||
+            kUnsafe.find(static_cast<char>(c)) != std::string_view::npos) {
             out.push_back('%');
             out.push_back(kHex[c >> 4]);
             out.push_back(kHex[c & 0xF]);

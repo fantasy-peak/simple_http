@@ -137,6 +137,9 @@ inline std::optional<ParsedUrl> parse_url(std::string_view url) {
     } else {
         const std::size_t colon = authority.rfind(':');
         if (colon != std::string_view::npos) {
+            if (authority.find(':') != colon) {
+                return std::nullopt; // unbracketed IPv6 or multiple colons
+            }
             out.host = std::string(authority.substr(0, colon));
             const auto port = parse_port(authority.substr(colon + 1));
             if (!port.has_value()) {

@@ -72,7 +72,8 @@ namespace detail {
 // end after the object; reject trailing garbage that another parser would see.
 struct StrictJwtJsonOpts : glz::opts {
     bool validate_trailing_whitespace = true;
-    constexpr StrictJwtJsonOpts() : glz::opts{.error_on_unknown_keys = false} {}
+    // `Jwks::parse(std::string_view)` must not assume data()[size()] is NUL.
+    constexpr StrictJwtJsonOpts() : glz::opts{.null_terminated = false, .error_on_unknown_keys = false} {}
 };
 
 } // namespace detail

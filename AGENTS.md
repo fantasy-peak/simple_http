@@ -3,7 +3,7 @@
 面向参与本工程的 AI / 协作者的工程说明。内容以当前源码、构建脚本和测试为准。
 头文件注释、README 或本文与代码冲突时以代码为准，并顺手修正文档。
 
-- 最后核对：2026-12-22
+- 最后核对：2026-12-24
 - 版本：`0.7.0`（`include/simple_http/core/version.h`）
 
 ---
@@ -59,6 +59,7 @@ token API。
 | UNIX domain socket | 可选（显式包含 `unix_listener.h`；h1/h2c/WS/TLS） | 通过 `ClientConfig::dial_context` 自定义拨号（Go DialContext 风格） |
 | HTTP/1.x Hijack | 支持（`hijack.h`，handler 作用域；h2/h3 不支持） | — |
 | HTTP/2 / HTTP/3 server push | 未实现 | 不支持（客户端禁用 push） |
+| HTTP/WebSocket 反向代理 | 支持（流式；HTTP 支持 h1/h2 前后端；WebSocket 前端 h1/h2 → 上游，统一 Upgrade） | — |
 
 > `—` 表示该方向不适用；连接复用和多流是双向能力。
 
@@ -67,8 +68,12 @@ token API。
 - 没有 `HttpClient` 类、`Client::async_*` 或 token API；客户端入口是
   `client.get(url).send()` / `client.post(...)` / `client.open_websocket(...)`。
 - 没有 `router.ws` / `Server::ws_route` / `WsHandler`；WebSocket 升级是普通
-  路由 + `WebSocketUpgrade`（`websocket_upgrade.h`），反代用
-  `make_websocket_reverse_proxy` helper。
+  路由 + `WebSocketUpgrade`（`websocket_upgrade.h`）。HTTP/WebSocket 统一反代在
+  `http_reverse_proxy.h`（`proxy::HttpReverseProxy` /
+  `make_http_reverse_proxy(proxy::ProxyConfig)`，流式转发；HTTP 支持 h1/h2 前端与上游，
+  WebSocket 统一反代前端支持 h1/h2、上游按 `UpgradeTransport` 配置）；
+  WebSocket-only 入口 `make_websocket_reverse_proxy` 上游仅 HTTP/1.1，仍在，配置用
+  `WebSocketReverseProxyTarget`，与 `ClientConfig::proxy`（客户端出站代理）无关。
 - `Response` **没有** `redirect()`；重定向写成
   `res.status(302).header("location", "/new")`。
 - `middleware::conditionals` **不是**中间件；条件请求由 handler 调用
@@ -107,6 +112,7 @@ include/
     jwks.h  jwks_fetch.h  file_response.h  upload.h
     multipart.h  multipart_stream.h  params.h  json.h  error_body.h  typed_handler.h  json_handler.h
     openapi.h  openapi_doc.h  http_reverse_proxy.h  sse.h  sse_writer.h
+    proxy/                           config.h（ProxyConfig/ProxyTransport/ProxyObserver）、proxy.h 聚合入口
     app_state.h  core/async_types.h
     middleware.h                    非 glaze 中间件聚合头 + maybe_not_modified
     middleware/                     每个中间件一个头（access_log/request_id/session/…）
@@ -121,9 +127,9 @@ include/
     quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（宏门控）
 test/
   support/ws_test_support.h         测试用 router.ws 兼容包装
-  unit/                             Catch2 单测（840 个 TEST_CASE）
+  unit/                             Catch2 单测（922 个 TEST_CASE，61,239 条断言）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
-  e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/…）
+  e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/proxy_matrix/proxy_stream/…）
   manual/                           手工联网冒烟（真实站点客户端测试，不在 CI）
   fixtures/conformance_server.cpp   外部合规/压力夹具
   diff/client/  diff/server/  diff/openapi/   差分与 OAS 契约
@@ -302,6 +308,10 @@ server.listen(unix);
 - HTTP/3：`cfg.quic.enable = true; cfg.quic.port = p; cfg.quic.tls = ...;`
   （仅 `SIMPLE_HTTP_ENABLE_HTTP3`，Linux）。
 - 路由配置应在 `start()` 前完成；启动后修改路由不受支持。
+- `ServerConfig::max_connections` 对显式 `TcpListenerConfig` / `UnixListenerConfig` 也生效
+  （listener 自有非 0 上限时取两者较小值）。accept 瞬时错误（EMFILE/ECONNABORTED 等）
+  退避重试而非退出循环；`socket_setup` 异常被隔离且回滚连接计数；`start()` 失败路径
+  会清理 QUIC、workers 与 listener extensions。
 
 ### 4.2 Handler / Middleware / Router
 
@@ -322,14 +332,18 @@ router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
 - `route(method, pattern, handler[, doc])`、`route(method, pattern, {mw...}, handler)`、
   `route({methods...}, pattern, handler)`；
   `route_regex(method|{methods...}, pattern, [{mw...},] handler)`。正则路由在
-  exact/template 之后、http_reverse_proxy 之前按注册顺序匹配；非法正则在注册期抛
+  exact/template 之后、静态文件/fallback 之前按注册顺序匹配；非法正则在注册期抛
   `std::runtime_error`。
-- 其他路由入口：`route_regex` / `http_reverse_proxy` / `http_reverse_proxy_regex` /
-  `static_files` / `fallback` / `host` / `group` / `use`。
+- 其他路由入口：`route_regex` / `static_files` / `fallback` / `host` / `group` / `use`。
+  反向代理是普通 `Handler`（通过 `HttpReverseProxy::handler()` 注册到 route/group/fallback）。
 - `use()` 按注册顺序嵌套；`Next` 调用剩余链。
 - `{name}` 匹配非空段，末尾 `{*rest}` 捕获剩余路径；GET 隐含 HEAD；
   方法不符（含 `OPTIONS`）返回 405 + `Allow`（与 net/http 一致，不自动
   应答 OPTIONS）；`OPTIONS *` 作用于整个服务器，在路由和中间件之前直接返回 200。
+- host 路由匹配按具体度优先（精确 host 优先于 `*.domain` 通配，长通配优先），
+  不依赖注册顺序。静态文件 SPA 回退对尾斜杠目录请求有效；POSIX 上用逐段
+  `O_NOFOLLOW` 打开防止符号链接 TOCTOU；静态 miss 会清理 `matched_route` 并在
+  失败时恢复响应头/状态。
 - 内置中间件（`simple_http::middleware`）：`access_log`、`request_id`、
   `recovery`、`timeout`、`basic_auth`、`real_ip`、`clean_path`、
   `strip_prefix`、`redirect_slashes`、`secure_headers`、`cors`
@@ -408,7 +422,7 @@ server.router().route(Method::Post, "/users/{id}",
 
 ```cpp
 req.method(); method_token(); version(); target(); path(); query();
-req.header("host"); headers(); trailers(); cookie("sid"); peer();
+req.header("host"); headers(); trailers(); cookie("sid"); peer_address();
 req.path_param("id"); path_params(); body(); io_context(); stop_token();
 req.cancel(); req.cancelled(); is_websocket(); used_zero_rtt(); app_state<T>();
 req.matched_route(); user_context(); set_user_context(...)
@@ -440,8 +454,9 @@ res.status(302).header("location", "/new");
 - `res.set_read_deadline(...)` / `res.set_write_deadline(...)` /
   `res.set_deadline(...)` 对应 Go `ResponseController`；参数是
   `simple_http::Deadline`（`std::optional<steady_clock::time_point>`），
-  `std::nullopt` 清除。h1/h2/h3 sink 都实现；h1 的过去时间会通过 transport
-  `cancel()` 中止已阻塞的读写。
+  `std::nullopt` 清除。h1/h2/h3 sink 都实现；h1 的 timer 路径按读/写方向通过
+  `H1Timer` 的 stop source 取消已 parked 的操作，无 timer fallback 才在对应方向 parked 时
+  调用 transport `cancel()`。
 - SSE 服务端 helper：`sse_writer.h` 的 `async_sse_begin` / `async_sse_event` /
   `async_sse_comment` / `async_sse_finish`。
 
@@ -484,8 +499,11 @@ server.router().route({Method::Get, Method::Connect}, "/chat",
   `write_timeout` / `write_byte_timeout` 约束。升级成功后清除 HTTP deadline，
   帧阶段只使用 `websocket_*_timeout`。
 - `WebSocketUpgrade::prepare` 只校验不写 wire（key/version/Origin/`:protocol`）；
-  `PreparedUpgrade::accept` 写 101/200 返回 `WebSocket`，`accept_tunnel` 返回
-  字节透明的 `TunnelStream`。反代用 `make_websocket_reverse_proxy(target)`（返回普通 `Handler`）。
+  `PreparedUpgrade::accept` 写 101/200 **写成功后**才 `mark_upgraded()` 并返回
+  `WebSocket`，`accept_tunnel` 返回字节透明的 `TunnelStream`。反代用
+  `make_websocket_reverse_proxy(target)`（返回普通 `Handler`）。反代到 h1 上游时即使前端是
+  h2 extended CONNECT 也统一发送 `GET` 升级；`handshake_timeout <= 0` 真正禁用握手预算，
+  `connect_timeout` 只约束 TCP 拨号（不再作为响应读取 idle）；上游 `X-Real-IP` 被过滤。
 - 服务端支持 h1 Upgrade 与 h2 extended CONNECT；h3 不支持。
 - permessage-deflate 由 `H1Limits::websocket_compression` / `H2Limits::websocket_compression`
   开启；客户端用 `open_websocket(url, WebSocketOptions{.deflate.enabled = true})` 协商。
@@ -524,7 +542,10 @@ auto [st_ec, stream] = co_await client.open_stream(url, StreamOptions{});
   `max_connections_per_host`、`idle_connection_timeout`、`proxy`、`no_proxy`、
   `resolve`、`dial_context`、`quic_max_udp_payload_size`、`h3_enable_zero_rtt`、`observer`。
 - 拨号钩子 `ClientConfig::dial_context`（对齐 Go `Transport.DialContext`）：
-  `(network, address) -> task<Result<unique_ptr<any_stream>>>`。network 为
+  `ClientByteStream` 是 `std::variant<monostate, corosio::tcp_socket, corosio::openssl_stream, capy::any_stream>`，
+  客户端内部（池、流式、SSE）统一持有它，默认 TCP / TLS 路径保留具体类型的 `cancel()`；
+  用户自定义流通过 `capy::any_stream` 分支传入（无法暴露 cancel）。
+  `(network, address) -> task<Result<ClientByteStream>>`。network 为
   `"tcp"`，address 为 `"host:port"`（IPv6 带方括号；经代理时为代理地址）。
   返回原始双向流，TLS/ALPN、代理 CONNECT/SOCKS5、连接池与超时取消都在其上层；
   返回 `nullptr` 视为 `connection_reset`。设置后跳过 `resolve`/TCP 选项；为空时
@@ -532,17 +553,27 @@ auto [st_ec, stream] = co_await client.open_stream(url, StreamOptions{});
 
 ```cpp
 cfg.dial_context = [&ioc](std::string_view, std::string_view)
-    -> capy::task<Result<std::unique_ptr<capy::any_stream>>> {
+    -> capy::task<Result<ClientByteStream>> {
     // 忽略 network/address，拨固定 Unix socket（'@' 抽象名由调用方转换）
     auto [ep_ec, endpoint] = corosio::make_local_endpoint("/run/app/http.sock");
-    if (ep_ec) co_return Result<std::unique_ptr<capy::any_stream>>{ep_ec, nullptr};
+    if (ep_ec) co_return Result<ClientByteStream>{ep_ec, ClientByteStream{}};
     corosio::local_stream_socket socket(ioc);
     auto [connect_ec] = co_await socket.connect(endpoint);
-    if (connect_ec) co_return Result<std::unique_ptr<capy::any_stream>>{connect_ec, nullptr};
-    co_return Result<std::unique_ptr<capy::any_stream>>{
-        Error{}, std::make_unique<capy::any_stream>(std::move(socket))};
+    if (connect_ec) co_return Result<ClientByteStream>{connect_ec, ClientByteStream{}};
+    co_return Result<ClientByteStream>{Error{}, ClientByteStream{std::move(socket)}};
 };
 ```
+- 流式入口校验 `StreamOptions::method_token`（合法 token）与 `host_header`
+  （合法 authority）；`method_token` 决定 framing 语义（如 HEAD），H2 使用其作为
+  `:authority` 覆盖；`open_stream`/`open_sse` 的 `request_timeout` 从拨号/会话获取起算
+  （覆盖 DNS/TCP/TLS、h2 会话获取与 ALPN 回退）。`RequestBuilder::timeout(0)` 可显式
+  禁用配置的 `response_header_timeout`。
+- 自动解压只在 `Content-Encoding` 恰为一个字段且为 gzip/br 时进行；重复/链式编码保持
+  原样且不删除头。普通 h1 流式把 101 视为协议错误，不把升级连接回收进池。
+- H2 客户端只接受不超过 16 KiB 的帧（公告默认 `SETTINGS_MAX_FRAME_SIZE`），缓冲与
+  流式路径都跟踪接收窗口；1xx 回调在 HEADERS 发送前挂接；跨 CONTINUATION 保留首帧
+  END_STREAM；一次性上传也受 `write_byte_timeout`/idle 预算约束，body 阶段失败仍返回
+  已解析的响应头。
 - 空闲连接按 `(scheme, authority, proxy)` 分桶，LIFO 取用、独占；超过
   `max_connections_per_host` 时 FIFO 等待。HTTP/2 每个 key 一个持久会话，
   请求在会话上并发开流。`Client` 绑定单个 executor，池与会话不做线程同步。
@@ -633,7 +664,7 @@ struct ClientObserver {
   peer/request_headers/route_pattern/user_context/started；finish 结果含 status、
   started/upgraded/cancelled、body bytes、read/write error、route_pattern。
 - `ClientExchangeInfo`：method/token/scheme/authority/path_query/version/via_proxy/
-  reused_connection（暂未填充）/redirect_hop/retry_attempt/request_headers（start 时可注入）/
+  reused_connection/redirect_hop/retry_attempt/request_headers（start 时可注入）/
   user_context；结果含 status/version/error/headers_received/response_eof/cancelled/upgraded/
   body bytes、finished。
 - `ClientConfig::observer` 接入：缓冲 `send()` 每个 redirect hop 一次 exchange
@@ -645,7 +676,7 @@ struct ClientObserver {
   executor 线程执行；抛异常会被核心捕获。
 - 服务端 `on_server_start` 在 router dispatch 前、路径归一化前触发，畸形请求在解析阶段
   拒绝时不触发；`finish` 在 router dispatch 正常返回或 session fallback 500 后执行一次。
-- 不引入 OTel 宏；OpenTelemetry 适配层实施记录见 `OTEL_IMPLEMENTATION_PLAN.md`。
+- 不引入 OTel 宏；OpenTelemetry 适配层 API 见 `include/simple_http/otel/` 下的头文件。
 
 ### 4.6.2 OpenTelemetry 适配（include/simple_http/otel/）
 
@@ -658,7 +689,7 @@ struct ClientObserver {
 - 对齐 Go 选项：`server_filter` / `client_filter`、`public_endpoint_fn`（新 root + link）、
   `server_span_name` / `client_span_name`（server 在 start 与 finish 路由确定后两阶段）、
   `server_attributes` / `client_attributes`、`message_events`（事件名 `read`/`write`）、
-  `server_name` 与 metrics 字段为 Phase 3 预留。
+  `server_name` 与 metrics 字段均已实现。
 - 传播：默认 W3C TraceContext + Baggage；`on_exchange_start` 注入/替换配置字段；
   server context 通过 `info.user_context` 同步到 `Request::user_context()`，业务把它显式传给
   client options 即可形成 parent-child。
@@ -694,8 +725,9 @@ struct ClientObserver {
   保持 bool/int64/uint64/double/string；`trace_id`/`span_id`/`trace_flags` 属性同时填充 LogRecord
   的 trace 字段。默认 provider 用有界 `BatchLogRecordProcessor` + 丢弃 exporter（非阻塞），
   导出通过 `SdkHandles::logger_provider` 注入。`attach_trace_log_fields(req)` 写入请求
-  `LogFields`（应在 access_log 前的中间件调用），`trace_fields(req)` 读取当前 server span 上下文。
-- 测试：`test/otel/test_otel.cpp`（8 cases / 387 assertions，含内存 trace/metric/log exporter
+  `LogFields`（应在 access_log 前的中间件调用），`trace_fields(req)` 只读取本地创建的 server span
+  （`enable_trace=false` 时返回 nullopt）；`Request::user_context()` 单独承载传播上下文。
+- 测试：`test/otel/test_otel.cpp`（12 cases / 421 assertions，含内存 trace/metric/log exporter
   注入 provider、Go buckets/opt-in metrics/labeler/env/filters、trace fields 关联；
   `xmake f --otel=y` 后 `xmake build test_otel`，或 `test/run.sh otel`）。默认 `xmake build`
   与 `unit` 不拉 OTel。
@@ -716,11 +748,15 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 
 - 只有带 `openapi::doc()` 的路由进入文档；`{name}` 必须与 `path_params<T>`
   的字段名一致；regex 路由不能附带 descriptor。
-- 对象 schema 的 `required` 按 glaze 规则生成（非 nullable 字段必需，与
-  `error_on_missing_keys` 一致）；组件按 `glz::name_v<T>` 写入
-  `components.schemas`，`path<T>()` 强制 `required: true`。
-- 一个 descriptor 挂多个 method 时 operationId 自动加 `_<method>` 后缀；
-  `Method::Connect`（WebSocket 升级）不是合法的 OAS path-item key，不写入文档。
+- 对象 schema 的 `required` 按 glaze 规则生成：非 nullable 字段必需（与
+  `error_on_missing_keys` 一致），`glz::meta<T>::requires_key` 可覆盖，`glz::meta<T>::required`
+  中的 nullable 字段也会被标记必需；对象 schema 输出 `additionalProperties:false`；
+  组件按 `glz::name_v<T>` 写入 `components.schemas`，`path<T>()` 强制 `required: true`。
+- 一个 descriptor 挂多个**不同**的可渲染 method 时 operationId 自动加 `_<method>` 后缀
+  （`Get`/`Get0RTT` 视为同一个 `get`，不加后缀）；跨 path 对 operationId 做文档级去重
+  （冲突时追加 `_2`、`_3`…）；`Method::Connect`（WebSocket 升级）不是合法的 OAS path-item
+  key，不写入文档，仅 Connect 的 path 不输出。catch-all `{*rest}` 在文档中规范化为 `{rest}`；
+  JSON 输出会替换非法 UTF-8 并拒绝输出非有限的 `inf`/`nan`。
 - JSON 辅助：`json.h` 的 `async_read_json_body` / `async_write_json`；错误体：
   `error_body.h` 的 `JsonError` / `ProblemDetails`；`HttpError` 是 handler 与
   提取器共享的错误类型（`ExtractError` 为其别名），`render_http_error` 输出标准
@@ -735,7 +771,7 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   `application/json`。`extract<...>` 的 handler 同样接受 `HttpError` /
   `JsonResult<T>` 返回值。
 - multipart：
-  - 服务端整块：`MultipartForm` 解析（`multipart.h`）；
+  - 服务端整块：`parse_multipart(...)` 解析（`multipart.h`）；`MultipartForm` 是内存编码器；
   - 服务端增量：`MultipartStreamParser` / `read_multipart_stream`；
   - 客户端流式上传：`client/multipart_stream.h` 的 `MultipartStreamWriter`。
 - 上传：`upload.h` 的 `async_read_body_to_file`（corosio 异步文件写入）。
@@ -743,12 +779,27 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   `index.html` SPA 回退与 `.br` / `.gz` 预压缩兄弟文件。静态挂载也参与 405
   判定：非 GET/HEAD 命中挂载前缀时返回 405 + `Allow: GET, HEAD`（与 net/http
   的方法模式一致），GET/HEAD 仍落到静态阶段。
-- 反代：HTTP 用 `make_http_reverse_proxy(HttpReverseProxyTarget{...})`（缓冲式，
-  响应 cap 64 MiB）；WebSocket 用
-  `make_websocket_reverse_proxy(WebSocketReverseProxyTarget{...})`，走字节透明
-  tunnel，带 `guard`、`rewrite_path`、`preserve_host`、
-  `preserve_inbound_forwarding`；`handshake_timeout` 约束拨号后的 TLS 握手、
-  upgrade 写、响应头和拒绝响应体读取，`idle_timeout` 是隧道双向活动刷新预算。
+- 反代（`http_reverse_proxy.h` + `proxy/config.h`）：`proxy::ProxyConfig` 驱动流式
+  `HttpReverseProxy`（`make_http_reverse_proxy(cfg).handler()` 或直接构造）：
+  - 请求/响应增量转发，`copy_buffer_bytes` 有界内存与端到端反压；
+    `max_request_body_bytes` / `max_response_body_bytes` 默认 0（不限），`flush_interval`
+    可周期性 flush；响应头发出前错误映射 502/504，发出后 abort 下游。
+  - `UpstreamTarget`：scheme/host/port/`base_path`、TLS/mTLS、`HttpVersionPolicy`（h1/h2）、
+    `resolve`/`dial_context`、各阶段超时；`PoolConfig` 控制上游连接池/并发与 h2；
+    `RetryPolicy` 处理陈旧 keep-alive 与幂等连接失败重试。
+  - `ForwardedPolicy::{Rewrite,Append,Preserve}`、`preserve_host`/`host_header`、
+    `rewrite_path`、trailer/informational 转发、`rewrite_request`/`modify_response`/
+    `modify_trailers`/`modify_response_chunk`/`error_response`；移除 hop-by-hop、
+    Connection 指定字段及客户端 `X-Real-IP`；`base_path` 保留原始编码路径；
+    `modify_response_chunk` 存在时不沿用上游 Content-Length。
+  - 统一 Upgrade：`UpgradePolicy::{Forward,Allowlist,Reject}`、`allowed_upgrades`、
+    `UpgradeTransport::{Auto,Http1,Http2}`、`upgrade_guard`、`upgrade_idle_timeout`；
+    h1/h2 前端（含 RFC 8441 WebSocket）转发到 h1/h2 上游。`ProxyObserver` 提供生命周期事件，
+    `transport_factory` 可注入自定义 `ProxyTransport`；`shutdown()` 与在途 transport 共享所有权。
+  - WebSocket-only helper：`make_websocket_reverse_proxy(WebSocketReverseProxyTarget{...})`，
+    走字节透明 tunnel，带 `guard`、`rewrite_path`、`preserve_host`、
+    `preserve_inbound_forwarding`；`handshake_timeout` 约束拨号后的 TLS 握手、
+    upgrade 写、响应头和拒绝响应体读取，`idle_timeout` 是隧道双向活动刷新预算。
 - 会话/安全：`MemorySessionStore` + `middleware::session`；`middleware::csrf`；
   `jwt` / `jwks` / `jwks_fetch`（HS256/RS256/ES256，JWKS 可选）；
   `TokenBucket` / `RateLimiter` + `middleware::rate_limit`。
@@ -775,6 +826,15 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   否则 `shutdown_send` half-close 后等待 `rst_avoidance_delay`（默认 500ms）
   再 close，避免 RST 丢弃响应。body 已读完的 `Connection: close` 不等待。
 - h1 的响应字节与 WebSocket 101 共用一个写协程串行化。
+- 请求/响应头严格性：请求行前多余裸 CR、响应状态行中的裸 CR/控制字节、混用 CRLF/LF
+  均拒绝；状态行只接受合法 reason-phrase 字节。
+- 流式响应固定长度会被校验：`write_body`/`finish_body` 统计实际字节，短写/超写报错并
+  禁止 keep-alive 复用；一次性响应仍走单次 head+body。
+- 未读 chunked 请求体在响应头发送前的 pre-drain 中检测到 `max_body_bytes` 超限时回 413；
+  若读取先超过 `drain_limit_bytes`（默认 256 KiB）则走 `Connection: close` 路径（可能保留
+  handler 响应并关闭连接）。`H1TunnelStream`/deadline fallback 仅按方向取消已 parked 的操作。
+- H2c Upgrade 回放请求还校验 TE（仅允许 `trailers`）；WebSocket/101 头写入成功后才标记
+  upgraded。
 - 响应头序列化会丢弃非法 name/value 与 hop-by-hop 字段。
 - 超时按 Go 的绝对 deadline 语义：新连接先受 `read_header_timeout`；keep-alive
   先用 `idle_timeout` 等 `Peek(4)`，4 字节到达后再起算 `read_header_timeout`。
@@ -810,12 +870,17 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   可读突发形成无界同步协程链。
 - 超时按 Go 的 per-stream 语义：`read_timeout` 从流创建起算，到点只让 body
   读返回 `timed_out`，handler 继续运行；`write_timeout` 从流创建起算，到点
-  只对该流发 `RST_STREAM(INTERNAL_ERROR)`。`idle_timeout` 只在没有 open
+  只对该流发 `RST_STREAM(INTERNAL_ERROR)`，后续写优先返回 `timed_out`。`idle_timeout` 只在没有 open
   stream 时计时，PING 不算活动，0 回退 H1 的 idle/read；最后一条流关闭时由
   每连接的 `DeadlineQueue` 启动一次性定时器，稳态读不轮询。连接 writer 使用
   `write_byte_timeout`（每次写出字节重新计时）。首个 SETTINGS 受
   `first_settings_timeout`（默认 2s，net/http 固定值）约束；h2c upgrade 已经
   打开 stream 1 时同样生效，直到收到首帧（必须是 SETTINGS）。
+- 防护与清理：CONTINUATION 帧数有界（空帧 flood 触发 `GOAWAY(ENHANCE_YOUR_CALM)`）；
+  收到对端 GOAWAY 后拒绝新流；连接 teardown 取消所有活跃 `Request` 并唤醒等待；
+  对端 RST/本地 cancel 清理 `pending` 与 body 缓冲并返回连接级 credit；writer 错误
+  唤醒 `m_send_ready`；流 reset 唤醒 `wait_out_drained`；`H2Sink::abort()` 对已重置/
+  结束的流不再重复发 RST_STREAM；h2 客户端把首帧 END_STREAM 跨 CONTINUATION 保留。
 
 ### 5.3 HTTP/3
 
@@ -834,6 +899,8 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   `quic_transport_parameters` 按 RFC 9001 §8.2 关闭。
 - 0-RTT 在 nghttp3 就绪前有 64 KiB 待处理缓冲；已知会误杀 64–256 KiB 的
   合法 0-RTT 上传。
+- 响应中的 `te`（及连接特定字段）由 h3 客户端拒绝；请求 trailer 中的禁止字段由
+  h3 服务端校验；`exchange()` 在移动 client config 前复制 trace 回调。
 
 ### 5.4 WebSocket
 
@@ -845,6 +912,9 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 - 升级前运行 `use()` / group 中间件；中间件可用普通响应短路，未短路才切换协议。
 - 本地升级默认同源 Origin 校验（`WebSocketUpgradeOptions::check_origin`）；
   WS 反代使用 `WebSocketReverseProxyTarget::guard`。
+- 反代升级前端 h2 extended CONNECT / h1 时，向 h1 上游统一写 `GET`；拒绝响应体与
+  头部解析期间不使用 `connect_timeout` 作为读 idle；`handshake_timeout <= 0` 表示无
+  握手预算。
 
 ### 5.5 TLS / ALPN
 
@@ -928,8 +998,8 @@ xmake run test_unit
 - `SIMPLE_HTTP_ENABLE_HTTP3` 只加在需要它的目标（`test_unit`、e2e h3_*、
   `fixture_conformance_server`、`diff_server_cpp`、`diff_client_h3`、
   `diff_0rtt_*`）。
-- Unix listener 无编译宏：`test_e2e_unix_socket` 显式包含 `simple_http/unix_listener.h`；
-  其余目标与裸库构建不解析该能力。
+- Unix listener 无编译宏：`test_e2e_unix_socket` 与 `test_unit`（其中的显式包含用例）解析
+  `simple_http/unix_listener.h`；裸库构建和其他不需要该能力的目标不会解析。
 
 ### 6.2 CMake
 
@@ -974,7 +1044,7 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（840 个 `TEST_CASE`） |
+| `unit` | fast | Catch2 单测（922 个 `TEST_CASE`，61,239 条断言） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |
@@ -1128,7 +1198,8 @@ conformance/stress 仍需手工运行。单独的 `sanitizer` job 仅在
 13. 客户端请求头在序列化处统一校验；h1 响应头同样严格。
 14. `{param}` 不匹配空段；GET 隐含 HEAD；405/OPTIONS 的 `Allow` 规则。
 15. `Server` 成员析构顺序：io_context 先于 router/listeners/runtime 销毁。
-16. 客户端 `capy::any_stream` 按值接管流；按指针形式不得越过被指向对象。
+16. 客户端 `ClientByteStream` 按值持有具体 flow（`tcp_socket` / `openssl_stream` / `any_stream`）；
+    默认路径必须保留具体类型以维持 TLS `cancel()`，自定义 `any_stream` 按值接管，不得越过被指向对象。
 17. 超时是 Go 的绝对 deadline 语义：h1 keep-alive 先 `idle_timeout` 等 4 字节，
     再 `read_header_timeout`；`read_timeout` 从请求开始覆盖头+body；
     `write_timeout` 从头读完起算。h2 每流 read/write deadline 互不影响其他流；
@@ -1148,6 +1219,23 @@ conformance/stress 仍需手工运行。单独的 `sanitizer` job 仅在
     `("tcp", "host:port")`（经代理时是代理地址，IPv6 方括号化）；返回流后 TLS/ALPN、
     CONNECT/SOCKS5、连接池与超时取消都在上层。设置钩子时不得再走 resolver/TCP
     选项；`nullptr` 流视为失败，HTTP/3 不经过该钩子。
+21. 流式反代：请求/响应增量转发并受配置上限/反压约束；`base_path` 不二次解码上游 target；
+    `modify_response_chunk` 存在时不得沿用上游 Content-Length；客户端 `X-Real-IP` 被过滤；
+    `HttpReverseProxy::shutdown()` 不销毁在途 transport（共享所有权）；升级前端 h2 CONNECT
+    到 h1 上游必须发出 `GET`。
+22. 客户端流式：`method_token`/`host_header` 入口校验；`method_token` 决定 HEAD/framing；
+    `request_timeout` 覆盖拨号、h2 会话获取与 ALPN 回退；重复/多层 `Content-Encoding` 不
+    部分解码；普通流式拒绝 101 且不回收连接；H2 接收帧上限 16 KiB、跨 CONTINUATION 保留
+    END_STREAM、body 阶段失败保留已解析响应头。
+23. 输入与输出边界：H1 请求/响应行拒绝裸 CR/控制字节；chunked 在 pre-drain 检测到
+    max_body_bytes 超限（且未先超过 drain_limit_bytes）回 413；
+    流式响应 Content-Length 短写/超写报错并关闭；multipart 拒绝重复 Content-Disposition
+    并对 filename 取 basename；SSE 行边界等于上限时 CR/LF 跨块不误报，最终 chunk 解析成功后
+    才结束 observation；OpenAPI JSON 输出合法 UTF-8/有限数字，catch-all `{*rest}` 映射为
+    `{rest}`，operationId 文档级唯一，schema 含 `additionalProperties:false`。
+24. 服务器可靠性：accept 瞬时错误退避重试；`start()` 失败回滚 QUIC/workers/extensions 并
+    捕获所有异常；显式 listener 继承全局；`max_connections`；静态打开逐段 `O_NOFOLLOW`；
+    host 路由具体度优先。
 
 ---
 
@@ -1177,14 +1265,14 @@ conformance/stress 仍需手工运行。单独的 `sanitizer` job 仅在
 - 文件 helper、上传和 streaming multipart 通过 `corosio::stream_file` 异步读写
   （POSIX 后端在 corosio 线程池执行 `preadv`/`pwritev`）；静态文件路由按块流式
   发送，不再整文件读入。启动期 CA/证书读取仍是同步文件 I/O。
-- 反代是缓冲式（响应 cap 64 MiB）。
+- 反向代理为流式（`copy_buffer_bytes` 有界内存，`max_request_body_bytes`/`max_response_body_bytes` 默认 0 不限，需按部署配置）；WebSocket-only 入口仍用 `WebSocketReverseProxyTarget`。
 - UNIX-domain socket 服务端通过显式包含 `unix_listener.h` 可选启用：仅覆盖 h1/h2c/WS/TLS（不支持 HTTP/3）；客户端通过 `dial_context` 返回本地流，TLS/代理在钩子之上工作，HTTP/3 使用独立 QUIC 拨号；Windows AF_UNIX 未在 CI 覆盖。
 - `Server::stop()` 会等待 `shutdown_grace` 内已进入 handler 的请求，然后用共享
   stop token 取消仍存活的 keep-alive 会话；超过 grace 的 handler 仍可能被
   `context.stop()` 强制停止。不要在 worker 线程上销毁 `Server`。
 - 启动后修改路由/中间件不受支持，且当前没有运行时拒绝（SRV-02）。
 - HTTP/1.x Hijack 为 handler 作用域：接管后的原始流不能越过 handler 返回后继续使用（h2/h3 不支持）。
-- CMake 未纳入 CI；h3 需要显式 `SIMPLE_HTTP_ENABLE_HTTP3=ON`。
+- CMake 仅在 CI 做 configure smoke（不构建/安装产物）；h3 需要显式 `SIMPLE_HTTP_ENABLE_HTTP3=ON`。
 - 超时默认值是本库的生产安全值，不是 Go 的默认值（Go 服务端默认全部为 0）。
   需要逐字段对齐 Go 时使用 `H1Limits::go_defaults()` / `H2Limits::go_defaults()`。
   注意 Go 的两个固定行为：h2 `idle_timeout == 0` 会继承 listener 的 H1

@@ -384,7 +384,7 @@ class WebSocketInflater {
     [[nodiscard]] bool ok() const { return m_ok; }
 
     WebSocketInflateStatus feed(std::string_view data, std::string &out, std::size_t budget) {
-        return pump(data, Z_NO_FLUSH, out, budget);
+        return pump(data, Z_NO_FLUSH, out, budget, /*require_sync_end=*/false);
     }
 
     WebSocketInflateStatus finish(std::string &out, std::size_t budget, bool reset) {
@@ -397,7 +397,8 @@ class WebSocketInflater {
             return WebSocketInflateStatus::Ok;
         }
         static constexpr char kTail[4] = {0x00, 0x00, static_cast<char>(0xFF), static_cast<char>(0xFF)};
-        const WebSocketInflateStatus st = pump(std::string_view{kTail, sizeof(kTail)}, Z_SYNC_FLUSH, out, budget);
+        const WebSocketInflateStatus st =
+            pump(std::string_view{kTail, sizeof(kTail)}, Z_SYNC_FLUSH, out, budget, /*require_sync_end=*/true);
         if (st == WebSocketInflateStatus::Ok && reset) {
             ::inflateReset(&m_strm);
         }
@@ -405,7 +406,8 @@ class WebSocketInflater {
     }
 
   private:
-    WebSocketInflateStatus pump(std::string_view in, int flush, std::string &out, std::size_t budget) {
+    WebSocketInflateStatus pump(std::string_view in, int flush, std::string &out, std::size_t budget,
+                                bool require_sync_end) {
         if (!m_ok) {
             return WebSocketInflateStatus::Error;
         }
@@ -443,14 +445,32 @@ class WebSocketInflater {
                 m_stream_ended = true;
                 return WebSocketInflateStatus::Ok;
             }
-            if (rc != Z_OK && rc != Z_BUF_ERROR) {
-                return WebSocketInflateStatus::Error;
+            if (rc == Z_OK) {
+                if (require_sync_end) {
+                    // After appending 00 00 ff ff a complete sync-flushed
+                    // message reaches end-of-block (zlib data_type bit 7) with
+                    // the whole tail consumed. A truncated stream stops short.
+                    if (m_strm.avail_in == 0 && (m_strm.data_type & 128) != 0) {
+                        return WebSocketInflateStatus::Ok;
+                    }
+                    if (m_strm.avail_in == 0 && m_strm.avail_out != 0) {
+                        return WebSocketInflateStatus::Error;
+                    }
+                }
+                if (m_strm.avail_in == 0 && m_strm.avail_out != 0) {
+                    break;
+                }
+                continue;
             }
-            if (m_strm.avail_out != 0) {
-                break;
+            if (rc == Z_BUF_ERROR) {
+                if (require_sync_end) {
+                    return WebSocketInflateStatus::Error;
+                }
+                break; // not enough input to make progress - not an error
             }
+            return WebSocketInflateStatus::Error;
         }
-        return WebSocketInflateStatus::Ok;
+        return require_sync_end ? WebSocketInflateStatus::Error : WebSocketInflateStatus::Ok;
     }
 
     z_stream m_strm{};

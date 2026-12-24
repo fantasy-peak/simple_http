@@ -359,13 +359,15 @@ TEST_CASE("p1 20261217: reverse proxies put a bare peer IP in X-Forwarded-For", 
                     simple_http::Body(simple_http::Body::Reader{}), "203.0.113.9:5555", true, false, &context);
         auto sink = std::make_shared<simple_http::review_test::CaptureSink>();
         Response res(*sink, false);
-        simple_http::HttpReverseProxyTarget target;
-        target.host = "127.0.0.1";
-        target.port = port;
-        target.request_timeout = 1000ms;
+        simple_http::proxy::ProxyConfig target;
+        target.target.host = "127.0.0.1";
+        target.target.port = port;
+        target.target.total_timeout = 1000ms;
 
         auto front = [&]() -> simple_http::capy::task<> {
-            co_await simple_http::detail::forward_http_request(req, res, target);
+            auto cfg = target;
+            simple_http::detail::ClientTransport transport{context, simple_http::detail::proxy_client_config(cfg)};
+            co_await simple_http::detail::proxy_forward_exchange(req, res, cfg, transport);
             context.stop();
         };
         auto watchdog = [&]() -> simple_http::capy::task<> {

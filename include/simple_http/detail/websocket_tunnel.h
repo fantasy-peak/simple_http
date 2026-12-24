@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -114,12 +115,16 @@ inline std::optional<std::string> websocket_tunnel_request_target(const Request 
 // Sec-WebSocket-Protocol / -Extensions and the client's other fields pass
 // through untouched, so extension negotiation stays end to end.
 inline std::string build_websocket_tunnel_head(const Request &req, const WebSocketReverseProxyTarget &target,
-                                               std::string_view request_target, std::string_view key) {
+                                               std::string_view request_target, std::string_view key,
+                                               std::string_view protocol = "websocket", bool headers_prepared = false) {
     const auto &in = req.headers();
     const auto inbound_host = req.header(field::host);
     const auto tokens = connection_tokens(in);
 
     std::string host = target.host_header;
+    if (headers_prepared && inbound_host.has_value() && !contains_ctl(*inbound_host)) {
+        host.assign(*inbound_host);
+    }
     if (host.empty() && target.preserve_host && inbound_host.has_value()) {
         host.assign(*inbound_host);
     }
@@ -127,22 +132,56 @@ inline std::string build_websocket_tunnel_head(const Request &req, const WebSock
         host = websocket_tunnel_authority(target);
     }
 
+    const bool websocket = iequals_ci(protocol, "websocket");
     std::string out;
     out.reserve(512 + request_target.size());
-    out.append("GET ");
+    std::string method = req.method_token().empty() ? std::string{"GET"} : std::string(req.method_token());
+    if (websocket) {
+        // An HTTP/2 frontend uses extended CONNECT; an HTTP/1.1 upstream
+        // WebSocket upgrade must still be sent as GET.
+        method = "GET";
+    }
+    if (!is_http_token(method)) {
+        method = "GET";
+    }
+    out.append(method);
+    out.append(" ");
     out.append(request_target);
     out.append(" HTTP/1.1\r\nhost: ");
     out.append(host);
-    out.append("\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: ");
-    out.append(key.empty() ? websocket_tunnel_client_key() : std::string{key});
-    out.append("\r\n");
-
-    if (const auto version = in.get(field::sec_websocket_version); version.has_value() && !contains_ctl(*version)) {
-        out.append("sec-websocket-version: ");
-        out.append(*version);
+    out.append("\r\nupgrade: ");
+    out.append(protocol);
+    out.append("\r\nconnection: Upgrade\r\n");
+    if (websocket) {
+        out.append("sec-websocket-key: ");
+        out.append(key.empty() ? websocket_tunnel_client_key() : std::string{key});
         out.append("\r\n");
-    } else {
-        out.append("sec-websocket-version: 13\r\n");
+        if (const auto version = in.get(field::sec_websocket_version); version.has_value() && !contains_ctl(*version)) {
+            out.append("sec-websocket-version: ");
+            out.append(*version);
+            out.append("\r\n");
+        } else {
+            out.append("sec-websocket-version: 13\r\n");
+        }
+    }
+    if (headers_prepared) {
+        const auto blocked = [](std::string_view name) {
+            return name == field::host || name == field::content_length || name == field::expect ||
+                   name == field::transfer_encoding || name == field::connection || name == field::upgrade ||
+                   name == field::sec_websocket_key || name == field::sec_websocket_version || name == field::x_real_ip;
+        };
+        for (const auto &[name, value] : in.fields()) {
+            if (blocked(name) || is_hop_by_hop_field(name) || contains_ctl(name) || contains_ctl(value) ||
+                !is_http_token(name)) {
+                continue;
+            }
+            out.append(name);
+            out.append(": ");
+            out.append(value);
+            out.append("\r\n");
+        }
+        out.append("\r\n");
+        return out;
     }
 
     // Fields the tunnel owns; a duplicated Host/Content-Length is a smuggling
@@ -150,7 +189,8 @@ inline std::string build_websocket_tunnel_head(const Request &req, const WebSock
     const auto blocked = [](std::string_view name) {
         return name == field::host || name == field::content_length || name == field::expect ||
                name == field::sec_websocket_key || name == field::sec_websocket_version || name == field::forwarded ||
-               name == field::x_forwarded_for || name == field::x_forwarded_host || name == field::x_forwarded_proto;
+               name == field::x_forwarded_for || name == field::x_forwarded_host || name == field::x_forwarded_proto ||
+               name == field::x_real_ip;
     };
     for (const auto &[name, value] : in) {
         if (is_hop_by_hop_field(name) || contains_ctl(name) || contains_ctl(value) || blocked(name)) {
@@ -273,23 +313,35 @@ struct WebSocketTunnel {
 };
 
 inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &context, const Request &req,
-                                                         const WebSocketReverseProxyTarget &target) {
+                                                         const WebSocketReverseProxyTarget &target,
+                                                         std::string_view protocol = "websocket",
+                                                         bool headers_prepared = false) {
     WebSocketTunnel out;
 
-    auto request_target = websocket_tunnel_request_target(req, target);
+    auto request_target = headers_prepared ? std::optional<std::string>{std::string(req.target())}
+                                           : websocket_tunnel_request_target(req, target);
+    if (request_target.has_value() && request_target->empty()) {
+        *request_target = "/";
+    }
+    if (request_target.has_value() &&
+        (contains_invalid_url_byte(*request_target) || request_target->find('#') != std::string::npos)) {
+        request_target.reset();
+    }
     if (!request_target.has_value()) {
         out.ec = make_error_code(std::errc::invalid_argument);
         co_return out;
     }
     std::string key;
-    if (const auto inbound_key = req.header(field::sec_websocket_key); inbound_key.has_value()) {
-        key.assign(*inbound_key);
-    }
-    if (key.empty()) {
-        key = websocket_tunnel_client_key();
+    if (iequals_ci(protocol, "websocket")) {
+        if (const auto inbound_key = req.header(field::sec_websocket_key); inbound_key.has_value()) {
+            key.assign(*inbound_key);
+        }
         if (key.empty()) {
-            out.ec = make_error_code(std::errc::io_error);
-            co_return out;
+            key = websocket_tunnel_client_key();
+            if (key.empty()) {
+                out.ec = make_error_code(std::errc::io_error);
+                co_return out;
+            }
         }
     }
 
@@ -362,7 +414,7 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
         backend = std::make_unique<capy::any_stream>(std::move(socket));
     }
 
-    const std::string head = build_websocket_tunnel_head(req, target, *request_target, key);
+    const std::string head = build_websocket_tunnel_head(req, target, *request_target, key, protocol, headers_prepared);
     if (auto ec = co_await tunnel_write_all(*backend, head, handshake_deadline); ec) {
         out.ec = ec;
         co_return out;
@@ -399,7 +451,7 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
         }
         std::array<char, 4096> buffer{};
         auto [read_ec, n] = co_await tunnel_read_some_deadline(*backend, buffer.data(), buffer.size(),
-                                                               handshake_deadline, target.connect_timeout);
+                                                               handshake_deadline, std::chrono::milliseconds{0});
         if (read_ec || n == 0) {
             out.ec = read_ec ? read_ec : make_error_code(std::errc::connection_reset);
             co_return out;
@@ -412,18 +464,21 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
     std::string after{parser.remainder()};
 
     if (out.status == status::switching_protocols) {
-        const auto accept = out.headers.get(field::sec_websocket_accept);
-        const auto expected_accept = websocket_accept_key(key);
         bool connection_upgrade = false;
         out.headers.for_each(field::connection, [&connection_upgrade](std::string_view value) {
             connection_upgrade = connection_upgrade || value_has_token(value, "upgrade");
         });
-        bool upgrade_websocket = false;
-        out.headers.for_each(field::upgrade, [&upgrade_websocket](std::string_view value) {
-            upgrade_websocket = upgrade_websocket || value_has_token(value, "websocket");
+        bool upgrade_match = false;
+        out.headers.for_each(field::upgrade, [&upgrade_match, protocol](std::string_view value) {
+            upgrade_match = upgrade_match || value_has_token(value, protocol);
         });
-        if (!accept.has_value() || !expected_accept.has_value() || *accept != *expected_accept || !connection_upgrade ||
-            !upgrade_websocket) {
+        bool accept_ok = true;
+        if (iequals_ci(protocol, "websocket")) {
+            const auto accept = out.headers.get(field::sec_websocket_accept);
+            const auto expected_accept = websocket_accept_key(key);
+            accept_ok = accept.has_value() && expected_accept.has_value() && *accept == *expected_accept;
+        }
+        if (!accept_ok || !connection_upgrade || !upgrade_match) {
             out.ec = make_error_code(std::errc::protocol_error);
             co_return out;
         }
@@ -439,10 +494,19 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
         co_return out;
     }
     out.body = std::move(after);
-    if (const auto te = out.headers.get(field::transfer_encoding); te.has_value() && value_has_token(*te, "chunked")) {
+    if (out.headers.contains(field::transfer_encoding)) {
+        if (out.headers.contains(field::content_length) || out.headers.count(field::transfer_encoding) != 1) {
+            out.ec = make_error_code(std::errc::protocol_error);
+            co_return out;
+        }
+        const auto te = out.headers.get(field::transfer_encoding);
+        if (!te.has_value() || !iequals_ci(trim_ows(*te), "chunked")) {
+            out.ec = make_error_code(std::errc::protocol_error);
+            co_return out;
+        }
         auto run = [&]() {
             return read_body(*backend, std::move(out.body), 0, true, kMaxWebSocketTunnelRefusalBody,
-                             target.connect_timeout, kMaxWebSocketTunnelHeaderBytes);
+                             std::chrono::milliseconds{0}, kMaxWebSocketTunnelHeaderBytes);
         };
         if (handshake_deadline.has_value()) {
             if (expired(handshake_deadline)) {
@@ -473,7 +537,7 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
         for (;;) {
             std::array<char, 4096> buffer{};
             auto [read_ec, n] = co_await tunnel_read_some_deadline(*backend, buffer.data(), buffer.size(),
-                                                                   handshake_deadline, target.connect_timeout);
+                                                                   handshake_deadline, std::chrono::milliseconds{0});
             if (read_ec == capy::cond::eof) {
                 co_return out;
             }
@@ -492,14 +556,27 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
             out.body.append(buffer.data(), n);
         }
     }
+    if (out.headers.count(field::content_length) != 1) {
+        out.ec = make_error_code(std::errc::protocol_error);
+        co_return out;
+    }
     std::size_t want = 0;
-    if (const auto length = parser.head().headers.get(field::content_length); length.has_value()) {
+    if (const auto length = out.headers.get(field::content_length); length.has_value()) {
+        if (length->empty()) {
+            out.ec = make_error_code(std::errc::protocol_error);
+            co_return out;
+        }
         for (const char c : *length) {
             if (c < '0' || c > '9') {
-                want = 0;
-                break;
+                out.ec = make_error_code(std::errc::protocol_error);
+                co_return out;
             }
-            want = want * 10 + static_cast<std::size_t>(c - '0');
+            const std::size_t digit = static_cast<std::size_t>(c - '0');
+            if (want > (std::numeric_limits<std::size_t>::max() - digit) / 10) {
+                out.ec = make_error_code(std::errc::protocol_error);
+                co_return out;
+            }
+            want = want * 10 + digit;
             if (want > kMaxWebSocketTunnelRefusalBody) {
                 out.ec = make_error_code(std::errc::message_size);
                 co_return out;
@@ -512,7 +589,7 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
     while (out.body.size() < want) {
         std::array<char, 4096> buffer{};
         auto [read_ec, n] = co_await tunnel_read_some_deadline(*backend, buffer.data(), buffer.size(),
-                                                               handshake_deadline, target.connect_timeout);
+                                                               handshake_deadline, std::chrono::milliseconds{0});
         if (read_ec == capy::cond::eof) {
             out.ec = make_error_code(std::errc::connection_reset);
             co_return out;

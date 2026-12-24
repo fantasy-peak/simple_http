@@ -524,11 +524,17 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
         res.status(http::status::found).content_type("text/plain").header("location", "/login");
         co_await res.send("");
     });
-    router.http_reverse_proxy(
-        "/proxy", http::HttpReverseProxyTarget{.host = "127.0.0.1", .port = 7820, .rewrite_path = "/backend"});
-    router.http_reverse_proxy(
-        "/proxy-redirect",
-        http::HttpReverseProxyTarget{.host = "127.0.0.1", .port = 7820, .rewrite_path = "/backend-redirect"});
+    {
+        http::proxy::ProxyConfig proxy_cfg;
+        proxy_cfg.target.host = "127.0.0.1";
+        proxy_cfg.target.port = 7820;
+        proxy_cfg.rewrite_path = "/backend";
+        static http::proxy::HttpReverseProxy proxy{proxy_cfg};
+        add_any(router, "/proxy", proxy.handler());
+        proxy_cfg.rewrite_path = "/backend-redirect";
+        static http::proxy::HttpReverseProxy redirect_proxy{proxy_cfg};
+        add_any(router, "/proxy-redirect", redirect_proxy.handler());
+    }
 
     router.post("/decode", decode_handler);
 
