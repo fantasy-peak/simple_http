@@ -10,7 +10,7 @@
 
 #include <simple_http/core/http_status.h>
 #include <simple_http/core/logging.h>
-#include <simple_http/request.h>
+#include <simple_http/http/request.h>
 
 using namespace simple_http;
 

@@ -13,13 +13,13 @@
 #include <utility>
 #include <vector>
 
-#include <simple_http/body.h>
 #include <simple_http/core/async_types.h>
 #include <simple_http/core/http_method.h>
+#include <simple_http/http/body.h>
+#include <simple_http/http/request.h>
+#include <simple_http/http/response.h>
+#include <simple_http/http/router.h>
 #include <simple_http/proto/headers.h>
-#include <simple_http/request.h>
-#include <simple_http/response.h>
-#include <simple_http/router.h>
 
 namespace simple_http::coro_test {
 

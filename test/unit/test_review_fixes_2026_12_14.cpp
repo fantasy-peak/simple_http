@@ -15,9 +15,9 @@
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
 
-#include <simple_http/client.h>
+#include <simple_http/client/client.h>
 #include <simple_http/detail/deadline.h>
-#include <simple_http/response.h>
+#include <simple_http/http/response.h>
 
 using namespace simple_http;
 

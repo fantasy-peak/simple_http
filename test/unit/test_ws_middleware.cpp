@@ -13,10 +13,10 @@
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
 
-#include <simple_http/detail/h1_session.h>
-#include <simple_http/detail/h2_session.h>
-#include <simple_http/engine/h2/hpack_decode.h>
-#include <simple_http/websocket_reverse_proxy.h>
+#include <simple_http/engine/h1/session.h>
+#include <simple_http/engine/h2/hpack_decoder.h>
+#include <simple_http/engine/h2/session.h>
+#include <simple_http/proxy/websocket.h>
 
 #include "../support/ws_test_support.h"
 #include "review_test_support.h"

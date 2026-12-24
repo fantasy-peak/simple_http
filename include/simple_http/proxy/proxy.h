@@ -1,7 +1,9 @@
 #pragma once
 
-// Public entry point for the streaming HTTP reverse proxy (and unified
-// WebSocket Upgrade handler).
+// Streaming HTTP reverse proxy and unified WebSocket Upgrade handler.
 
-#include "simple_http/http_reverse_proxy.h"
 #include "simple_http/proxy/config.h"
+#include "simple_http/proxy/http.h"
+#include "simple_http/proxy/websocket.h"
+#include "simple_http/proxy/websocket_target.h"
+#include "simple_http/proxy/websocket_tunnel.h"

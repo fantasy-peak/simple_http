@@ -4,8 +4,8 @@
 // with the coroutine Client in Http3 mode: GET, POST echo, a bodyless 204,
 // ticket-cache plumbing and a 0-RTT request that reuses the first ticket.
 
-#include <simple_http/client.h>
-#include <simple_http/server.h>
+#include <simple_http/client/client.h>
+#include <simple_http/server/server.h>
 
 #include <atomic>
 #include <chrono>

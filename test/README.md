@@ -6,7 +6,7 @@ Go 探针由各差分 runner 自行 `go build`。
 ```sh
 test/run.sh fast        # unit
 test/run.sh standard    # unit + e2e + openapi
-test/run.sh full        # + client-diff + server-diff + 0rtt + conformance + stress
+test/run.sh full        # + client-diff + server-diff + 0rtt + concurrency + otel + conformance + stress
 test/run.sh list
 test/run.sh doctor
 test/run.sh <suite> [...]          # 单套件，例如 unit / client-diff
@@ -17,8 +17,8 @@ test/run.sh unit '[h2]'            # Catch2 过滤参数跟在套件名后
 
 | 目录 | 职责 |
 |---|---|
-| `unit/` | Catch2 纯逻辑测试（840 个用例，60,897 条断言） |
-| `e2e/` | 运行级端到端测试（h1/h2/ws/tls/client/h3/…） |
+| `unit/` | Catch2 纯逻辑测试（922 个用例，61,239 条断言） |
+| `e2e/` | 运行级端到端测试（h1/h2/ws/tls/client/h3/proxy_matrix/proxy_stream/…） |
 | `manual/` | 手工联网冒烟测试（真实站点，需公网/本地代理，不在 CI） |
 | `fixtures/conformance_server.cpp` | 压力/合规脚本专用的极简 server |
 | `external/conformance/` | h2spec / h1spec / Autobahn / h3spec |
@@ -40,6 +40,7 @@ test/run.sh unit '[h2]'            # Catch2 过滤参数跟在套件名后
 | `server-diff` | full | Go client → C++ server / Go server | go |
 | `0rtt` | full | C++ / quic-go 双向 0-RTT 交叉验证 | go |
 | `concurrency` | full | 多客户端 / 多线程 / 跨 executor 拆卸 harness | xmake |
+| `otel` | full | 可选 OpenTelemetry 适配器测试（`test_otel`） | xmake（`--otel=y`） |
 | `conformance` | full | h2spec / h1spec / Autobahn / h3spec | h2spec、h3spec、docker、curl |
 | `stress` | full | h2load / k6 | h2load、k6 |
 

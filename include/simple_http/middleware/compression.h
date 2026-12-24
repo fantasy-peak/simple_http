@@ -3,14 +3,14 @@
 #include <functional>
 #include <optional>
 
-#include "simple_http/core/accept_encoding.h"
-#include "simple_http/core/compression.h"
-#include "simple_http/core/content_encoding.h"
-#include "simple_http/detail/compressing_sink.h"
+#include "simple_http/encoding/accept_encoding.h"
+#include "simple_http/encoding/compression.h"
+#include "simple_http/encoding/content_encoding.h"
+#include "simple_http/http/request.h"
+#include "simple_http/http/response.h"
+#include "simple_http/http/router.h"
+#include "simple_http/middleware/detail/compressing_sink.h"
 #include "simple_http/middleware/detail/path.h"
-#include "simple_http/request.h"
-#include "simple_http/response.h"
-#include "simple_http/router.h"
 
 namespace simple_http {
 namespace middleware {

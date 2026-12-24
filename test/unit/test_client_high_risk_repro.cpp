@@ -28,8 +28,8 @@
 #include <boost/corosio/shutdown_type.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
 
-#include <simple_http/client.h>
-#include <simple_http/engine/h2/h2_frame.h>
+#include <simple_http/client/client.h>
+#include <simple_http/engine/h2/frame.h>
 #include <simple_http/engine/h2/hpack_encoder.h>
 
 namespace http = simple_http;

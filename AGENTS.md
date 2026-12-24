@@ -53,11 +53,11 @@ token API。
 | WebSocket over HTTP/1.1 | 支持 | 支持 |
 | WebSocket over HTTP/2（RFC 8441） | 支持 | 未实现 |
 | WebSocket over HTTP/3 | 未实现 | 未实现 |
-| SSE | `sse_writer.h` 服务端 helper | `SseStream`（h1/h2） |
+| SSE | `sse/writer.h` 服务端 helper | `SseStream`（h1/h2） |
 | HTTP/1.1 连接复用 | 支持（keep-alive；HTTP/1.1 默认） | 支持（默认开，空闲连接池） |
 | HTTP/2 持久多流会话 | 支持（单连接并发多流） | 支持（每 key 一个持久会话） |
 | UNIX domain socket | 可选（显式包含 `unix_listener.h`；h1/h2c/WS/TLS） | 通过 `ClientConfig::dial_context` 自定义拨号（Go DialContext 风格） |
-| HTTP/1.x Hijack | 支持（`hijack.h`，handler 作用域；h2/h3 不支持） | — |
+| HTTP/1.x Hijack | 支持（`http/hijack.h`，handler 作用域；h2/h3 不支持） | — |
 | HTTP/2 / HTTP/3 server push | 未实现 | 不支持（客户端禁用 push） |
 | HTTP/WebSocket 反向代理 | 支持（流式；HTTP 支持 h1/h2 前后端；WebSocket 前端 h1/h2 → 上游，统一 Upgrade） | — |
 
@@ -68,8 +68,8 @@ token API。
 - 没有 `HttpClient` 类、`Client::async_*` 或 token API；客户端入口是
   `client.get(url).send()` / `client.post(...)` / `client.open_websocket(...)`。
 - 没有 `router.ws` / `Server::ws_route` / `WsHandler`；WebSocket 升级是普通
-  路由 + `WebSocketUpgrade`（`websocket_upgrade.h`）。HTTP/WebSocket 统一反代在
-  `http_reverse_proxy.h`（`proxy::HttpReverseProxy` /
+  路由 + `WebSocketUpgrade`（`websocket/upgrade.h`）。HTTP/WebSocket 统一反代在
+  `proxy/http.h`（`proxy::HttpReverseProxy` /
   `make_http_reverse_proxy(proxy::ProxyConfig)`，流式转发；HTTP 支持 h1/h2 前端与上游，
   WebSocket 统一反代前端支持 h1/h2、上游按 `UpgradeTransport` 配置）；
   WebSocket-only 入口 `make_websocket_reverse_proxy` 上游仅 HTTP/1.1，仍在，配置用
@@ -90,7 +90,7 @@ token API。
   传输错误保留一次安全重试（幂等，或 0 字节写出）。HTTP/2 每个 key 一个持久
   会话，一条连接并发多流；GOAWAY/EOF 后新请求重建会话。h3 只缓存会话票据
   （按 origin、单次使用）。
-- UNIX domain socket 服务端监听默认不编入：显式包含 `simple_http/unix_listener.h` 才解析 corosio local-stream 头与实现（无宏）。客户端通过 `ClientConfig::dial_context` 返回任意 `ByteStream`（例如 `local_stream_socket`），不依赖该头。
+- UNIX domain socket 服务端监听默认不编入：显式包含 `simple_http/server/unix_listener.h` 才解析 corosio local-stream 头与实现（无宏）。客户端通过 `ClientConfig::dial_context` 返回任意 `ByteStream`（例如 `local_stream_socket`），不依赖该头。
 
 ---
 
@@ -100,31 +100,41 @@ token API。
 include/
   simple_http.h                     伞形头
   simple_http/
-    server.h                        服务端门面 + ServerConfig/监听
-    client.h                        Client / RequestBuilder / ClientResponse
-    no_glaze.h                         无 glaze 聚合头（server + client + 路由/中间件）
-    proto.h                         core + proto 聚合头
-    body.h  request.h  response.h  websocket.h
-    router.h  extract.h  validation.h
-    client_errors.h  client_stream.h
-    hijack.h  websocket_upgrade.h  websocket_reverse_proxy.h  websocket_reverse_proxy_target.h
-    unix_listener.h                 可选 Unix domain socket 监听（显式包含，零默认编译开销）
-    jwks.h  jwks_fetch.h  file_response.h  upload.h
-    multipart.h  multipart_stream.h  params.h  json.h  error_body.h  typed_handler.h  json_handler.h
-    openapi.h  openapi_doc.h  http_reverse_proxy.h  sse.h  sse_writer.h
-    proxy/                           config.h（ProxyConfig/ProxyTransport/ProxyObserver）、proxy.h 聚合入口
-    app_state.h  core/async_types.h
-    middleware.h                    非 glaze 中间件聚合头 + maybe_not_modified
-    middleware/                     每个中间件一个头（access_log/request_id/session/…）
-    middleware/detail/              共享 helper（path/chain/context）
-    client/                         multipart_stream（客户端流式上传）
-    core/                           协议无关基础设施（limits/url_*/logging/压缩/observer.h）
+    no_glaze.h                      无 glaze 聚合头（server + client + 路由/中间件）
+    proto.h                         HTTP 模型 + 编码辅助聚合头
+    http/                           版本无关 HTTP 模型与 Web 框架
+                                      request.h response.h body.h router.h extract.h validation.h params.h
+                                      app_state.h conditional.h error_body.h typed_handler.h json.h json_handler.h
+                                      multipart.h multipart_stream.h upload.h file_response.h hijack.h
+    server/                         服务端门面与监听
+                                      server.h unix_listener.h detail/observer_runtime.h
+    client/                         Client API 与客户端传输
+                                      client.h config.h stream.h errors.h byte_stream.h cookie_jar.h
+                                      multipart_stream.h
+                                      detail/{common,h1,h2_protocol,helpers,h2_session,h1_body_reader,h1_head_read,client_observation}.h
+    proxy/                          流式 HTTP/WebSocket 反向代理
+                                      config.h http.h websocket.h websocket_target.h websocket_tunnel.h proxy.h
+    websocket/                      WebSocket 核心与升级协议
+                                      websocket.h upgrade.h frame.h deflate.h
+    sse/                            Server-Sent Events
+                                      stream.h writer.h sse.h
+    middleware/                     每个中间件一个头 + middleware.h 聚合头 + detail/
+                                      access_log.h request_id.h session.h … detail/{chain,context,path,compressing_sink}.h
+    encoding/                       HTTP 内容编码与协商
+                                      accept_encoding.h compression.h content_encoding.h qvalue.h
+    openapi/                        OpenAPI 文档与 schema
+                                      openapi.h openapi_doc.h
     otel/                           可选 OpenTelemetry 适配：otel.h 薄头、otel_sdk.h、
-                                    otel_impl.h（单 TU 实现；仅此头包含 OTel SDK 头）
-    detail/                         内部实现（会话、h3 客户端、sink、字节队列、observer_runtime/client_observation）
-    proto/                          Headers、WebSocket 帧、deflate 等值类型
-    engine/h1/  engine/h2/  engine/h3/   解析器与协议引擎
+                                      otel_impl.h（单 TU 实现；仅此头包含 OTel SDK 头）
+    engine/                         协议引擎
+      h1/                           parser.h session.h chunked_line.h
+      h2/                           frame.h hpack_decoder.h hpack_encoder.h hpack_huffman.h hpack_static_table.h session.h
+      h3/                           engine.h client.h callbacks.h settings.h stream.h
     quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（宏门控）
+    core/                           协议无关基础设施（types/async_types/limits/http_*/url_*/ip/logging/observer.h 等）
+    detail/                         跨协议内部 helper（async_queue/deadline/deadline_queue/stream_util/observer_runtime）
+    proto/                          协议值类型（headers.h）
+    jwks.h  jwks_fetch.h
 test/
   support/ws_test_support.h         测试用 router.ws 兼容包装
   unit/                             Catch2 单测（922 个 TEST_CASE，61,239 条断言）
@@ -144,13 +154,16 @@ test/
 ### 2.1 编译开销
 
 - 伞形头会拉入 glaze（JSON/OpenAPI/JWT）；不需要 typed JSON 时用 `no_glaze.h`，
-  只用一个方向时用 `server.h` / `client.h`。
+  只用一个方向时用 `server/server.h` / `client/client.h`。
 - `core/async_types.h` 只提供 capy/corosio 别名、`Task`、`Error`、`Result`、`ByteStream`，
   不转出 corosio 伞形头；用到 `corosio::*` 的头必须显式包含具体的
   `boost/corosio/...`。
-- 中间件在 `middleware/` 下按依赖簇独立成头。`middleware.h` 聚合全部非 glaze
+- `client/client.h` 是客户端公共门面；配置/响应模型在 `client/config.h`，实现拆在
+  `client/detail/{common,h1,h2_protocol,helpers,h2_session}.h`（按依赖顺序包含）。
+  公共头不再保留旧顶层路径兼容转发；新代码按领域目录 include。
+- 中间件在 `middleware/` 下按依赖簇独立成头。`middleware/middleware.h` 聚合全部非 glaze
   中间件；glaze 门控的 JWT 单独放在 `middleware/jwt.h`，所以 `no_glaze.h` 包含
-  `middleware.h` 也不会拉入 glaze。`server.h` 只为 `Server::cors()` 依赖
+  `middleware/middleware.h` 也不会拉入 glaze。`server/server.h` 只为 `Server::cors()` 依赖
   `middleware/cors.h`，不再间接拉入 zlib/brotli 与其他中间件。
 - `proto.h` 不包含 `core/glaze_support.h`：该头会拉 `<glaze/glaze.hpp>`，而
   proto 的值类型不需要它。需要 `SIMPLE_HTTP_HAS_GLAZE` 时显式包含。
@@ -216,7 +229,7 @@ engine（h1 / h2 / h3）
 - `Server` 拥有 worker context 与 acceptor；`stop()` 先等待
   `shutdown_grace` 内进入 handler 的请求，再关闭连接并停止 context。
 - `Server` 成员声明顺序是契约：`m_workers`（io_context）最后析构，`m_router`、
-  `m_listeners`、`m_runtime` 在 context 销毁期间仍存活（`server.h` 尾部注释）。
+  `m_listeners`、`m_runtime` 在 context 销毁期间仍存活（`server/server.h` 尾部注释）。
 - 异步任务捕获 `shared_ptr` 或 `this` 时，必须保证对象活到任务结束；
   `Server`/`Client` 的拆解顺序由调用方保证。不要在 handler 线程上销毁
   `Server`。
@@ -277,11 +290,11 @@ server.stop();
 - 多监听用 `cfg.listeners` 或 `server.listen(TcpListenerConfig{...})`；每个
   listener 可带自己的 `H1Limits`/`H2Limits`/TLS/ALPN/`socket_setup`/
   `listener_setup`。
-- UNIX domain socket（显式包含 `<simple_http/unix_listener.h>`，无宏；不包含该头
+- UNIX domain socket（显式包含 `<simple_http/server/unix_listener.h>`，无宏；不包含该头
   时不解析 `local_stream_*` 头与相关代码）：
 
 ```cpp
-#include <simple_http/unix_listener.h>
+#include <simple_http/server/unix_listener.h>
 
 UnixListenerConfig unix;
 unix.name = "local";
@@ -376,7 +389,7 @@ router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
   无 Origin 放行）；没有 `middleware::ws_origin`。
 - 条件响应：handler 调用 `maybe_not_modified(req, res, etag, last_modified)`
   并在返回 true 时跳过 body。
-- HTTP/1.x Hijack（对齐 Go `http.Hijacker` 的接管语义，API 为 `hijack.h` 的
+- HTTP/1.x Hijack（对齐 Go `http.Hijacker` 的接管语义，API 为 `http/hijack.h` 的
   `hijack(req, res)` / `Hijacker::hijack`，返回 `HijackedStream`）：
 
 ```cpp
@@ -457,7 +470,7 @@ res.status(302).header("location", "/new");
   `std::nullopt` 清除。h1/h2/h3 sink 都实现；h1 的 timer 路径按读/写方向通过
   `H1Timer` 的 stop source 取消已 parked 的操作，无 timer fallback 才在对应方向 parked 时
   调用 transport `cancel()`。
-- SSE 服务端 helper：`sse_writer.h` 的 `async_sse_begin` / `async_sse_event` /
+- SSE 服务端 helper：`sse/writer.h` 的 `async_sse_begin` / `async_sse_event` /
   `async_sse_comment` / `async_sse_finish`。
 
 ### 4.5 WebSocket
@@ -779,7 +792,7 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   `index.html` SPA 回退与 `.br` / `.gz` 预压缩兄弟文件。静态挂载也参与 405
   判定：非 GET/HEAD 命中挂载前缀时返回 405 + `Allow: GET, HEAD`（与 net/http
   的方法模式一致），GET/HEAD 仍落到静态阶段。
-- 反代（`http_reverse_proxy.h` + `proxy/config.h`）：`proxy::ProxyConfig` 驱动流式
+- 反代（`proxy/http.h` + `proxy/config.h`）：`proxy::ProxyConfig` 驱动流式
   `HttpReverseProxy`（`make_http_reverse_proxy(cfg).handler()` 或直接构造）：
   - 请求/响应增量转发，`copy_buffer_bytes` 有界内存与端到端反压；
     `max_request_body_bytes` / `max_response_body_bytes` 默认 0（不限），`flush_interval`
@@ -812,7 +825,7 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 
 ### 5.1 HTTP/1.x
 
-- 手写解析器（`engine/h1/h1_parser.h`）；严格拒绝 CL+TE、重复/非法
+- 手写解析器（`engine/h1/parser.h`）；严格拒绝 CL+TE、重复/非法
   Content-Length、HTTP/1.0 + TE、重复 chunked、混用 CRLF/LF；不支持的 coding
   → 501。
 - 响应：一次性 Content-Length；HTTP/1.1 流式 chunked；HTTP/1.0 用
@@ -904,7 +917,7 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
 
 ### 5.4 WebSocket
 
-- 帧编解码手写（`proto/websocket_frame.h`），transport 无关。
+- 帧编解码手写（`websocket/frame.h`），transport 无关。
 - h2 入站 DATA 经按帧计数的有界 `ByteQueue`；Close 顺序、UTF-8 校验、
   mask key CSPRNG、64 位长度最高位为 0、部分帧 payload 只交付一次。
 - 压缩帧在解压前不做 UTF-8 增量校验；空消息不压缩。
@@ -999,7 +1012,7 @@ xmake run test_unit
   `fixture_conformance_server`、`diff_server_cpp`、`diff_client_h3`、
   `diff_0rtt_*`）。
 - Unix listener 无编译宏：`test_e2e_unix_socket` 与 `test_unit`（其中的显式包含用例）解析
-  `simple_http/unix_listener.h`；裸库构建和其他不需要该能力的目标不会解析。
+  `simple_http/server/unix_listener.h`；裸库构建和其他不需要该能力的目标不会解析。
 
 ### 6.2 CMake
 
@@ -1210,7 +1223,7 @@ conformance/stress 仍需手工运行。单独的 `sanitizer` job 仅在
     无 TLS/TCP acceptor 的 worker 需要 keep-alive 等待，否则 `io_context::run`
     会立即返回。`unlink_on_stop` 只对已成功 bind 的文件系统路径生效，不删除
     abstract socket 或预先存在的非本 listener socket。实现必须留在
-    `unix_listener.h`，`server.h` 不包含 corosio local-stream 头。
+    `server/unix_listener.h`，`server/server.h` 不包含 corosio local-stream 头。
 19. Hijack 只支持 HTTP/1.x；响应已开始时先 flush 再接管（Go flush-then-hijack），
     成功后 mark_upgraded、使请求体失效并让 handler 直接写原始字节，引擎不得再补发
     响应头；请求头后缓冲的输入必须通过 HijackedStream 回放。HTTP/2/3 返回

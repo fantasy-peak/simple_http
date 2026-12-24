@@ -8,8 +8,8 @@
 #include <string>
 #include <vector>
 
-#include <simple_http/engine/h2/h2_frame.h>
-#include <simple_http/engine/h2/hpack_decode.h>
+#include <simple_http/engine/h2/frame.h>
+#include <simple_http/engine/h2/hpack_decoder.h>
 #include <simple_http/engine/h2/hpack_encoder.h>
 #include <simple_http/engine/h2/hpack_huffman.h>
 

@@ -27,28 +27,28 @@
 
 #include "coro_test_support.h"
 #include "review_test_support.h"
-#include <simple_http/client.h>
+#include <simple_http/client/client.h>
+#include <simple_http/client/detail/h1_body_reader.h>
 #include <simple_http/core/async_types.h>
-#include <simple_http/core/content_encoding.h>
 #include <simple_http/core/http_field.h>
 #include <simple_http/core/http_status.h>
 #include <simple_http/core/ip.h>
 #include <simple_http/core/url_encoding.h>
 #include <simple_http/core/url_path.h>
-#include <simple_http/detail/compressing_sink.h>
-#include <simple_http/detail/h1_body_reader.h>
-#include <simple_http/detail/h1_session.h>
-#include <simple_http/detail/h2_session.h>
 #include <simple_http/detail/observer_runtime.h>
-#include <simple_http/detail/websocket_tunnel.h>
-#include <simple_http/engine/h1/h1_parser.h>
-#include <simple_http/http_reverse_proxy.h>
-#include <simple_http/multipart.h>
-#include <simple_http/openapi.h>
-#include <simple_http/request.h>
-#include <simple_http/response.h>
-#include <simple_http/router.h>
-#include <simple_http/sse.h>
+#include <simple_http/encoding/content_encoding.h>
+#include <simple_http/engine/h1/parser.h>
+#include <simple_http/engine/h1/session.h>
+#include <simple_http/engine/h2/session.h>
+#include <simple_http/http/multipart.h>
+#include <simple_http/http/request.h>
+#include <simple_http/http/response.h>
+#include <simple_http/http/router.h>
+#include <simple_http/middleware/detail/compressing_sink.h>
+#include <simple_http/openapi/openapi.h>
+#include <simple_http/proxy/http.h>
+#include <simple_http/proxy/websocket_tunnel.h>
+#include <simple_http/sse/stream.h>
 
 using namespace simple_http;
 

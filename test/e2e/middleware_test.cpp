@@ -9,8 +9,8 @@
 
 // Include the HTTP/1 server slice directly rather than the umbrella: the
 // umbrella also pulls in the in-progress HTTP/2 tree, which is unrelated here.
-#include <simple_http/detail/h1_session.h>
-#include <simple_http/middleware.h>
+#include <simple_http/engine/h1/session.h>
+#include <simple_http/middleware/middleware.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>

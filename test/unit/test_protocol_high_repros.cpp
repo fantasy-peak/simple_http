@@ -18,12 +18,12 @@
 
 #include <boost/capy/io/any_stream.hpp>
 
-#include <simple_http/client.h>
-#include <simple_http/detail/h1_session.h>
-#include <simple_http/detail/h2_session.h>
+#include <simple_http/client/client.h>
+#include <simple_http/engine/h1/session.h>
 #include <simple_http/engine/h2/hpack_encoder.h>
-#include <simple_http/response.h>
-#include <simple_http/router.h>
+#include <simple_http/engine/h2/session.h>
+#include <simple_http/http/response.h>
+#include <simple_http/http/router.h>
 
 #include "review_test_support.h"
 

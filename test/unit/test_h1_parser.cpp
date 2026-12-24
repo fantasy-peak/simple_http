@@ -5,7 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <string>
 
-#include <simple_http/engine/h1/h1_parser.h>
+#include <simple_http/engine/h1/parser.h>
 
 using namespace simple_http;
 using namespace simple_http::h1;

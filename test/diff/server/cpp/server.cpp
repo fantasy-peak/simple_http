@@ -12,7 +12,7 @@
 //   7825  mutual TLS
 
 #include <simple_http.h>
-#include <simple_http/core/content_encoding.h>
+#include <simple_http/encoding/content_encoding.h>
 
 #include <glaze/glaze.hpp>
 

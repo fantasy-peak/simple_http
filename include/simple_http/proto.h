@@ -5,11 +5,7 @@
 // and no protocol value type here needs it. Include it explicitly for the
 // SIMPLE_HTTP_HAS_GLAZE feature gate.
 
-#include "simple_http/core/accept_encoding.h"
 #include "simple_http/core/base64.h"
-#include "simple_http/core/compression.h"
-#include "simple_http/core/conditional.h"
-#include "simple_http/core/content_encoding.h"
 #include "simple_http/core/format.h"
 #include "simple_http/core/http_date.h"
 #include "simple_http/core/http_field.h"
@@ -24,6 +20,10 @@
 #include "simple_http/core/url_encoding.h"
 #include "simple_http/core/url_path.h"
 #include "simple_http/core/version.h"
+#include "simple_http/encoding/accept_encoding.h"
+#include "simple_http/encoding/compression.h"
+#include "simple_http/encoding/content_encoding.h"
+#include "simple_http/http/conditional.h"
 #include "simple_http/proto/headers.h"
-#include "simple_http/proto/websocket_deflate.h"
-#include "simple_http/proto/websocket_frame.h"
+#include "simple_http/websocket/deflate.h"
+#include "simple_http/websocket/frame.h"

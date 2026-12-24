@@ -55,14 +55,14 @@
 #include <opentelemetry/trace/span_id.h>
 #include <opentelemetry/trace/trace_id.h>
 
-#include <simple_http/client.h>
+#include <simple_http/client/client.h>
 #include <simple_http/core/logging.h>
 #include <simple_http/core/source_location.h>
 #include <simple_http/core/version.h>
 #include <simple_http/otel/otel.h>
 #include <simple_http/otel/otel_impl.h>
 #include <simple_http/otel/otel_sdk.h>
-#include <simple_http/server.h>
+#include <simple_http/server/server.h>
 
 namespace {
 

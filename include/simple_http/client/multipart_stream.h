@@ -33,12 +33,12 @@
 #include <unistd.h>
 #endif
 
-#include "simple_http/client.h"
-#include "simple_http/client_stream.h"
+#include "simple_http/client/client.h"
+#include "simple_http/client/stream.h"
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/mime.h"
-#include "simple_http/multipart.h"
+#include "simple_http/http/multipart.h"
 
 namespace simple_http {
 

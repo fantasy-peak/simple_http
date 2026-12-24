@@ -1,6 +1,6 @@
 // Static file serving test: prefix mount, index, traversal rejection, HEAD.
 
-#include <simple_http/server.h>
+#include <simple_http/server/server.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>

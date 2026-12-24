@@ -7,15 +7,15 @@
 #include <string>
 #include <utility>
 
-#include "simple_http/body.h"
-#include "simple_http/core/compression.h"
-#include "simple_http/core/content_encoding.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_status.h"
+#include "simple_http/encoding/compression.h"
+#include "simple_http/encoding/content_encoding.h"
+#include "simple_http/http/body.h"
+#include "simple_http/http/request.h"
+#include "simple_http/http/response.h"
+#include "simple_http/http/router.h"
 #include "simple_http/middleware/detail/path.h"
-#include "simple_http/request.h"
-#include "simple_http/response.h"
-#include "simple_http/router.h"
 
 namespace simple_http {
 namespace middleware {

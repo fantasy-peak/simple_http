@@ -14,10 +14,10 @@
 
 #include <boost/capy/ex/run_async.hpp>
 
-#include <simple_http/engine/h2/h2_frame.h>
-#include <simple_http/response.h>
-#include <simple_http/router.h>
-#include <simple_http/server.h>
+#include <simple_http/engine/h2/frame.h>
+#include <simple_http/http/response.h>
+#include <simple_http/http/router.h>
+#include <simple_http/server/server.h>
 
 #include "wire_test_support.h"
 

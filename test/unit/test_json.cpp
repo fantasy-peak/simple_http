@@ -8,14 +8,14 @@
 #include <string>
 #include <utility>
 
-#include <simple_http/body.h>
 #include <simple_http/core/async_types.h>
 #include <simple_http/core/http_field.h>
 #include <simple_http/core/http_status.h>
 #include <simple_http/core/mime.h>
-#include <simple_http/json.h>
-#include <simple_http/request.h>
-#include <simple_http/response.h>
+#include <simple_http/http/body.h>
+#include <simple_http/http/json.h>
+#include <simple_http/http/request.h>
+#include <simple_http/http/response.h>
 
 using namespace simple_http;
 

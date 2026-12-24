@@ -8,7 +8,7 @@
 #include <string>
 #include <string_view>
 
-#include <simple_http/proto/websocket_frame.h>
+#include <simple_http/websocket/frame.h>
 
 using namespace simple_http;
 

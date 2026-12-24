@@ -13,9 +13,9 @@
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/types.h"
-#include "simple_http/request.h"
-#include "simple_http/response.h"
-#include "simple_http/router.h"
+#include "simple_http/http/request.h"
+#include "simple_http/http/response.h"
+#include "simple_http/http/router.h"
 
 namespace simple_http {
 namespace middleware {

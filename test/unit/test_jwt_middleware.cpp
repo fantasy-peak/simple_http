@@ -25,10 +25,10 @@
 #include <simple_http/core/http_date.h>
 #include <simple_http/core/http_field.h>
 #include <simple_http/core/http_status.h>
+#include <simple_http/http/request.h>
+#include <simple_http/http/response.h>
+#include <simple_http/http/router.h>
 #include <simple_http/middleware/jwt.h>
-#include <simple_http/request.h>
-#include <simple_http/response.h>
-#include <simple_http/router.h>
 
 #include "coro_test_support.h"
 

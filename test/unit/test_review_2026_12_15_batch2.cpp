@@ -26,8 +26,8 @@
 #include <boost/corosio/ipv4_address.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
 
-#include <simple_http/client.h>
-#include <simple_http/engine/h2/hpack_decode.h>
+#include <simple_http/client/client.h>
+#include <simple_http/engine/h2/hpack_decoder.h>
 #include <simple_http/engine/h2/hpack_encoder.h>
 
 #include "review_test_support.h"

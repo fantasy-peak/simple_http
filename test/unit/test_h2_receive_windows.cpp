@@ -14,9 +14,9 @@
 #include <boost/corosio/io_context.hpp>
 
 #include <simple_http/core/limits.h>
-#include <simple_http/detail/h2_session.h>
-#include <simple_http/engine/h2/h2_frame.h>
-#include <simple_http/router.h>
+#include <simple_http/engine/h2/frame.h>
+#include <simple_http/engine/h2/session.h>
+#include <simple_http/http/router.h>
 
 #include "review_test_support.h"
 

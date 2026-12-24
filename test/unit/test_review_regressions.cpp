@@ -22,26 +22,26 @@
 
 #include <unistd.h>
 
-#include <simple_http/client.h>
+#include <simple_http/client/client.h>
 #include <simple_http/core/base64.h>
-#include <simple_http/core/content_encoding.h>
 #include <simple_http/core/url_parse.h>
-#include <simple_http/detail/h1_session.h>
-#include <simple_http/detail/h2_session.h>
-#include <simple_http/error_body.h>
-#include <simple_http/file_response.h>
+#include <simple_http/encoding/content_encoding.h>
+#include <simple_http/engine/h1/session.h>
+#include <simple_http/engine/h2/session.h>
+#include <simple_http/http/error_body.h>
+#include <simple_http/http/file_response.h>
 #include <simple_http/jwks_fetch.h>
 
 #include "coro_test_support.h"
-#include <simple_http/middleware.h>
+#include <simple_http/http/multipart.h>
+#include <simple_http/http/multipart_stream.h>
+#include <simple_http/http/request.h>
+#include <simple_http/http/response.h>
+#include <simple_http/http/router.h>
+#include <simple_http/http/upload.h>
 #include <simple_http/middleware/jwt.h>
+#include <simple_http/middleware/middleware.h>
 #include <simple_http/middleware/session.h>
-#include <simple_http/multipart.h>
-#include <simple_http/multipart_stream.h>
-#include <simple_http/request.h>
-#include <simple_http/response.h>
-#include <simple_http/router.h>
-#include <simple_http/upload.h>
 
 #include "review_test_support.h"
 

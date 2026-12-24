@@ -20,31 +20,31 @@
 
 #include <boost/corosio/delay.hpp>
 
-#include <simple_http/client.h>
-#include <simple_http/cookie_jar.h>
-#include <simple_http/core/accept_encoding.h>
+#include <simple_http/client/client.h>
+#include <simple_http/client/cookie_jar.h>
 #include <simple_http/core/base64.h>
-#include <simple_http/core/compression.h>
-#include <simple_http/core/content_encoding.h>
 #include <simple_http/core/http_date.h>
 #include <simple_http/core/http_field.h>
 #include <simple_http/core/http_status.h>
 #include <simple_http/core/ip.h>
 #include <simple_http/core/logging.h>
-#include <simple_http/error_body.h>
-#include <simple_http/file_response.h>
+#include <simple_http/encoding/accept_encoding.h>
+#include <simple_http/encoding/compression.h>
+#include <simple_http/encoding/content_encoding.h>
+#include <simple_http/http/error_body.h>
+#include <simple_http/http/file_response.h>
+#include <simple_http/http/multipart.h>
+#include <simple_http/http/multipart_stream.h>
+#include <simple_http/http/request.h>
+#include <simple_http/http/response.h>
+#include <simple_http/http/router.h>
 #include <simple_http/jwks.h>
-#include <simple_http/middleware.h>
 #include <simple_http/middleware/detail/path.h>
 #include <simple_http/middleware/jwt.h>
-#include <simple_http/multipart.h>
-#include <simple_http/multipart_stream.h>
-#include <simple_http/openapi.h>
-#include <simple_http/request.h>
-#include <simple_http/response.h>
-#include <simple_http/router.h>
-#include <simple_http/sse.h>
-#include <simple_http/sse_writer.h>
+#include <simple_http/middleware/middleware.h>
+#include <simple_http/openapi/openapi.h>
+#include <simple_http/sse/stream.h>
+#include <simple_http/sse/writer.h>
 
 #include "coro_test_support.h"
 #include "review_test_support.h"

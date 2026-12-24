@@ -10,7 +10,7 @@
 #include <string>
 #include <utility>
 
-#include <simple_http/engine/h3/h3_settings.h>
+#include <simple_http/engine/h3/settings.h>
 
 #ifdef SIMPLE_HTTP_ENABLE_HTTP3
 

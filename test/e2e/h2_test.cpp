@@ -1,6 +1,6 @@
 // h2c prior-knowledge end-to-end test: preface, HEADERS/DATA, HPACK, one-shots.
 
-#include <simple_http/server.h>
+#include <simple_http/server/server.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>

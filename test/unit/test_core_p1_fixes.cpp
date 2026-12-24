@@ -5,15 +5,15 @@
 #include <string_view>
 #include <vector>
 
-#include <simple_http/cookie_jar.h>
+#include <simple_http/client/cookie_jar.h>
 #include <simple_http/core/resolve.h>
-#include <simple_http/middleware.h>
+#include <simple_http/http/multipart_stream.h>
+#include <simple_http/http/params.h>
+#include <simple_http/http/request.h>
+#include <simple_http/http/response.h>
+#include <simple_http/http/router.h>
+#include <simple_http/middleware/middleware.h>
 #include <simple_http/middleware/path.h>
-#include <simple_http/multipart_stream.h>
-#include <simple_http/params.h>
-#include <simple_http/request.h>
-#include <simple_http/response.h>
-#include <simple_http/router.h>
 
 #include "coro_test_support.h"
 

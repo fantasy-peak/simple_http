@@ -37,12 +37,12 @@
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/http_status.h"
-#include "simple_http/core/types.h"         // constant_time_equal
-#include "simple_http/core/url_parse.h"     // parse_url
+#include "simple_http/core/types.h"     // constant_time_equal
+#include "simple_http/core/url_parse.h" // parse_url
+#include "simple_http/http/request.h"
+#include "simple_http/http/response.h"
+#include "simple_http/http/router.h"
 #include "simple_http/middleware/session.h" // random_token / detail::format_cookie
-#include "simple_http/request.h"
-#include "simple_http/response.h"
-#include "simple_http/router.h"
 
 namespace simple_http {
 

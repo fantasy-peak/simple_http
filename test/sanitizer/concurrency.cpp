@@ -15,10 +15,10 @@
 //   xmake build test_sanitizer_concurrency
 //   ./build/linux/x86_64/release/test_sanitizer_concurrency [port]
 
-#include <simple_http/client.h>
-#include <simple_http/middleware.h>
+#include <simple_http/client/client.h>
+#include <simple_http/middleware/middleware.h>
 #include <simple_http/middleware/rate_limit.h>
-#include <simple_http/server.h>
+#include <simple_http/server/server.h>
 
 #include "../support/ws_test_support.h"
 

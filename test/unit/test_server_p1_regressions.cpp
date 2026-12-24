@@ -22,9 +22,9 @@
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/ipv4_address.hpp>
 
-#include <simple_http/detail/h2_session.h>
-#include <simple_http/engine/h2/hpack_decode.h>
-#include <simple_http/server.h>
+#include <simple_http/engine/h2/hpack_decoder.h>
+#include <simple_http/engine/h2/session.h>
+#include <simple_http/server/server.h>
 
 #include <boost/capy/ex/run_async.hpp>
 

@@ -10,7 +10,7 @@
 #include <string>
 #include <string_view>
 
-#include "simple_http/proto/websocket_deflate.h"
+#include "simple_http/websocket/deflate.h"
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size) {
     if (size > (1u << 20)) {

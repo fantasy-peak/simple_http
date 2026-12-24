@@ -4,8 +4,8 @@
 #include <cstdint>
 #include <string>
 
-#include <simple_http/params.h>
-#include <simple_http/request.h>
+#include <simple_http/http/params.h>
+#include <simple_http/http/request.h>
 
 using namespace simple_http;
 

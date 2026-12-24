@@ -20,7 +20,7 @@ Headers and compile time:
 - `#include <simple_http.h>` — the full API (server, client, OpenAPI, JWT).
 - `#include <simple_http/no_glaze.h>` — server, client, routing and middleware
   without glaze.
-- `#include <simple_http/server.h>` or `client.h` — one direction only.
+- `#include <simple_http/server/server.h>` or `<simple_http/client/client.h>` — one direction only.
 - `#include <simple_http/proto.h>` — the version-agnostic model and helpers.
 
 ## Highlights
@@ -112,7 +112,7 @@ UNIX-domain listeners are opt-in via an explicit header; default builds do
 not parse the local-stream headers or implementation:
 
 ```cpp
-#include <simple_http/unix_listener.h>
+#include <simple_http/server/unix_listener.h>
 
 simple_http::UnixListenerConfig local;
 local.path = "/run/app/http.sock";   // Linux abstract socket: '@name' or start with '\0'
@@ -132,10 +132,10 @@ legacy TCP listener is synthesized.
 
 #### Hijacking (HTTP/1.x)
 
-`simple_http/hijack.h` mirrors Go's `http.Hijacker` for HTTP/1.x handlers:
+`simple_http/http/hijack.h` mirrors Go's `http.Hijacker` for HTTP/1.x handlers:
 
 ```cpp
-#include <simple_http/hijack.h>
+#include <simple_http/http/hijack.h>
 
 server.route(Method::Get, "/raw", [](Request &req, Response &res) -> capy::task<> {
     auto [ec, raw] = co_await simple_http::hijack(req, res);
@@ -337,13 +337,13 @@ the 101/200.
 
 ### Reverse proxy
 
-`simple_http/http_reverse_proxy.h` provides a streaming HTTP reverse proxy and
+`simple_http/proxy/http.h` provides a streaming HTTP reverse proxy and
 unified Upgrade handler (HTTP/1.1 and HTTP/2 frontends, including WebSocket /
 RFC 8441). Request and response bodies are forwarded incrementally with bounded
 copy buffers and end-to-end backpressure:
 
 ```cpp
-#include <simple_http/http_reverse_proxy.h>
+#include <simple_http/proxy/http.h>
 
 simple_http::proxy::ProxyConfig cfg;
 cfg.target.host = "backend.internal";
@@ -672,7 +672,7 @@ target_link_libraries(app PRIVATE simple_http::simple_http)
 `simple_http` is an `INTERFACE` target requiring C++23. Enable HTTP/3 with
 `-DSIMPLE_HTTP_ENABLE_HTTP3=ON`; ngtcp2 and nghttp3 must then be discoverable.
 Unix-domain socket listener support is a header include
-(`<simple_http/unix_listener.h>`), with no extra dependency or build option.
+(`<simple_http/server/unix_listener.h>`), with no extra dependency or build option.
 Client-side Unix dialing uses `dial_context`.
 
 ## Testing
@@ -731,7 +731,7 @@ Version `0.7.0`, pre-1.0: the API may still change. Known limitations include:
 - HTTP/3 server lacks WebSocket, request trailers, `Expect: 100-continue` and
   push; the HTTP/3 client lacks proxies, request trailers and 1xx.
 - 0-RTT has no replay protection; rejected early requests are not retried.
-- No HTTP/2 or HTTP/3 server push. Unix-domain socket listeners are opt-in via `<simple_http/unix_listener.h>`; the client dials arbitrary streams via `dial_context` (TLS and proxies above it; HTTP/3 has its own QUIC dialer), and Windows AF_UNIX is not covered by CI.
+- No HTTP/2 or HTTP/3 server push. Unix-domain socket listeners are opt-in via `<simple_http/server/unix_listener.h>`; the client dials arbitrary streams via `dial_context` (TLS and proxies above it; HTTP/3 has its own QUIC dialer), and Windows AF_UNIX is not covered by CI.
 - Hijack (`hijack.h`) is HTTP/1.x only and handler-scoped; the raw stream cannot outlive the handler (unlike Go's detached `net.Conn`). Deadlines apply to subsequent I/O rather than aborting an already-blocked operation; TLS shutdown is all-or-nothing.
 - CookieJar does not ship a public-suffix list (an optional hook is provided).
 - File helpers, uploads, multipart file parts and static-file serving use

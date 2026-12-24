@@ -16,15 +16,15 @@
 #include <boost/corosio/delay.hpp>
 
 #include <simple_http/core/async_types.h>
-#include <simple_http/core/conditional.h>
-#include <simple_http/core/content_encoding.h>
 #include <simple_http/core/http_date.h>
 #include <simple_http/core/http_field.h>
 #include <simple_http/core/http_status.h>
-#include <simple_http/middleware.h>
-#include <simple_http/request.h>
-#include <simple_http/response.h>
-#include <simple_http/router.h>
+#include <simple_http/encoding/content_encoding.h>
+#include <simple_http/http/conditional.h>
+#include <simple_http/http/request.h>
+#include <simple_http/http/response.h>
+#include <simple_http/http/router.h>
+#include <simple_http/middleware/middleware.h>
 
 using namespace simple_http;
 

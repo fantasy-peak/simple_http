@@ -18,19 +18,19 @@
 
 #include <boost/capy/io/any_stream.hpp>
 
-#include <simple_http/client_stream.h>
-#include <simple_http/detail/compressing_sink.h>
-#include <simple_http/detail/h1_session.h>
-#include <simple_http/detail/h2_session.h>
-#include <simple_http/middleware.h>
-#include <simple_http/proto/websocket_frame.h>
+#include <simple_http/client/stream.h>
+#include <simple_http/engine/h1/session.h>
+#include <simple_http/engine/h2/session.h>
+#include <simple_http/middleware/detail/compressing_sink.h>
+#include <simple_http/middleware/middleware.h>
+#include <simple_http/websocket/frame.h>
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
-#include <simple_http/detail/h3_client.h>
+#include <simple_http/engine/h3/client.h>
 #endif
 #include <simple_http/engine/h2/hpack_encoder.h>
-#include <simple_http/response.h>
-#include <simple_http/router.h>
-#include <simple_http/websocket_upgrade.h>
+#include <simple_http/http/response.h>
+#include <simple_http/http/router.h>
+#include <simple_http/websocket/upgrade.h>
 
 #include "../support/ws_test_support.h"
 #include "review_test_support.h"

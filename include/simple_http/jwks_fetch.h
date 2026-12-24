@@ -4,7 +4,7 @@
 // cap the body, and return the raw JSON. Parsing/validation lives in jwks.h;
 // callers decide when to refresh (there is no background cache).
 
-#include "simple_http/client.h"
+#include "simple_http/client/client.h"
 #include "simple_http/core/url_parse.h"
 #include <boost/corosio/io_context.hpp>
 

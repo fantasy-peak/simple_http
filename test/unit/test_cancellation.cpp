@@ -2,7 +2,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <simple_http/request.h>
+#include <simple_http/http/request.h>
 
 using namespace simple_http;
 

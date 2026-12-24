@@ -1,6 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
-#include <simple_http/sse.h>
+#include <simple_http/sse/stream.h>
 
 using simple_http::SseParser;
 

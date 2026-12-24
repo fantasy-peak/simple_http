@@ -18,7 +18,7 @@
 #include <openssl/ssl.h>
 
 #include <simple_http.h>
-#include <simple_http/detail/h3_client.h>
+#include <simple_http/engine/h3/client.h>
 
 #include "coro_test_support.h"
 #include "review_test_support.h"

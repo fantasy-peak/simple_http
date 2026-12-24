@@ -10,9 +10,9 @@
 // OTLP HTTP exporter libraries. Without it, supply a TracerProvider through
 // simple_http/otel/otel_sdk.h or use an empty otlp_endpoint.
 
+#include "simple_http/http/request.h"
 #include "simple_http/otel/otel.h"
 #include "simple_http/otel/otel_sdk.h"
-#include "simple_http/request.h"
 
 #include <algorithm>
 #include <array>

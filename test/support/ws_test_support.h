@@ -6,8 +6,8 @@
 #include <string>
 #include <utility>
 
-#include <simple_http/router.h>
-#include <simple_http/websocket_upgrade.h>
+#include <simple_http/http/router.h>
+#include <simple_http/websocket/upgrade.h>
 
 namespace simple_http::ws_test {
 

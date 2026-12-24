@@ -19,7 +19,7 @@
 #include <boost/corosio/tcp_acceptor.hpp>
 
 #include <simple_http.h>
-#include <simple_http/engine/h2/h2_frame.h>
+#include <simple_http/engine/h2/frame.h>
 
 #include "review_test_support.h"
 

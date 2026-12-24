@@ -23,9 +23,9 @@
 
 #include <simple_http/core/base64.h>
 #include <simple_http/core/http_field.h>
-#include <simple_http/detail/h1_session.h>
-#include <simple_http/multipart.h>
-#include <simple_http/multipart_stream.h>
+#include <simple_http/engine/h1/session.h>
+#include <simple_http/http/multipart.h>
+#include <simple_http/http/multipart_stream.h>
 #include <simple_http/quic/connection.h>
 #include <simple_http/quic/tls.h>
 

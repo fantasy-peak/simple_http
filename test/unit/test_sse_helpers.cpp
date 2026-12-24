@@ -9,8 +9,8 @@
 #include <system_error>
 
 #include <simple_http/core/async_types.h>
-#include <simple_http/response.h>
-#include <simple_http/sse_writer.h>
+#include <simple_http/http/response.h>
+#include <simple_http/sse/writer.h>
 
 #include "coro_test_support.h"
 

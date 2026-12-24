@@ -29,14 +29,14 @@
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
 
-#include <simple_http/client.h>
-#include <simple_http/client_stream.h>
+#include <simple_http/client/client.h>
+#include <simple_http/client/stream.h>
 #include <simple_http/core/limits.h>
-#include <simple_http/detail/h1_session.h>
-#include <simple_http/detail/h2_session.h>
+#include <simple_http/engine/h1/session.h>
 #include <simple_http/engine/h2/hpack_encoder.h>
-#include <simple_http/router.h>
-#include <simple_http/websocket_upgrade.h>
+#include <simple_http/engine/h2/session.h>
+#include <simple_http/http/router.h>
+#include <simple_http/websocket/upgrade.h>
 
 #include "review_test_support.h"
 

@@ -27,21 +27,21 @@
 #include <boost/corosio/tcp_acceptor.hpp>
 #include <boost/corosio/tcp_socket.hpp>
 
-#include <simple_http/client.h>
-#include <simple_http/detail/h1_session.h>
-#include <simple_http/detail/h2_session.h>
-#include <simple_http/detail/websocket_tunnel.h>
+#include <simple_http/client/client.h>
+#include <simple_http/engine/h1/session.h>
 #include <simple_http/engine/h2/hpack_encoder.h>
-#include <simple_http/engine/h3/h3_settings.h>
-#include <simple_http/extract.h>
+#include <simple_http/engine/h2/session.h>
+#include <simple_http/engine/h3/settings.h>
+#include <simple_http/http/extract.h>
+#include <simple_http/http/params.h>
+#include <simple_http/http/request.h>
+#include <simple_http/http/response.h>
+#include <simple_http/http/router.h>
 #include <simple_http/middleware/session.h>
-#include <simple_http/openapi.h>
-#include <simple_http/params.h>
-#include <simple_http/request.h>
-#include <simple_http/response.h>
-#include <simple_http/router.h>
-#include <simple_http/websocket.h>
-#include <simple_http/websocket_reverse_proxy_target.h>
+#include <simple_http/openapi/openapi.h>
+#include <simple_http/proxy/websocket_target.h>
+#include <simple_http/proxy/websocket_tunnel.h>
+#include <simple_http/websocket/websocket.h>
 
 #include "review_test_support.h"
 

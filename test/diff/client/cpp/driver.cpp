@@ -31,7 +31,7 @@
 #include <boost/capy/cond.hpp>
 #include <glaze/glaze.hpp>
 #include <simple_http.h>
-#include <simple_http/client_errors.h>
+#include <simple_http/client/errors.h>
 #include <simple_http/core/url_encoding.h>
 
 namespace http = simple_http;

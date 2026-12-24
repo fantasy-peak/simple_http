@@ -19,15 +19,15 @@
 #include <utility>
 #include <vector>
 
-#include <simple_http/cookie_jar.h>
+#include <simple_http/client/cookie_jar.h>
 #include <simple_http/core/http_status.h>
+#include <simple_http/http/request.h>
+#include <simple_http/http/response.h>
+#include <simple_http/http/router.h>
 #include <simple_http/middleware/csrf.h>
 #include <simple_http/middleware/etag.h>
-#include <simple_http/request.h>
-#include <simple_http/response.h>
-#include <simple_http/router.h>
-#include <simple_http/websocket_reverse_proxy.h>
-#include <simple_http/websocket_upgrade.h>
+#include <simple_http/proxy/websocket.h>
+#include <simple_http/websocket/upgrade.h>
 
 #include "review_test_support.h"
 

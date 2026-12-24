@@ -22,12 +22,12 @@
 #include <simple_http/core/logging.h>
 #include <simple_http/core/types.h>
 #include <simple_http/core/url_encoding.h>
-#include <simple_http/middleware.h>
+#include <simple_http/http/params.h>
+#include <simple_http/http/request.h>
+#include <simple_http/http/response.h>
+#include <simple_http/http/router.h>
 #include <simple_http/middleware/access_log.h>
-#include <simple_http/params.h>
-#include <simple_http/request.h>
-#include <simple_http/response.h>
-#include <simple_http/router.h>
+#include <simple_http/middleware/middleware.h>
 
 using namespace simple_http;
 

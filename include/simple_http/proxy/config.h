@@ -12,9 +12,9 @@
 #include <system_error>
 #include <vector>
 
-#include "simple_http/client_stream.h"
+#include "simple_http/client/byte_stream.h"
+#include "simple_http/client/stream.h"
 #include "simple_http/core/async_types.h"
-#include "simple_http/core/client_byte_stream.h"
 #include "simple_http/core/http_version.h"
 #include "simple_http/core/resolve.h"
 #include "simple_http/core/types.h"

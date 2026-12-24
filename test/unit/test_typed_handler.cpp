@@ -14,14 +14,14 @@
 #include <simple_http/core/async_types.h>
 #include <simple_http/core/glaze_support.h>
 #include <simple_http/core/http_status.h>
-#include <simple_http/error_body.h>
-#include <simple_http/extract.h>
-#include <simple_http/json_handler.h>
+#include <simple_http/http/error_body.h>
+#include <simple_http/http/extract.h>
+#include <simple_http/http/json_handler.h>
+#include <simple_http/http/request.h>
+#include <simple_http/http/response.h>
+#include <simple_http/http/router.h>
+#include <simple_http/http/typed_handler.h>
 #include <simple_http/middleware/recovery.h>
-#include <simple_http/request.h>
-#include <simple_http/response.h>
-#include <simple_http/router.h>
-#include <simple_http/typed_handler.h>
 
 #include "coro_test_support.h"
 

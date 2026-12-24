@@ -6,9 +6,9 @@
 #include <string>
 #include <utility>
 
-#include <simple_http/body.h>
+#include <simple_http/http/body.h>
+#include <simple_http/http/request.h>
 #include <simple_http/proto/headers.h>
-#include <simple_http/request.h>
 
 using namespace simple_http;
 

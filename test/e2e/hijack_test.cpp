@@ -1,11 +1,11 @@
 // http.Hijacker e2e: HTTP/1.1 raw takeover with buffered input replay, rejection
 // after response start, and operation_not_supported on HTTP/2.
 
-#include <simple_http/client.h>
-#include <simple_http/hijack.h>
+#include <simple_http/client/client.h>
+#include <simple_http/http/hijack.h>
 #include <simple_http/middleware/compression.h>
 #include <simple_http/middleware/etag.h>
-#include <simple_http/server.h>
+#include <simple_http/server/server.h>
 
 #include <zlib.h>
 

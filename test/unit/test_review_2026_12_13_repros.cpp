@@ -18,18 +18,18 @@
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
 
-#include <simple_http/client.h>
-#include <simple_http/detail/compressing_sink.h>
+#include <simple_http/client/client.h>
 #include <simple_http/detail/deadline_queue.h>
-#include <simple_http/detail/h1_session.h>
-#include <simple_http/detail/h2_session.h>
-#include <simple_http/engine/h2/hpack_decode.h>
+#include <simple_http/engine/h1/session.h>
+#include <simple_http/engine/h2/hpack_decoder.h>
 #include <simple_http/engine/h2/hpack_encoder.h>
-#include <simple_http/file_response.h>
+#include <simple_http/engine/h2/session.h>
+#include <simple_http/http/file_response.h>
+#include <simple_http/middleware/detail/compressing_sink.h>
 #include <simple_http/middleware/etag.h>
 #include <simple_http/middleware/session.h>
-#include <simple_http/sse.h>
-#include <simple_http/websocket_upgrade.h>
+#include <simple_http/sse/stream.h>
+#include <simple_http/websocket/upgrade.h>
 
 #include "review_test_support.h"
 

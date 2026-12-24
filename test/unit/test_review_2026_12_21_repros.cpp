@@ -17,7 +17,7 @@
 #include <boost/corosio/io_context.hpp>
 
 #include <simple_http.h>
-#include <simple_http/detail/h2_session.h>
+#include <simple_http/engine/h2/session.h>
 
 #include "review_test_support.h"
 

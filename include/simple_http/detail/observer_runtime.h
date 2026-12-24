@@ -14,8 +14,8 @@
 #include <utility>
 
 #include "simple_http/core/observer.h"
-#include "simple_http/request.h"
-#include "simple_http/response.h"
+#include "simple_http/http/request.h"
+#include "simple_http/http/response.h"
 
 namespace simple_http::detail {
 

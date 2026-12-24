@@ -8,10 +8,10 @@
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/logging.h"
+#include "simple_http/http/request.h"
+#include "simple_http/http/response.h"
+#include "simple_http/http/router.h"
 #include "simple_http/middleware/detail/chain.h"
-#include "simple_http/request.h"
-#include "simple_http/response.h"
-#include "simple_http/router.h"
 
 namespace simple_http {
 namespace middleware {

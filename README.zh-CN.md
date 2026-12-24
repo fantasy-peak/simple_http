@@ -19,7 +19,7 @@ router.get("/hello", [](Request &, Response &res) -> Task {
 
 - `#include <simple_http.h>`：完整 API（服务端、客户端、OpenAPI、JWT）。
 - `#include <simple_http/no_glaze.h>`：server + client + 路由/中间件，不拉 glaze。
-- `#include <simple_http/server.h>` / `client.h`：只用一侧时选其一。
+- `#include <simple_http/server/server.h>` / `<simple_http/client/client.h>`：只用一侧时选其一。
 - `#include <simple_http/proto.h>`：与版本无关的模型与辅助类型。
 
 ## 特性
@@ -110,7 +110,7 @@ UNIX domain socket 监听通过显式头文件启用；默认构建不会解析 
 实现：
 
 ```cpp
-#include <simple_http/unix_listener.h>
+#include <simple_http/server/unix_listener.h>
 
 simple_http::UnixListenerConfig local;
 local.path = "/run/app/http.sock";   // Linux abstract socket：'@name' 或以 '\0' 开头
@@ -129,10 +129,10 @@ HTTP/1.1、h2c、WebSocket 与 TLS；不支持经它走代理或 HTTP/3。只通
 
 #### Hijack（HTTP/1.x）
 
-`simple_http/hijack.h` 对齐 Go 的 `http.Hijacker`（仅 HTTP/1.x handler）：
+`simple_http/http/hijack.h` 对齐 Go 的 `http.Hijacker`（仅 HTTP/1.x handler）：
 
 ```cpp
-#include <simple_http/hijack.h>
+#include <simple_http/http/hijack.h>
 
 server.route(Method::Get, "/raw", [](Request &req, Response &res) -> capy::task<> {
     auto [ec, raw] = co_await simple_http::hijack(req, res);
@@ -315,12 +315,12 @@ group 中间件；中间件可以用普通响应短路拒绝，未短路才写 1
 
 ### 反向代理
 
-`simple_http/http_reverse_proxy.h` 提供流式 HTTP 反向代理与统一 Upgrade 处理器
+`simple_http/proxy/http.h` 提供流式 HTTP 反向代理与统一 Upgrade 处理器
 （HTTP/1.1 与 HTTP/2 前端，包括 WebSocket / RFC 8441）。请求体与响应体增量转发，
 内存有界且具备端到端反压：
 
 ```cpp
-#include <simple_http/http_reverse_proxy.h>
+#include <simple_http/proxy/http.h>
 
 simple_http::proxy::ProxyConfig cfg;
 cfg.target.host = "backend.internal";
@@ -628,7 +628,7 @@ target_link_libraries(app PRIVATE simple_http::simple_http)
 
 `simple_http` 是要求 C++23 的 `INTERFACE` 目标。HTTP/3 需要
 `-DSIMPLE_HTTP_ENABLE_HTTP3=ON`，并提供 ngtcp2/nghttp3。UNIX domain socket
-服务端监听通过显式包含 `<simple_http/unix_listener.h>` 启用（无需额外依赖或构建
+服务端监听通过显式包含 `<simple_http/server/unix_listener.h>` 启用（无需额外依赖或构建
 选项）；客户端经 `dial_context` 拨号。
 
 ## 测试
@@ -684,7 +684,7 @@ test/run.sh unit '[h2]'
 - HTTP/3 服务端不支持 WebSocket、请求 trailers、`Expect: 100-continue` 与
   push；HTTP/3 客户端不支持代理、请求 trailers 与 1xx。
 - 0-RTT 无重放保护；被拒绝的早期请求不会自动重试。
-- 没有 HTTP/2 / HTTP/3 server push。UNIX domain socket 服务端监听通过 `<simple_http/unix_listener.h>` 可选启用；客户端通过 `dial_context` 拨任意流（TLS 与代理在其上层，HTTP/3 使用独立 QUIC 拨号），Windows AF_UNIX 未纳入 CI。
+- 没有 HTTP/2 / HTTP/3 server push。UNIX domain socket 服务端监听通过 `<simple_http/server/unix_listener.h>` 可选启用；客户端通过 `dial_context` 拨任意流（TLS 与代理在其上层，HTTP/3 使用独立 QUIC 拨号），Windows AF_UNIX 未纳入 CI。
 - Hijack（`hijack.h`）仅支持 HTTP/1.x 且是 handler 作用域：原始流不能越过 handler 返回（不同于 Go 可脱离 handler 的 `net.Conn`）。deadline 约束后续 I/O，不中止已阻塞操作；TLS shutdown 仅支持双向。
 - `CookieJar` 不内置公共后缀列表（提供可选钩子）。
 - 文件 helper、上传、multipart 文件部分与静态文件服务通过 corosio 异步文件

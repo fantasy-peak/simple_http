@@ -4,7 +4,7 @@
 // client can observe both ends of the exchange. QUIC 0-RTT is enabled
 // explicitly; this fixture is the C++ side of the Go/C++ cross-checks.
 
-#include <simple_http/server.h>
+#include <simple_http/server/server.h>
 
 #include <chrono>
 #include <csignal>

@@ -12,12 +12,12 @@
 #include <utility>
 #include <vector>
 
-#include <simple_http/body.h>
 #include <simple_http/core/async_types.h>
 #include <simple_http/core/http_method.h>
-#include <simple_http/multipart.h>
-#include <simple_http/multipart_stream.h>
-#include <simple_http/params.h>
+#include <simple_http/http/body.h>
+#include <simple_http/http/multipart.h>
+#include <simple_http/http/multipart_stream.h>
+#include <simple_http/http/params.h>
 
 #include "coro_test_support.h"
 

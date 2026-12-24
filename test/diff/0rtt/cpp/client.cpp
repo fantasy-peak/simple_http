@@ -7,7 +7,7 @@
 // sleeps, so the second request's early data is refused and the client must
 // report ClientErrc::zero_rtt_rejected.
 
-#include <simple_http/client.h>
+#include <simple_http/client/client.h>
 
 #include <chrono>
 #include <cstdio>

@@ -27,14 +27,14 @@
 #include <boost/corosio/ipv4_address.hpp>
 #include <boost/corosio/tcp_socket.hpp>
 
-#include "simple_http/client.h"
-#include "simple_http/detail/websocket_tunnel.h"
-#include "simple_http/engine/h2/h2_frame.h"
-#include "simple_http/engine/h2/hpack_decode.h"
-#include "simple_http/server.h"
-#include "simple_http/unix_listener.h"
-#include "simple_http/upload.h"
-#include "simple_http/websocket_upgrade.h"
+#include "simple_http/client/client.h"
+#include "simple_http/engine/h2/frame.h"
+#include "simple_http/engine/h2/hpack_decoder.h"
+#include "simple_http/http/upload.h"
+#include "simple_http/proxy/websocket_tunnel.h"
+#include "simple_http/server/server.h"
+#include "simple_http/server/unix_listener.h"
+#include "simple_http/websocket/upgrade.h"
 
 #include "coro_test_support.h"
 #include "review_test_support.h"

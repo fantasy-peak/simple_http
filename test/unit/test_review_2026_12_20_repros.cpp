@@ -16,21 +16,21 @@
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
 
-#include <simple_http/cookie_jar.h>
+#include <simple_http/client/cookie_jar.h>
 #include <simple_http/core/limits.h>
 #include <simple_http/core/mime.h>
 #include <simple_http/core/url_path.h>
-#include <simple_http/detail/chunked_line.h>
-#include <simple_http/detail/h1_session.h>
-#include <simple_http/detail/h2_session.h>
-#include <simple_http/engine/h2/h2_frame.h>
+#include <simple_http/engine/h1/chunked_line.h>
+#include <simple_http/engine/h1/session.h>
+#include <simple_http/engine/h2/frame.h>
+#include <simple_http/engine/h2/session.h>
+#include <simple_http/http/request.h>
+#include <simple_http/http/response.h>
+#include <simple_http/http/router.h>
 #include <simple_http/middleware/csrf.h>
 #include <simple_http/middleware/path.h>
 #include <simple_http/middleware/timeout.h>
-#include <simple_http/proto/websocket_deflate.h>
-#include <simple_http/request.h>
-#include <simple_http/response.h>
-#include <simple_http/router.h>
+#include <simple_http/websocket/deflate.h>
 
 #include "review_test_support.h"
 

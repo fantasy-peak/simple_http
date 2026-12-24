@@ -20,13 +20,13 @@
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/ipv4_address.hpp>
 
-#include <simple_http/client.h>
+#include <simple_http/client/client.h>
 #include <simple_http/core/observer.h>
-#include <simple_http/detail/h1_session.h>
-#include <simple_http/detail/h2_session.h>
-#include <simple_http/server.h>
-#include <simple_http/websocket.h>
-#include <simple_http/websocket_upgrade.h>
+#include <simple_http/engine/h1/session.h>
+#include <simple_http/engine/h2/session.h>
+#include <simple_http/server/server.h>
+#include <simple_http/websocket/upgrade.h>
+#include <simple_http/websocket/websocket.h>
 
 #include "review_test_support.h"
 

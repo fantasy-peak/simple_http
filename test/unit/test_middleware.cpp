@@ -16,11 +16,11 @@
 #include <simple_http/core/http_field.h>
 #include <simple_http/core/http_status.h>
 #include <simple_http/core/logging.h>
-#include <simple_http/middleware.h>
+#include <simple_http/http/request.h>
+#include <simple_http/http/response.h>
+#include <simple_http/http/router.h>
 #include <simple_http/middleware/access_log.h>
-#include <simple_http/request.h>
-#include <simple_http/response.h>
-#include <simple_http/router.h>
+#include <simple_http/middleware/middleware.h>
 
 #include "coro_test_support.h"
 

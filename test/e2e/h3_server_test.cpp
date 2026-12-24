@@ -5,7 +5,7 @@
 // is the oracle: PASS is printed only when both exchanges completed over a real
 // HTTP/3 connection.
 
-#include <simple_http/server.h>
+#include <simple_http/server/server.h>
 
 #include <cstdio>
 #include <cstdlib>

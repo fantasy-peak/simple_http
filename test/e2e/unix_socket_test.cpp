@@ -1,11 +1,11 @@
 // Unix-domain socket server/client e2e. Listener support is opt-in via
-// simple_http/unix_listener.h; the client dials through dial_context.
+// simple_http/server/unix_listener.h; the client dials through dial_context.
 
-#include <simple_http/client.h>
-#include <simple_http/hijack.h>
-#include <simple_http/server.h>
-#include <simple_http/unix_listener.h>
-#include <simple_http/websocket_upgrade.h>
+#include <simple_http/client/client.h>
+#include <simple_http/http/hijack.h>
+#include <simple_http/server/server.h>
+#include <simple_http/server/unix_listener.h>
+#include <simple_http/websocket/upgrade.h>
 
 #include <boost/corosio/local_endpoint.hpp>
 #include <boost/corosio/local_stream_socket.hpp>

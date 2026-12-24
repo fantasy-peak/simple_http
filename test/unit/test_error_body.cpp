@@ -2,7 +2,7 @@
 #include <glaze/glaze.hpp>
 
 #include <simple_http/core/http_status.h>
-#include <simple_http/error_body.h>
+#include <simple_http/http/error_body.h>
 
 namespace {
 
