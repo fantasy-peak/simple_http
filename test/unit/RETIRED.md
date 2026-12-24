@@ -5,7 +5,7 @@ reason; they are kept in `test/unit.retired/` and are not built. Adapted
 files preserve the original assertions; where a helper changed shape, the
 mapping is noted next to the file.
 
-Current suite: 926 TEST_CASEs / 61,394 assertions.
+Current suite: 945 TEST_CASEs / 61,505 assertions.
 
 ## Retired by file
 

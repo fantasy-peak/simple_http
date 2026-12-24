@@ -14,6 +14,8 @@
 
 #include "simple_http/client/byte_stream.h"
 #include "simple_http/core/async_types.h"
+#include "simple_http/core/cancel_token.h"
+#include "simple_http/core/deadline.h"
 #include "simple_http/core/http_version.h"
 #include "simple_http/core/limits.h"
 #include "simple_http/core/observer.h"
@@ -175,6 +177,10 @@ struct RequestOptions {
     std::string method_token;
     // Explicit request-scoped context for observers (never thread-local).
     std::shared_ptr<void> user_context;
+    // Explicit cancellation token and absolute deadline for this request.
+    // Combined with the awaiting coroutine's stop token.
+    CancelToken cancel_token;
+    Deadline deadline;
 };
 
 } // namespace simple_http

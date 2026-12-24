@@ -19,9 +19,8 @@
 namespace simple_http {
 
 // Go's ResponseController deadline: nullopt disables the deadline. A past
-// value fails the corresponding operation immediately. One canonical alias,
-// shared with the protocol engines.
-using detail::Deadline;
+// value fails the corresponding operation immediately. Deadline comes from
+// core/deadline.h (included via detail/deadline.h).
 
 class UpgradeCapability;
 

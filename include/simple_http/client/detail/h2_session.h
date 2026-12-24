@@ -83,6 +83,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
     }
 
     [[nodiscard]] bool usable() const noexcept { return m_started && !m_closed && !m_goaway; }
+    [[nodiscard]] bool idle() const noexcept { return m_streams.empty() && m_active == 0; }
     [[nodiscard]] bool peer_enable_connect_protocol() const noexcept { return m_peer_enable_connect_protocol; }
 
     [[nodiscard]] bool idle_expired(std::chrono::milliseconds timeout) const noexcept {
@@ -1724,7 +1725,9 @@ class H2SessionStreamTransport final : public StreamingTransport,
     capy::task<Error> start(corosio::io_context &context) {
         auto self = shared_from_this();
         m_request_deadline =
-            m_options.request_timeout.count() > 0 ? deadline_after(m_options.request_timeout) : Deadline{};
+            m_options.deadline.has_value()
+                ? m_options.deadline
+                : (m_options.request_timeout.count() > 0 ? deadline_after(m_options.request_timeout) : Deadline{});
         auto [ec, state] = co_await m_session->open_stream_exchange(
             m_method, std::move(m_path_query), m_options.headers, m_request_deadline, m_end_stream, m_observation,
             m_options.method_token, m_options.request_content_length, m_options.connect_protocol, m_options.te_trailers,

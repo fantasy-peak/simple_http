@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "simple_http/core/async_types.h"
+#include "simple_http/core/cancel.h"
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/http_version.h"
 #include "simple_http/proto/headers.h"
@@ -61,6 +62,7 @@ struct ServerExchangeResult {
     Error read_error;
     Error write_error;
     bool cancelled = false;
+    CancelReason cancel_reason = CancelReason::None;
     std::string_view route_pattern;
     std::chrono::steady_clock::time_point finished;
 };
@@ -103,6 +105,7 @@ struct ClientExchangeResult {
     bool headers_received = false;
     bool response_eof = false;
     bool cancelled = false;
+    CancelReason cancel_reason = CancelReason::None;
     bool upgraded = false;
     std::uint64_t request_body_bytes = 0;
     std::uint64_t response_body_bytes = 0;

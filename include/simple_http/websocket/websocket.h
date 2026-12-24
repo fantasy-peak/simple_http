@@ -16,15 +16,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
 
 #include "simple_http/core/async_types.h"
+#include "simple_http/core/cancel_token.h"
+#include "simple_http/core/deadline.h"
 #include "simple_http/detail/deadline.h"
+#include "simple_http/detail/stream_cancel.h"
 #include "simple_http/websocket/deflate.h"
 #include "simple_http/websocket/frame.h"
 
@@ -66,6 +71,10 @@ struct WebSocketOptions {
     std::chrono::milliseconds handshake_timeout{45000};
     // Explicit request-scoped context for observers.
     std::shared_ptr<void> user_context;
+    // Explicit cancellation token bound to the handshake and the returned
+    // WebSocket; absolute deadline caps reads/writes on the returned WebSocket.
+    CancelToken cancel_token;
+    Deadline deadline;
 };
 
 struct WebSocketMessage {
@@ -77,11 +86,12 @@ class WebSocket {
   public:
     // `stream` must outlive this object (any_stream is a non-owning wrapper).
     explicit WebSocket(capy::any_stream stream, WebSocketOptions options = {}, std::string initial = {},
-                       std::string subprotocol = {})
+                       std::string subprotocol = {}, std::function<void()> cancel_transport = {})
         : m_stream(std::move(stream)),
           m_parser(options.max_message_bytes != 0 ? options.max_message_bytes : websocket_default_max_message_bytes,
                    options.expect_masked, options.deflate.enabled),
-          m_options(std::move(options)), m_subprotocol(std::move(subprotocol)) {
+          m_options(std::move(options)), m_subprotocol(std::move(subprotocol)),
+          m_cancel_transport(std::move(cancel_transport)) {
         if (m_options.max_message_bytes == 0) {
             m_options.max_message_bytes = websocket_default_max_message_bytes;
         }
@@ -99,6 +109,8 @@ class WebSocket {
             m_parser.append(initial);
         }
     }
+
+    ~WebSocket() { m_cancel_binding.clear(); }
 
     WebSocket(const WebSocket &) = delete;
     WebSocket &operator=(const WebSocket &) = delete;
@@ -177,7 +189,8 @@ class WebSocket {
                     }
                 }
                 std::array<char, websocket_read_buffer_size> buffer{};
-                auto [ec, n] = co_await read_some(capy::mutable_buffer(buffer.data(), buffer.size()), timeout);
+                auto [ec, n] =
+                    co_await read_some(capy::mutable_buffer(buffer.data(), buffer.size()), effective_deadline(timeout));
                 if (ec) {
                     if (ec != make_error_code(std::errc::timed_out)) {
                         m_pending_error = ec;
@@ -358,6 +371,25 @@ class WebSocket {
         co_return co_await write_message_view(WebSocketOpcode::Binary, message, timeout);
     }
 
+    // Cancel immediately without sending a Close frame: wakes a parked
+    // read/write through the transport cancel hook and makes subsequent reads
+    // return operation_canceled. Idempotent; distinct from graceful close().
+    void cancel() noexcept {
+        m_close_sent = true;
+        m_closed = true;
+        m_pending_error = make_error_code(std::errc::operation_canceled);
+        if (m_cancel_transport) {
+            auto cancel = std::move(m_cancel_transport);
+            m_cancel_transport = {};
+            cancel();
+        }
+    }
+
+    // Bind a CancelToken to cancel() for the lifetime of this WebSocket.
+    void bind_cancel_token(const CancelToken &token, corosio::io_context &io) {
+        m_cancel_binding.bind(token, io, [this] { cancel(); });
+    }
+
     capy::task<Error> close(std::uint16_t code = websocket_close::normal, std::string_view reason = {}) {
         if (m_close_sent) {
             m_closed = true;
@@ -377,12 +409,19 @@ class WebSocket {
     }
 
   private:
-    capy::task<std::tuple<Error, std::size_t>> read_some(capy::mutable_buffer buffer,
-                                                         std::chrono::milliseconds timeout) {
-        if (timeout.count() <= 0) {
+    [[nodiscard]] detail::Deadline effective_deadline(std::chrono::milliseconds timeout) const noexcept {
+        const detail::Deadline budget = timeout.count() > 0 ? detail::deadline_after(timeout) : detail::Deadline{};
+        return detail::earliest(budget, m_options.deadline);
+    }
+
+    capy::task<std::tuple<Error, std::size_t>> read_some(capy::mutable_buffer buffer, detail::Deadline deadline) {
+        if (!deadline.has_value()) {
             co_return co_await m_stream.read_some(buffer);
         }
-        auto [ec, n] = co_await corosio::timeout(m_stream.read_some(buffer), timeout);
+        if (detail::expired(deadline)) {
+            co_return std::tuple<Error, std::size_t>{make_error_code(std::errc::timed_out), 0};
+        }
+        auto [ec, n] = co_await corosio::timeout(m_stream.read_some(buffer), *deadline);
         if (ec == capy::cond::timeout) {
             co_return std::tuple<Error, std::size_t>{make_error_code(std::errc::timed_out), 0};
         }
@@ -523,7 +562,7 @@ class WebSocket {
 
     capy::task<Error> write_frame_locked(WebSocketOpcode opcode, std::string_view payload, bool rsv1,
                                          std::chrono::milliseconds timeout) {
-        const detail::Deadline deadline = detail::deadline_after(timeout);
+        const detail::Deadline deadline = effective_deadline(timeout);
         std::string frame;
         frame.reserve(14 + payload.size());
         std::array<char, 10> header{};
@@ -608,7 +647,7 @@ class WebSocket {
     // write. The caller holds the write lock, so no other frame can interleave.
     capy::task<Error> write_frame_buffers(std::string_view header, std::string_view payload,
                                           std::chrono::milliseconds timeout) {
-        const detail::Deadline deadline = detail::deadline_after(timeout);
+        const detail::Deadline deadline = effective_deadline(timeout);
         std::size_t header_sent = 0;
         std::size_t payload_sent = 0;
         while (header_sent < header.size() || payload_sent < payload.size()) {
@@ -686,6 +725,8 @@ class WebSocket {
     bool m_close_sent = false;
     bool m_closed = false;
     std::optional<Error> m_pending_error;
+    std::function<void()> m_cancel_transport;
+    detail::StreamCancelBinding m_cancel_binding;
 };
 
 } // namespace simple_http

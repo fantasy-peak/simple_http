@@ -6,9 +6,11 @@
 #include <chrono>
 #include <optional>
 
+#include "simple_http/core/deadline.h"
+
 namespace simple_http::detail {
 
-using Deadline = std::optional<std::chrono::steady_clock::time_point>;
+using Deadline = simple_http::Deadline;
 
 inline Deadline deadline_from(std::chrono::steady_clock::time_point start, std::chrono::milliseconds budget) noexcept {
     if (budget.count() <= 0) {

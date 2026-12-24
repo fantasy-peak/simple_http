@@ -595,6 +595,25 @@ inline Error websocket_response_subprotocol(const Headers &offer, const Headers 
     return Error{};
 }
 
+// Keeps a cancellable concrete stream alive across capy::any_stream type
+// erasure so WebSocket::cancel() can wake a parked frame read/write.
+template <typename Stream> class SharedWebSocketStream {
+  public:
+    explicit SharedWebSocketStream(std::shared_ptr<Stream> stream) : m_stream(std::move(stream)) {}
+
+    template <typename Buffers>
+    auto read_some(Buffers buffers) -> decltype(std::declval<Stream &>().read_some(std::move(buffers))) {
+        return m_stream->read_some(std::move(buffers));
+    }
+    template <typename Buffers>
+    auto write_some(Buffers buffers) -> decltype(std::declval<Stream &>().write_some(std::move(buffers))) {
+        return m_stream->write_some(std::move(buffers));
+    }
+
+  private:
+    std::shared_ptr<Stream> m_stream;
+};
+
 template <ByteStream Stream>
 capy::task<Result<std::unique_ptr<WebSocket>>>
 websocket_handshake(Stream stream, const ParsedUrl &url, WebSocketOptions options, Headers headers,
@@ -724,16 +743,20 @@ websocket_handshake(Stream stream, const ParsedUrl &url, WebSocketOptions option
     std::string initial(parser.remainder());
     options.expect_masked = false;
     options.mask_frames = true;
-    auto owned = [&] {
-        if constexpr (std::same_as<std::decay_t<Stream>, ClientByteStream>) {
-            return std::move(stream).into_any();
+    std::function<void()> cancel_transport;
+    auto owned = [&]() -> capy::any_stream {
+        using S = std::decay_t<Stream>;
+        if constexpr (requires(S &stream_ref) { stream_ref.cancel(); }) {
+            auto shared = std::make_shared<S>(std::move(stream));
+            cancel_transport = [shared]() noexcept { shared->cancel(); };
+            return capy::any_stream(SharedWebSocketStream<S>{std::move(shared)});
         } else {
             return capy::any_stream(std::move(stream));
         }
     }();
     co_return Result<std::unique_ptr<WebSocket>>{
-        Error{},
-        std::make_unique<WebSocket>(std::move(owned), options, std::move(initial), std::move(selected_protocol))};
+        Error{}, std::make_unique<WebSocket>(std::move(owned), options, std::move(initial),
+                                             std::move(selected_protocol), std::move(cancel_transport))};
 }
 
 template <ByteStream Stream>
@@ -782,7 +805,11 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
     // One absolute budget covers the head and body, like http.Client.Timeout.
     // Start it before the request write so a peer that stops reading cannot
     // park the handshake (the timer only covers the read side).
-    const detail::Deadline request_deadline = detail::deadline_after(options.request_timeout);
+    const detail::Deadline request_deadline =
+        options.deadline.has_value()
+            ? options.deadline
+            : (options.request_timeout.count() > 0 ? detail::deadline_after(options.request_timeout)
+                                                   : detail::Deadline{});
     if (request_deadline.has_value()) {
         if (remaining_budget(request_deadline).count() <= 0) {
             co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::timed_out), nullptr};
@@ -884,9 +911,9 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
     const bool connection_keep_alive = header_has_token(head.headers, field::connection, "keep-alive");
     const bool response_keep_alive = head.version == Version::Http11 ? !connection_close : connection_keep_alive;
     co_return Result<std::unique_ptr<SseStream>>{
-        Error{},
-        std::make_unique<SseStream>(std::move(owned), mode, length, head.status, std::move(headers), std::move(initial),
-                                    body_budget, std::move(lease), response_keep_alive, std::move(observation))};
+        Error{}, std::make_unique<SseStream>(std::move(owned), mode, length, head.status, std::move(headers),
+                                             std::move(initial), body_budget, std::move(lease), response_keep_alive,
+                                             std::move(observation), request_deadline)};
 }
 
 // Set-Cookie field name (the first "name=value" pair), or empty when malformed.

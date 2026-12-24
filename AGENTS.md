@@ -131,13 +131,14 @@ include/
       h2/                           frame.h hpack_decoder.h hpack_encoder.h hpack_huffman.h hpack_static_table.h session.h
       h3/                           engine.h client.h callbacks.h settings.h stream.h
     quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（宏门控）
-    core/                           协议无关基础设施（types/async_types/limits/http_*/url_*/ip/logging/observer.h 等）
-    detail/                         跨协议内部 helper（async_queue/deadline/deadline_queue/stream_util/observer_runtime）
+    core/                           协议无关基础设施（types/async_types/cancel/cancel_token/deadline/limits/http_*/url_*/ip/logging/observer.h 等）
+    detail/                         跨协议内部 helper（async_queue/deadline/deadline_queue/stream_util/observer_runtime/
+                                      linked_stop/stop_cancel/stream_cancel/run_with_cancel）
     proto/                          协议值类型（headers.h）
     jwks.h  jwks_fetch.h
 test/
   support/ws_test_support.h         测试用 router.ws 兼容包装
-  unit/                             Catch2 单测（926 个 TEST_CASE，61,394 条断言）
+  unit/                             Catch2 单测（945 个 TEST_CASE，61,505 条断言）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/proxy_matrix/proxy_stream/…）
   manual/                           手工联网冒烟（真实站点客户端测试，不在 CI）
@@ -290,10 +291,15 @@ Server server{cfg};
 server.router().get("/hello", handler);
 server.router().use(middleware);
 if (auto ec = server.start()) { /* ... */ }
-server.stop();
+if (auto ec = server.shutdown(std::chrono::milliseconds{5000})) { /* timed_out */ }
+server.close();  // immediate force close; also called by destructor/stop fallback
 ```
 
 - `Server::start()` 自己启动 worker 线程；没有 `run()`/`join()`。
+- 关闭语义：`shutdown(grace)` 对齐 Go `Server.Shutdown(ctx)`——停止 accept、等待在途
+  请求，超时返回 `timed_out`；`close()` 对齐 `Server.Close()` 立即停止；`stop()` 仍按
+  `ServerConfig::shutdown_grace` 调用优雅关闭并忽略返回值。handler 线程内同步调用会
+  延后执行并返回 `operation_not_permitted`。
 - 观测：`port()`、`quic_port()`、`active_connections()`、`active_requests()`。
 - 可选交换观测：`cfg.observer` / `TcpListenerConfig::observer` / `server.observer(...)`
   （`std::shared_ptr<ServerObserver>`，无 OTel 依赖）；listener 非空时覆盖 `cfg.observer`，
@@ -449,17 +455,43 @@ server.router().route(Method::Post, "/users/{id}",
 ```cpp
 req.method(); method_token(); version(); target(); path(); query();
 req.header("host"); headers(); trailers(); cookie("sid"); peer_address();
-req.path_param("id"); path_params(); body(); io_context(); stop_token();
-req.cancel(); req.cancelled(); is_websocket(); used_zero_rtt(); app_state<T>();
+req.path_param("id"); path_params(); body(); io_context();
+req.cancel_token(); req.cancel(); req.cancel(reason); req.abort(); req.cancelled();
+req.cancel_reason(); req.deadline(); req.is_websocket(); used_zero_rtt(); app_state<T>();
 req.matched_route(); user_context(); set_user_context(...)
 req.set_target(...); req.set_path(...); req.set_peer(...);
 ```
 
 - `Body::read()` → `Result<ReadResult>`；`read_all()` → `Result<std::string>`。
   `ReadResult{data, eof}` 区分 EOF 与空 chunk。
-- 取消：`Request::cancel()` 是幂等的，只能在请求所属 executor 上调用；它在
-  当前线程同步设置 stop token 并内联执行会话的 transport cancel action，跨线程
-  取消需先投递到该 executor。`stop_token()` 用于绑定内层操作。
+- `CancelToken`（`core/cancel_token.h`）是 Rust 风格显式取消令牌：`root()`、`clone()`、
+  `child()`、`valid()`/`cancelled()`、`cause()`、`stop_token()`、`cancel(reason)`、
+  `drop_guard(reason)`；父子取消传播、复制共享状态、首个非 `None` cause 胜出。
+  它不包含 values、deadline、timer、transport 或 owner executor。deadline 是独立值
+  （`Deadline`，`core/deadline.h`），由 timeout middleware 或客户端操作作用域执行。
+  单线程 executor 是库前提：**调用方保证所有 send/receive/cancel 都在对象所属 executor 上执行**；
+  不内置线程池、定时线程或跨线程直接 cancel。
+- 取消分两层：
+  - handler token：`req.cancel_token()` / `req.cancelled()` / `req.cancel_reason()` /
+    `req.deadline()`，供 handler、中间件、outbound client 与代理使用；
+  - transport token：`req.transport_stop_token()` / `transport_cancelled()` /
+    `transport_cancel_reason()`，供 H1/H2/H3 sink 与 body pump 观察连接级中止。
+  `Request::cancel(reason)` / `abort()` 同时中止 transport、取消 root/当前 handler token 并内联执行
+  会话的 transport cancel action（幂等、首个原因保留，只能在请求所属 executor 上调用）；
+  `finish_handler_context()` 只以 `HandlerDone` 取消 handler token，不中止 transport，也不把
+  正常 exchange 记为取消。中间件可用 `set_cancel_token()` / `set_deadline()` 为内层链安装
+  子 token/deadline，并在返回时恢复原值。
+- 框架触发：handler 返回后会话调用 `finish_handler_context()`（后台任务看到 `HandlerDone`，
+  观察者 result.cancelled 仍为 false）；H2 peer RST 为 `PeerReset`、会话 teardown 按 stop 状态
+  为 `ServerShutdown`/`ClientDisconnected`；H3 peer reset/connection close 会取消 active Request
+  （server stop 时区分 `ServerShutdown`）；handler 主动 `cancel()/abort()` 为 `HandlerAbort`。
+  H1 在 handler 返回后先解除 body pump 与 transport token 的绑定，再做 drain；H1 server stop
+  token 映射到 `Request::cancel(ServerShutdown)`，H1 请求体读/响应写遇到 peer 断开错误映射为
+  `ClientDisconnected`。
+- `middleware::timeout()` 用 `req.cancel_token().child()` 为内层链创建子 token，并设置
+  `deadline = min(现有 deadline, now + budget)`；用 `corosio::timeout` 等待并退出挂起链，
+  到期以 `RequestTimeout` 取消子 token（transport token 不变），未开始响应写 504、已开始响应
+  `close_after()`；RAII 在返回时恢复原 token/deadline，timer 随 timeout wrapper 清理。
 
 ```cpp
 res.status(200).content_type("text/plain");
@@ -509,7 +541,9 @@ server.router().route({Method::Get, Method::Connect}, "/chat",
   文本增量 UTF-8 校验、Close 处理。同一 `WebSocket` 上并发 `read()` 不受支持。
 - `write_text` / `write_binary` 按值收 payload；`write_binary_view` 借用 payload
   （调用方保证活到 task 完成），服务端无 mask/无压缩时用 header+payload 的
-  scatter-gather 写，不拷贝 payload；`close(code, reason)`。
+  scatter-gather 写，不拷贝 payload；`close(code, reason)` 发送 Close 帧优雅关闭，
+  `abort()` 立即取消底层 transport（不发 Close 帧、唤醒阻塞读写、后续读返回
+  `operation_canceled`、幂等）。
 - `WebSocketOptions::read_timeout` / `write_timeout`（默认均为 30s，<= 0 禁用）
   分别独立约束读/写，两者不回退。服务端分别从
   `H1Limits/H2Limits::websocket_read_timeout` / `websocket_write_timeout`
@@ -605,7 +639,7 @@ cfg.dial_context = [&ioc](std::string_view, std::string_view)
   请求在会话上并发开流。`Client` 绑定单个 executor，池与会话不做线程同步。
 - `RequestBuilder`：`header`、`content_type`、`basic_auth`、`bearer_auth`、
   `body`、`max_body_bytes`、`max_redirects`、`timeout`、`version`、`allow_zero_rtt`、
-  `user_context`、`send`。
+  `user_context`、`cancel_token(CancelToken)`、`deadline(Deadline)`、`send`。
 - `send()` 返回 `Result<ClientResponse>`；自动跟随重定向、Cookie、状态码重试、
   自动解压（默认只 gzip）。没有 `.json(...)`。响应头已解析、body 读取失败时
   `ec` 与 `ClientResponse` 同时返回（`status`/`headers` 有效，`body` 可能不完整，
@@ -654,7 +688,21 @@ cfg.dial_context = [&ioc](std::string_view, std::string_view)
 - `open_stream` 在自动注入 `Accept-Encoding` 时会增量解压 gzip/br 并从响应头
   剥离 `content-encoding`/`content-length`；调用方自己设置 `Accept-Encoding`
   时按原始字节返回。
-- 取消：请求绑定调用方的 `std::stop_token`；被中止的连接不复用。
+- 取消：客户端公开模型是显式 `CancelToken` + `Deadline`。`RequestBuilder::cancel_token(token)`
+  / `.deadline(deadline)` 与 `RequestOptions` / `StreamOptions` / `SseOptions` /
+  `WebSocketOptions` 的 `cancel_token` / `deadline` 字段提供取消与绝对 deadline；内部由等待
+  协程 token 与 option token 经 `LinkedStopSource` 合并，`detail/run_with_cancel.h` 统一包装
+  `send` / `open_*`。外部取消返回 `std::errc::operation_canceled`，deadline 到期返回
+  `std::errc::timed_out`（不是 `RequestTimeout`）；被中止的连接不复用。流 options 的
+  `deadline` 早于配置的 `request_timeout`/`response_header_timeout` 时作为本次操作预算，并
+  继续约束返回的流对象（H1/H2 流式、SSE、WebSocket 帧读写）。流对象统一用
+  `detail::StreamCancelBinding` 把 `CancelToken` 绑定到 cancel 回调（投递回所属 io_context），
+  公开接口为 `ClientStream::cancel()`、`SseStream::cancel()`、`WebSocket::cancel()`；
+  `WebSocket::close()` 保持优雅关闭。handler 内发起下游调用时把 `req.cancel_token()` 与
+  `req.deadline()` 传给 options 即可级联服务端请求；析构只做 RAII 清理，不承诺任意协程 drop
+  即取消安全。`Client::close_idle_connections()` 对齐 Go `Transport.CloseIdleConnections`，
+  只关闭空闲 H1/流式连接与空闲 H2 session；`Client::shutdown()` 关闭池化连接/持久 session
+  并唤醒等待者（不接管用户持有的活跃 H1/流对象，需调用方自行 cancel/close/析构）。
 - 重定向：`Referer` 按 net/http `refererForURL`（显式值逐跳保留，https→http 只抑制
   自动推导值）；
   `Authorization`/`Cookie`/`Proxy-Authorization` 按 Go 的 host/子域规则转发
@@ -688,7 +736,9 @@ struct ClientObserver {
 
 - `ServerExchangeInfo`：method/token/version/scheme/authority/path/query/target/
   peer/request_headers/route_pattern/user_context/started；finish 结果含 status、
-  started/upgraded/cancelled、body bytes、read/write error、route_pattern。
+  started/upgraded/cancelled/cancel_reason、body bytes、read/write error、route_pattern。
+  `cancel_reason` 为 `core/cancel.h` 的 `CancelReason`；`HandlerDone` 属于正常作用域结束，
+  `cancelled` 为 false。
 - `ClientExchangeInfo`：method/token/scheme/authority/path_query/version/via_proxy/
   reused_connection/redirect_hop/retry_attempt/request_headers（start 时可注入）/
   user_context；结果含 status/version/error/headers_received/response_eof/cancelled/upgraded/
@@ -807,6 +857,10 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   的方法模式一致），GET/HEAD 仍落到静态阶段。
 - 反代（`proxy/http.h` + `proxy/config.h`）：`proxy::ProxyConfig` 驱动流式
   `HttpReverseProxy`（`make_http_reverse_proxy(cfg).handler()` 或直接构造）：
+  - 下游 `req.cancel_token()` + `req.deadline()` 自动传给上游 `StreamOptions` / H2 upgrade 流，
+    下游断开、handler abort 或 timeout 级联取消上游请求与流；WebSocket 反向代理的拨号/握手在
+    linked token 下执行，splice 阶段通过关闭 frontend tunnel 结束双向转发；H1/H2/H3 服务端的
+    transport 取消原因同步写入观察者结果。
   - 请求/响应增量转发，`copy_buffer_bytes` 有界内存与端到端反压；
     `max_request_body_bytes` / `max_response_body_bytes` 默认 0（不限），`flush_interval`
     可周期性 flush；响应头发出前错误映射 502/504，发出后 abort 下游。
@@ -1072,7 +1126,7 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（926 个 `TEST_CASE`，61,394 条断言） |
+| `unit` | fast | Catch2 单测（945 个 `TEST_CASE`，61,505 条断言） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |
@@ -1270,6 +1324,21 @@ conformance/stress 仍需手工运行。单独的 `sanitizer` job 仅在
     `SIMPLE_HTTP_HAS_STD_SPAN` / `SIMPLE_HTTP_HAS_STD_FORMAT` 可强制 0/1；`format` 仅把输出
     等价的标量/字符串交给 `std::format`，流式类型、浮点与宽松占位符语义保持不变。
 
+26. 取消语义：`CancelToken` 仅含取消状态/cause/父子传播/`stop_token` 互操作，不含 values、
+    deadline、timer 或 transport；`Request::cancel/abort` 幂等且首个 `CancelReason` 保留；
+    handler token（`req.cancel_token/cancelled/cancel_reason/deadline`）与 transport token
+    （`transport_stop_token`，sink/body pump 使用）分离；`finish_handler_context()` 以
+    `HandlerDone` 取消背景任务但不把正常 exchange 记为 cancelled；H2/H3 peer reset、连接
+    teardown 与服务关闭使用对应 `CancelReason`（H1 server stop 映射 `ServerShutdown`，H3
+    server stop 区分 `ServerShutdown`；body timeout 映射 `WriteTimeout`）；
+    `RequestBuilder::cancel_token/deadline` 与等待协程 token 经 `LinkedStopSource` 合并，
+    流 options 的 `cancel_token` 绑定 open + 生命周期，`deadline` 作为绝对预算覆盖 open +
+    流生命周期（到期 `timed_out`，外部取消 `operation_canceled`）；反代下游 token/deadline
+    级联上游（含 WebSocket 拨号/握手/splice）；`ClientStream/SseStream/WebSocket::cancel()`
+    唤醒阻塞 I/O、幂等且不复用连接；`Server::shutdown`/`close` 与
+    `Client::close_idle_connections` 保持各自边界；`middleware::timeout()` 设置子 token +
+    deadline 并以 `RequestTimeout` 取消 handler token（transport 不受影响，可正常写 504），
+    返回时恢复原 token/deadline。
 ---
 
 ## 10. 已知限制与风险
@@ -1300,9 +1369,10 @@ conformance/stress 仍需手工运行。单独的 `sanitizer` job 仅在
   发送，不再整文件读入。启动期 CA/证书读取仍是同步文件 I/O。
 - 反向代理为流式（`copy_buffer_bytes` 有界内存，`max_request_body_bytes`/`max_response_body_bytes` 默认 0 不限，需按部署配置）；WebSocket-only 入口仍用 `WebSocketReverseProxyTarget`。
 - UNIX-domain socket 服务端通过显式包含 `unix_listener.h` 可选启用：仅覆盖 h1/h2c/WS/TLS（不支持 HTTP/3）；客户端通过 `dial_context` 返回本地流，TLS/代理在钩子之上工作，HTTP/3 使用独立 QUIC 拨号；Windows AF_UNIX 未在 CI 覆盖。
-- `Server::stop()` 会等待 `shutdown_grace` 内已进入 handler 的请求，然后用共享
-  stop token 取消仍存活的 keep-alive 会话；超过 grace 的 handler 仍可能被
-  `context.stop()` 强制停止。不要在 worker 线程上销毁 `Server`。
+- `Server::shutdown(grace)` / `stop()` 会等待 grace 内已进入 handler 的请求，然后取消仍
+  存活的 keep-alive 会话并返回 `timed_out`（`stop()` 忽略返回值）；`close()` 立即强制关闭。
+  超过 grace 的 handler 仍可能被 `context.stop()` 强制停止；worker 线程内同步调用会延后并
+  返回 `operation_not_permitted`。不要在 worker 线程上销毁 `Server`。
 - 启动后修改路由/中间件不受支持，且当前没有运行时拒绝（SRV-02）。
 - HTTP/1.x Hijack 为 handler 作用域：接管后的原始流不能越过 handler 返回后继续使用（h2/h3 不支持）。
 - CMake 仅在 CI 做 configure smoke（不构建/安装产物）；h3 需要显式 `SIMPLE_HTTP_ENABLE_HTTP3=ON`。

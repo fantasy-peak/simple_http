@@ -3,6 +3,7 @@
 // Coroutine-native request model. Owned by the connection coroutine; only
 // touched on that executor.
 
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -17,6 +18,9 @@
 #include <vector>
 
 #include "simple_http/core/async_types.h"
+#include "simple_http/core/cancel.h"
+#include "simple_http/core/cancel_token.h"
+#include "simple_http/core/deadline.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/observer.h"
@@ -37,7 +41,8 @@ class Request {
             const AppStateRegistry *app_state = nullptr)
         : m_method(method), m_method_token(std::move(method_token)), m_version(version), m_target(std::move(target)),
           m_headers(std::move(headers)), m_body(std::move(body)), m_peer(std::move(peer)), m_keep_alive(keep_alive),
-          m_secure(secure), m_context(context), m_app_state(app_state) {
+          m_secure(secure), m_context(context), m_app_state(app_state), m_root_token(CancelToken::root()),
+          m_cancel_token(m_root_token) {
         parse_target();
     }
     Request(const Request &) = delete;
@@ -147,23 +152,55 @@ class Request {
     [[nodiscard]] bool is_websocket() const noexcept { return m_websocket; }
     void set_websocket(bool value) noexcept { m_websocket = value; }
 
-    // Request-scoped cancellation, built on std::stop_source (the same model
-    // capy uses for per-operation cancellation). `cancel()` is idempotent and
-    // runs on the request's executor only. The session installs a transport
-    // action with set_cancel_handler(); cancel() signals the stop token and
-    // runs that action inline at most once. `cancelled()` is a cheap
-    // stop-token poll.
-    void cancel() {
+    // Request-scoped cancellation. The session installs a transport action
+    // with set_cancel_handler(); cancel() aborts the server exchange (transport
+    // token + handler token) and runs that action inline at most once.
+    // `cancelled()` / `cancel_reason()` / `cancel_token()` observe the current
+    // handler token; sinks/body pumps use transport_stop_token().
+    // Caller contract (Model A): all of these run on the request's executor.
+    void cancel(CancelReason reason = CancelReason::HandlerAbort) {
+        if (reason == CancelReason::None) {
+            reason = CancelReason::HandlerAbort;
+        }
         if (m_cancel.source.stop_requested()) {
             return;
         }
+        m_cancel.reason = reason;
         m_cancel.source.request_stop();
+        if (m_root_token.valid()) {
+            m_root_token.cancel(reason);
+        }
+        if (m_cancel_token.valid()) {
+            m_cancel_token.cancel(reason);
+        }
         invoke_cancel_handler();
     }
-    [[nodiscard]] bool cancelled() const noexcept { return m_cancel.source.stop_requested(); }
-    // The token form lets sinks/sessions observe cancellation without touching
-    // connection state.
-    [[nodiscard]] std::stop_token stop_token() const noexcept { return m_cancel.source.get_token(); }
+    // Explicit handler-side abort; identical to cancel(HandlerAbort).
+    void abort() { cancel(CancelReason::HandlerAbort); }
+    [[nodiscard]] bool cancelled() const noexcept { return m_cancel_token.valid() && m_cancel_token.cancelled(); }
+    [[nodiscard]] CancelReason cancel_reason() const noexcept { return m_cancel_token.cause(); }
+    // Handler-facing cancellation token and deadline (Rust-style explicit
+    // propagation; pass them to outbound client options).
+    [[nodiscard]] const CancelToken &cancel_token() const noexcept { return m_cancel_token; }
+    [[nodiscard]] Deadline deadline() const noexcept { return m_deadline; }
+    // Middleware installs a child token/deadline for the inner chain; the
+    // caller restores the previous values on scope exit.
+    void set_cancel_token(CancelToken token) { m_cancel_token = std::move(token); }
+    void set_deadline(Deadline deadline) noexcept { m_deadline = deadline; }
+    // Internal: transport/server token observed by sinks and body pumps.
+    [[nodiscard]] std::stop_token transport_stop_token() const noexcept { return m_cancel.source.get_token(); }
+    [[nodiscard]] bool transport_cancelled() const noexcept { return m_cancel.source.stop_requested(); }
+    [[nodiscard]] CancelReason transport_cancel_reason() const noexcept { return m_cancel.reason; }
+    // Internal: handler scope ended; cancels background work observing the
+    // handler token without aborting the transport or exchange result.
+    void finish_handler_context() noexcept {
+        if (m_root_token.valid()) {
+            m_root_token.cancel(CancelReason::HandlerDone);
+        }
+        if (m_cancel_token.valid()) {
+            m_cancel_token.cancel(CancelReason::HandlerDone);
+        }
+    }
     // Internal: set by the h1/h2/h3 session after the request is built and
     // before it is dispatched. Setting a handler after cancel() runs it
     // immediately.
@@ -261,15 +298,16 @@ class Request {
         requires std::is_object_v<T>
     [[nodiscard]] std::shared_ptr<T> get_request_state() const {
         const auto it = m_state.find(std::type_index{typeid(T)});
-        if (it == m_state.end()) {
-            return nullptr;
+        if (it != m_state.end()) {
+            return std::static_pointer_cast<T>(it->second);
         }
-        return std::static_pointer_cast<T>(it->second);
+        return nullptr;
     }
 
   private:
     struct CancelState {
         std::stop_source source;
+        CancelReason reason = CancelReason::None;
         std::function<void()> action;
         void (*handler_fn)(void *) = nullptr;
         void *handler_ctx = nullptr;
@@ -319,6 +357,9 @@ class Request {
     std::vector<std::pair<std::string, std::string>> m_params;
     std::unordered_map<std::type_index, std::shared_ptr<void>> m_state;
     CancelState m_cancel;
+    CancelToken m_root_token;
+    CancelToken m_cancel_token;
+    Deadline m_deadline;
 };
 
 } // namespace simple_http

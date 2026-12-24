@@ -473,26 +473,70 @@ class Server {
         return Error{};
     }
 
-    void stop() noexcept {
+    // Go net/http Server.Shutdown analogue: stop accepting, wait up to
+    // `grace` for in-flight requests, then cancel keep-alive sessions and
+    // tear down. Returns timed_out if requests were still running at the
+    // deadline. Calling from a handler worker is deferred (returns
+    // operation_not_permitted) because joining the current thread would
+    // terminate.
+    Error shutdown(std::chrono::milliseconds grace) noexcept {
+        if (!m_started) {
+            return Error{};
+        }
+        if (on_worker_thread()) {
+            request_worker_stop();
+            SIMPLE_HTTP_ERROR_LOG("Server::shutdown() from a worker thread; deferring shutdown");
+            return make_error_code(std::errc::operation_not_permitted);
+        }
+        m_started = false;
+        m_runtime.draining.store(true, std::memory_order_relaxed);
+        const auto start = std::chrono::steady_clock::now();
+        const auto deadline = start + std::max(grace, std::chrono::milliseconds{0});
+        wait_until([this] { return m_runtime.active_requests.load(std::memory_order_relaxed) == 0; }, deadline);
+        const bool drained = m_runtime.active_requests.load(std::memory_order_relaxed) == 0;
+        // Cancel idle keep-alive sessions once the handler grace expires (or
+        // immediately when already drained so idle sessions release frames).
+        m_runtime.stop.request_stop();
+        const auto connection_wait =
+            drained ? std::min(grace, std::chrono::milliseconds{500}) : std::chrono::milliseconds{0};
+        if (connection_wait.count() > 0) {
+            wait_until([this] { return m_runtime.active_connections.load(std::memory_order_relaxed) == 0; },
+                       std::chrono::steady_clock::now() + connection_wait);
+        }
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3)
+        shutdown_quic();
+#endif
+        stop_workers();
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3)
+        cleanup_quic();
+#endif
+        for (auto &worker : m_workers) {
+            for (auto &acceptor : worker->acceptors) {
+                if (acceptor.has_value()) {
+                    acceptor->close();
+                }
+            }
+        }
+        cleanup_extensions();
+        m_workers.clear();
+        m_listeners.clear();
+        return drained ? Error{} : make_error_code(std::errc::timed_out);
+    }
+
+    // Go net/http Server.Close analogue: stop accepting and close connections
+    // immediately without waiting for handlers.
+    void close() noexcept {
         if (!m_started) {
             return;
         }
-        // A handler may call stop(); joining its own thread would terminate.
         if (on_worker_thread()) {
             request_worker_stop();
-            SIMPLE_HTTP_ERROR_LOG("Server::stop() from a worker thread; deferring shutdown");
+            SIMPLE_HTTP_ERROR_LOG("Server::close() from a worker thread; deferring shutdown");
             return;
         }
         m_started = false;
         m_runtime.draining.store(true, std::memory_order_relaxed);
-        // In-flight requests get the full grace period; then idle keep-alive
-        // sessions are cancelled so their coroutine frames are released.
-        wait_until([this] { return m_runtime.active_requests.load(std::memory_order_relaxed) == 0; },
-                   std::chrono::steady_clock::now() + m_config.shutdown_grace);
-        m_runtime.stop.request_stop();
-        wait_until([this] { return m_runtime.active_connections.load(std::memory_order_relaxed) == 0; },
-                   std::chrono::steady_clock::now() +
-                       std::min(m_config.shutdown_grace, std::chrono::milliseconds{500}));
+        request_worker_stop();
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
         shutdown_quic();
 #endif
@@ -511,6 +555,9 @@ class Server {
         m_workers.clear();
         m_listeners.clear();
     }
+
+    // Backwards-compatible graceful stop using ServerConfig::shutdown_grace.
+    void stop() noexcept { (void)shutdown(m_config.shutdown_grace); }
 
     [[nodiscard]] std::size_t active_connections() const noexcept {
         return m_runtime.active_connections.load(std::memory_order_relaxed);
@@ -891,7 +938,8 @@ class Server {
             m_quic.cids = std::make_shared<quic::SharedCidRegistry<quic::QuicConnection>>();
 
             const auto serve = [this](std::shared_ptr<quic::QuicConnection> connection, std::function<void()> done) {
-                auto engine = std::make_shared<h3::H3Engine>(std::move(connection), m_quic.limits, m_config.observer);
+                auto engine = std::make_shared<h3::H3Engine>(std::move(connection), m_quic.limits, m_config.observer,
+                                                             m_runtime.stop.get_token());
                 engine->run(m_router, std::move(done));
             };
 

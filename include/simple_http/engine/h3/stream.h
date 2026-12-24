@@ -22,10 +22,15 @@
 
 #include <boost/capy/ex/async_event.hpp>
 
+#include "simple_http/core/cancel.h"
 #include "simple_http/core/http_method.h"
 #include "simple_http/detail/async_queue.h"
 #include "simple_http/detail/deadline.h"
 #include "simple_http/proto/headers.h"
+
+namespace simple_http {
+class Request;
+} // namespace simple_http
 
 namespace simple_http::h3 {
 
@@ -47,6 +52,13 @@ inline constexpr std::size_t kBodyQueueFrames = 16;
 inline constexpr std::size_t kMaxPausedBodyFrames = 1024;
 
 struct H3Stream {
+    // --- request lifecycle --------------------------------------------------
+    // Non-null only while the handler coroutine is executing; the engine uses
+    // it to cancel the handler's Request stop token on peer reset / connection
+    // close, matching the h2 session.
+    Request *active_request = nullptr;
+    CancelReason cancel_reason = CancelReason::PeerReset;
+
     // --- request head -------------------------------------------------------
     Method method{Method::Unknown};
     std::string method_token;

@@ -90,7 +90,9 @@ int main() {
         std::fprintf(stderr, "start failed: %s\n", ec.message().c_str());
         return 1;
     }
-    server.stop();   // also called by the destructor
+    server.stop();   // graceful stop using ServerConfig::shutdown_grace
+    // server.shutdown(5s) returns an Error (timed_out if requests remain);
+    // server.close() force-closes immediately.
 }
 ```
 
@@ -236,7 +238,24 @@ int main() {
 
 `Client` binds to one `io_context`; all requests and subsequent stream/SSE/
 WebSocket operations must run on that thread. Call `client.shutdown()` while
-the context is still running to close pooled connections.
+the context is still running to close pooled connections/sessions, or
+`client.close_idle_connections()` to only drop idle ones. `shutdown()` does not
+cancel active streams held by the caller; cancel or close those explicitly.
+Per-request
+cancellation uses explicit `CancelToken` and `Deadline` values:
+`req.cancel_token()` / `req.deadline()`, `.cancel_token(token).deadline(deadline)`
+on `RequestBuilder`, or `cancel_token`/`deadline` on
+`RequestOptions`/`StreamOptions`/`SseOptions`/`WebSocketOptions`. The token
+stays bound to the returned stream; external cancellation returns
+`operation_canceled`, deadline expiry returns `timed_out`, and aborted
+connections are not reused. `ClientStream::cancel()`, `SseStream::cancel()`
+and `WebSocket::cancel()` abort active streams (`WebSocket::close()` remains
+graceful). Reverse-proxy forwarding (including WebSocket dial/handshake/tunnel)
+propagates the downstream `req.cancel_token()` (and `req.deadline()` for HTTP
+upstreams) to the upstream request/stream. `middleware::timeout()` installs a
+child `CancelToken` and absolute deadline, then cancels the child with
+`RequestTimeout`; the transport token is separate, so the 504 response can
+still be written.
 
 `ClientConfig::dial_context` is the Go `http.Transport.DialContext` equivalent:
 
@@ -486,14 +505,15 @@ live in `json_handler.h`.
 req.method(); req.method_token(); req.version(); req.target();
 req.path(); req.query(); req.header("host"); req.headers(); req.trailers();
 req.cookie("sid"); req.path_param("id"); req.peer_address();
-req.used_zero_rtt(); req.cancel(); req.cancelled(); req.stop_token();
+req.used_zero_rtt(); req.cancel(); req.cancelled(); req.cancel_token(); req.deadline();
 
 auto [ec, body]  = co_await req.body().read_all();   // Result<std::string>
 auto [ec2, chunk] = co_await req.body().read();      // Result<ReadResult>
 ```
 
 `req.cancel()` is idempotent and must be called on the request's executor; it
-signals the stop token and runs any installed transport cancel handler inline.
+cancels the handler `CancelToken`, aborts the transport token and runs any
+installed transport cancel handler inline.
 To cancel from another thread, post the call to that executor first.
 
 ```cpp
@@ -686,7 +706,7 @@ Client-side Unix dialing uses `dial_context`.
 `test/run.sh` is the only entry point:
 
 ```sh
-test/run.sh fast        # Catch2 unit suite (926 cases, 61,394 assertions)
+test/run.sh fast        # Catch2 unit suite (940 cases, 61,480 assertions)
 test/run.sh standard    # unit + end-to-end + OpenAPI
 test/run.sh full        # + differential, 0-RTT, concurrency, otel, conformance, stress
 test/run.sh list
@@ -696,7 +716,7 @@ test/run.sh unit '[h2]'
 
 | Suite | Covers |
 |---|---|
-| `unit` | Catch2 logic suite (926 cases, 61,394 assertions) |
+| `unit` | Catch2 logic suite (940 cases, 61,480 assertions) |
 | `e2e` | HTTP/1, h2, WebSocket, TLS, client, h3, proxy, static, helpers |
 | `openapi` | OAS 3.1 document/route contract and Swagger UI |
 | `client-diff` / `server-diff` | Differential tests against Go `net/http` and a Go reference server |

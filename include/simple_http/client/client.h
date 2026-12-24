@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include <boost/capy/ex/run.hpp>
+#include <boost/capy/ex/this_coro.hpp>
 #include <boost/corosio/socket_option.hpp>
 #include <boost/corosio/tls_context.hpp>
 
@@ -27,6 +29,8 @@
 #include "simple_http/client/detail/helpers.h"
 #include "simple_http/client/errors.h"
 #include "simple_http/client/stream.h"
+#include "simple_http/detail/linked_stop.h"
+#include "simple_http/detail/run_with_cancel.h"
 #include "simple_http/sse/stream.h"
 #include "simple_http/websocket/websocket.h"
 
@@ -97,6 +101,14 @@ class RequestBuilder {
         m_options.user_context = std::move(context);
         return *this;
     }
+    RequestBuilder &cancel_token(CancelToken token) {
+        m_options.cancel_token = std::move(token);
+        return *this;
+    }
+    RequestBuilder &deadline(Deadline deadline) {
+        m_options.deadline = deadline;
+        return *this;
+    }
     [[nodiscard]] capy::task<Result<ClientResponse>> send();
 
   private:
@@ -164,6 +176,34 @@ class Client {
 
     ~Client() { shutdown(); }
 
+    // Go Transport.CloseIdleConnections analogue: closes pooled idle HTTP/1.1
+    // connections, idle streaming connections and idle HTTP/2 sessions without
+    // canceling in-flight requests or user-owned streams.
+    void close_idle_connections() noexcept {
+        std::vector<ConnectionKey> keys;
+        keys.reserve(m_pool.size());
+        for (const auto &entry : m_pool) {
+            if (entry.second) {
+                keys.push_back(entry.first);
+            }
+        }
+        for (const auto &key : keys) {
+            drop_idle_for(key);
+        }
+        for (auto it = m_h2_sessions.begin(); it != m_h2_sessions.end();) {
+            auto &entry = it->second;
+            if (entry && !entry->connecting && entry->session && entry->session->idle()) {
+                entry->session->close();
+                it = m_h2_sessions.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (m_stream_pool) {
+            m_stream_pool->close_idle();
+        }
+    }
+
     Client(const Client &) = delete;
     Client &operator=(const Client &) = delete;
     Client(Client &&) = delete;
@@ -198,24 +238,33 @@ class Client {
     }
 
     capy::task<WebSocketResult> open_websocket(std::string url, WebSocketOptions options, Headers headers = {}) {
-        auto parsed = detail::parse_url(url);
-        if (!parsed.has_value() || (parsed->scheme != "ws" && parsed->scheme != "wss")) {
-            co_return WebSocketResult{make_error_code(std::errc::invalid_argument), nullptr};
-        }
-        auto observation = detail::ClientObservation::start(
-            m_config.observer, Method::Get, {}, parsed->tls ? "https" : "http", parsed->authority, parsed->path_query,
-            m_config.proxy.kind != ProxyKind::None && !detail::proxy_bypassed(m_config, *parsed), options.user_context,
-            headers, Version::Http11);
-        auto [ec, ws] =
-            co_await open_websocket_negotiated(*parsed, std::move(options), std::move(headers), observation);
-        if (observation) {
-            if (ec) {
-                observation->finish(ec);
-            } else {
-                observation->finish(Error{}, false, true, false);
+        const CancelToken bound_token = options.cancel_token;
+        const Deadline bound_deadline = options.deadline;
+        auto perform = [&]() -> capy::task<WebSocketResult> {
+            auto parsed = detail::parse_url(url);
+            if (!parsed.has_value() || (parsed->scheme != "ws" && parsed->scheme != "wss")) {
+                co_return WebSocketResult{make_error_code(std::errc::invalid_argument), nullptr};
             }
-        }
-        co_return WebSocketResult{ec, std::move(ws)};
+            auto observation = detail::ClientObservation::start(
+                m_config.observer, Method::Get, {}, parsed->tls ? "https" : "http", parsed->authority,
+                parsed->path_query,
+                m_config.proxy.kind != ProxyKind::None && !detail::proxy_bypassed(m_config, *parsed),
+                options.user_context, headers, Version::Http11);
+            auto [ec, ws] =
+                co_await open_websocket_negotiated(*parsed, std::move(options), std::move(headers), observation);
+            if (!ec && ws && bound_token.valid()) {
+                ws->bind_cancel_token(bound_token, m_context);
+            }
+            if (observation) {
+                if (ec) {
+                    observation->finish(ec);
+                } else {
+                    observation->finish(Error{}, false, true, false);
+                }
+            }
+            co_return WebSocketResult{ec, std::move(ws)};
+        };
+        co_return co_await detail::run_with_cancel<WebSocketResult>(bound_token, bound_deadline, std::move(perform));
     }
 
     capy::task<WebSocketResult> open_websocket_negotiated(const detail::ParsedUrl &parsed, WebSocketOptions options,
@@ -258,66 +307,118 @@ class Client {
 
     capy::task<Result<ClientResponse>> send(Method method, std::string url, Headers headers, std::string body,
                                             RequestOptions options = {}) {
-        const std::string_view method_text =
-            options.method_token.empty() ? std::string_view{to_string(method)} : std::string_view{options.method_token};
-        if (!is_http_token(method_text)) {
-            co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
-        }
-        // 0-RTT replays the request before the handshake, so only safe methods
-        // are accepted (RFC 9114 §9.2.1 / RFC 9110 §9.2.2).
-        if (is_zero_rtt(method)) {
-            options.allow_zero_rtt = true;
-        }
-        method = wire_method(method);
-        if (options.allow_zero_rtt && (method != Method::Get && method != Method::Head
-                                           ? true
-                                           : (!options.method_token.empty() && options.method_token != "GET" &&
-                                              options.method_token != "HEAD"))) {
-            co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
-        }
-        auto observation_slot = std::make_shared<SendObservationSlot>();
-        if (m_config.request_timeout.count() > 0) {
-            auto [ec, response] = co_await corosio::timeout(
-                send_impl(method, std::move(url), std::move(headers), std::move(body), options, observation_slot),
-                m_config.request_timeout);
+        const CancelToken bound_token = options.cancel_token;
+        const Deadline bound_deadline = options.deadline;
+        auto run_request = [&]() -> capy::task<Result<ClientResponse>> {
+            if (bound_deadline.has_value() && *bound_deadline <= std::chrono::steady_clock::now()) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::timed_out), {}};
+            }
+            const std::string_view method_text = options.method_token.empty() ? std::string_view{to_string(method)}
+                                                                              : std::string_view{options.method_token};
+            if (!is_http_token(method_text)) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
+            }
+            // 0-RTT replays the request before the handshake, so only safe methods
+            // are accepted (RFC 9114 §9.2.1 / RFC 9110 §9.2.2).
+            if (is_zero_rtt(method)) {
+                options.allow_zero_rtt = true;
+            }
+            method = wire_method(method);
+            if (options.allow_zero_rtt && (method != Method::Get && method != Method::Head
+                                               ? true
+                                               : (!options.method_token.empty() && options.method_token != "GET" &&
+                                                  options.method_token != "HEAD"))) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
+            }
+            auto observation_slot = std::make_shared<SendObservationSlot>();
+            const auto normalize_cancel = [](Error ec) {
+                if (ec == capy::cond::canceled) {
+                    return make_error_code(std::errc::operation_canceled);
+                }
+                if (ec == capy::cond::timeout) {
+                    return make_error_code(std::errc::timed_out);
+                }
+                return ec;
+            };
+            // Client.Timeout plus an explicit per-request Deadline collapse to
+            // one budget; expiry returns timed_out (not a cancellation).
+            std::chrono::milliseconds request_budget = m_config.request_timeout;
+            if (bound_deadline.has_value()) {
+                const auto remaining =
+                    std::chrono::ceil<std::chrono::milliseconds>(*bound_deadline - std::chrono::steady_clock::now());
+                if (request_budget.count() <= 0 || remaining < request_budget) {
+                    request_budget = remaining;
+                }
+            }
+            if (request_budget.count() > 0) {
+                auto [raw_ec, response] = co_await corosio::timeout(
+                    send_impl(method, std::move(url), std::move(headers), std::move(body), options, observation_slot),
+                    request_budget);
+                const Error ec = normalize_cancel(raw_ec);
+                if (observation_slot->observation && !observation_slot->observation->finished()) {
+                    const Error final_ec = ec == capy::cond::timeout ? make_error_code(std::errc::timed_out) : ec;
+                    observation_slot->observation->finish(final_ec, final_ec == std::errc::operation_canceled);
+                    observation_slot->observation.reset();
+                }
+                // A body-phase failure still carries the parsed head; only a timeout
+                // (or a failure before the head) leaves status == 0.
+                co_return Result<ClientResponse>{ec, std::move(response)};
+            }
+            auto [raw_ec, response] = co_await send_impl(method, std::move(url), std::move(headers), std::move(body),
+                                                         options, observation_slot);
+            const Error ec = normalize_cancel(raw_ec);
             if (observation_slot->observation && !observation_slot->observation->finished()) {
-                const Error final_ec = ec == capy::cond::timeout ? make_error_code(std::errc::timed_out) : ec;
-                observation_slot->observation->finish(final_ec, ec == capy::cond::canceled ||
-                                                                    ec == std::errc::operation_canceled);
+                observation_slot->observation->finish(ec, ec == std::errc::operation_canceled);
                 observation_slot->observation.reset();
             }
-            // A body-phase failure still carries the parsed head; only a timeout
-            // (or a failure before the head) leaves status == 0.
             co_return Result<ClientResponse>{ec, std::move(response)};
-        }
-        auto [ec, response] =
-            co_await send_impl(method, std::move(url), std::move(headers), std::move(body), options, observation_slot);
-        if (observation_slot->observation && !observation_slot->observation->finished()) {
-            observation_slot->observation->finish(ec,
-                                                  ec == capy::cond::canceled || ec == std::errc::operation_canceled);
-            observation_slot->observation.reset();
-        }
-        co_return Result<ClientResponse>{ec, std::move(response)};
+        };
+
+        co_return co_await detail::run_with_cancel<Result<ClientResponse>>(bound_token, Deadline{},
+                                                                           std::move(run_request));
     }
 
     using SseResult = Result<std::unique_ptr<SseStream>>;
 
     capy::task<SseResult> open_sse(std::string url, SseOptions options = {}) {
-        auto parsed = detail::parse_url(url);
-        if (!parsed.has_value() || (parsed->scheme != "http" && parsed->scheme != "https")) {
-            co_return SseResult{make_error_code(std::errc::invalid_argument), nullptr};
-        }
-        maybe_sweep();
-        auto observation = detail::ClientObservation::start(
-            m_config.observer, Method::Get, {}, parsed->scheme, parsed->authority, parsed->path_query,
-            m_config.proxy.kind != ProxyKind::None && !detail::proxy_bypassed(m_config, *parsed), options.user_context,
-            options.headers, initial_observation_version(options.version));
-        const auto request_deadline = detail::deadline_after(options.request_timeout);
-        auto [ec, stream] = co_await open_sse_negotiated(*parsed, std::move(options), observation, request_deadline);
-        if (ec && observation) {
-            observation->finish(ec);
-        }
-        co_return SseResult{ec, std::move(stream)};
+        const CancelToken bound_token = options.cancel_token;
+        const Deadline bound_deadline = options.deadline;
+        auto perform = [&]() -> capy::task<SseResult> {
+            auto parsed = detail::parse_url(url);
+            if (!parsed.has_value() || (parsed->scheme != "http" && parsed->scheme != "https")) {
+                co_return SseResult{make_error_code(std::errc::invalid_argument), nullptr};
+            }
+            if (options.deadline.has_value()) {
+                const auto now = std::chrono::steady_clock::now();
+                if (*options.deadline <= now) {
+                    co_return SseResult{make_error_code(std::errc::timed_out), nullptr};
+                }
+                const Deadline effective =
+                    detail::earliest(options.deadline, detail::deadline_after(options.request_timeout));
+                if (*effective <= now) {
+                    co_return SseResult{make_error_code(std::errc::timed_out), nullptr};
+                }
+                options.deadline = effective;
+                options.request_timeout = detail::remaining_budget(effective);
+            }
+            maybe_sweep();
+            auto observation = detail::ClientObservation::start(
+                m_config.observer, Method::Get, {}, parsed->scheme, parsed->authority, parsed->path_query,
+                m_config.proxy.kind != ProxyKind::None && !detail::proxy_bypassed(m_config, *parsed),
+                options.user_context, options.headers, initial_observation_version(options.version));
+            const auto request_deadline =
+                options.deadline.has_value() ? options.deadline : detail::deadline_after(options.request_timeout);
+            auto [ec, stream] =
+                co_await open_sse_negotiated(*parsed, std::move(options), observation, request_deadline);
+            if (!ec && stream && bound_token.valid()) {
+                stream->bind_cancel_token(bound_token, m_context);
+            }
+            if (ec && observation) {
+                observation->finish(ec);
+            }
+            co_return SseResult{ec, std::move(stream)};
+        };
+        co_return co_await detail::run_with_cancel<SseResult>(bound_token, bound_deadline, std::move(perform));
     }
 
     capy::task<SseResult> open_sse_negotiated(const detail::ParsedUrl &parsed, SseOptions options,
@@ -389,6 +490,7 @@ class Client {
                     co_return SseResult{budget_ec, nullptr};
                 }
                 stream_options.request_timeout = options.request_timeout;
+                stream_options.deadline = options.deadline;
                 auto transport = std::make_shared<detail::H2SessionStreamTransport>(
                     session, Method::Get, parsed.path_query, std::move(stream_options), m_config, /*end_stream=*/true,
                     observation);
@@ -478,6 +580,7 @@ class Client {
                 co_return SseResult{budget_ec, nullptr};
             }
             stream_options.request_timeout = options.request_timeout;
+            stream_options.deadline = options.deadline;
             auto transport = std::make_shared<detail::H2StreamTransport>(
                 std::move(h2_stream), parsed, std::move(stream_options), m_config, /*end_stream=*/true, observation);
             if (const auto ec = co_await transport->start(m_context)) {
@@ -519,50 +622,73 @@ class Client {
     using StreamResult = Result<std::unique_ptr<ClientStream>>;
 
     capy::task<StreamResult> open_stream(std::string url, StreamOptions options) {
-        auto parsed = detail::parse_url(url);
-        if (!parsed.has_value() || (parsed->scheme != "http" && parsed->scheme != "https")) {
-            co_return StreamResult{make_error_code(std::errc::invalid_argument), nullptr};
-        }
-        if (!options.method_token.empty()) {
-            if (!is_http_token(options.method_token)) {
+        const CancelToken bound_token = options.cancel_token;
+        const Deadline bound_deadline = options.deadline;
+        auto perform = [&]() -> capy::task<StreamResult> {
+            auto parsed = detail::parse_url(url);
+            if (!parsed.has_value() || (parsed->scheme != "http" && parsed->scheme != "https")) {
                 co_return StreamResult{make_error_code(std::errc::invalid_argument), nullptr};
             }
-            options.method = method_from_string(options.method_token);
-        }
-        if (!options.host_header.empty()) {
-            if (!detail::valid_request_authority(options.host_header)) {
-                co_return StreamResult{make_error_code(std::errc::invalid_argument), nullptr};
+            if (options.deadline.has_value()) {
+                const auto now = std::chrono::steady_clock::now();
+                if (*options.deadline <= now) {
+                    co_return StreamResult{make_error_code(std::errc::timed_out), nullptr};
+                }
+                const Deadline effective =
+                    detail::earliest(options.deadline, detail::deadline_after(options.request_timeout));
+                if (*effective <= now) {
+                    co_return StreamResult{make_error_code(std::errc::timed_out), nullptr};
+                }
+                options.deadline = effective;
+                options.request_timeout = detail::remaining_budget(effective);
             }
-            options.headers.erase(field::host);
-            options.headers.add_lower(field::host, options.host_header);
-        }
-        maybe_sweep();
-        options.max_header_bytes = m_config.max_header_bytes;
-        // Go's transport advertises gzip itself and decodes the streamed body;
-        // an explicit Accept-Encoding belongs to the caller.
-        if (m_config.auto_decompress && options.connect_protocol.empty() && options.method != Method::Head &&
-            !options.headers.contains(field::accept_encoding) && !options.headers.contains(field::range)) {
-            const std::string value = detail::accept_encoding_value(m_config);
-            if (!value.empty()) {
-                options.headers.add(field::accept_encoding, value);
-                options.auto_decompress = true;
-                if (options.max_body_bytes == 0) {
-                    options.max_body_bytes = m_config.max_body_bytes;
+            if (!options.method_token.empty()) {
+                if (!is_http_token(options.method_token)) {
+                    co_return StreamResult{make_error_code(std::errc::invalid_argument), nullptr};
+                }
+                options.method = method_from_string(options.method_token);
+            }
+            if (!options.host_header.empty()) {
+                if (!detail::valid_request_authority(options.host_header)) {
+                    co_return StreamResult{make_error_code(std::errc::invalid_argument), nullptr};
+                }
+                options.headers.erase(field::host);
+                options.headers.add_lower(field::host, options.host_header);
+            }
+            maybe_sweep();
+            options.max_header_bytes = m_config.max_header_bytes;
+            // Go's transport advertises gzip itself and decodes the streamed body;
+            // an explicit Accept-Encoding belongs to the caller.
+            if (m_config.auto_decompress && options.connect_protocol.empty() && options.method != Method::Head &&
+                !options.headers.contains(field::accept_encoding) && !options.headers.contains(field::range)) {
+                const std::string value = detail::accept_encoding_value(m_config);
+                if (!value.empty()) {
+                    options.headers.add(field::accept_encoding, value);
+                    options.auto_decompress = true;
+                    if (options.max_body_bytes == 0) {
+                        options.max_body_bytes = m_config.max_body_bytes;
+                    }
                 }
             }
-        }
 
-        options.expect_continue_timeout = m_config.expect_continue_timeout;
-        auto observation = detail::ClientObservation::start(
-            m_config.observer, options.method, {}, parsed->scheme, parsed->authority, parsed->path_query,
-            m_config.proxy.kind != ProxyKind::None && !detail::proxy_bypassed(m_config, *parsed), options.user_context,
-            options.headers);
-        const auto request_deadline = detail::deadline_after(options.request_timeout);
-        auto [ec, stream] = co_await open_stream_negotiated(*parsed, std::move(options), observation, request_deadline);
-        if (ec && observation) {
-            observation->finish(ec);
-        }
-        co_return StreamResult{ec, std::move(stream)};
+            options.expect_continue_timeout = m_config.expect_continue_timeout;
+            auto observation = detail::ClientObservation::start(
+                m_config.observer, options.method, {}, parsed->scheme, parsed->authority, parsed->path_query,
+                m_config.proxy.kind != ProxyKind::None && !detail::proxy_bypassed(m_config, *parsed),
+                options.user_context, options.headers);
+            const auto request_deadline =
+                options.deadline.has_value() ? options.deadline : detail::deadline_after(options.request_timeout);
+            auto [ec, stream] =
+                co_await open_stream_negotiated(*parsed, std::move(options), observation, request_deadline);
+            if (!ec && stream && bound_token.valid()) {
+                stream->bind_cancel_token(bound_token, m_context);
+            }
+            if (ec && observation) {
+                observation->finish(ec);
+            }
+            co_return StreamResult{ec, std::move(stream)};
+        };
+        co_return co_await detail::run_with_cancel<StreamResult>(bound_token, bound_deadline, std::move(perform));
     }
 
     capy::task<StreamResult> open_stream_negotiated(const detail::ParsedUrl &parsed, StreamOptions options,
@@ -1198,6 +1324,28 @@ class Client {
             }
         }
 
+        void close_idle() noexcept {
+            for (auto it = m_states.begin(); it != m_states.end();) {
+                auto &entry = it->second;
+                if (!entry) {
+                    it = m_states.erase(it);
+                    continue;
+                }
+                StreamPoolState &state = *entry;
+                for (auto &idle : state.idle) {
+                    detach_monitor(idle.slot);
+                    note_idle_removed(state.key);
+                    dec_conns(state);
+                }
+                state.idle.clear();
+                if (state.conns == 0 && state.waiters.empty()) {
+                    it = m_states.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
         void shutdown() noexcept {
             if (m_shutdown) {
                 return;
@@ -1351,7 +1499,8 @@ class Client {
             target = absolute_request_prefix(parsed) + parsed.path_query;
             authorization = proxy_authorization_value();
         }
-        const auto budget_deadline = detail::deadline_after(options.request_timeout);
+        const auto budget_deadline =
+            options.deadline.has_value() ? options.deadline : detail::deadline_after(options.request_timeout);
         if (!m_config.keep_alive) {
             ClientByteStream raw;
             Error dial_ec{};
@@ -1499,7 +1648,8 @@ class Client {
             target = absolute_request_prefix(parsed) + parsed.path_query;
             authorization = proxy_authorization_value();
         }
-        const auto budget_deadline = detail::deadline_after(options.request_timeout);
+        const auto budget_deadline =
+            options.deadline.has_value() ? options.deadline : detail::deadline_after(options.request_timeout);
         if (!m_config.keep_alive) {
             ClientByteStream raw;
             Error dial_ec{};

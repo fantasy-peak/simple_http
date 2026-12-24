@@ -234,6 +234,7 @@ struct H2Stream {
     // cancels the Request so handlers observe cancellation rather than run as
     // if nothing happened.
     bool cancel_before_dispatch = false;
+    CancelReason cancel_reason = CancelReason::PeerReset;
     // A short Content-Length body is reported through body reads. The protocol
     // reset is emitted after the handler returns only if it observed the body
     // error; a handler that never reads its body can still answer normally
@@ -448,12 +449,13 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         co_return Error{};
     }
 
-    capy::task<Error> reset_stream(std::uint32_t id, std::uint32_t code) {
-        reset_stream_now(id, code);
+    capy::task<Error> reset_stream(std::uint32_t id, std::uint32_t code,
+                                   CancelReason reason = CancelReason::PeerReset) {
+        reset_stream_now(id, code, reason);
         co_return Error{};
     }
 
-    void reset_stream_now(std::uint32_t id, std::uint32_t code) {
+    void reset_stream_now(std::uint32_t id, std::uint32_t code, CancelReason reason = CancelReason::PeerReset) {
         const auto it = m_streams.find(id);
         if (it != m_streams.end()) {
             const auto stream = it->second;
@@ -464,11 +466,12 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 return;
             }
             stream->reset = true;
+            stream->cancel_reason = reason;
             // Stop an active handler (or mark a queued stream so it never runs
             // the handler), matching the peer-RST path.
             if (stream->active_request != nullptr) {
                 stream->active_request->clear_cancel_handler();
-                stream->active_request->cancel();
+                stream->active_request->cancel(reason);
             } else {
                 stream->cancel_before_dispatch = true;
             }
@@ -616,7 +619,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         }
         it->second->write_timer = 0;
         it->second->write_timed_out = true;
-        reset_stream_now(id, H2_INTERNAL_ERROR);
+        reset_stream_now(id, H2_INTERNAL_ERROR, CancelReason::WriteTimeout);
     }
 
     // Buffered reads: one syscall can carry a whole burst of frames. Parsing
@@ -821,10 +824,12 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         m_waiting.clear();
         m_dispatch_ready.set();
         m_out_ready.set();
+        const CancelReason teardown_reason =
+            m_handler_stop.stop_requested() ? CancelReason::ServerShutdown : CancelReason::ClientDisconnected;
         for (auto &[id, stream] : m_streams) {
             if (stream->active_request != nullptr) {
                 stream->active_request->clear_cancel_handler();
-                stream->active_request->cancel();
+                stream->active_request->cancel(teardown_reason);
             }
             stream->body->fail(make_error_code(std::errc::operation_canceled));
         }
@@ -1001,10 +1006,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             const auto it = m_streams.find(frame.stream_id);
             if (it != m_streams.end()) {
                 it->second->reset = true;
+                it->second->cancel_reason = CancelReason::PeerReset;
                 it->second->body->fail(make_error_code(std::errc::operation_canceled));
                 if (it->second->active_request != nullptr) {
                     it->second->active_request->clear_cancel_handler();
-                    it->second->active_request->cancel();
+                    it->second->active_request->cancel(CancelReason::PeerReset);
                 } else {
                     it->second->cancel_before_dispatch = true;
                 }
@@ -1962,11 +1968,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         }
         request.set_websocket(stream->websocket);
         if (stream->cancel_before_dispatch) {
-            request.cancel();
+            request.cancel(stream->cancel_reason);
         }
         const auto self = this->shared_from_this();
         request.set_cancel_handler([self, id = stream->id] { self->cancel_stream(id); });
-        H2Sink<Stream> sink(this->shared_from_this(), stream, stream->head_request, request.stop_token(),
+        H2Sink<Stream> sink(this->shared_from_this(), stream, stream->head_request, request.transport_stop_token(),
                             m_limits.alt_svc);
         H2UpgradeCapability upgrade_capability(*this, stream, m_limits);
         sink.set_upgrade_capability(&upgrade_capability);
@@ -1983,7 +1989,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         stream->active_request = nullptr;
         // Apply a cancel whose transport action is still queued, so the stream
         // is reset even when the request body had already ended.
-        if (request.cancelled() && !stream->reset) {
+        if (request.transport_cancelled() && !stream->reset) {
             cancel_stream(stream->id);
         }
         // RFC 9113 §8.1.1: a Content-Length mismatch is a stream error even if
@@ -2012,12 +2018,12 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             // RFC 8441 §5: a normally completed WebSocket is closed with
             // DATA(END_STREAM) by the branch below, not RST_STREAM. Abnormal
             // termination (exception / cancellation) resets with CANCEL.
-            const bool websocket_normal_close =
-                stream->websocket && !stream->local_end && response.finished() && !threw && !request.cancelled();
+            const bool websocket_normal_close = stream->websocket && !stream->local_end && response.finished() &&
+                                                !threw && !request.transport_cancelled();
             if (!websocket_normal_close) {
                 // RFC 9113 §8.1: a complete response is followed by NO_ERROR.
                 bool complete = response.finished() || stream->local_end;
-                if (stream->websocket && (threw || request.cancelled())) {
+                if (stream->websocket && (threw || request.transport_cancelled())) {
                     complete = false;
                 }
                 (void)co_await sink.reset(complete ? H2_NO_ERROR : H2_CANCEL);
@@ -2043,6 +2049,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         if (short_body_protocol_error && !stream->reset) {
             (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
         }
+        // Handler scope is over: cancel background work observing the public
+        // request token. Transport writes are already complete and the cancel
+        // action is detached so this does not reset the stream.
+        request.clear_cancel_handler();
+        request.finish_handler_context();
     }
 
     static capy::task<void> dispatch_pump(std::shared_ptr<H2Connection> self) {
@@ -2123,6 +2134,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         }
 
         capy::task<Error> finish() { co_return co_await m_connection.finish_ws_stream(m_id); }
+        void cancel() noexcept { m_connection.cancel_stream(m_id); }
 
       private:
         H2Connection &m_connection;
@@ -2214,9 +2226,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             options.read_timeout = m_limits.effective_websocket_read_timeout();
             options.write_timeout = m_limits.effective_websocket_write_timeout();
             options.deflate = m_deflate;
+            auto cancel_transport = [stream]() noexcept { stream->cancel(); };
             co_return Result<std::unique_ptr<WebSocket>>{
                 Error{}, std::make_unique<WebSocket>(capy::any_stream(SharedWebSocketH2Stream{std::move(stream)}),
-                                                     std::move(options))};
+                                                     std::move(options), std::string{}, std::string{},
+                                                     std::move(cancel_transport))};
         }
 
         capy::task<Result<std::unique_ptr<TunnelStream>>> accept_tunnel(Headers response_headers,

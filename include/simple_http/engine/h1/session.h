@@ -30,6 +30,7 @@
 #include "simple_http/core/types.h"
 #include "simple_http/core/version.h"
 #include "simple_http/detail/deadline.h"
+#include "simple_http/detail/stop_cancel.h"
 #include "simple_http/detail/stream_util.h"
 #include "simple_http/engine/h1/chunked_line.h"
 #include "simple_http/engine/h1/parser.h"
@@ -42,6 +43,7 @@
 #include <boost/capy/cond.hpp>
 #include <boost/capy/ex/async_event.hpp>
 #include <boost/capy/ex/await_context.hpp>
+#include <boost/capy/ex/this_coro.hpp>
 #include <boost/capy/io/any_stream.hpp>
 #include <boost/capy/io/write.hpp>
 #include <boost/corosio/delay.hpp>
@@ -348,6 +350,13 @@ template <ByteStream Stream> struct H1DeadlineState {
 
 enum class H1PreDrainOutcome { KeepAlive, Close, TooLarge };
 
+// Transport outcomes that mean the peer is gone (as opposed to a timeout or a
+// request-level protocol/size rejection).
+inline bool is_peer_disconnect_error(const Error &ec) noexcept {
+    return ec == std::errc::connection_reset || ec == std::errc::broken_pipe || ec == std::errc::connection_aborted ||
+           ec == std::errc::not_connected || ec == capy::cond::eof;
+}
+
 template <ByteStream Stream> class H1Sink final : public ResponseSink {
   public:
     using ResponseSink::finish_body;
@@ -356,11 +365,12 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
     H1Sink(Stream &stream, Version version, bool head_request, bool keep_alive,
            std::function<bool()> body_keep_alive = {}, std::stop_token cancelled = {}, std::string alt_svc = {},
            H1DeadlineState<Stream> *deadlines = nullptr, std::chrono::milliseconds write_byte_timeout = {},
-           std::function<capy::task<H1PreDrainOutcome>()> pre_drain = {}, std::string *head_buffer = nullptr) noexcept
+           std::function<capy::task<H1PreDrainOutcome>()> pre_drain = {}, std::string *head_buffer = nullptr,
+           Request *request = nullptr) noexcept
         : m_stream(stream), m_version(version), m_head_request(head_request), m_keep_alive(keep_alive),
           m_body_keep_alive(std::move(body_keep_alive)), m_cancelled(std::move(cancelled)),
           m_alt_svc(std::move(alt_svc)), m_deadlines(deadlines), m_write_byte_timeout(write_byte_timeout),
-          m_pre_drain(std::move(pre_drain)), m_head_buffer(head_buffer) {}
+          m_pre_drain(std::move(pre_drain)), m_head_buffer(head_buffer), m_request(request) {}
 
     capy::task<Error> send_head(int status_code, Headers headers, std::optional<std::size_t> content_length,
                                 bool bodyless, const Headers &trailers) override {
@@ -732,6 +742,9 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
                 m_write_error = ec;
             }
             m_keep_alive = false;
+            if (m_request != nullptr && !m_request->transport_cancelled() && is_peer_disconnect_error(ec)) {
+                m_request->cancel(CancelReason::ClientDisconnected);
+            }
         }
         return ec;
     }
@@ -862,6 +875,7 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
     std::size_t m_body_written = 0;
     UpgradeCapability *m_upgrade = nullptr;
     std::string *m_head_buffer = nullptr;
+    Request *m_request = nullptr;
     bool m_bodyless = false;
     bool m_chunked = false;
     Error m_write_error{};
@@ -1656,9 +1670,13 @@ template <ByteStream Stream> class H1PreparedUpgrade final : public PreparedUpgr
         }
         m_response.status(status::switching_protocols);
         m_response.mark_upgraded();
+        std::function<void()> cancel_transport;
+        if constexpr (requires(Stream &stream_ref) { stream_ref.cancel(); }) {
+            cancel_transport = [&stream = m_stream] { stream.cancel(); };
+        }
         co_return Result<std::unique_ptr<WebSocket>>{
-            Error{},
-            std::make_unique<WebSocket>(capy::any_stream(&m_stream), std::move(m_options), std::move(m_input))};
+            Error{}, std::make_unique<WebSocket>(capy::any_stream(&m_stream), std::move(m_options), std::move(m_input),
+                                                 std::string{}, std::move(cancel_transport))};
     }
 
     capy::task<Result<std::unique_ptr<TunnelStream>>> accept_tunnel(Headers response_headers,
@@ -1821,6 +1839,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                          corosio::io_context *context = nullptr,
                          std::optional<std::chrono::steady_clock::time_point> first_request_epoch = std::nullopt,
                          std::shared_ptr<ServerObserver> observer = nullptr) {
+    const std::stop_token session_stop = co_await capy::this_coro::stop_token;
     std::string input = std::move(initial);
     std::array<char, body_read_buffer_size> read_scratch{};
     std::string response_head_buffer;
@@ -2124,7 +2143,17 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         H1DeadlineState<Stream> deadlines{body_deadline, Deadline{}, Deadline{}, deadline_timer};
         H1BodyPump<Stream> pump(input, stream, mode, body_length, limits, trailers.get(), &deadlines,
                                 read_scratch.data(), read_scratch.size());
-        Body body([&pump]() -> capy::task<Result<ReadResult>> { return pump.read(); }, std::move(trailers));
+        Request *active_request = nullptr;
+        Body body(
+            [&pump, &active_request]() -> capy::task<Result<ReadResult>> {
+                auto [ec, read_result] = co_await pump.read();
+                if (ec && active_request != nullptr && !active_request->transport_cancelled() &&
+                    is_peer_disconnect_error(ec)) {
+                    active_request->cancel(CancelReason::ClientDisconnected);
+                }
+                co_return Result<ReadResult>{ec, std::move(read_result)};
+            },
+            std::move(trailers));
         const bool websocket_candidate = no_request_body && detail::is_websocket_upgrade(head);
         Request request(method, std::move(head.method_token), version, std::move(head.target), std::move(head.headers),
                         std::move(body), peer, keep_alive, secure, context, router.state_ptr());
@@ -2132,7 +2161,8 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             request.set_server_observer_override(observer);
         }
         request.set_websocket(websocket_candidate);
-        pump.set_cancelled(request.stop_token());
+        active_request = &request;
+        pump.set_cancelled(request.transport_stop_token());
         // h1 has one operation in flight at a time, so cancelling the transport
         // aborts a parked body read or response write. The stop token is what
         // body reads and the sink observe; the connection closes when the
@@ -2144,6 +2174,22 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                 }
             },
             &stream);
+        struct SessionStopScope {
+            std::shared_ptr<simple_http::detail::StopCancelState> state;
+            std::shared_ptr<simple_http::detail::StopTokenBinding> binding;
+            ~SessionStopScope() {
+                if (state) {
+                    state->clear();
+                }
+                binding.reset();
+            }
+        } session_stop_scope;
+        if (context != nullptr && session_stop.stop_possible()) {
+            session_stop_scope.state = std::make_shared<simple_http::detail::StopCancelState>();
+            session_stop_scope.state->set([&request] { request.cancel(CancelReason::ServerShutdown); });
+            session_stop_scope.binding = std::make_shared<simple_http::detail::StopTokenBinding>(
+                session_stop, *context, session_stop_scope.state);
+        }
         // The response head is written only after unread request body bytes are
         // drained (or the connection is declared closing), for fixed and
         // chunked bodies and for one-shot and streaming responses alike.
@@ -2167,8 +2213,8 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         BodyKeepAliveCheck keep_alive_check{&pump, limits.drain_limit_bytes, expect_continue};
         H1Sink<Stream> sink(
             stream, version, head_request, keep_alive, [&keep_alive_check] { return keep_alive_check(); },
-            request.stop_token(), limits.alt_svc, &deadlines, write_byte_timeout, std::move(pre_drain),
-            &response_head_buffer);
+            request.transport_stop_token(), limits.alt_svc, &deadlines, write_byte_timeout, std::move(pre_drain),
+            &response_head_buffer, &request);
         H1UpgradeCapability<Stream> upgrade_capability(stream, input, limits, [&pump] { pump.compact(); });
         sink.set_upgrade_capability(&upgrade_capability);
         Response response(sink, head_request);
@@ -2211,9 +2257,10 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             // returns. Half-close and drain so the final Write/Close frames
             // survive instead of being discarded by an RST.
             upgraded_close = true;
+            request.finish_handler_context();
             break;
         }
-        if (request.cancelled()) {
+        if (request.transport_cancelled()) {
             break;
         }
         if (threw) {
@@ -2239,6 +2286,12 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         // End the exchange observation at handler-completion time; the
         // post-handler body drain below can wait up to read_timeout.
         ::simple_http::detail::finish_server_observation(request, response);
+
+        // Handler scope is over. Detach the body pump from the public request
+        // token first so the post-handler drain still has its normal timeout
+        // semantics, then cancel background work observing Request::stop_token().
+        pump.set_cancelled(std::stop_token{});
+        request.finish_handler_context();
 
         // Only a request that actually declared a body can leave bytes in
         // flight; a bodyless request must not pay the RST-avoidance delay.

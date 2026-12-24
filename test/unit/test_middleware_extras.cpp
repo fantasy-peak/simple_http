@@ -218,6 +218,34 @@ TEST_CASE("timeout: a started chain is closed, not answered", "[middleware][time
     CHECK_FALSE(writer->finished);
 }
 
+TEST_CASE("timeout: sets a request deadline and cancels with RequestTimeout", "[middleware][timeout]") {
+    Router router;
+    router.use(middleware::timeout(std::chrono::milliseconds(20)));
+    std::optional<std::chrono::steady_clock::time_point> seen_deadline;
+    CancelToken seen_token;
+    router.get("/slow", [&](Request &req, Response &res) -> Task {
+        seen_deadline = req.deadline();
+        seen_token = req.cancel_token();
+        auto [ec] = co_await corosio::delay(std::chrono::milliseconds(500));
+        if (ec) {
+            co_return;
+        }
+        res.status(status::ok);
+        co_await res.send("late");
+    });
+
+    auto req = make_request("/slow");
+    auto writer = dispatch(router, req);
+    CHECK(writer->last_status == status::gateway_timeout);
+    CHECK(writer->body == "Gateway Timeout");
+    CHECK(seen_deadline.has_value());
+    CHECK(seen_token.valid());
+    CHECK(seen_token.cancelled());
+    CHECK(seen_token.cause() == CancelReason::RequestTimeout);
+    CHECK_FALSE(req->transport_cancelled());
+    CHECK_FALSE(req->deadline().has_value());
+}
+
 TEST_CASE("timeout: a fast chain is untouched", "[middleware][timeout]") {
     Router router;
     router.use(middleware::timeout(std::chrono::milliseconds(500)));

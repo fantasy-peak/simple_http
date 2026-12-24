@@ -89,7 +89,8 @@ int main() {
         std::fprintf(stderr, "启动失败: %s\n", ec.message().c_str());
         return 1;
     }
-    server.stop();   // 析构函数也会调用
+    server.stop();   // 按 ServerConfig::shutdown_grace 优雅关闭，析构函数也会调用
+    // server.shutdown(5s) 返回 Error（仍有请求则 timed_out）；server.close() 立即强制关闭
 }
 ```
 
@@ -228,8 +229,20 @@ int main() {
 ```
 
 `Client` 绑定一个 `io_context`；所有请求以及后续的流式/SSE/WebSocket 操作都
-必须在该线程上调用。关闭池化连接时，请在 context 仍在运行时调用
-`client.shutdown()`。
+必须在该线程上调用。关闭池化连接/session 时，请在 context 仍在运行时调用
+`client.shutdown()`；只关闭空闲连接用 `client.close_idle_connections()`。
+`shutdown()` 不接管或强制取消调用方持有的活跃流，需自行 cancel/close/析构。
+取消使用显式 `CancelToken` 与 `Deadline`：handler 内取 `req.cancel_token()` /
+`req.deadline()`，通过 `RequestBuilder::cancel_token(token).deadline(deadline)` 或
+`RequestOptions`/`StreamOptions`/`SseOptions`/`WebSocketOptions` 的
+`cancel_token`/`deadline` 字段传给下游；token 会持续绑定返回的流对象。
+外部取消返回 `operation_canceled`，deadline 到期返回 `timed_out`，被中止的
+连接不复用。`ClientStream::cancel()` / `SseStream::cancel()` /
+`WebSocket::cancel()` 可立即中止活跃流（`WebSocket::close()` 保持优雅关闭）；
+反向代理（含 WebSocket 拨号/握手/隧道）会把下游 `req.cancel_token()`（HTTP 上游
+同时传 `req.deadline()`）级联到上游请求和流；`middleware::timeout()` 安装子
+`CancelToken` 与绝对 deadline，超时以 `RequestTimeout` 取消子 token；transport
+token 独立，因此仍能正常写 504。
 
 `ClientConfig::dial_context` 对应 Go `http.Transport.DialContext`：
 
@@ -450,14 +463,14 @@ handler 未设置 `Content-Type` 时补 `application/json`。`make_typed_handler
 req.method(); req.method_token(); req.version(); req.target();
 req.path(); req.query(); req.header("host"); req.headers(); req.trailers();
 req.cookie("sid"); req.path_param("id"); req.peer_address();
-req.used_zero_rtt(); req.cancel(); req.cancelled(); req.stop_token();
+req.used_zero_rtt(); req.cancel(); req.cancelled(); req.cancel_token(); req.deadline();
 
 auto [ec, body]   = co_await req.body().read_all();  // Result<std::string>
 auto [ec2, chunk] = co_await req.body().read();     // Result<ReadResult>
 ```
 
-`req.cancel()` 是幂等的，只能在请求所属 executor 上调用；它会发出 stop token
-并内联执行已安装的 transport cancel handler。需要从其他线程取消时，先把调用
+`req.cancel()` 是幂等的，只能在请求所属 executor 上调用；它会取消 handler
+`CancelToken`、中止 transport token，并内联执行已安装的 transport cancel handler。需要从其他线程取消时，先把调用
 投递到该 executor。
 
 ```cpp
@@ -642,7 +655,7 @@ target_link_libraries(app PRIVATE simple_http::simple_http)
 唯一入口是 `test/run.sh`：
 
 ```sh
-test/run.sh fast        # Catch2 单测（926 个用例，61,394 条断言）
+test/run.sh fast        # Catch2 单测（940 个用例，61,480 条断言）
 test/run.sh standard    # unit + 端到端 + OpenAPI
 test/run.sh full        # + 差分、0-RTT、并发、OTel、合规、压力
 test/run.sh list
@@ -652,7 +665,7 @@ test/run.sh unit '[h2]'
 
 | 套件 | 内容 |
 |---|---|
-| `unit` | Catch2 纯逻辑测试（926 个用例，61,394 条断言） |
+| `unit` | Catch2 纯逻辑测试（940 个用例，61,480 条断言） |
 | `e2e` | HTTP/1、h2、WebSocket、TLS、client、h3、proxy、static、helpers |
 | `openapi` | OAS 3.1 文档/路由契约与 Swagger UI |
 | `client-diff` / `server-diff` | 与 Go `net/http` 及 Go 参考服务端的差分 |

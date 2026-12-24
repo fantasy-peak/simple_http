@@ -182,6 +182,8 @@ class CountingTransport final : public http::proxy::ProxyTransport {
         co_return co_await m_client.open_stream(std::move(url), std::move(options));
     }
 
+    void shutdown() noexcept override { m_client.shutdown(); }
+
   private:
     http::Client m_client;
     std::atomic<int> &m_opens;

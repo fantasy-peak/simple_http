@@ -17,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -27,12 +28,15 @@
 #include "simple_http/client/detail/h1_head_read.h"
 #include "simple_http/client/errors.h"
 #include "simple_http/core/async_types.h"
+#include "simple_http/core/cancel_token.h"
+#include "simple_http/core/deadline.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/http_version.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/url_parse.h"
 #include "simple_http/detail/deadline.h"
+#include "simple_http/detail/stream_cancel.h"
 #include "simple_http/detail/stream_util.h"
 #include "simple_http/encoding/content_encoding.h"
 #include "simple_http/engine/h1/parser.h"
@@ -120,6 +124,10 @@ struct StreamOptions {
     std::optional<HttpVersionPolicy> version{};
     // Explicit request-scoped context for observers.
     std::shared_ptr<void> user_context;
+    // Explicit cancellation token bound to the open/handshake phase and the
+    // returned stream; absolute deadline caps the whole stream lifetime.
+    CancelToken cancel_token;
+    Deadline deadline;
 };
 
 namespace detail {
@@ -184,13 +192,14 @@ class ClientStream {
                  std::chrono::milliseconds request_timeout = {}, std::shared_ptr<detail::H1StreamLease> lease = nullptr,
                  std::shared_ptr<detail::ClientObservation> observation = nullptr, bool request_has_body = true,
                  std::optional<std::size_t> request_content_length = std::nullopt,
-                 std::chrono::milliseconds body_idle_timeout = {})
+                 std::chrono::milliseconds body_idle_timeout = {}, Deadline request_deadline = {})
         : m_stream(std::move(stream)), m_lease(std::move(lease)), m_observation(std::move(observation)),
           m_method(method), m_request_chunked(request_chunked), m_request_has_body(request_has_body),
           m_request_length(request_content_length), m_expect(expect_continue), m_auto_decompress(auto_decompress),
           m_max_body_bytes(max_body_bytes), m_max_header_bytes(max_header_bytes), m_head_timeout(head_timeout),
           m_expect_continue_timeout(expect_continue_timeout),
-          m_request_deadline(detail::deadline_after(request_timeout)), m_body_idle_timeout(body_idle_timeout) {
+          m_request_deadline(request_deadline.has_value() ? request_deadline : detail::deadline_after(request_timeout)),
+          m_body_idle_timeout(body_idle_timeout) {
         if (!m_request_has_body) {
             m_request_finished = true;
             m_request_complete = true;
@@ -209,6 +218,7 @@ class ClientStream {
           m_auto_decompress(auto_decompress), m_max_body_bytes(max_body_bytes), m_max_header_bytes(max_header_bytes) {}
 
     ~ClientStream() {
+        m_cancel_binding.clear();
         finish_observation();
         if (m_transport) {
             m_transport->close();
@@ -244,8 +254,10 @@ class ClientStream {
     }
 
     // Abort the exchange, waking any parked read/write and releasing the
-    // underlying stream. Idempotent.
+    // underlying stream. Idempotent; subsequent reads/writes report
+    // operation_canceled.
     void cancel() noexcept {
+        m_cancelled = true;
         m_failed = true;
         m_done = true;
         if (m_transport) {
@@ -255,7 +267,15 @@ class ClientStream {
         }
     }
 
+    // Bind a CancelToken to cancel() for the lifetime of this stream.
+    void bind_cancel_token(const CancelToken &token, corosio::io_context &io) {
+        m_cancel_binding.bind(token, io, [this] { cancel(); });
+    }
+
     capy::task<Error> write(std::string_view data) {
+        if (m_cancelled) {
+            co_return make_error_code(std::errc::operation_canceled);
+        }
         if (m_transport) {
             const Error ec = co_await m_transport->write(data);
             if (ec) {
@@ -604,6 +624,10 @@ class ClientStream {
     }
 
     capy::task<Error> read_head() {
+        if (m_cancelled) {
+            finish_observation(make_error_code(std::errc::operation_canceled));
+            co_return make_error_code(std::errc::operation_canceled);
+        }
         if (m_transport) {
             if (auto ec = co_await m_transport->read_head()) {
                 finish_observation(ec);
@@ -653,6 +677,10 @@ class ClientStream {
 
     // An empty chunk with eof=false means no body bytes are available yet.
     capy::task<Result<ReadResult>> read() {
+        if (m_cancelled) {
+            finish_observation(make_error_code(std::errc::operation_canceled));
+            co_return Result<ReadResult>{make_error_code(std::errc::operation_canceled), {}};
+        }
         if (!m_head_read) {
             if (auto ec = co_await read_head()) {
                 co_return Result<ReadResult>{ec, {}};
@@ -906,6 +934,7 @@ class ClientStream {
     bool m_head_read = false;
     bool m_done = false;
     bool m_failed = false;
+    bool m_cancelled = false;
     bool m_self_delimited = false;
     bool m_response_keep_alive = false;
     bool m_expect = false;
@@ -925,6 +954,7 @@ class ClientStream {
     std::function<capy::task<Error>(int, Headers)> m_on_informational;
     h1::H1ResponseParser m_head_parser{true};
     bool m_head_parser_active = false;
+    detail::StreamCancelBinding m_cancel_binding;
 };
 
 namespace detail {
@@ -981,7 +1011,9 @@ stream_handshake(Stream stream, const ParsedUrl &url, StreamOptions options, std
     // write here, then hand the remaining budget to the stream so head/body
     // reads share one absolute deadline.
     const Deadline request_deadline =
-        options.request_timeout.count() > 0 ? deadline_after(options.request_timeout) : Deadline{};
+        options.deadline.has_value()
+            ? options.deadline
+            : (options.request_timeout.count() > 0 ? deadline_after(options.request_timeout) : Deadline{});
     if (request_deadline.has_value()) {
         if (expired(request_deadline)) {
             co_return Result<std::unique_ptr<ClientStream>>{make_error_code(std::errc::timed_out), nullptr};
@@ -1017,7 +1049,7 @@ stream_handshake(Stream stream, const ParsedUrl &url, StreamOptions options, std
                      std::move(owned), options.method, chunked, options.auto_expect_continue, options.auto_decompress,
                      options.max_body_bytes, options.max_header_bytes, head_timeout, options.expect_continue_timeout,
                      body_request_timeout, std::move(lease), std::move(observation), options.request_has_body,
-                     options.request_content_length, options.body_idle_timeout)};
+                     options.request_content_length, options.body_idle_timeout, request_deadline)};
 }
 
 } // namespace detail

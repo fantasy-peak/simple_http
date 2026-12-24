@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <deque>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -23,8 +24,11 @@
 #include "simple_http/client/detail/h1_body_reader.h"
 #include "simple_http/client/stream.h"
 #include "simple_http/core/async_types.h"
+#include "simple_http/core/cancel_token.h"
+#include "simple_http/core/deadline.h"
 #include "simple_http/core/http_version.h"
 #include "simple_http/detail/deadline.h"
+#include "simple_http/detail/stream_cancel.h"
 #include "simple_http/proto/headers.h"
 
 namespace simple_http {
@@ -47,6 +51,10 @@ struct SseOptions {
     std::optional<HttpVersionPolicy> version{};
     // Explicit request-scoped context for observers.
     std::shared_ptr<void> user_context;
+    // Explicit cancellation token bound to the open phase and the returned
+    // stream; absolute deadline caps the whole stream lifetime.
+    CancelToken cancel_token;
+    Deadline deadline;
 };
 
 class SseParser {
@@ -248,9 +256,10 @@ class SseStream {
     SseStream(ClientByteStream stream, Mode mode, std::uint64_t length, int status, Headers headers,
               std::string initial, std::chrono::milliseconds request_timeout = {},
               std::shared_ptr<detail::H1StreamLease> lease = nullptr, bool response_keep_alive = true,
-              std::shared_ptr<detail::ClientObservation> observation = nullptr)
+              std::shared_ptr<detail::ClientObservation> observation = nullptr, Deadline request_deadline = {})
         : m_stream(std::move(stream)), m_lease(std::move(lease)), m_observation(std::move(observation)),
-          m_status(status), m_headers(std::move(headers)), m_request_deadline(detail::deadline_after(request_timeout)),
+          m_status(status), m_headers(std::move(headers)),
+          m_request_deadline(request_deadline.has_value() ? request_deadline : detail::deadline_after(request_timeout)),
           m_self_delimited(mode != Mode::eof), m_response_keep_alive(response_keep_alive) {
         m_body.configure(mode, length, std::move(initial));
     }
@@ -265,6 +274,7 @@ class SseStream {
     }
 
     ~SseStream() {
+        m_cancel_binding.clear();
         finish_observation();
         if (m_transport) {
             m_transport->close();
@@ -273,6 +283,29 @@ class SseStream {
             m_stream.reset();
             m_lease->release(std::move(stream), m_completed && m_self_delimited && m_response_keep_alive);
         }
+    }
+
+    // Bind a CancelToken to cancel() for the lifetime of this stream.
+    void bind_cancel_token(const CancelToken &token, corosio::io_context &io) {
+        m_cancel_binding.bind(token, io, [this] { cancel(); });
+    }
+
+    // Abort the stream, waking a parked read() and releasing the connection
+    // without returning it to the pool. Idempotent.
+    void cancel() noexcept {
+        if (m_done && m_error == make_error_code(std::errc::operation_canceled)) {
+            return;
+        }
+        m_error = make_error_code(std::errc::operation_canceled);
+        m_done = true;
+        m_completed = false;
+        m_queue.clear();
+        if (m_transport) {
+            m_transport->close();
+        } else if (m_stream) {
+            m_stream->cancel();
+        }
+        finish_observation(m_error, false, true);
     }
 
     SseStream(const SseStream &) = delete;
@@ -410,14 +443,14 @@ class SseStream {
         }
     }
 
-    void finish_observation(Error ec = {}, bool eof = false) {
+    void finish_observation(Error ec = {}, bool eof = false, bool cancelled = false) {
         if (!m_observation) {
             return;
         }
         if (eof) {
             m_observation->note_eof();
         }
-        m_observation->finish(ec, false, false, eof);
+        m_observation->finish(ec, cancelled, false, eof);
     }
 
     std::optional<ClientByteStream> m_stream;
@@ -435,6 +468,7 @@ class SseStream {
     Error m_error{};
     bool m_completed = false;
     bool m_done = false;
+    detail::StreamCancelBinding m_cancel_binding;
 };
 
 } // namespace simple_http

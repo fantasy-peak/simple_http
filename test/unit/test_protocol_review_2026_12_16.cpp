@@ -583,6 +583,7 @@ TEST_CASE("review20261216: peer RST_STREAM cancels the Request stop token", "[re
 
     std::atomic<bool> started{false};
     std::atomic<bool> observed_cancel{false};
+    std::atomic<CancelReason> observed_reason{CancelReason::None};
     std::atomic<bool> done{false};
     Router router;
     router.post("/x", [&](Request &req, Response &res) -> capy::task<void> {
@@ -592,6 +593,7 @@ TEST_CASE("review20261216: peer RST_STREAM cancels the Request stop token", "[re
             co_await corosio::delay(std::chrono::milliseconds{1});
         }
         observed_cancel.store(req.cancelled());
+        observed_reason.store(req.cancel_reason());
         done.store(true);
         res.status(200);
         co_await res.send("ok\n");
@@ -621,6 +623,7 @@ TEST_CASE("review20261216: peer RST_STREAM cancels the Request stop token", "[re
 
     CHECK(started.load());
     CHECK(observed_cancel.load());
+    CHECK(observed_reason.load() == CancelReason::PeerReset);
 }
 
 // ---------------------------------------------------------------------------

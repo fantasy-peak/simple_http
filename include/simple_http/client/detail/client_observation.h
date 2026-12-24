@@ -154,11 +154,17 @@ class ClientObservation {
 
     void set_request_body_bytes(std::uint64_t n) noexcept { m_result.request_body_bytes = n; }
     void set_response_body_bytes(std::uint64_t n) noexcept { m_result.response_body_bytes = n; }
-    void note_cancelled() noexcept { m_result.cancelled = true; }
+    void note_cancelled(CancelReason reason = CancelReason::CallerCanceled) noexcept {
+        m_result.cancelled = true;
+        if (m_result.cancel_reason == CancelReason::None) {
+            m_result.cancel_reason = reason;
+        }
+    }
     void note_upgraded() noexcept { m_result.upgraded = true; }
     void note_eof() noexcept { m_result.response_eof = true; }
 
-    void finish(Error ec = {}, bool cancelled = false, bool upgraded = false, bool response_eof = false) {
+    void finish(Error ec = {}, bool cancelled = false, bool upgraded = false, bool response_eof = false,
+                CancelReason cancel_reason = CancelReason::CallerCanceled) {
         if (!m_active || m_finished) {
             return;
         }
@@ -168,6 +174,9 @@ class ClientObservation {
         }
         if (cancelled) {
             m_result.cancelled = true;
+            if (m_result.cancel_reason == CancelReason::None) {
+                m_result.cancel_reason = cancel_reason;
+            }
         }
         if (upgraded) {
             m_result.upgraded = true;

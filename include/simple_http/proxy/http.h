@@ -730,6 +730,8 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                 h2_options.request_timeout = cfg.target.total_timeout;
                 h2_options.body_idle_timeout = cfg.target.body_idle_timeout;
                 h2_options.user_context = req.user_context();
+                h2_options.cancel_token = req.cancel_token();
+                h2_options.deadline = req.deadline();
                 auto [open_ec, h2_stream] = co_await transport.open_stream(url, std::move(h2_options));
                 if (open_ec) {
                     if (h2_auto && (open_ec == std::errc::operation_not_supported ||
@@ -835,7 +837,16 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
         wt.handshake_timeout = cfg.target.response_header_timeout.count() > 0 ? cfg.target.response_header_timeout
                                                                               : std::chrono::milliseconds{10000};
         wt.idle_timeout = cfg.upgrade_idle_timeout;
-        auto tunnel = co_await open_websocket_tunnel(*req.io_context(), outbound, wt, *upgrade, true);
+        const std::stop_token downstream = req.cancel_token().stop_token();
+        if (downstream.stop_requested()) {
+            co_return;
+        }
+        const auto parent_stop = co_await capy::this_coro::stop_token;
+        detail::LinkedStopSource linked{parent_stop, downstream};
+        auto open_tunnel = [&]() -> capy::task<WebSocketTunnel> {
+            co_return co_await open_websocket_tunnel(*req.io_context(), outbound, wt, *upgrade, true);
+        };
+        auto tunnel = co_await capy::run(linked.get_token())(open_tunnel());
         if (tunnel.ec) {
             SIMPLE_HTTP_ERROR_LOG("http reverse proxy upgrade {} -> {}:{} failed: {}", req.path(), wt.host, wt.port,
                                   tunnel.ec.message());
@@ -890,7 +901,18 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
         observe_result.upgraded = true;
         observe_result.status = status::switching_protocols;
         proxy_notify(cfg, [&](proxy::ProxyObserver &observer) { observer.on_upgraded(info, *upgrade); });
+        std::shared_ptr<detail::StopCancelState> stop_state;
+        std::shared_ptr<detail::StopTokenBinding> stop_binding;
+        if (downstream.stop_possible()) {
+            stop_state = std::make_shared<detail::StopCancelState>();
+            stop_state->set([raw = front.get()] { raw->close(); });
+            stop_binding = std::make_shared<detail::StopTokenBinding>(downstream, *req.io_context(), stop_state);
+        }
         co_await splice_websocket_tunnel(*front, *tunnel.backend, {}, std::move(tunnel.initial), wt.idle_timeout);
+        if (stop_state) {
+            stop_state->clear();
+        }
+        stop_binding.reset();
         (void)co_await front->finish();
         co_return;
     }
@@ -934,6 +956,11 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
     options.request_timeout = cfg.target.total_timeout;
     options.body_idle_timeout = cfg.target.body_idle_timeout;
     options.user_context = req.user_context();
+    // Downstream context cancellation (client disconnect, handler abort,
+    // timeout middleware or server shutdown) cancels the upstream exchange
+    // and its stream; the transport token stays separate for the 504 path.
+    options.cancel_token = req.cancel_token();
+    options.deadline = req.deadline();
 
     auto [open_ec, upstream] = co_await transport.open_stream(url, std::move(options));
     if (open_ec) {

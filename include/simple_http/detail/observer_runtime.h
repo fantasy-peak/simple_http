@@ -248,7 +248,9 @@ inline void finish_server_observation(Request &req, Response &res) {
     state->result.started = res.started();
     state->result.status = res.started() ? res.status_code() : 0;
     state->result.upgraded = res.upgraded();
-    state->result.cancelled = req.cancelled();
+    const bool aborted = req.transport_cancelled();
+    state->result.cancelled = aborted;
+    state->result.cancel_reason = aborted ? req.transport_cancel_reason() : CancelReason::None;
     state->route_pattern_storage.assign(req.matched_route());
     state->result.route_pattern = state->route_pattern_storage;
     state->result.finished = std::chrono::steady_clock::now();

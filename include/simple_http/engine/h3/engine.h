@@ -140,9 +140,9 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
     using StreamPtr = std::shared_ptr<Stream>;
 
     H3Engine(std::shared_ptr<quic::QuicConnection> connection, H3Limits limits = {},
-             std::shared_ptr<ServerObserver> observer = nullptr)
+             std::shared_ptr<ServerObserver> observer = nullptr, std::stop_token server_stop = {})
         : m_conn(std::move(connection)), m_context(m_conn->get_executor()), m_limits(std::move(limits)),
-          m_server_observer(std::move(observer)) {
+          m_server_observer(std::move(observer)), m_server_stop(std::move(server_stop)) {
         m_peer = h3_peer_string(m_conn->peer().to_corosio());
         m_deadlines = std::make_shared<DeadlineQueue>(m_context);
         m_deadlines->start();
@@ -485,6 +485,8 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
             Stream &stream = *it->second;
             stream.out_aborted = true;
             stream.reset = true; // a queued stream must not be dispatched
+            stream.cancel_reason = CancelReason::PeerReset;
+            cancel_active_request(stream, CancelReason::PeerReset);
             drop_queued(stream_id);
             if (stream.body)
                 stream.body->fail(make_error_code(std::errc::connection_reset));
@@ -503,9 +505,11 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
             stream.out_aborted = true;
             if (!stream.dispatched) {
                 drop_queued(stream_id);
-                reset_stream(stream_id, app_error_code);
+                reset_stream(stream_id, app_error_code, CancelReason::PeerReset);
                 return;
             }
+            stream.cancel_reason = CancelReason::PeerReset;
+            cancel_active_request(stream, CancelReason::PeerReset);
             stream.out_space.set();
         }
         if (h3() != nullptr)
@@ -529,14 +533,28 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
 
     void on_connection_closed() noexcept override {
         m_alive = false;
+        const CancelReason reason =
+            m_server_stop.stop_requested() ? CancelReason::ServerShutdown : CancelReason::ClientDisconnected;
         for (auto &[id, stream] : m_streams) {
             stream->out_aborted = true;
+            stream->cancel_reason = reason;
+            cancel_active_request(*stream, reason);
             if (stream->body)
                 stream->body->fail(make_error_code(std::errc::connection_reset));
             stream->out_space.set();
         }
         m_dispatch_queue.clear();
         m_dispatch_wake.set();
+    }
+
+    // Cancel the active handler's public Request token without re-entering the
+    // transport cancel action (the caller is already handling transport state).
+    static void cancel_active_request(Stream &stream, CancelReason reason) noexcept {
+        if (stream.active_request == nullptr) {
+            return;
+        }
+        stream.active_request->clear_cancel_handler();
+        stream.active_request->cancel(reason);
     }
 
     // --- h3::H3CallbackSink -------------------------------------------------
@@ -823,6 +841,8 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
             Stream &stream = *it->second;
             stream.out_aborted = true;
             stream.reset = true;
+            stream.cancel_reason = CancelReason::PeerReset;
+            cancel_active_request(stream, CancelReason::PeerReset);
             drop_queued(stream_id);
             if (stream.body)
                 stream.body->fail(make_error_code(std::errc::connection_reset));
@@ -1229,7 +1249,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         }
         it->second->write_timer = 0;
         it->second->write_timed_out = true;
-        reset_stream(stream_id, kH3InternalError);
+        reset_stream(stream_id, kH3InternalError, CancelReason::WriteTimeout);
     }
 
     Error check_stream_write_deadline(std::int64_t stream_id) {
@@ -1245,7 +1265,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         }
         if (expired(it->second->write_deadline)) {
             it->second->write_timed_out = true;
-            reset_stream(stream_id, kH3InternalError);
+            reset_stream(stream_id, kH3InternalError, CancelReason::WriteTimeout);
             return make_error_code(std::errc::timed_out);
         }
         return Error{};
@@ -1279,14 +1299,19 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         return Error{};
     }
 
-    void reset_stream(std::int64_t stream_id, std::uint64_t app_error_code) {
+    void reset_stream(std::int64_t stream_id, std::uint64_t app_error_code,
+                      CancelReason reason = CancelReason::PeerReset) {
         auto it = m_streams.find(stream_id);
         if (it == m_streams.end())
             return;
         Stream &stream = *it->second;
         stream.end_stream_sent = true;
         stream.reset = true;
+        stream.cancel_reason = reason;
         stream.out_aborted = true;
+        if (stream.active_request != nullptr && !stream.active_request->transport_cancelled()) {
+            cancel_active_request(stream, reason);
+        }
         cancel_stream_write_timer(stream);
         cancel_ack_progress_timer(stream);
         // A locally generated reset must wake a handler parked in Body::read()
@@ -1312,11 +1337,14 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         // A response that already ended must not be reset.
         if (stream.reset || stream.end_stream_sent || stream.out_eof)
             return;
+        stream.cancel_reason = stream.active_request != nullptr && stream.active_request->transport_cancelled()
+                                   ? stream.active_request->transport_cancel_reason()
+                                   : CancelReason::HandlerAbort;
         if (stream.body)
             stream.body->fail(make_error_code(std::errc::operation_canceled));
         drop_queued(stream_id);
         stream.out_space.set();
-        reset_stream(stream_id, kH3RequestCancelled);
+        reset_stream(stream_id, kH3RequestCancelled, stream.cancel_reason);
     }
 
     void drop_queued(std::int64_t stream_id) {
@@ -1377,6 +1405,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
             return;
         drop_queued(stream_id);
         StreamPtr stream = std::move(it->second);
+        cancel_active_request(*stream, stream->reset ? CancelReason::PeerReset : CancelReason::ClientDisconnected);
         cancel_stream_write_timer(*stream);
         cancel_ack_progress_timer(*stream);
         m_streams.erase(it);
@@ -1424,6 +1453,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
     std::shared_ptr<DeadlineQueue> m_deadlines;
     Router *m_router{nullptr};
     std::shared_ptr<ServerObserver> m_server_observer;
+    std::stop_token m_server_stop;
     std::string m_peer;
     std::function<void()> m_done;
 
@@ -1556,9 +1586,10 @@ inline capy::task<> H3Engine::run_handler(std::shared_ptr<H3Engine> self, std::i
         if (auto engine = weak_self.lock())
             engine->cancel_stream(stream_id);
     });
-    H3Sink sink(self, stream_id, stream->is_head, request.stop_token());
+    H3Sink sink(self, stream_id, stream->is_head, request.transport_stop_token());
     Response response(sink, stream->is_head);
     ::simple_http::detail::ServerObservationFinishGuard observation_guard{request, response};
+    stream->active_request = &request;
 
     bool threw = false;
     try {
@@ -1571,7 +1602,7 @@ inline capy::task<> H3Engine::run_handler(std::shared_ptr<H3Engine> self, std::i
         SIMPLE_HTTP_ERROR_LOG("h3 handler(stream={}) threw unknown exception", stream_id);
     }
 
-    if (!request.cancelled()) {
+    if (!request.transport_cancelled()) {
         if (!response.started()) {
             response.clear_bad_status();
             response.status(status::internal_server_error);
@@ -1582,9 +1613,14 @@ inline capy::task<> H3Engine::run_handler(std::shared_ptr<H3Engine> self, std::i
     }
     // A cancel whose transport action is still queued must be applied here so
     // the stream resets with REQUEST_CANCELLED, not INTERNAL_ERROR.
-    if (request.cancelled()) {
+    if (request.transport_cancelled()) {
         self->cancel_stream(stream_id);
     }
+    request.clear_cancel_handler();
+    stream->active_request = nullptr;
+    // Handler scope ended: background work observing the public token is
+    // canceled; the observer result ignores HandlerDone as a normal abort.
+    request.finish_handler_context();
     self->handler_finished(stream_id);
 }
 
