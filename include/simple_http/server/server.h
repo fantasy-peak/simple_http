@@ -536,7 +536,11 @@ class Server {
         }
         m_started = false;
         m_runtime.draining.store(true, std::memory_order_relaxed);
-        request_worker_stop();
+        // Stop the server token first so QUIC connection-close callbacks map
+        // active handlers to ServerShutdown, then wind connections down while
+        // the worker contexts are still running; stopping the contexts first
+        // would make shutdown_quic skip them and skip the cancellation.
+        m_runtime.stop.request_stop();
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
         shutdown_quic();
 #endif
