@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 
+#include <simple_http/encoding/accept_encoding.h>
 #include <simple_http/proto.h>
 
 using namespace simple_http;

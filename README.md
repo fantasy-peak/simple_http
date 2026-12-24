@@ -21,7 +21,10 @@ Headers and compile time:
 - `#include <simple_http/no_glaze.h>` — server, client, routing and middleware
   without glaze.
 - `#include <simple_http/server/server.h>` or `<simple_http/client/client.h>` — one direction only.
-- `#include <simple_http/proto.h>` — the version-agnostic model and helpers.
+- `#include <simple_http/proto.h>` — lightweight version-agnostic model and core helpers
+  (encoding/compression live in `<simple_http/encoding/encoding.h>`).
+- `#include <simple_http/client/config.h>` — client configuration/response types without
+  the full client implementation; per-module headers stay self-contained.
 
 ## Highlights
 

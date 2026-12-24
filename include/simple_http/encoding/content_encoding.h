@@ -4,7 +4,7 @@
 // negotiation and content-type rules that decide whether to use them.
 //
 // Compiled in unconditionally: zlib and brotli are dependencies of this
-// library, like boost.asio and OpenSSL. Whether compression actually takes
+// library, like Boost.Corosio and OpenSSL. Whether compression actually takes
 // effect is a runtime decision —
 //   * server: a mounted middleware::compress config, evaluated per request
 //     against the client's Accept-Encoding / Cache-Control: no-transform /

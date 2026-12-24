@@ -3,11 +3,36 @@
 // Public client facade. Implementation is split into internal detail headers;
 // include this header for the Client API and client-side streaming helpers.
 
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include <boost/corosio/socket_option.hpp>
+#include <boost/corosio/tls_context.hpp>
+
 #include "simple_http/client/config.h"
+#include "simple_http/client/cookie_jar.h"
 #include "simple_http/client/detail/h1.h"
 #include "simple_http/client/detail/h2_protocol.h"
 #include "simple_http/client/detail/h2_session.h"
 #include "simple_http/client/detail/helpers.h"
+#include "simple_http/client/errors.h"
+#include "simple_http/client/stream.h"
+#include "simple_http/sse/stream.h"
+#include "simple_http/websocket/websocket.h"
+
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3) && defined(__linux__)
+#include "simple_http/engine/h3/client.h"
+#endif
 
 namespace simple_http {
 

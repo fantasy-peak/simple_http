@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <string>
 
+#include <simple_http/encoding/content_encoding.h>
 #include <simple_http/proto.h>
 
 using namespace simple_http;

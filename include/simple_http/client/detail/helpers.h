@@ -1,6 +1,40 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include <boost/capy/cond.hpp>
+#include <boost/capy/ex/await_context.hpp>
+#include <boost/capy/io/any_stream.hpp>
+#include <boost/capy/io/write.hpp>
+#include <boost/corosio/timeout.hpp>
+#include <boost/corosio/tls_context.hpp>
+
+#include "simple_http/client/config.h"
+#include "simple_http/client/detail/client_observation.h"
 #include "simple_http/client/detail/h2_protocol.h"
+#include "simple_http/client/errors.h"
+#include "simple_http/client/stream.h"
+#include "simple_http/core/async_types.h"
+#include "simple_http/core/base64.h"
+#include "simple_http/core/ip.h"
+#include "simple_http/core/url_parse.h"
+#include "simple_http/encoding/content_encoding.h"
+#include "simple_http/sse/stream.h"
+#include "simple_http/websocket/websocket.h"
 
 namespace simple_http::detail {
 

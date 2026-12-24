@@ -20,7 +20,10 @@ router.get("/hello", [](Request &, Response &res) -> Task {
 - `#include <simple_http.h>`：完整 API（服务端、客户端、OpenAPI、JWT）。
 - `#include <simple_http/no_glaze.h>`：server + client + 路由/中间件，不拉 glaze。
 - `#include <simple_http/server/server.h>` / `<simple_http/client/client.h>`：只用一侧时选其一。
-- `#include <simple_http/proto.h>`：与版本无关的模型与辅助类型。
+- `#include <simple_http/proto.h>`：轻量的版本无关模型与 core 辅助类型
+  （编码/压缩聚合在 `<simple_http/encoding/encoding.h>`）。
+- `#include <simple_http/client/config.h>`：只引入客户端配置/响应类型，不拉完整客户端实现；
+  各模块头文件均保持自包含。
 
 ## 特性
 

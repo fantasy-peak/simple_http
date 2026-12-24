@@ -1,6 +1,10 @@
 #pragma once
 
-// core + proto aggregate: the version-agnostic HTTP model and its helpers.
+// Version-agnostic HTTP model aggregate: core value types, Headers, HTTP
+// conditionals and simple helpers. Content codings (zlib/brotli), WebSocket
+// framing/deflate and JSON/OpenAPI stay in their own domain headers so this
+// aggregate stays lightweight.
+//
 // It does not pull core/glaze_support.h: that header includes <glaze/glaze.hpp>,
 // and no protocol value type here needs it. Include it explicitly for the
 // SIMPLE_HTTP_HAS_GLAZE feature gate.
@@ -20,10 +24,5 @@
 #include "simple_http/core/url_encoding.h"
 #include "simple_http/core/url_path.h"
 #include "simple_http/core/version.h"
-#include "simple_http/encoding/accept_encoding.h"
-#include "simple_http/encoding/compression.h"
-#include "simple_http/encoding/content_encoding.h"
 #include "simple_http/http/conditional.h"
 #include "simple_http/proto/headers.h"
-#include "simple_http/websocket/deflate.h"
-#include "simple_http/websocket/frame.h"

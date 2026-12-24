@@ -101,7 +101,7 @@ include/
   simple_http.h                     伞形头
   simple_http/
     no_glaze.h                      无 glaze 聚合头（server + client + 路由/中间件）
-    proto.h                         HTTP 模型 + 编码辅助聚合头
+    proto.h                         轻量 HTTP 模型/core 辅助聚合头（不含编码、WebSocket、glaze）
     http/                           版本无关 HTTP 模型与 Web 框架
                                       request.h response.h body.h router.h extract.h validation.h params.h
                                       app_state.h conditional.h error_body.h typed_handler.h json.h json_handler.h
@@ -111,7 +111,7 @@ include/
     client/                         Client API 与客户端传输
                                       client.h config.h stream.h errors.h byte_stream.h cookie_jar.h
                                       multipart_stream.h
-                                      detail/{common,h1,h2_protocol,helpers,h2_session,h1_body_reader,h1_head_read,client_observation}.h
+                                      detail/{h1,h2_protocol,helpers,h2_session,h1_body_reader,h1_head_read,client_observation}.h
     proxy/                          流式 HTTP/WebSocket 反向代理
                                       config.h http.h websocket.h websocket_target.h websocket_tunnel.h proxy.h
     websocket/                      WebSocket 核心与升级协议
@@ -121,7 +121,7 @@ include/
     middleware/                     每个中间件一个头 + middleware.h 聚合头 + detail/
                                       access_log.h request_id.h session.h … detail/{chain,context,path,compressing_sink}.h
     encoding/                       HTTP 内容编码与协商
-                                      accept_encoding.h compression.h content_encoding.h qvalue.h
+                                      accept_encoding.h compression.h content_encoding.h qvalue.h encoding.h
     openapi/                        OpenAPI 文档与 schema
                                       openapi.h openapi_doc.h
     otel/                           可选 OpenTelemetry 适配：otel.h 薄头、otel_sdk.h、
@@ -159,14 +159,22 @@ test/
   不转出 corosio 伞形头；用到 `corosio::*` 的头必须显式包含具体的
   `boost/corosio/...`。
 - `client/client.h` 是客户端公共门面；配置/响应模型在 `client/config.h`，实现拆在
-  `client/detail/{common,h1,h2_protocol,helpers,h2_session}.h`（按依赖顺序包含）。
-  公共头不再保留旧顶层路径兼容转发；新代码按领域目录 include。
+  `client/detail/{h1,h2_protocol,helpers,h2_session}.h`（各自显式包含所需依赖）。
+  `client/config.h` 不拉引擎/编码/SSE/WebSocket；H1/H2 协议 detail 不拉 SSE/WebSocket，
+  只有 `client/detail/helpers.h` 和公共门面聚合 SSE/WebSocket/编码辅助。公共头不再保留旧
+  顶层路径兼容转发；新代码按领域目录 include。
 - 中间件在 `middleware/` 下按依赖簇独立成头。`middleware/middleware.h` 聚合全部非 glaze
   中间件；glaze 门控的 JWT 单独放在 `middleware/jwt.h`，所以 `no_glaze.h` 包含
   `middleware/middleware.h` 也不会拉入 glaze。`server/server.h` 只为 `Server::cors()` 依赖
   `middleware/cors.h`，不再间接拉入 zlib/brotli 与其他中间件。
-- `proto.h` 不包含 `core/glaze_support.h`：该头会拉 `<glaze/glaze.hpp>`，而
-  proto 的值类型不需要它。需要 `SIMPLE_HTTP_HAS_GLAZE` 时显式包含。
+- `proto.h` 是轻量模型聚合头，不包含 `encoding/`、`websocket/` 或 `core/glaze_support.h`
+  （代码分别依赖 zlib/brotli、OpenSSL/zlib 与 glaze）。内容编码/压缩聚合在
+  `encoding/encoding.h`；需要 `SIMPLE_HTTP_HAS_GLAZE` 时显式包含
+  `core/glaze_support.h`。
+- 头文件依赖门禁：`python3 test/lint_headers.py` 检查缺失 include、循环依赖与分层边界；
+  `python3 test/lint_headers.py --syntax` 基于 `compile_commands.json`（可用
+  `xmake project -k compile_commands` 生成）逐个 `-fsyntax-only` 编译全部头并打印耗时；
+  `--max-total-seconds` 可把并行总耗时作为基线门限。
 - `typed_handler.h` 不依赖 glaze；`JsonResult<T>` 与 `make_json_handler<T>` 在
   `json_handler.h`，受 `SIMPLE_HTTP_HAS_GLAZE` 门控。`no_glaze.h` 只包含前者，
   因此不会因 typed handler 拉入 glaze。
@@ -1150,6 +1158,7 @@ test/fuzz/run.sh --libfuzzer --time 60
 - `test/fuzz/run.sh`（默认 20k 次/目标的 ASan/UBSan 确定性变异 smoke）；
 - `python3 test/lint_field_literals.py` 禁止在 `core/http_field.h` 之外重新引入
   HTTP 字段名字面量；
+- `python3 test/lint_headers.py` 检查 include 图、分层边界和轻量头约束；
 - `./format.sh --check`（venv 中固定 `clang-format==23.1.8`）。
 
 `0rtt` / 完整 `client-diff` / `server-diff` / `concurrency` 和外部
@@ -1351,4 +1360,8 @@ test/external/stress/run.sh both
 
 # 字段字面量门禁
 python3 test/lint_field_literals.py
+
+# 头文件边界门禁；--syntax 逐个自包含编译并打印耗时
+python3 test/lint_headers.py
+python3 test/lint_headers.py --syntax
 ```

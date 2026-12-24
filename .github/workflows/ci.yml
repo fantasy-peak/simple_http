@@ -66,6 +66,9 @@ jobs:
       - name: Check header field literals
         run: python3 test/lint_field_literals.py
 
+      - name: Check header boundaries
+        run: python3 test/lint_headers.py
+
       - name: Check formatting
         run: ./format.sh --check
 

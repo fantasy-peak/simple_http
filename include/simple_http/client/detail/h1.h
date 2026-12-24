@@ -1,6 +1,51 @@
 #pragma once
 
-#include "simple_http/client/detail/common.h"
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <boost/capy/cond.hpp>
+#include <boost/capy/ex/async_event.hpp>
+#include <boost/capy/ex/await_context.hpp>
+#include <boost/capy/ex/run_async.hpp>
+#include <boost/capy/io/any_stream.hpp>
+#include <boost/corosio/delay.hpp>
+#include <boost/corosio/io_context.hpp>
+#include <boost/corosio/timeout.hpp>
+
+#include "simple_http/client/config.h"
+#include "simple_http/client/detail/client_observation.h"
+#include "simple_http/client/detail/h1_head_read.h"
+#include "simple_http/client/errors.h"
+#include "simple_http/client/stream.h"
+#include "simple_http/core/async_types.h"
+#include "simple_http/core/http_field.h"
+#include "simple_http/core/http_method.h"
+#include "simple_http/core/http_status.h"
+#include "simple_http/core/http_version.h"
+#include "simple_http/core/limits.h"
+#include "simple_http/core/types.h"
+#include "simple_http/core/url_parse.h"
+#include "simple_http/detail/deadline.h"
+#include "simple_http/detail/stream_util.h"
+#include "simple_http/engine/h1/parser.h"
+#include "simple_http/proto/headers.h"
 
 namespace simple_http::detail {
 

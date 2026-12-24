@@ -4,7 +4,7 @@
 // what quality, in the form a caller needs to choose between representations it
 // already has on hand.
 //
-// This is not `negotiate_encoding` (core/content_encoding.h). That one answers
+// This is not `negotiate_encoding` (encoding/content_encoding.h). That one answers
 // "which coding should *I* produce", and assumes the server is compressing:
 // it knows nothing about identity's qvalue and cannot express "the bytes for
 // these codings are already on disk, pick one". Giving it an extra parameter
@@ -17,7 +17,7 @@
 //
 // NAMES THIS FILE MUST NOT DEFINE: `trim_ows` and `iequals_ci` already exist in
 // core/http_field.h / core/types.h, and `starts_with_ci` / `parse_qvalue` in
-// core/content_encoding.h / core/qvalue.h. Same-named
+// encoding/content_encoding.h / encoding/qvalue.h. Same-named
 // `inline` functions in one namespace are a redefinition error, and the
 // umbrella header pulls both in — so a duplicate here fails to compile across
 // the whole library. Reuse them; the case-folding used below is `iequals_ci`
