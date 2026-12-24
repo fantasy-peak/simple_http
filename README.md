@@ -25,6 +25,9 @@ Headers and compile time:
   (encoding/compression live in `<simple_http/encoding/encoding.h>`).
 - `#include <simple_http/client/config.h>` — client configuration/response types without
   the full client implementation; per-module headers stay self-contained.
+- C++20 toolchains without `std::span` / `std::format` automatically use the library
+  fallbacks in `core/span.h` / `core/format.h` (`SIMPLE_HTTP_HAS_STD_SPAN=0` /
+  `SIMPLE_HTTP_HAS_STD_FORMAT=0` force the fallback).
 
 ## Highlights
 
@@ -683,7 +686,7 @@ Client-side Unix dialing uses `dial_context`.
 `test/run.sh` is the only entry point:
 
 ```sh
-test/run.sh fast        # Catch2 unit suite (922 cases, 61,239 assertions)
+test/run.sh fast        # Catch2 unit suite (926 cases, 61,394 assertions)
 test/run.sh standard    # unit + end-to-end + OpenAPI
 test/run.sh full        # + differential, 0-RTT, concurrency, otel, conformance, stress
 test/run.sh list
@@ -693,7 +696,7 @@ test/run.sh unit '[h2]'
 
 | Suite | Covers |
 |---|---|
-| `unit` | Catch2 logic suite (922 cases, 61,239 assertions) |
+| `unit` | Catch2 logic suite (926 cases, 61,394 assertions) |
 | `e2e` | HTTP/1, h2, WebSocket, TLS, client, h3, proxy, static, helpers |
 | `openapi` | OAS 3.1 document/route contract and Swagger UI |
 | `client-diff` / `server-diff` | Differential tests against Go `net/http` and a Go reference server |

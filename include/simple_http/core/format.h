@@ -2,11 +2,13 @@
 
 // A deliberately small `{}` formatter.
 //
-// The C++23 implementation uses std::format. The only format strings this
-// library writes are log messages and a couple of protocol strings, and they
-// use the unannotated `{}` placeholder exclusively (no width, precision, index
-// or type specifier). Reimplementing that subset keeps the call sites and the
-// logging facade unchanged and avoids pulling in a third-party formatter.
+// The only format strings this library writes are log messages and a couple of
+// protocol strings, and they use the unannotated `{}` placeholder exclusively
+// (no width, precision, index or type specifier). When the standard library
+// provides std::format (C++20+ with __cpp_lib_format), eligible scalar/string
+// arguments are formatted through it; older C++20 toolchains without <format>
+// use the self-contained fallback below. Override feature detection with
+// -DSIMPLE_HTTP_HAS_STD_FORMAT=0 (force fallback) or =1 (force std::format).
 //
 // Supported: `{}` (next argument), `{{` / `}}` (literal braces). Arguments may
 // be arithmetic, bool, char, any string-like type, or anything streamable via
@@ -21,22 +23,59 @@
 #include <type_traits>
 #include <utility>
 
+#if !defined(SIMPLE_HTTP_HAS_STD_FORMAT)
+#if defined(__has_include)
+#if __has_include(<version>)
+#include <version>
+#endif
+#if defined(__cplusplus) && __cplusplus >= 202002L && defined(__cpp_lib_format) && __cpp_lib_format >= 201907L
+#define SIMPLE_HTTP_HAS_STD_FORMAT 1
+#else
+#define SIMPLE_HTTP_HAS_STD_FORMAT 0
+#endif
+#else
+#define SIMPLE_HTTP_HAS_STD_FORMAT 0
+#endif
+#endif
+
+#if SIMPLE_HTTP_HAS_STD_FORMAT
+#if defined(__has_include)
+#if __has_include(<format>)
+#include <format>
+#include <iterator>
+#else
+#undef SIMPLE_HTTP_HAS_STD_FORMAT
+#define SIMPLE_HTTP_HAS_STD_FORMAT 0
+#endif
+#else
+#include <format>
+#include <iterator>
+#endif
+#endif
+
 namespace simple_http {
 namespace detail {
 
-inline void append_arg(std::string &out, std::string_view value) { out.append(value.data(), value.size()); }
-inline void append_arg(std::string &out, const std::string &value) { out.append(value); }
-inline void append_arg(std::string &out, const char *value) {
+template <typename T> using remove_cvref_t = std::remove_cv_t<std::remove_reference_t<T>>;
+
+// The fallback overload set. It is always available (and always used for
+// floating point, char pointers/arrays, and user streamable types) so
+// behaviour stays stable across standard libraries.
+inline void append_arg_fallback(std::string &out, std::string_view value) { out.append(value.data(), value.size()); }
+inline void append_arg_fallback(std::string &out, const std::string &value) { out.append(value); }
+inline void append_arg_fallback(std::string &out, const char *value) {
     if (value)
         out.append(value);
 }
-inline void append_arg(std::string &out, char value) { out.push_back(value); }
-inline void append_arg(std::string &out, bool value) { out.append(value ? "true" : "false"); }
+inline void append_arg_fallback(std::string &out, char value) { out.push_back(value); }
+inline void append_arg_fallback(std::string &out, bool value) { out.append(value ? "true" : "false"); }
 
-template <std::size_t N> void append_arg(std::string &out, const char (&value)[N]) { out.append(value, N - 1); }
+template <std::size_t N> void append_arg_fallback(std::string &out, const char (&value)[N]) {
+    out.append(value, N - 1);
+}
 
 template <typename T, typename = std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>>>
-void append_arg(std::string &out, T value) {
+void append_arg_fallback(std::string &out, T value) {
     if constexpr (std::is_integral_v<T>) {
         std::array<char, 64> buffer{};
         const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
@@ -59,7 +98,7 @@ template <typename T, typename = std::enable_if_t<
                           !std::is_arithmetic_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, bool> &&
                           !std::is_same_v<std::decay_t<T>, std::string> &&
                           !std::is_convertible_v<const T &, std::string_view> && is_streamable<T>::value>>
-void append_arg(std::string &out, const T &value) {
+void append_arg_fallback(std::string &out, const T &value) {
     std::ostringstream stream;
     stream << value;
     out.append(stream.str());
@@ -71,9 +110,38 @@ template <
                                 !std::is_same_v<std::decay_t<T>, std::string> &&
                                 !std::is_convertible_v<const T &, std::string_view> && !is_streamable<T>::value>,
     typename = void>
-void append_arg(std::string &out, const T &) {
+void append_arg_fallback(std::string &out, const T &) {
     out.append("<value>");
 }
+
+template <bool UseStdFormat> struct format_backend {
+    template <typename T> static void append(std::string &out, T &&value) {
+        append_arg_fallback(out, std::forward<T>(value));
+    }
+};
+
+#if SIMPLE_HTTP_HAS_STD_FORMAT
+// Only formats whose std::format rendering is identical to the fallback go
+// through <format>; floating point keeps the historical ostream precision and
+// arbitrary streamable types have no std::formatter specialization.
+template <typename T>
+inline constexpr bool std_format_eligible_v =
+    std::is_same_v<T, bool> || std::is_same_v<T, char> || std::is_same_v<T, short> ||
+    std::is_same_v<T, unsigned short> || std::is_same_v<T, int> || std::is_same_v<T, unsigned int> ||
+    std::is_same_v<T, long> || std::is_same_v<T, unsigned long> || std::is_same_v<T, long long> ||
+    std::is_same_v<T, unsigned long long> || std::is_same_v<T, std::string> || std::is_same_v<T, std::string_view>;
+
+template <> struct format_backend<true> {
+    template <typename T> static void append(std::string &out, T &&value) {
+        using U = remove_cvref_t<T>;
+        if constexpr (std_format_eligible_v<U>) {
+            std::format_to(std::back_inserter(out), "{}", value);
+        } else {
+            append_arg_fallback(out, std::forward<T>(value));
+        }
+    }
+};
+#endif
 
 // Appends the literal run before the next `{}` placeholder, expanding `{{` and
 // `}}`. Returns the placeholder's offset, or fmt.size() when there is none
@@ -97,12 +165,12 @@ inline std::size_t append_literal(std::string &out, std::string_view fmt, bool s
     return fmt.size();
 }
 
-inline void format_into(std::string &out, std::string_view fmt) {
+template <bool UseStdFormat> void format_into_impl(std::string &out, std::string_view fmt) {
     (void)append_literal(out, fmt, /*stop_at_placeholder=*/false);
 }
 
-template <typename T, typename... Rest>
-void format_into(std::string &out, std::string_view fmt, T &&value, Rest &&...rest) {
+template <bool UseStdFormat, typename T, typename... Rest>
+void format_into_impl(std::string &out, std::string_view fmt, T &&value, Rest &&...rest) {
     const std::size_t pos = append_literal(out, fmt, /*stop_at_placeholder=*/true);
     if (pos == fmt.size()) {
         // More arguments than placeholders: the extras are intentionally
@@ -110,17 +178,25 @@ void format_into(std::string &out, std::string_view fmt, T &&value, Rest &&...re
         // messages assumed.
         return;
     }
-    append_arg(out, std::forward<T>(value));
-    format_into(out, fmt.substr(pos + 2), std::forward<Rest>(rest)...);
+    format_backend<UseStdFormat>::append(out, std::forward<T>(value));
+    format_into_impl<UseStdFormat>(out, fmt.substr(pos + 2), std::forward<Rest>(rest)...);
+}
+
+template <typename... Args> void format_into(std::string &out, std::string_view fmt, Args &&...args) {
+    format_into_impl<(SIMPLE_HTTP_HAS_STD_FORMAT != 0)>(out, fmt, std::forward<Args>(args)...);
+}
+
+template <bool UseStdFormat, typename... Args> std::string format_impl(std::string_view fmt, Args &&...args) {
+    std::string out;
+    out.reserve(fmt.size() + 32);
+    format_into_impl<UseStdFormat>(out, fmt, std::forward<Args>(args)...);
+    return out;
 }
 
 } // namespace detail
 
 template <typename... Args> std::string format(std::string_view fmt, Args &&...args) {
-    std::string out;
-    out.reserve(fmt.size() + 32);
-    detail::format_into(out, fmt, std::forward<Args>(args)...);
-    return out;
+    return detail::format_impl<(SIMPLE_HTTP_HAS_STD_FORMAT != 0)>(fmt, std::forward<Args>(args)...);
 }
 
 } // namespace simple_http

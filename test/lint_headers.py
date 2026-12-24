@@ -246,6 +246,41 @@ def syntax_check(compile_commands: Path, jobs: int, include_otel: bool, max_tota
             print("\n".join(err.splitlines()[:12]), file=sys.stderr)
         print(f"header syntax: FAILED ({len(failures)}/{len(headers)})", file=sys.stderr)
         return 1
+    # Feature-detection fallback paths must compile on C++20 too: force both
+    # std::span and std::format off, then force both on in C++23.
+    fallback_source = (
+        '#include <simple_http/core/span.h>\n'
+        '#include <simple_http/core/format.h>\n'
+        '#include <string>\n'
+        'int main() { int v[2] = {1, 2}; simple_http::span<const int> s{v}; '
+        'return static_cast<int>(simple_http::format("{}", s.size()).size()); }\n'
+    )
+    base_flags = [f for f in flags if not f.startswith("-std=")]
+    for std, defs in (
+        ("c++20", ["-DSIMPLE_HTTP_HAS_STD_SPAN=0", "-DSIMPLE_HTTP_HAS_STD_FORMAT=0"]),
+        ("c++23", ["-DSIMPLE_HTTP_HAS_STD_SPAN=1", "-DSIMPLE_HTTP_HAS_STD_FORMAT=1"]),
+    ):
+        with tempfile.NamedTemporaryFile("w", suffix=".cpp", delete=False) as f:
+            f.write(fallback_source)
+            name = f.name
+        try:
+            proc = subprocess.run(
+                [compiler, "-fsyntax-only", "-x", "c++", f"-std={std}", *defs, *base_flags, name],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if proc.returncode != 0:
+                print(f"header fallback FAIL ({std}, {defs})", file=sys.stderr)
+                print("\n".join(proc.stderr.splitlines()[:12]), file=sys.stderr)
+                return 1
+        finally:
+            try:
+                os.unlink(name)
+            except OSError:
+                pass
+        print(f"header fallback: OK ({std}, {defs[0].split('=')[1]} std span/format)")
+
     slowest = ", ".join(f"{rel} ({sec:.2f}s)" for sec, rel in sorted(timings, reverse=True)[:5])
     print(f"header syntax: OK ({len(headers)} headers, {total:.1f}s total; slowest: {slowest})")
     if max_total_seconds is not None and total > max_total_seconds:

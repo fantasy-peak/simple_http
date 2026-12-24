@@ -137,7 +137,7 @@ include/
     jwks.h  jwks_fetch.h
 test/
   support/ws_test_support.h         测试用 router.ws 兼容包装
-  unit/                             Catch2 单测（922 个 TEST_CASE，61,239 条断言）
+  unit/                             Catch2 单测（926 个 TEST_CASE，61,394 条断言）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/proxy_matrix/proxy_stream/…）
   manual/                           手工联网冒烟（真实站点客户端测试，不在 CI）
@@ -171,9 +171,14 @@ test/
   （代码分别依赖 zlib/brotli、OpenSSL/zlib 与 glaze）。内容编码/压缩聚合在
   `encoding/encoding.h`；需要 `SIMPLE_HTTP_HAS_GLAZE` 时显式包含
   `core/glaze_support.h`。
+- `core/span.h` / `core/format.h` 探测 `__cpp_lib_span` / `__cpp_lib_format`：标准库提供
+  时使用 `std::span` / `std::format`，缺失时使用库内 fallback；可用
+  `SIMPLE_HTTP_HAS_STD_SPAN` / `SIMPLE_HTTP_HAS_STD_FORMAT` 设 0/1 强制选择
+  （与 `SIMPLE_HTTP_HAS_GLAZE` 同约定）。
 - 头文件依赖门禁：`python3 test/lint_headers.py` 检查缺失 include、循环依赖与分层边界；
   `python3 test/lint_headers.py --syntax` 基于 `compile_commands.json`（可用
-  `xmake project -k compile_commands` 生成）逐个 `-fsyntax-only` 编译全部头并打印耗时；
+  `xmake project -k compile_commands` 生成）逐个 `-fsyntax-only` 编译全部头并打印耗时，
+  同时验证强制 fallback 的 C++20 探针与强制 std 的 C++23 探针；
   `--max-total-seconds` 可把并行总耗时作为基线门限。
 - `typed_handler.h` 不依赖 glaze；`JsonResult<T>` 与 `make_json_handler<T>` 在
   `json_handler.h`，受 `SIMPLE_HTTP_HAS_GLAZE` 门控。`no_glaze.h` 只包含前者，
@@ -1043,6 +1048,8 @@ target_link_libraries(app PRIVATE simple_http::simple_http)
 | `SIMPLE_HTTP_ENABLE_LOG` | 1 | 日志总开关 |
 | `SIMPLE_HTTP_LOG_ACTIVE_LEVEL` | 0 | 编译期最低日志级别 |
 | `SIMPLE_HTTP_HAS_GLAZE` | 自动检测 | JSON/OpenAPI/JWT/typed params |
+| `SIMPLE_HTTP_HAS_STD_SPAN` | 自动检测（C++20 `__cpp_lib_span`） | `std::span` 或库内 fallback；可设 0/1 覆盖 |
+| `SIMPLE_HTTP_HAS_STD_FORMAT` | 自动检测（C++20 `__cpp_lib_format`） | `std::format` 或库内 fallback；可设 0/1 覆盖 |
 
 不再有 `SIMPLE_HTTP_USE_STANDALONE_ASIO`、`SIMPLE_HTTP_USE_BOOST_REGEX`、
 `SIMPLE_HTTP_HAS_CO_AWAIT`。
@@ -1065,7 +1072,7 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（922 个 `TEST_CASE`，61,239 条断言） |
+| `unit` | fast | Catch2 单测（926 个 `TEST_CASE`，61,394 条断言） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |
@@ -1258,6 +1265,10 @@ conformance/stress 仍需手工运行。单独的 `sanitizer` job 仅在
 24. 服务器可靠性：accept 瞬时错误退避重试；`start()` 失败回滚 QUIC/workers/extensions 并
     捕获所有异常；显式 listener 继承全局；`max_connections`；静态打开逐段 `O_NOFOLLOW`；
     host 路由具体度优先。
+
+25. `core/span.h` / `core/format.h` 探测 `std::span` / `std::format`：标准库缺失时走 fallback，
+    `SIMPLE_HTTP_HAS_STD_SPAN` / `SIMPLE_HTTP_HAS_STD_FORMAT` 可强制 0/1；`format` 仅把输出
+    等价的标量/字符串交给 `std::format`，流式类型、浮点与宽松占位符语义保持不变。
 
 ---
 

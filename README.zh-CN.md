@@ -24,6 +24,9 @@ router.get("/hello", [](Request &, Response &res) -> Task {
   （编码/压缩聚合在 `<simple_http/encoding/encoding.h>`）。
 - `#include <simple_http/client/config.h>`：只引入客户端配置/响应类型，不拉完整客户端实现；
   各模块头文件均保持自包含。
+- C++20 工具链缺少 `std::span` / `std::format` 时，`core/span.h` / `core/format.h`
+  自动使用库内 fallback（可用 `SIMPLE_HTTP_HAS_STD_SPAN=0` /
+  `SIMPLE_HTTP_HAS_STD_FORMAT=0` 强制选择 fallback）。
 
 ## 特性
 
@@ -639,7 +642,7 @@ target_link_libraries(app PRIVATE simple_http::simple_http)
 唯一入口是 `test/run.sh`：
 
 ```sh
-test/run.sh fast        # Catch2 单测（922 个用例，61,239 条断言）
+test/run.sh fast        # Catch2 单测（926 个用例，61,394 条断言）
 test/run.sh standard    # unit + 端到端 + OpenAPI
 test/run.sh full        # + 差分、0-RTT、并发、OTel、合规、压力
 test/run.sh list
@@ -649,7 +652,7 @@ test/run.sh unit '[h2]'
 
 | 套件 | 内容 |
 |---|---|
-| `unit` | Catch2 纯逻辑测试（922 个用例，61,239 条断言） |
+| `unit` | Catch2 纯逻辑测试（926 个用例，61,394 条断言） |
 | `e2e` | HTTP/1、h2、WebSocket、TLS、client、h3、proxy、static、helpers |
 | `openapi` | OAS 3.1 文档/路由契约与 Swagger UI |
 | `client-diff` / `server-diff` | 与 Go `net/http` 及 Go 参考服务端的差分 |
