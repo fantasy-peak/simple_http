@@ -256,20 +256,13 @@ class ClientStream {
     // Abort the exchange, waking any parked read/write and releasing the
     // underlying stream. Idempotent; subsequent reads/writes report
     // operation_canceled.
-    void cancel() noexcept {
-        m_cancelled = true;
-        m_failed = true;
-        m_done = true;
-        if (m_transport) {
-            m_transport->close();
-        } else if (m_stream) {
-            m_stream->cancel();
-        }
-    }
+    void cancel() noexcept { cancel_with_reason(CancelReason::CallerCanceled); }
 
     // Bind a CancelToken to cancel() for the lifetime of this stream.
     void bind_cancel_token(const CancelToken &token, corosio::io_context &io) {
-        m_cancel_binding.bind(token, io, [this] { cancel(); });
+        m_cancel_binding.bind(token, io, [this, token] {
+            cancel_with_reason(token.cause() == CancelReason::None ? CancelReason::CallerCanceled : token.cause());
+        });
     }
 
     capy::task<Error> write(std::string_view data) {
@@ -277,8 +270,11 @@ class ClientStream {
             co_return make_error_code(std::errc::operation_canceled);
         }
         if (m_transport) {
-            const Error ec = co_await m_transport->write(data);
+            Error ec = co_await m_transport->write(data);
             if (ec) {
+                if (m_cancelled) {
+                    ec = make_error_code(std::errc::operation_canceled);
+                }
                 finish_observation(ec);
             } else if (!data.empty()) {
                 note_request_bytes(data.size());
@@ -308,7 +304,11 @@ class ClientStream {
             if (m_request_remaining < data.size()) {
                 co_return make_error_code(std::errc::invalid_argument);
             }
-            if (const Error ec = co_await write_all(data)) {
+            Error raw_ec = co_await write_all(data);
+            if (raw_ec && m_cancelled) {
+                raw_ec = make_error_code(std::errc::operation_canceled);
+            }
+            if (const Error ec = raw_ec) {
                 m_request_error = ec;
                 finish_observation(ec);
                 co_return ec;
@@ -323,8 +323,11 @@ class ClientStream {
         frame.append("\r\n");
         frame.append(data);
         frame.append("\r\n");
-        const Error ec = co_await write_all(frame);
+        Error ec = co_await write_all(frame);
         if (ec) {
+            if (m_cancelled) {
+                ec = make_error_code(std::errc::operation_canceled);
+            }
             m_request_error = ec;
             finish_observation(ec);
         } else {
@@ -630,6 +633,9 @@ class ClientStream {
         }
         if (m_transport) {
             if (auto ec = co_await m_transport->read_head()) {
+                if (m_cancelled) {
+                    ec = make_error_code(std::errc::operation_canceled);
+                }
                 finish_observation(ec);
                 co_return ec;
             }
@@ -691,6 +697,9 @@ class ClientStream {
         }
         auto [ec, chunk] = co_await read_body();
         if (ec) {
+            if (m_cancelled) {
+                ec = make_error_code(std::errc::operation_canceled);
+            }
             finish_observation(ec);
             co_return Result<ReadResult>{ec, {}};
         }
@@ -805,6 +814,22 @@ class ClientStream {
         }
     }
 
+    void cancel_with_reason(CancelReason reason) noexcept {
+        if (m_cancelled) {
+            return;
+        }
+        m_cancelled = true;
+        m_cancel_reason = reason == CancelReason::None ? CancelReason::CallerCanceled : reason;
+        m_failed = true;
+        m_done = true;
+        finish_observation(make_error_code(std::errc::operation_canceled));
+        if (m_transport) {
+            m_transport->close();
+        } else if (m_stream) {
+            m_stream->cancel();
+        }
+    }
+
     void finish_observation(Error ec = {}, bool eof = false) {
         if (!m_observation) {
             return;
@@ -812,7 +837,7 @@ class ClientStream {
         if (eof) {
             m_observation->note_eof();
         }
-        m_observation->finish(ec, false, false, eof);
+        m_observation->finish(ec, m_cancelled, false, eof, m_cancel_reason);
     }
 
     [[nodiscard]] bool reusable() const noexcept {
@@ -935,6 +960,7 @@ class ClientStream {
     bool m_done = false;
     bool m_failed = false;
     bool m_cancelled = false;
+    CancelReason m_cancel_reason{CancelReason::CallerCanceled};
     bool m_self_delimited = false;
     bool m_response_keep_alive = false;
     bool m_expect = false;

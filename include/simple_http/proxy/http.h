@@ -62,6 +62,14 @@ inline bool proxy_is_timeout(Error ec) {
            is_client_error(ec, ClientErrc::response_head_timeout) || is_client_error(ec, ClientErrc::body_idle_timeout);
 }
 
+// A cancelled downstream request must not be turned into a fresh upstream
+// error response: the scope that cancelled it (timeout middleware, handler
+// abort, server shutdown) owns the response/connection decision.
+inline bool proxy_downstream_cancelled(const Request &req) noexcept {
+    const CancelToken &token = req.cancel_token();
+    return token.valid() && token.cancelled();
+}
+
 inline std::optional<std::size_t> proxy_parse_content_length(const Headers &headers, Error &ec) {
     ec.clear();
     const auto value = headers.get(field::content_length);
@@ -734,6 +742,10 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                 h2_options.deadline = req.deadline();
                 auto [open_ec, h2_stream] = co_await transport.open_stream(url, std::move(h2_options));
                 if (open_ec) {
+                    if (proxy_downstream_cancelled(req)) {
+                        observe_result.error = open_ec;
+                        co_return;
+                    }
                     if (h2_auto && (open_ec == std::errc::operation_not_supported ||
                                     (open_ec != std::errc::timed_out && open_ec != std::errc::connection_refused &&
                                      open_ec != std::errc::host_unreachable))) {
@@ -749,6 +761,9 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                                  [&](proxy::ProxyObserver &observer) { observer.on_upstream_attempt(info, false); });
                     if (const Error head_ec = co_await h2_stream->read_head()) {
                         observe_result.error = head_ec;
+                        if (proxy_downstream_cancelled(req)) {
+                            co_return;
+                        }
                         observe_result.status = status::bad_gateway;
                         co_await proxy_send_error(req, res, cfg, status::bad_gateway, head_ec);
                         co_return;
@@ -851,6 +866,9 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
             SIMPLE_HTTP_ERROR_LOG("http reverse proxy upgrade {} -> {}:{} failed: {}", req.path(), wt.host, wt.port,
                                   tunnel.ec.message());
             observe_result.error = tunnel.ec;
+            if (proxy_downstream_cancelled(req)) {
+                co_return;
+            }
             observe_result.status = status::bad_gateway;
             co_await proxy_send_error(req, res, cfg, status::bad_gateway, tunnel.ec);
             co_return;
@@ -965,8 +983,11 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
     auto [open_ec, upstream] = co_await transport.open_stream(url, std::move(options));
     if (open_ec) {
         SIMPLE_HTTP_ERROR_LOG("http reverse proxy {} -> {} failed: {}", req.path(), cfg.target.host, open_ec.message());
-        const int code = proxy_is_timeout(open_ec) ? status::gateway_timeout : status::bad_gateway;
         observe_result.error = open_ec;
+        if (proxy_downstream_cancelled(req)) {
+            co_return;
+        }
+        const int code = proxy_is_timeout(open_ec) ? status::gateway_timeout : status::bad_gateway;
         observe_result.status = code;
         co_await proxy_send_error(req, res, cfg, code, open_ec);
         co_return;
@@ -1442,7 +1463,8 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
         observe_result.status = state.downstream_status != 0 ? state.downstream_status : res.status_code();
         co_return;
     }
-    if (state.upload_failed && !res.started() && (state.request_too_large || state.upload_error_from_body)) {
+    if (state.upload_failed && !res.started() && (state.request_too_large || state.upload_error_from_body) &&
+        !proxy_downstream_cancelled(req)) {
         stream.cancel();
         const int code = state.request_too_large ? status::payload_too_large : status::bad_request;
         observe_result.error = state.upload_error;
@@ -1457,7 +1479,7 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
             (void)co_await res.abort();
         }
         observe_result.error = state.download_error;
-        if (!res.started()) {
+        if (!res.started() && !proxy_downstream_cancelled(req)) {
             int code = status::bad_gateway;
             if (proxy_is_timeout(state.download_error)) {
                 code = status::gateway_timeout;
@@ -1476,7 +1498,7 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
             (void)co_await res.abort();
         }
         observe_result.error = state.upload_error;
-        if (!res.started()) {
+        if (!res.started() && !proxy_downstream_cancelled(req)) {
             int code = status::bad_gateway;
             if (state.request_too_large) {
                 code = status::payload_too_large;

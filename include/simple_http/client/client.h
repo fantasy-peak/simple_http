@@ -257,7 +257,11 @@ class Client {
             }
             if (observation) {
                 if (ec) {
-                    observation->finish(ec);
+                    const bool cancelled = ec == make_error_code(std::errc::operation_canceled);
+                    const CancelReason reason = cancelled && bound_token.valid() && bound_token.cancelled()
+                                                    ? bound_token.cause()
+                                                    : CancelReason::CallerCanceled;
+                    observation->finish(ec, cancelled, false, false, reason);
                 } else {
                     observation->finish(Error{}, false, true, false);
                 }
@@ -344,8 +348,10 @@ class Client {
             // one budget; expiry returns timed_out (not a cancellation).
             std::chrono::milliseconds request_budget = m_config.request_timeout;
             if (bound_deadline.has_value()) {
-                const auto remaining =
-                    std::chrono::ceil<std::chrono::milliseconds>(*bound_deadline - std::chrono::steady_clock::now());
+                const auto remaining = detail::remaining_budget(bound_deadline);
+                if (remaining.count() <= 0) {
+                    co_return Result<ClientResponse>{make_error_code(std::errc::timed_out), {}};
+                }
                 if (request_budget.count() <= 0 || remaining < request_budget) {
                     request_budget = remaining;
                 }
@@ -357,7 +363,11 @@ class Client {
                 const Error ec = normalize_cancel(raw_ec);
                 if (observation_slot->observation && !observation_slot->observation->finished()) {
                     const Error final_ec = ec == capy::cond::timeout ? make_error_code(std::errc::timed_out) : ec;
-                    observation_slot->observation->finish(final_ec, final_ec == std::errc::operation_canceled);
+                    const bool cancelled = final_ec == std::errc::operation_canceled;
+                    const CancelReason reason = cancelled && bound_token.valid() && bound_token.cancelled()
+                                                    ? bound_token.cause()
+                                                    : CancelReason::CallerCanceled;
+                    observation_slot->observation->finish(final_ec, cancelled, false, false, reason);
                     observation_slot->observation.reset();
                 }
                 // A body-phase failure still carries the parsed head; only a timeout
@@ -368,7 +378,11 @@ class Client {
                                                          options, observation_slot);
             const Error ec = normalize_cancel(raw_ec);
             if (observation_slot->observation && !observation_slot->observation->finished()) {
-                observation_slot->observation->finish(ec, ec == std::errc::operation_canceled);
+                const bool cancelled = ec == std::errc::operation_canceled;
+                const CancelReason reason = cancelled && bound_token.valid() && bound_token.cancelled()
+                                                ? bound_token.cause()
+                                                : CancelReason::CallerCanceled;
+                observation_slot->observation->finish(ec, cancelled, false, false, reason);
                 observation_slot->observation.reset();
             }
             co_return Result<ClientResponse>{ec, std::move(response)};
@@ -414,7 +428,11 @@ class Client {
                 stream->bind_cancel_token(bound_token, m_context);
             }
             if (ec && observation) {
-                observation->finish(ec);
+                const bool cancelled = ec == make_error_code(std::errc::operation_canceled);
+                const CancelReason reason = cancelled && bound_token.valid() && bound_token.cancelled()
+                                                ? bound_token.cause()
+                                                : CancelReason::CallerCanceled;
+                observation->finish(ec, cancelled, false, false, reason);
             }
             co_return SseResult{ec, std::move(stream)};
         };
@@ -684,7 +702,11 @@ class Client {
                 stream->bind_cancel_token(bound_token, m_context);
             }
             if (ec && observation) {
-                observation->finish(ec);
+                const bool cancelled = ec == make_error_code(std::errc::operation_canceled);
+                const CancelReason reason = cancelled && bound_token.valid() && bound_token.cancelled()
+                                                ? bound_token.cause()
+                                                : CancelReason::CallerCanceled;
+                observation->finish(ec, cancelled, false, false, reason);
             }
             co_return StreamResult{ec, std::move(stream)};
         };

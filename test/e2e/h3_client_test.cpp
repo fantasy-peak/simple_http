@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <stop_token>
 #include <string>
 #include <system_error>
 
@@ -201,6 +202,84 @@ capy::task<> run_rejection(http::Client &client, const std::string &base, int &f
     }
 }
 
+// Server shutdown must cancel an active HTTP/3 handler with ServerShutdown,
+// distinct from a peer reset. close() stops taking new work immediately and
+// closes the QUIC connection, whose close callback maps to ServerShutdown.
+int test_server_stop_reason() {
+    std::atomic<bool> started{false};
+    std::atomic<bool> observed{false};
+    std::atomic<http::CancelReason> observed_reason{http::CancelReason::None};
+    http::Server server{make_config()};
+    server.router().get("/wait", [&](http::Request &req, http::Response &) -> capy::task<void> {
+        std::stop_callback callback{req.cancel_token().stop_token(), [&] {
+                                        observed_reason.store(req.cancel_reason());
+                                        observed.store(true);
+                                    }};
+        started.store(true);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        while (!req.cancelled() && std::chrono::steady_clock::now() < deadline) {
+            (void)co_await corosio::delay(std::chrono::milliseconds{5});
+        }
+    });
+    if (auto ec = server.start()) {
+        std::fprintf(stderr, "stop-reason server start failed: %s\n", ec.message().c_str());
+        return 1;
+    }
+    const std::uint16_t port = server.quic_port();
+    if (port == 0) {
+        std::fprintf(stderr, "stop-reason QUIC endpoint did not bind\n");
+        server.stop();
+        return 1;
+    }
+
+    corosio::io_context ioc(1);
+    http::ClientConfig cfg = make_client_config();
+    cfg.response_header_timeout = std::chrono::milliseconds{300};
+    http::Client client{ioc, std::move(cfg)};
+    http::CancelToken token = http::CancelToken::root();
+    const std::string url = "https://127.0.0.1:" + std::to_string(port) + "/wait";
+    bool request_done = false;
+    int failures = 0;
+    auto request_task = [&]() -> capy::task<> {
+        auto [ec, response] = co_await client.get(url).cancel_token(token).send();
+        (void)ec;
+        (void)response;
+        request_done = true;
+        client.shutdown();
+    };
+    auto closer_task = [&]() -> capy::task<> {
+        for (int i = 0; i < 1000 && !started.load(); ++i) {
+            (void)co_await corosio::delay(std::chrono::milliseconds{1});
+        }
+        if (!started.load()) {
+            ++failures;
+        }
+        server.close();
+        (void)co_await corosio::delay(std::chrono::milliseconds{50});
+        token.cancel(http::CancelReason::CallerCanceled);
+        for (int i = 0; i < 1000 && !request_done; ++i) {
+            (void)co_await corosio::delay(std::chrono::milliseconds{1});
+        }
+        if (!request_done) {
+            ioc.stop();
+        }
+    };
+    capy::run_async(ioc.get_executor())(request_task());
+    capy::run_async(ioc.get_executor())(closer_task());
+    ioc.run();
+
+    if (!observed.load() || observed_reason.load() != http::CancelReason::ServerShutdown) {
+        std::fprintf(stderr, "server stop reason mismatch: observed=%d reason=%s\n", observed.load() ? 1 : 0,
+                     std::string(http::to_string(observed_reason.load())).c_str());
+        ++failures;
+    }
+    if (!request_done) {
+        std::fprintf(stderr, "server stop request did not return\n");
+        ++failures;
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -237,6 +316,8 @@ int main() {
     capy::run_async(ioc.get_executor())(run_rejection(client, base, failures));
     ioc.run();
     rejecting_server.stop();
+
+    failures += test_server_stop_reason();
 
     if (failures != 0) {
         std::fprintf(stderr, "HTTP/3 client test FAILED (%d)\n", failures);

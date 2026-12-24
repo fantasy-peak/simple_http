@@ -268,7 +268,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
                 auto [ec] = co_await corosio::timeout(stream.out_space.wait(), *deadline);
                 if (ec == capy::cond::timeout) {
                     stream.write_timed_out = true;
-                    reset_stream(stream_id, kH3InternalError);
+                    reset_stream(stream_id, kH3InternalError, CancelReason::WriteTimeout);
                     co_return make_error_code(std::errc::timed_out);
                 }
                 if (ec)
@@ -1292,7 +1292,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         it->second->write_deadline = deadline;
         if (expired(deadline)) {
             it->second->write_timed_out = true;
-            reset_stream(stream_id, kH3InternalError);
+            reset_stream(stream_id, kH3InternalError, CancelReason::WriteTimeout);
             return Error{};
         }
         schedule_stream_write_timer(stream_id, *it->second);
@@ -1405,7 +1405,13 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
             return;
         drop_queued(stream_id);
         StreamPtr stream = std::move(it->second);
-        cancel_active_request(*stream, stream->reset ? CancelReason::PeerReset : CancelReason::ClientDisconnected);
+        // A normal completion closes the QUIC stream while the handler may
+        // still be finishing its own work; only an explicitly reset stream
+        // represents cancellation. Connection teardown cancels in
+        // on_connection_closed() before this runs.
+        if (stream->reset) {
+            cancel_active_request(*stream, stream->cancel_reason);
+        }
         cancel_stream_write_timer(*stream);
         cancel_ack_progress_timer(*stream);
         m_streams.erase(it);
@@ -1608,6 +1614,10 @@ inline capy::task<> H3Engine::run_handler(std::shared_ptr<H3Engine> self, std::i
             response.status(status::internal_server_error);
             (void)co_await response.send("internal server error\n");
         } else if (threw && !response.finished()) {
+            // A handler exception is not a peer reset and the handler has
+            // already unwound; detach it before the local reset so the
+            // observer result is not misclassified as cancelled.
+            stream->active_request = nullptr;
             self->reset_stream(stream_id, kH3InternalError);
         }
     }

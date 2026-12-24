@@ -2,15 +2,21 @@
 
 #include <algorithm>
 #include <chrono>
+#include <memory>
 #include <optional>
+#include <stop_token>
 #include <utility>
 
-#include <boost/capy/cond.hpp>
-#include <boost/corosio/timeout.hpp>
+#include <boost/capy/ex/async_event.hpp>
+#include <boost/capy/ex/run.hpp>
+#include <boost/capy/ex/run_async.hpp>
+#include <boost/capy/ex/this_coro.hpp>
+#include <boost/corosio/delay.hpp>
 
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/logging.h"
+#include "simple_http/detail/linked_stop.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
 #include "simple_http/http/router.h"
@@ -48,17 +54,49 @@ inline Middleware timeout(std::chrono::milliseconds budget) {
         req.set_deadline(effective);
 
         bool timed_out = *effective <= now;
-        if (!timed_out) {
-            auto [ec] = co_await corosio::timeout(detail::chain_result(std::move(next)), *effective - now);
-            timed_out = ec == capy::cond::timeout;
+        if (timed_out) {
+            child.cancel(CancelReason::RequestTimeout);
+        } else {
+            // Arm the timer before the chain can suspend and cancel the child
+            // token from inside the timer itself. Cancelling the token after
+            // corosio::timeout returned would be too late: the handler has
+            // already resumed once with the cancellation.
+            struct TimerState {
+                bool finished = false;
+                bool fired = false;
+            };
+            auto timer_state = std::make_shared<TimerState>();
+            auto timer_done = std::make_shared<capy::async_event>();
+            std::stop_source timer_stop;
+            std::stop_source chain_stop;
+            const auto parent_stop = co_await capy::this_coro::stop_token;
+            const auto executor = co_await capy::this_coro::executor;
+            auto timer_task = [child, timer_state, timer_done, chain_stop,
+                               deadline = *effective]() mutable -> capy::task<> {
+                auto [ec] = co_await corosio::delay(deadline);
+                if (!ec && !timer_state->finished) {
+                    timer_state->fired = true;
+                    child.cancel(CancelReason::RequestTimeout);
+                    chain_stop.request_stop();
+                }
+                timer_done->set();
+            };
+            capy::run_async(executor, timer_stop.get_token())(timer_task());
+            simple_http::detail::LinkedStopSource linked{parent_stop, chain_stop.get_token()};
+            auto run_chain = [&]() -> capy::task<capy::results<>> {
+                co_return co_await capy::run(linked.get_token())(detail::chain_result(std::move(next)));
+            };
+            (void)co_await run_chain();
+            timer_state->finished = true;
+            timer_stop.request_stop();
+            auto wait_timer = [timer_done]() -> capy::task<> { (void)co_await timer_done->wait(); };
+            co_await capy::run(std::stop_token{})(wait_timer());
+            timed_out = timer_state->fired;
         }
         if (!timed_out) {
             co_return;
         }
         SIMPLE_HTTP_WARN_LOG("middleware chain exceeded {} ms", budget.count());
-        // Cancel the handler/proxy token (not the transport token): the
-        // ResponseWriter/sink can still commit the 504, exactly like Go.
-        child.cancel(CancelReason::RequestTimeout);
         if (res.started()) {
             res.sink().close_after();
             co_return;

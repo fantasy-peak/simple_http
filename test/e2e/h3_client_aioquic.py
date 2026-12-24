@@ -176,6 +176,18 @@ async def run(port: int) -> bool:
                 if status_of(headers) != 200 or body != b"hello h3":
                     print(f"FAIL: stream reset broke the connection status={status_of(headers)} body={body!r}")
                     return False
+
+        # The peer stopping the response stream cancels the server handler with
+        # CancelReason::PeerReset while the connection stays usable.
+        reset_stream = client.start_request(b"GET", "127.0.0.1", "/peer-reset")
+        await asyncio.sleep(0.1)
+        client._quic.stop_stream(reset_stream, 0x10C)
+        client.transmit()
+        await asyncio.sleep(0.1)
+        headers, body = await client.request(b"GET", "127.0.0.1", "/hello")
+        if status_of(headers) != 200 or body != b"hello h3":
+            print(f"FAIL: post peer-reset GET status={status_of(headers)} body={body!r}")
+            return False
     return True
 
 

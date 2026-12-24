@@ -19,6 +19,7 @@
 #include <simple_http/core/cancel.h>
 #include <simple_http/server/server.h>
 #include <simple_http/sse/stream.h>
+#include <simple_http/websocket/upgrade.h>
 
 #include "review_test_support.h"
 
@@ -279,6 +280,131 @@ TEST_CASE("client: stream deadline bounds body reads after the head", "[cancel][
         co_return read_ec;
     }());
     CHECK(result == make_error_code(std::errc::timed_out));
+}
+
+TEST_CASE("sse: stream deadline bounds a parked event read", "[cancel][sse][deadline]") {
+    corosio::io_context context{1};
+    corosio::tcp_acceptor acceptor{context, corosio::endpoint{corosio::ipv4_address::loopback(), 0}};
+    REQUIRE(acceptor.is_open());
+    const auto port = acceptor.local_endpoint().port();
+
+    Client client{context};
+    SseOptions options;
+    options.deadline = std::chrono::steady_clock::now() + 100ms;
+    Error open_ec{};
+    Error read_ec{};
+    bool done = false;
+    auto release_server = std::make_shared<capy::async_event>();
+
+    const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/events";
+    auto serve = [&]() -> capy::task<> {
+        auto [ec, peer] = co_await acceptor.accept();
+        if (ec) {
+            release_server->set();
+            co_return;
+        }
+        std::array<char, 512> buffer{};
+        (void)co_await peer.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+        static constexpr std::string_view head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+        (void)co_await capy::write(peer, capy::const_buffer(head.data(), head.size()));
+        (void)co_await release_server->wait();
+        peer.close();
+    };
+    auto request = [&]() -> capy::task<> {
+        auto [ec, stream] = co_await client.open_sse(url, options);
+        open_ec = ec;
+        if (ec || !stream) {
+            done = true;
+            release_server->set();
+            client.shutdown();
+            co_return;
+        }
+        auto [rec, event] = co_await stream->read();
+        (void)event;
+        read_ec = rec;
+        done = true;
+        release_server->set();
+        client.shutdown();
+    };
+    auto watchdog = [&]() -> capy::task<> {
+        (void)co_await corosio::delay(1000ms);
+        if (!done) {
+            client.shutdown();
+            context.stop();
+        }
+    };
+
+    capy::run_async(context.get_executor())(serve());
+    capy::run_async(context.get_executor())(watchdog());
+    capy::run_async(context.get_executor())(request());
+    context.run();
+
+    CHECK(open_ec == Error{});
+    CHECK(done);
+    CHECK(read_ec == make_error_code(std::errc::timed_out));
+}
+
+TEST_CASE("websocket: stream deadline bounds a parked frame read", "[cancel][websocket][deadline]") {
+    ServerConfig config;
+    config.listen = corosio::endpoint(corosio::ipv4_address::loopback(), 0);
+    config.worker_threads = 1;
+    Server server{std::move(config)};
+    std::atomic<bool> accepted{false};
+    server.router().route({Method::Get, Method::Connect}, "/ws", [&](Request &req, Response &res) -> capy::task<void> {
+        auto [ec, ws] = co_await WebSocketUpgrade::accept(req, res);
+        if (ec || !ws) {
+            co_return;
+        }
+        accepted.store(true);
+        for (;;) {
+            auto [rec, msg] = co_await ws->read();
+            if (rec || !msg) {
+                co_return;
+            }
+        }
+    });
+    REQUIRE(server.start() == Error{});
+
+    corosio::io_context context{1};
+    Client client{context};
+    const std::string url = "ws://127.0.0.1:" + std::to_string(server.port()) + "/ws";
+    WebSocketOptions options;
+    options.deadline = std::chrono::steady_clock::now() + 150ms;
+    Error open_ec{};
+    Error read_ec{};
+    bool done = false;
+    auto request = [&]() -> capy::task<> {
+        auto [ec, ws] = co_await client.open_websocket(url, options);
+        open_ec = ec;
+        if (ec || !ws) {
+            done = true;
+            client.shutdown();
+            co_return;
+        }
+        auto [rec, msg] = co_await ws->read();
+        (void)msg;
+        read_ec = rec;
+        done = true;
+        client.shutdown();
+    };
+    auto watchdog = [&]() -> capy::task<> {
+        (void)co_await corosio::delay(1500ms);
+        if (!done) {
+            client.shutdown();
+            context.stop();
+        }
+    };
+
+    capy::run_async(context.get_executor())(request());
+    capy::run_async(context.get_executor())(watchdog());
+    context.run();
+    server.close();
+
+    CHECK(accepted.load());
+    CHECK(open_ec == Error{});
+    CHECK(done);
+    CHECK(read_ec == make_error_code(std::errc::timed_out));
 }
 
 TEST_CASE("sse: cancel is idempotent and makes subsequent reads report cancellation", "[cancel][sse]") {

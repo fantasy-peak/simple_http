@@ -1844,7 +1844,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         }
         if (expired(it->second->write_deadline)) {
             it->second->write_timed_out = true;
-            reset_stream_now(id, H2_INTERNAL_ERROR);
+            reset_stream_now(id, H2_INTERNAL_ERROR, CancelReason::WriteTimeout);
             return make_error_code(std::errc::timed_out);
         }
         return Error{};
@@ -1871,7 +1871,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         it->second->write_deadline = deadline;
         if (expired(deadline)) {
             it->second->write_timed_out = true;
-            reset_stream_now(id, H2_INTERNAL_ERROR);
+            reset_stream_now(id, H2_INTERNAL_ERROR, CancelReason::WriteTimeout);
             return Error{};
         }
         schedule_stream_write_timer(it->second);

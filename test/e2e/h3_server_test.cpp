@@ -7,11 +7,16 @@
 
 #include <simple_http/server/server.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <sys/wait.h>
+#include <thread>
+
+#include <boost/corosio/delay.hpp>
 
 namespace http = simple_http;
 namespace corosio = boost::corosio;
@@ -20,6 +25,9 @@ namespace {
 
 constexpr const char *kCertChain = "test/tls_certificates/server_cert.pem";
 constexpr const char *kPrivateKey = "test/tls_certificates/server_key.pem";
+
+std::atomic<bool> g_peer_reset_seen{false};
+std::atomic<http::CancelReason> g_peer_reset_reason{http::CancelReason::None};
 
 http::ServerConfig make_config() {
     http::ServerConfig config;
@@ -75,6 +83,18 @@ int main() {
         co_await res.begin();
         co_await res.write(std::string(1u << 20, 'x'));
     });
+    // The aioquic reference client resets this stream; the handler observes
+    // PeerReset via the handler CancelToken without the connection closing.
+    server.router().get("/peer-reset", [](http::Request &req, http::Response &) -> http::capy::task<void> {
+        std::stop_callback callback{req.cancel_token().stop_token(), [&req] {
+                                        g_peer_reset_reason.store(req.cancel_reason());
+                                        g_peer_reset_seen.store(true);
+                                    }};
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        while (!req.cancelled() && std::chrono::steady_clock::now() < deadline) {
+            (void)co_await corosio::delay(std::chrono::milliseconds{5});
+        }
+    });
 
     if (auto ec = server.start()) {
         std::fprintf(stderr, "server start failed: %s\n", ec.message().c_str());
@@ -90,9 +110,17 @@ int main() {
     std::fflush(stdout);
 
     const int rc = run_client(port);
+    for (int i = 0; i < 1000 && !g_peer_reset_seen.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    const bool peer_reset_ok = g_peer_reset_seen.load() && g_peer_reset_reason.load() == http::CancelReason::PeerReset;
+    if (!peer_reset_ok) {
+        std::fprintf(stderr, "peer reset reason mismatch: seen=%d reason=%s\n", g_peer_reset_seen.load() ? 1 : 0,
+                     std::string(http::to_string(g_peer_reset_reason.load())).c_str());
+    }
     server.stop();
 
-    if (rc != 0) {
+    if (rc != 0 || !peer_reset_ok) {
         std::fprintf(stderr, "HTTP/3 server test FAILED (client rc=%d)\n", rc);
         return 1;
     }

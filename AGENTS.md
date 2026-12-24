@@ -138,7 +138,7 @@ include/
     jwks.h  jwks_fetch.h
 test/
   support/ws_test_support.h         测试用 router.ws 兼容包装
-  unit/                             Catch2 单测（945 个 TEST_CASE，61,505 条断言）
+  unit/                             Catch2 单测（957 个 TEST_CASE，61,569 条断言）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/proxy_matrix/proxy_stream/…）
   manual/                           手工联网冒烟（真实站点客户端测试，不在 CI）
@@ -1126,7 +1126,7 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（945 个 `TEST_CASE`，61,505 条断言） |
+| `unit` | fast | Catch2 单测（957 个 `TEST_CASE`，61,569 条断言） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |

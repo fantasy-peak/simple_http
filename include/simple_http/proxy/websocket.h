@@ -94,6 +94,9 @@ inline capy::task<void> forward_websocket_request(Request &req, Response &res, W
     if (tunnel.ec) {
         SIMPLE_HTTP_ERROR_LOG("websocket reverse proxy {} -> {}:{} failed: {}", req.path(), target.host, target.port,
                               tunnel.ec.message());
+        if (downstream.stop_requested()) {
+            co_return;
+        }
         const bool bad_request = tunnel.ec == std::errc::invalid_argument;
         co_await detail::websocket_reverse_proxy_error(res, bad_request ? status::bad_request : status::bad_gateway,
                                                        bad_request ? "bad request\n" : "bad gateway\n");

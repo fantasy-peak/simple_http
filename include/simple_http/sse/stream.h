@@ -287,26 +287,14 @@ class SseStream {
 
     // Bind a CancelToken to cancel() for the lifetime of this stream.
     void bind_cancel_token(const CancelToken &token, corosio::io_context &io) {
-        m_cancel_binding.bind(token, io, [this] { cancel(); });
+        m_cancel_binding.bind(token, io, [this, token] {
+            cancel_with_reason(token.cause() == CancelReason::None ? CancelReason::CallerCanceled : token.cause());
+        });
     }
 
     // Abort the stream, waking a parked read() and releasing the connection
     // without returning it to the pool. Idempotent.
-    void cancel() noexcept {
-        if (m_done && m_error == make_error_code(std::errc::operation_canceled)) {
-            return;
-        }
-        m_error = make_error_code(std::errc::operation_canceled);
-        m_done = true;
-        m_completed = false;
-        m_queue.clear();
-        if (m_transport) {
-            m_transport->close();
-        } else if (m_stream) {
-            m_stream->cancel();
-        }
-        finish_observation(m_error, false, true);
-    }
+    void cancel() noexcept { cancel_with_reason(CancelReason::CallerCanceled); }
 
     SseStream(const SseStream &) = delete;
     SseStream &operator=(const SseStream &) = delete;
@@ -370,6 +358,23 @@ class SseStream {
 
     using BodyChunk = detail::H1BodyReader::Chunk;
 
+    void cancel_with_reason(CancelReason reason) noexcept {
+        if (m_done && m_error == make_error_code(std::errc::operation_canceled)) {
+            return;
+        }
+        m_cancel_reason = reason == CancelReason::None ? CancelReason::CallerCanceled : reason;
+        m_error = make_error_code(std::errc::operation_canceled);
+        m_done = true;
+        m_completed = false;
+        m_queue.clear();
+        finish_observation(m_error, false, true, m_cancel_reason);
+        if (m_transport) {
+            m_transport->close();
+        } else if (m_stream) {
+            m_stream->cancel();
+        }
+    }
+
     [[nodiscard]] bool request_expired() const noexcept {
         return m_request_deadline.has_value() && *m_request_deadline <= std::chrono::steady_clock::now();
     }
@@ -402,6 +407,9 @@ class SseStream {
         if (m_transport) {
             auto [ec, result] = co_await m_transport->read_body();
             if (ec) {
+                if (m_done && m_error == make_error_code(std::errc::operation_canceled)) {
+                    co_return Result<BodyChunk>{m_error, {}};
+                }
                 m_error = ec;
                 m_done = true;
                 finish_observation(ec);
@@ -443,14 +451,15 @@ class SseStream {
         }
     }
 
-    void finish_observation(Error ec = {}, bool eof = false, bool cancelled = false) {
+    void finish_observation(Error ec = {}, bool eof = false, bool cancelled = false,
+                            CancelReason reason = CancelReason::CallerCanceled) {
         if (!m_observation) {
             return;
         }
         if (eof) {
             m_observation->note_eof();
         }
-        m_observation->finish(ec, cancelled, false, eof);
+        m_observation->finish(ec, cancelled, false, eof, reason);
     }
 
     std::optional<ClientByteStream> m_stream;
@@ -466,6 +475,7 @@ class SseStream {
     bool m_self_delimited = false;
     bool m_response_keep_alive = false;
     Error m_error{};
+    CancelReason m_cancel_reason{CancelReason::CallerCanceled};
     bool m_completed = false;
     bool m_done = false;
     detail::StreamCancelBinding m_cancel_binding;
