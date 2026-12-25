@@ -137,9 +137,6 @@ struct ServerRuntime {
     std::atomic<std::size_t> active_connections{0};
     std::atomic<std::size_t> active_requests{0};
     std::atomic<bool> draining{false};
-    // Cancels idle keep-alive sessions on stop so their coroutine frames and
-    // buffers are released instead of surviving until process exit.
-    std::stop_source stop;
 };
 
 struct ListenerRuntime {
@@ -258,8 +255,8 @@ inline capy::task<> counted_session(capy::task<> session, ServerRuntime &runtime
 }
 
 inline capy::task<> accept_loop(corosio::io_context &context, corosio::tcp_acceptor &acceptor,
-                                ListenerRuntime &listener, Router &router, ServerRuntime &runtime) {
-    const std::stop_token token = runtime.stop.get_token();
+                                ListenerRuntime &listener, Router &router, ServerRuntime &runtime,
+                                std::stop_token token) {
     const auto executor = context.get_executor();
     std::chrono::milliseconds backoff{5};
     for (;;) {
@@ -430,8 +427,8 @@ class Server {
                     if (index == 0) {
                         listener.bound_port = acceptor->local_endpoint().port();
                     }
-                    capy::run_async(worker->context.get_executor(), m_runtime.stop.get_token())(
-                        accept_loop(worker->context, *acceptor, listener, m_router, m_runtime));
+                    capy::run_async(worker->context.get_executor(), worker->stop.get_token())(accept_loop(
+                        worker->context, *acceptor, listener, m_router, m_runtime, worker->stop.get_token()));
                 }
                 for (auto &extension : m_listener_extensions) {
                     if (auto ec = extension->start_worker(*this, index, worker->context)) {
@@ -443,7 +440,7 @@ class Server {
                 // extension-transferred connections can run there.
                 if (!m_listener_extensions.empty() && worker->acceptors.empty()) {
                     capy::run_async(worker->context.get_executor(),
-                                    m_runtime.stop.get_token())(worker_keep_alive(worker->keep_alive));
+                                    worker->stop.get_token())(worker_keep_alive(worker->keep_alive));
                 }
                 m_workers.push_back(std::move(worker));
             }
@@ -499,7 +496,8 @@ class Server {
         const bool drained = m_runtime.active_requests.load(std::memory_order_relaxed) == 0;
         // Cancel idle keep-alive sessions once the handler grace expires (or
         // immediately when already drained so idle sessions release frames).
-        m_runtime.stop.request_stop();
+        // Each worker requests its own stop token on its executor.
+        signal_worker_stops();
         const auto connection_wait =
             drained ? std::min(grace, std::chrono::milliseconds{500}) : std::chrono::milliseconds{0};
         if (connection_wait.count() > 0) {
@@ -539,11 +537,11 @@ class Server {
         }
         m_started = false;
         m_runtime.draining.store(true, std::memory_order_relaxed);
-        // Stop the server token first so QUIC connection-close callbacks map
+        // Stop the worker tokens first so QUIC connection-close callbacks map
         // active handlers to ServerShutdown, then wind connections down while
         // the worker contexts are still running; stopping the contexts first
         // would make shutdown_quic skip them and skip the cancellation.
-        m_runtime.stop.request_stop();
+        signal_worker_stops();
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
         shutdown_quic();
 #endif
@@ -712,6 +710,8 @@ class Server {
 #endif
 
         corosio::io_context context;
+        std::stop_source stop;
+        std::atomic<bool> stop_signaled{false};
         std::vector<std::optional<corosio::tcp_acceptor>> acceptors;
         capy::async_event keep_alive;
         std::thread thread;
@@ -770,13 +770,33 @@ class Server {
         m_runtime.active_connections.store(0, std::memory_order_relaxed);
         m_runtime.active_requests.store(0, std::memory_order_relaxed);
         m_runtime.draining.store(false, std::memory_order_relaxed);
-        m_runtime.stop = std::stop_source{};
         m_router.set_request_counter(&m_runtime.active_requests);
+    }
+
+    static capy::task<> request_worker_stop_task(std::stop_source *source) {
+        source->request_stop();
+        co_return;
+    }
+
+    // Ask every worker to request its own stop token from its executor so
+    // coroutine/timer stop callbacks are touched only by their owner thread.
+    void signal_worker_stops() noexcept {
+        for (auto &worker : m_workers) {
+            if (!worker || worker->stop_signaled.exchange(true, std::memory_order_acq_rel)) {
+                continue;
+            }
+            if (worker->context.stopped() || !worker->thread.joinable() ||
+                worker->context.get_executor().running_in_this_thread()) {
+                worker->stop.request_stop();
+                continue;
+            }
+            capy::run_async(worker->context.get_executor())(request_worker_stop_task(&worker->stop));
+        }
     }
 
     void request_worker_stop() noexcept {
         m_runtime.draining.store(true, std::memory_order_relaxed);
-        m_runtime.stop.request_stop();
+        signal_worker_stops();
         for (auto &worker : m_workers) {
             worker->context.stop();
         }
@@ -944,14 +964,15 @@ class Server {
             endpoint_config.global_max_connections = m_config.max_connections;
             m_quic.cids = std::make_shared<quic::SharedCidRegistry<quic::QuicConnection>>();
 
-            const auto serve = [this](std::shared_ptr<quic::QuicConnection> connection, std::function<void()> done) {
-                auto engine = std::make_shared<h3::H3Engine>(std::move(connection), m_quic.limits, m_config.observer,
-                                                             m_runtime.stop.get_token());
-                engine->run(m_router, std::move(done));
-            };
-
             std::uint16_t port = m_config.quic.port;
             for (auto &worker : m_workers) {
+                const std::stop_token worker_stop = worker->stop.get_token();
+                const auto serve = [this, worker_stop](std::shared_ptr<quic::QuicConnection> connection,
+                                                       std::function<void()> done) {
+                    auto engine = std::make_shared<h3::H3Engine>(std::move(connection), m_quic.limits,
+                                                                 m_config.observer, worker_stop);
+                    engine->run(m_router, std::move(done));
+                };
                 auto endpoint = std::make_shared<quic::QuicEndpoint>(worker->context, m_quic.tls->native_handle(),
                                                                      endpoint_config, serve, m_quic.cids);
                 const quic::Endpoint bind = quic::Endpoint::from(corosio::endpoint(corosio::ipv4_address::any(), port));

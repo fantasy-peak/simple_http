@@ -176,8 +176,8 @@ inline capy::task<> dispatch_unix_remote([[maybe_unused]] std::shared_ptr<UnixAc
 
 inline capy::task<> unix_accept_loop(corosio::io_context &context, corosio::local_stream_acceptor &acceptor,
                                      UnixListenerRuntime &listener, Router &router, ServerRuntime &runtime,
-                                     std::vector<corosio::io_context *> targets) {
-    const std::stop_token token = runtime.stop.get_token();
+                                     std::stop_token token,
+                                     std::vector<std::pair<corosio::io_context *, std::stop_token>> targets) {
     const auto executor = context.get_executor();
     std::size_t next_target = 0;
     std::chrono::milliseconds backoff{5};
@@ -214,8 +214,10 @@ inline capy::task<> unix_accept_loop(corosio::io_context &context, corosio::loca
         listener.active->fetch_add(1, std::memory_order_relaxed);
         auto counter = std::make_shared<UnixActiveCounter>(runtime, *listener.active);
         corosio::io_context *target = &context;
+        std::stop_token target_token = token;
         if (!targets.empty()) {
-            target = targets[next_target % targets.size()];
+            target = targets[next_target % targets.size()].first;
+            target_token = targets[next_target % targets.size()].second;
             ++next_target;
         }
         if (target == &context) {
@@ -231,7 +233,7 @@ inline capy::task<> unix_accept_loop(corosio::io_context &context, corosio::loca
             auto pending = std::make_shared<UnixPendingHandle>(handle);
             auto task = dispatch_unix_remote(std::move(counter), std::move(pending), router, listener,
                                              std::move(peer_text), *target);
-            capy::run_async(target->get_executor(), token)(std::move(task));
+            capy::run_async(target->get_executor(), std::move(target_token))(std::move(task));
         }
     }
 }
@@ -345,14 +347,15 @@ class UnixListenerExtension final : public ServerListenerExtension {
         if (!m_acceptor.has_value() || server.m_workers.empty()) {
             return;
         }
-        std::vector<corosio::io_context *> targets;
+        std::vector<std::pair<corosio::io_context *, std::stop_token>> targets;
         targets.reserve(server.m_workers.size());
         for (auto &worker : server.m_workers) {
-            targets.push_back(&worker->context);
+            targets.emplace_back(&worker->context, worker->stop.get_token());
         }
         auto &first_worker = *server.m_workers.front();
-        capy::run_async(first_worker.context.get_executor(), server.m_runtime.stop.get_token())(unix_accept_loop(
-            first_worker.context, *m_acceptor, m_runtime, server.m_router, server.m_runtime, std::move(targets)));
+        capy::run_async(first_worker.context.get_executor(), first_worker.stop.get_token())(
+            unix_accept_loop(first_worker.context, *m_acceptor, m_runtime, server.m_router, server.m_runtime,
+                             first_worker.stop.get_token(), std::move(targets)));
     }
 
     void close_acceptors(Server &) noexcept override {

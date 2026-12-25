@@ -497,21 +497,21 @@ TEST_CASE("server observer: path string_views stay valid after a handler rewrite
     const std::string response =
         raw_request(server.port(), "GET " + long_path + " HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n");
     CHECK(response.starts_with("HTTP/1.1 200"));
+    server.stop(); // join workers before reading observer state
     CHECK(observer->start_path == long_path);
     CHECK(observer->finish_path == long_path);
-    server.stop();
 }
 
 TEST_CASE("server observer: OPTIONS * is still observed", "[review2026-12-22][observer][router]") {
     struct CountObserver final : http::ServerObserver {
-        int starts = 0;
-        int finishes = 0;
+        std::atomic<int> starts{0};
+        std::atomic<int> finishes{0};
         bool on_server_start(http::ServerExchangeInfo &) override {
-            ++starts;
+            starts.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
         void on_server_finish(const http::ServerExchangeInfo &, const http::ServerExchangeResult &) override {
-            ++finishes;
+            finishes.fetch_add(1, std::memory_order_relaxed);
         }
     };
     auto observer = std::make_shared<CountObserver>();
@@ -528,9 +528,9 @@ TEST_CASE("server observer: OPTIONS * is still observed", "[review2026-12-22][ob
     const std::string response =
         raw_request(server.port(), "OPTIONS * HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n");
     CHECK(response.starts_with("HTTP/1.1 200"));
-    CHECK(observer->starts == 1);
-    CHECK(observer->finishes == 1);
-    server.stop();
+    server.stop(); // join workers before reading observer state
+    CHECK(observer->starts.load(std::memory_order_relaxed) == 1);
+    CHECK(observer->finishes.load(std::memory_order_relaxed) == 1);
 }
 
 TEST_CASE("server observer: peer_port is populated from the peer address", "[review2026-12-22][observer]") {

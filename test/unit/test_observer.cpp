@@ -689,10 +689,10 @@ TEST_CASE("observer: per-listener observer overrides ServerConfig observer", "[o
     CHECK_FALSE(out_ec);
     CHECK(response.status == 200);
     CHECK(response.body == "pong");
+    server.stop(); // join workers before reading observer state
     CHECK(listener_observer->started == 1);
     CHECK(listener_observer->finished == 1);
     CHECK(listener_observer->finish_status == 200);
     CHECK(global->started == 0);
     CHECK(global->finished == 0);
-    server.stop();
 }
