@@ -318,17 +318,19 @@ class UnixListenerExtension final : public ServerListenerExtension {
             return ec;
         }
         runtime.bound = true;
-#if !defined(_WIN32)
         {
             struct stat st{};
-            if (!runtime.endpoint.is_abstract() && !runtime.endpoint.empty() &&
-                ::lstat(std::string{runtime.endpoint.path()}.c_str(), &st) == 0) {
+#if defined(_WIN32)
+            const int stat_rc = ::stat(std::string{runtime.endpoint.path()}.c_str(), &st);
+#else
+            const int stat_rc = ::lstat(std::string{runtime.endpoint.path()}.c_str(), &st);
+#endif
+            if (!runtime.endpoint.is_abstract() && !runtime.endpoint.empty() && stat_rc == 0) {
                 runtime.has_identity = true;
                 runtime.bound_dev = static_cast<std::uint64_t>(st.st_dev);
                 runtime.bound_ino = static_cast<std::uint64_t>(st.st_ino);
             }
         }
-#endif
         const int backlog = runtime.config.backlog > 0 ? runtime.config.backlog : 128;
         if (auto ec = acceptor.listen(backlog)) {
             return ec;

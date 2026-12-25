@@ -403,6 +403,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         std::deque<std::string> body_queue;
         std::size_t body_bytes = 0;
         std::size_t trailer_bytes = 0;
+        std::size_t header_list_bytes = 0;
         std::int64_t recv_window = kDefaultWindow;
         std::int64_t send_window = kDefaultWindow;
         std::size_t max_body = 0;
@@ -788,14 +789,11 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             return make_error_code(std::errc::protocol_error);
         }
         const std::uint32_t increment = h2::read_u32(payload, 0) & 0x7fffffffu;
-        if (increment == 0) {
-            return make_error_code(std::errc::protocol_error);
-        }
         if (frame.stream_id == 0) {
-            m_conn_send_window += increment;
-            if (m_conn_send_window > kMaxWindow) {
+            if (increment == 0 || m_conn_send_window > kMaxWindow - static_cast<std::int64_t>(increment)) {
                 return make_error_code(std::errc::protocol_error);
             }
+            m_conn_send_window += increment;
             for (auto &entry : m_streams) {
                 entry.second->window.set();
             }
@@ -804,14 +802,27 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         const auto it = m_streams.find(frame.stream_id);
         if (it == m_streams.end()) {
             if ((frame.stream_id & 1u) == 0 || frame.stream_id >= m_next_stream_id) {
-                return make_error_code(std::errc::protocol_error);
+                return make_error_code(std::errc::protocol_error); // idle/server-initiated stream
+            }
+            if (increment == 0) {
+                // Closed client stream: a stream error, not a connection error.
+                std::string reset;
+                h2::append_u32(reset, h2::H2_PROTOCOL_ERROR);
+                enqueue_control(h2::H2FrameType::RstStream, 0, frame.stream_id, reset);
             }
             return Error{}; // a closed stream: the credit is irrelevant
         }
-        it->second->send_window += increment;
-        if (it->second->send_window > kMaxWindow) {
-            return make_error_code(std::errc::protocol_error);
+        if (increment == 0) {
+            // RFC 9113 §6.9: zero increment is a stream error.
+            fail_stream(*it->second, make_error_code(std::errc::protocol_error), h2::H2_PROTOCOL_ERROR);
+            return Error{};
         }
+        if (it->second->send_window > kMaxWindow - static_cast<std::int64_t>(increment)) {
+            // RFC 9113 §6.9.2: window overflow is a stream error.
+            fail_stream(*it->second, make_error_code(std::errc::protocol_error), h2::H2_FLOW_CONTROL_ERROR);
+            return Error{};
+        }
+        it->second->send_window += increment;
         it->second->window.set();
         return Error{};
     }
@@ -861,7 +872,9 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         }
         m_header_in_progress = false;
         const std::uint32_t stream_id = m_pending_stream;
-        const bool header_end_stream = m_pending_end_stream || (frame.flags & h2::H2_FLAG_END_STREAM) != 0;
+        // RFC 9113 §6.10: END_STREAM is only defined on the HEADERS frame and
+        // must be ignored on CONTINUATION.
+        const bool header_end_stream = m_pending_end_stream;
         m_pending_end_stream = false;
         std::string block_bytes = std::move(m_pending_block);
         m_pending_block.clear();
@@ -896,6 +909,20 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             fail_stream(state, ec, code);
             return Error{};
         };
+        // Share one max_header_bytes budget across 1xx, final and trailing
+        // blocks: HPACK per-block caps alone let a peer drip unbounded 1xx
+        // blocks (each field carries Go's 32-byte accounting overhead).
+        if (m_config.max_header_bytes != 0) {
+            std::size_t block_bytes = 0;
+            for (const auto &field : fields) {
+                block_bytes += field.name.size() + field.value.size() + 32;
+            }
+            if (state.header_list_bytes >= m_config.max_header_bytes ||
+                block_bytes > m_config.max_header_bytes - state.header_list_bytes) {
+                co_return reject(make_error_code(std::errc::message_size), h2::H2_ENHANCE_YOUR_CALM);
+            }
+            state.header_list_bytes += block_bytes;
+        }
         if (!state.headers_done) {
             int status = -1;
             bool status_seen = false;
@@ -1164,7 +1191,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
     }
 
     Error on_goaway(const h2::H2FrameHeader &frame, std::string_view payload) {
-        if (frame.length < 8) {
+        if (frame.stream_id != 0 || frame.length < 8) {
             return make_error_code(std::errc::protocol_error);
         }
         const std::uint32_t last_stream = h2::read_u32(payload, 0) & 0x7fffffffu;
@@ -1187,6 +1214,10 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         }
         state.finished = true;
         state.error = ec;
+        if (ec) {
+            // Deadline/reset errors take precedence over buffered stream data.
+            state.body_queue.clear();
+        }
         state.done.set();
         // Wake an upload parked on flow control: the stream will never accept
         // more DATA now, so the waiter must observe `finished` instead of
@@ -1991,14 +2022,21 @@ class H2SessionStreamTransport final : public StreamingTransport,
             co_return make_error_code(std::errc::operation_not_permitted);
         }
         for (;;) {
+            // A deadline/reset error wins even if headers or body data were
+            // already buffered; only a clean finish drains the EOF path.
+            if (m_error) {
+                maybe_release();
+                co_return m_error;
+            }
+            if (m_state->finished && m_state->error) {
+                maybe_release();
+                co_return m_state->error;
+            }
             if (m_state->headers_done) {
                 m_head.status = m_state->response.status;
                 m_head.version = Version::Http2;
                 m_head.headers = m_state->response.headers;
                 co_return Error{};
-            }
-            if (m_error) {
-                co_return m_error;
             }
             if (m_state->finished) {
                 maybe_release();
@@ -2047,6 +2085,16 @@ class H2SessionStreamTransport final : public StreamingTransport,
             co_return Result<ReadResult>{make_error_code(std::errc::operation_not_permitted), {}};
         }
         for (;;) {
+            // A deadline/reset error fails the read before delivering any
+            // already-buffered chunks; a clean finish still drains the queue.
+            if (m_error) {
+                maybe_release();
+                co_return Result<ReadResult>{m_error, {}};
+            }
+            if (m_state->finished && m_state->error) {
+                maybe_release();
+                co_return Result<ReadResult>{m_state->error, {}};
+            }
             if (!m_state->body_queue.empty()) {
                 std::string data = std::move(m_state->body_queue.front());
                 m_state->body_queue.pop_front();
@@ -2054,15 +2102,8 @@ class H2SessionStreamTransport final : public StreamingTransport,
                 maybe_release();
                 co_return Result<ReadResult>{Error{}, ReadResult::chunk(std::move(data))};
             }
-            if (m_error) {
-                maybe_release();
-                co_return Result<ReadResult>{m_error, {}};
-            }
             if (m_state->finished) {
                 maybe_release();
-                if (m_state->error) {
-                    co_return Result<ReadResult>{m_state->error, {}};
-                }
                 co_return Result<ReadResult>{Error{}, ReadResult::end()};
             }
             m_state->body_ready.clear();
@@ -2103,6 +2144,7 @@ class H2SessionStreamTransport final : public StreamingTransport,
                     m_session->queue_stream_reset(*m_state, H2ClientSession::kRstCancel);
                 }
             }
+            m_state->body_queue.clear();
         }
     }
 

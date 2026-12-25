@@ -956,9 +956,9 @@ class OtelServerObserver final : public ServerObserver {
 
         Context downstream = extracted;
         if (state->span) {
-            downstream = ot::trace::SetSpan(downstream, state->span);
             const auto span_context = state->span->GetContext();
             if (span_context.IsValid()) {
+                downstream = ot::trace::SetSpan(downstream, state->span);
                 auto local_span = std::make_shared<ServerLocalSpan>();
                 std::array<char, 32> trace_buffer{};
                 std::array<char, 16> span_buffer{};
@@ -1248,7 +1248,7 @@ class OtelClientObserver final : public ClientObserver {
         // the explicit user context) into request headers before the client
         // serializes them. Configured propagator fields are replaced.
         Context outgoing = parent_context;
-        if (state->span) {
+        if (state->span && state->span->GetContext().IsValid()) {
             outgoing = ot::trace::SetSpan(outgoing, state->span);
         }
         if (m_impl->propagator && info.request_headers != nullptr) {

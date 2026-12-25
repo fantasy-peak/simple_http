@@ -56,6 +56,28 @@ using Handler = std::function<capy::task<void>(Request &, Response &)>;
 using Next = std::function<capy::task<void>()>;
 using Middleware = std::function<capy::task<void>(Request &, Response &, Next)>;
 
+namespace detail {
+
+// RFC 9110 §5.3: repeated field lines (HTTP/2 may split a list field) combine
+// in order into one comma-separated value.
+inline std::optional<std::string> combined_header_value(const Headers &headers, std::string_view name) {
+    bool any = false;
+    std::string out;
+    headers.for_each(name, [&](std::string_view part) {
+        if (any) {
+            out.append(", ");
+        }
+        out.append(part);
+        any = true;
+    });
+    if (!any) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+} // namespace detail
+
 class Router {
   public:
     Router() = default;
@@ -356,6 +378,7 @@ class Router {
             co_await run_chain(0, req, res);
         }
         if (!res.started()) {
+            res.clear_bad_status();
             res.status(status::internal_server_error);
             co_await res.send("handler produced no response\n");
         }
@@ -1015,7 +1038,10 @@ class Router {
         }
         const bool encoding_chosen = !selected_encoding.empty();
         bool has_encoded_variant = false;
-        if (vary_accept_encoding && !encoding_chosen && !refuse_identity) {
+        if (!encoding_chosen && !refuse_identity) {
+            // Whether a compressed sibling exists decides the identity
+            // response's Vary too: a shared cache must not reuse it for a
+            // client that accepts gzip/br.
             const auto sibling_exists = [&](std::string_view suffix) {
                 std::string sibling_text = file_text;
                 sibling_text.append(suffix);
@@ -1029,7 +1055,7 @@ class Router {
             };
             has_encoded_variant = sibling_exists(".br") || sibling_exists(".gz");
         }
-        const bool should_vary = encoding_chosen || (vary_accept_encoding && (refuse_identity || has_encoded_variant));
+        const bool should_vary = encoding_chosen || refuse_identity || has_encoded_variant;
         if (!encoding_chosen && refuse_identity) {
             if (should_vary) {
                 res.header(std::string{field::vary}, "Accept-Encoding");
@@ -1070,7 +1096,8 @@ class Router {
         // If-Unmodified-Since is evaluated only when If-Match is absent. A
         // failure is 412 before any representation metadata is attached.
         bool precondition_failed = false;
-        if (const auto if_match = req.header(field::if_match); if_match && !if_match->empty()) {
+        if (const auto if_match = detail::combined_header_value(req.headers(), field::if_match);
+            if_match && !if_match->empty()) {
             const auto current_etag = res.headers().get(field::etag);
             precondition_failed = !etag_strong_matches(*if_match, current_etag.value_or(std::string_view{}));
         } else if (const auto ius = req.header(field::if_unmodified_since); ius && !ius->empty()) {
@@ -1093,7 +1120,7 @@ class Router {
         bool not_modified = false;
         // An empty field value is treated as absent, like net/http's
         // Header.Get; only a non-empty If-None-Match suppresses If-Modified-Since.
-        if (const auto inm = req.header(field::if_none_match); inm && !inm->empty()) {
+        if (const auto inm = detail::combined_header_value(req.headers(), field::if_none_match); inm && !inm->empty()) {
             const auto current_etag = res.headers().get(field::etag);
             not_modified = etag_matches(*inm, current_etag.value_or(std::string_view{}));
         } else if (const auto ims = req.header(field::if_modified_since); ims) {

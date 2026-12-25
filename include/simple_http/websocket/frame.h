@@ -17,6 +17,8 @@
 // It depends only on the standard library, OpenSSL (SHA1 for the handshake) and
 // simple_http core base64 — no Beast, no Asio.
 
+#include "simple_http/core/openssl_init.h"
+
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 
@@ -50,6 +52,7 @@ inline constexpr std::string_view websocket_handshake_guid = "258EAFA5-E914-47DA
 // process-global sequence, and a predictable mask defeats its purpose against a
 // cache-poisoning intermediary. Returns false only if the platform RNG failed.
 inline bool websocket_fill_mask_key(unsigned char (&key)[4]) noexcept {
+    simple_http::detail::ensure_openssl_initialized();
     return ::RAND_bytes(key, static_cast<int>(sizeof key)) == 1;
 }
 

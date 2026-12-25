@@ -6,12 +6,14 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <memory>
 #include <string_view>
 #include <system_error>
 
 #include <boost/capy/cond.hpp>
 #include <boost/corosio/timeout.hpp>
 
+#include "simple_http/client/detail/client_observation.h"
 #include "simple_http/client/errors.h"
 #include "simple_http/core/async_types.h"
 #include "simple_http/detail/deadline.h"
@@ -30,6 +32,8 @@ struct H1HeadReadOptions {
     bool skip_informational{false};
     // Some callers collapse any read failure to connection_reset.
     bool reset_on_read_error{false};
+    // Optional observation state for the first-response-byte trace phase.
+    std::shared_ptr<ClientObservation> observation;
 };
 
 template <ByteStream Stream>
@@ -59,18 +63,27 @@ capy::task<Error> read_h1_response_head(Stream &stream, h1::H1ResponseParser &pa
                     co_return make_client_error(ClientErrc::response_head_timeout);
                 }
                 if (ec) {
+                    if (ec == capy::cond::canceled) {
+                        co_return ec;
+                    }
                     co_return options.reset_on_read_error ? make_error_code(std::errc::connection_reset) : ec;
                 }
                 n = got;
             } else {
                 auto [ec, got] = co_await stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
                 if (ec) {
+                    if (ec == capy::cond::canceled || ec == capy::cond::timeout) {
+                        co_return ec;
+                    }
                     co_return options.reset_on_read_error ? make_error_code(std::errc::connection_reset) : ec;
                 }
                 n = got;
             }
             if (n == 0) {
                 co_return make_error_code(std::errc::connection_reset);
+            }
+            if (options.observation) {
+                options.observation->note_got_first_response_byte();
             }
             parser.feed(std::string_view(buffer.data(), n));
             state = parser.parse_head();

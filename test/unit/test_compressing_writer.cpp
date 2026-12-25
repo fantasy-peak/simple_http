@@ -112,7 +112,7 @@ TEST_CASE("compressing_sink: an incompressible body passes through untouched", "
     // The win is checked before any header is touched, so this is a clean
     // pass-through rather than a body that grew.
     CHECK_FALSE(inner.has_header(field::content_encoding));
-    CHECK_FALSE(inner.has_header(field::vary));
+    CHECK(value_has_token(inner.header(field::vary), "accept-encoding")); // representation still varies on AE
     CHECK(inner.last_body == body);
 }
 

@@ -31,6 +31,8 @@
 #include <string_view>
 #include <utility>
 
+#include "simple_http/core/openssl_init.h"
+
 #include <openssl/rand.h>
 
 #include <boost/capy/io/any_stream.hpp>
@@ -67,7 +69,7 @@ inline std::uint16_t websocket_tunnel_port(const WebSocketReverseProxyTarget &ta
 
 inline std::string websocket_tunnel_authority(const WebSocketReverseProxyTarget &target) {
     std::string out;
-    if (target.host.find(':') != std::string::npos) {
+    if (target.host.find(':') != std::string::npos && (target.host.empty() || target.host.front() != '[')) {
         out.push_back('[');
         out.append(target.host);
         out.push_back(']');
@@ -82,6 +84,7 @@ inline std::string websocket_tunnel_authority(const WebSocketReverseProxyTarget 
 // Synthesized for the extended-CONNECT leg, which carries no key of its own.
 inline std::string websocket_tunnel_client_key() {
     std::array<unsigned char, 16> nonce{};
+    simple_http::detail::ensure_openssl_initialized();
     if (RAND_bytes(nonce.data(), static_cast<int>(nonce.size())) != 1) {
         return {};
     }
@@ -345,37 +348,58 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
         }
     }
 
-    auto [resolve_ec, endpoints] =
-        co_await resolve_endpoints(context, target.resolve, target.host, websocket_tunnel_port(target));
-    if (resolve_ec) {
-        out.ec = resolve_ec;
-        co_return out;
-    }
-    if (endpoints.empty()) {
-        out.ec = make_error_code(std::errc::host_unreachable);
-        co_return out;
-    }
-
-    corosio::tcp_socket socket(context);
-    (void)socket.set_option(corosio::socket_option::no_delay{true});
-    if (target.connect_timeout.count() > 0) {
-        auto [connect_ec, endpoint] =
-            co_await corosio::timeout(corosio::connect(socket, std::move(endpoints)), target.connect_timeout);
-        (void)endpoint;
-        if (connect_ec) {
-            out.ec = connect_ec;
+    ClientByteStream raw;
+    if (target.dial_context) {
+        const std::string address = websocket_tunnel_authority(target);
+        auto [dial_ec, stream] = co_await target.dial_context(std::string_view{"tcp"}, std::string_view{address});
+        if (dial_ec) {
+            out.ec = dial_ec;
             co_return out;
         }
+        if (!stream) {
+            out.ec = make_error_code(std::errc::connection_reset);
+            co_return out;
+        }
+        raw = std::move(stream);
     } else {
-        auto [connect_ec, endpoint] = co_await corosio::connect(socket, std::move(endpoints));
-        (void)endpoint;
-        if (connect_ec) {
-            out.ec = connect_ec;
+        auto [resolve_ec, endpoints] =
+            co_await resolve_endpoints(context, target.resolve, target.host, websocket_tunnel_port(target));
+        if (resolve_ec) {
+            out.ec = resolve_ec;
             co_return out;
         }
+        if (endpoints.empty()) {
+            out.ec = make_error_code(std::errc::host_unreachable);
+            co_return out;
+        }
+
+        corosio::tcp_socket socket(context);
+        (void)socket.set_option(corosio::socket_option::no_delay{true});
+        if (target.connect_timeout.count() > 0) {
+            auto [connect_ec, endpoint] =
+                co_await corosio::timeout(corosio::connect(socket, std::move(endpoints)), target.connect_timeout);
+            (void)endpoint;
+            if (connect_ec) {
+                out.ec = connect_ec;
+                co_return out;
+            }
+        } else {
+            auto [connect_ec, endpoint] = co_await corosio::connect(socket, std::move(endpoints));
+            (void)endpoint;
+            if (connect_ec) {
+                out.ec = connect_ec;
+                co_return out;
+            }
+        }
+        raw = ClientByteStream(std::move(socket));
     }
 
     const Deadline handshake_deadline = deadline_after(target.handshake_timeout);
+    Deadline tls_deadline = handshake_deadline;
+    if (const Deadline configured = deadline_after(target.tls_handshake_timeout);
+        configured.has_value() && (!tls_deadline.has_value() || *configured < *tls_deadline)) {
+        tls_deadline = configured;
+    }
 
     std::unique_ptr<capy::any_stream> backend;
     if (target.tls) {
@@ -389,17 +413,30 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
                 (void)tls.set_default_verify_paths();
             }
         }
+        if (!target.certificate_chain_file.empty()) {
+            (void)tls.use_certificate_chain_file(target.certificate_chain_file);
+        }
+        if (!target.private_key_file.empty()) {
+            (void)tls.use_private_key_file(target.private_key_file, corosio::tls_file_format::pem);
+        }
         (void)tls.set_alpn({"http/1.1"});
-        auto tls_stream = std::make_unique<corosio::openssl_stream>(std::move(socket), tls);
+        std::unique_ptr<corosio::openssl_stream> tls_stream;
+        if (auto *socket_stream = raw.socket()) {
+            tls_stream = std::make_unique<corosio::openssl_stream>(std::move(*socket_stream), tls);
+        } else if (auto *erased_stream = raw.erased()) {
+            tls_stream = std::make_unique<corosio::openssl_stream>(std::move(*erased_stream), tls);
+        } else {
+            out.ec = make_error_code(std::errc::connection_reset);
+            co_return out;
+        }
         tls_stream->set_hostname(target.host);
         Error handshake_ec{};
-        if (handshake_deadline.has_value()) {
-            if (expired(handshake_deadline)) {
+        if (tls_deadline.has_value()) {
+            if (expired(tls_deadline)) {
                 out.ec = make_error_code(std::errc::timed_out);
                 co_return out;
             }
-            auto [ec] =
-                co_await corosio::timeout(tls_stream->handshake(corosio::tls_role::client), *handshake_deadline);
+            auto [ec] = co_await corosio::timeout(tls_stream->handshake(corosio::tls_role::client), *tls_deadline);
             handshake_ec = ec == capy::cond::timeout ? make_error_code(std::errc::timed_out) : ec;
         } else {
             auto [ec] = co_await tls_stream->handshake(corosio::tls_role::client);
@@ -411,7 +448,11 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
         }
         backend = std::make_unique<capy::any_stream>(std::move(*tls_stream));
     } else {
-        backend = std::make_unique<capy::any_stream>(std::move(socket));
+        if (!raw) {
+            out.ec = make_error_code(std::errc::connection_reset);
+            co_return out;
+        }
+        backend = std::make_unique<capy::any_stream>(std::move(raw).into_any());
     }
 
     const std::string head = build_websocket_tunnel_head(req, target, *request_target, key, protocol, headers_prepared);

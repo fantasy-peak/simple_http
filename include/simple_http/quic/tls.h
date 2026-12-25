@@ -3,6 +3,8 @@
 // The SSL_CTX a QUIC listener needs, without Asio: raw SSL_CTX in an RAII
 // wrapper, plus the ALPN and early-data policy HTTP/3 requires.
 
+#include "simple_http/core/openssl_init.h"
+
 #include <openssl/ssl.h>
 
 #include <array>
@@ -68,10 +70,7 @@ class QuicTlsContext {
     [[nodiscard]] SSL_CTX *native_handle() const noexcept { return m_ctx.get(); }
 
   private:
-    static void ensure_openssl_initialized() {
-        static std::once_flag once;
-        std::call_once(once, [] { (void)OPENSSL_init_ssl(0, nullptr); });
-    }
+    static void ensure_openssl_initialized() { simple_http::detail::ensure_openssl_initialized(); }
 
     static bool is_regular_file(const std::filesystem::path &path) {
         std::error_code error;

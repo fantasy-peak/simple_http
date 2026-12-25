@@ -11,6 +11,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -348,8 +349,9 @@ inline ProxyRequestPlan proxy_plan_request(Request &req, const proxy::ProxyConfi
         plan.request_content_length = *declared_cl;
         plan.has_body = *declared_cl > 0;
     } else if (req.version() == Version::Http2 || req.version() == Version::Http3) {
-        plan.has_body = req.method() != Method::Get && req.method() != Method::Head &&
-                        req.method() != Method::Options && req.method() != Method::Trace;
+        // h2/h3 bodies are delimited by END_STREAM, so any method can carry
+        // content even without Content-Length/Transfer-Encoding.
+        plan.has_body = true;
     }
 
     if (cfg.rewrite_request) {
@@ -387,7 +389,7 @@ class ClientTransport final : public proxy::ProxyTransport {
 class ProxyRuntime {
   public:
     explicit ProxyRuntime(proxy::ProxyConfig config) : m_config(std::move(config)) {}
-    ~ProxyRuntime() { shutdown(); }
+    ~ProxyRuntime() { shutdown_impl(/*post_to_contexts=*/false); }
 
     ProxyRuntime(const ProxyRuntime &) = delete;
     ProxyRuntime &operator=(const ProxyRuntime &) = delete;
@@ -445,11 +447,54 @@ class ProxyRuntime {
         }
     }
 
-    void shutdown() noexcept {
-        std::lock_guard lock(m_mu);
-        for (auto &[context, client] : m_clients) {
-            (void)context;
-            if (client) {
+    void shutdown() noexcept { shutdown_impl(/*post_to_contexts=*/true); }
+
+  private:
+    struct ShutdownWait {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool done{false};
+    };
+
+    static capy::task<> shutdown_transport_task(std::shared_ptr<proxy::ProxyTransport> client,
+                                                std::shared_ptr<ShutdownWait> wait) {
+        if (client) {
+            client->shutdown();
+        }
+        {
+            std::lock_guard lock(wait->mutex);
+            wait->done = true;
+        }
+        wait->cv.notify_all();
+        co_return;
+    }
+
+    void shutdown_impl(bool post_to_contexts) noexcept {
+        std::vector<std::pair<corosio::io_context *, std::shared_ptr<proxy::ProxyTransport>>> clients;
+        {
+            std::lock_guard lock(m_mu);
+            if (m_shutdown_done) {
+                return;
+            }
+            m_shutdown_done = true;
+            clients.reserve(m_clients.size());
+            for (auto &[context, client] : m_clients) {
+                if (client) {
+                    clients.emplace_back(context, client);
+                }
+            }
+        }
+        for (auto &[context, client] : clients) {
+            // Client is bound to one executor: calling shutdown() from another
+            // thread races with its session loops. Post it back and wait when
+            // the context is running somewhere else; a destructor runs after
+            // the server's worker contexts stopped, so it can call directly.
+            if (post_to_contexts && context != nullptr && !context->get_executor().running_in_this_thread()) {
+                auto wait = std::make_shared<ShutdownWait>();
+                capy::run_async(context->get_executor())(shutdown_transport_task(client, wait));
+                std::unique_lock wait_lock(wait->mutex);
+                (void)wait->cv.wait_for(wait_lock, std::chrono::seconds{5}, [&] { return wait->done; });
+            } else {
                 client->shutdown();
             }
         }
@@ -457,12 +502,13 @@ class ProxyRuntime {
         // shared_ptr obtained from transport_for(). They release it on return.
     }
 
-  private:
+  public:
     proxy::ProxyConfig m_config;
     std::mutex m_mu;
     std::unordered_map<corosio::io_context *, std::shared_ptr<proxy::ProxyTransport>> m_clients;
     std::unordered_map<corosio::io_context *, std::size_t> m_inflight;
     std::unordered_map<corosio::io_context *, std::size_t> m_tunnels;
+    bool m_shutdown_done{false};
 };
 
 inline capy::task<void> splice_client_stream_tunnel(TunnelStream &front, ClientStream &backend,
@@ -672,9 +718,13 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
             wt.preserve_inbound_forwarding = cfg.forwarded != proxy::ForwardedPolicy::Rewrite;
             wt.verify_peer = cfg.target.verify_peer;
             wt.ca_file = cfg.target.ca_file;
+            wt.certificate_chain_file = cfg.target.certificate_chain_file;
+            wt.private_key_file = cfg.target.private_key_file;
             wt.guard = cfg.upgrade_guard;
             wt.resolve = cfg.target.resolve;
+            wt.dial_context = cfg.target.dial_context;
             wt.connect_timeout = cfg.target.connect_timeout;
+            wt.tls_handshake_timeout = cfg.target.tls_handshake_timeout;
             wt.handshake_timeout = cfg.target.response_header_timeout.count() > 0 ? cfg.target.response_header_timeout
                                                                                   : std::chrono::milliseconds{10000};
             wt.idle_timeout = cfg.upgrade_idle_timeout;
@@ -729,6 +779,7 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                 h2_options.connect_protocol = "websocket";
                 h2_options.host_header = up_plan.host;
                 h2_options.headers = up_plan.headers;
+                h2_options.headers.erase(field::sec_websocket_key);
                 if (!h2_options.headers.contains(field::sec_websocket_version)) {
                     h2_options.headers.add(field::sec_websocket_version, "13");
                 }
@@ -751,9 +802,10 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                                      open_ec != std::errc::host_unreachable))) {
                         attempted_h2 = false;
                     } else {
+                        const int code = proxy_is_timeout(open_ec) ? status::gateway_timeout : status::bad_gateway;
                         observe_result.error = open_ec;
-                        observe_result.status = status::bad_gateway;
-                        co_await proxy_send_error(req, res, cfg, status::bad_gateway, open_ec);
+                        observe_result.status = code;
+                        co_await proxy_send_error(req, res, cfg, code, open_ec);
                         co_return;
                     }
                 } else {
@@ -764,12 +816,13 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                         if (proxy_downstream_cancelled(req)) {
                             co_return;
                         }
-                        observe_result.status = status::bad_gateway;
-                        co_await proxy_send_error(req, res, cfg, status::bad_gateway, head_ec);
+                        const int code = proxy_is_timeout(head_ec) ? status::gateway_timeout : status::bad_gateway;
+                        observe_result.status = code;
+                        co_await proxy_send_error(req, res, cfg, code, head_ec);
                         co_return;
                     }
                     const int upstream_status = h2_stream->status();
-                    if (upstream_status >= 200 && upstream_status < 300) {
+                    if (upstream_status == status::ok) {
                         Headers response_headers = h2_stream->head().headers;
                         auto [accept_ec, front] =
                             co_await prepared->accept_tunnel(std::move(response_headers), TunnelOptions{});
@@ -799,6 +852,16 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                             continue;
                         }
                         res.header(name, value);
+                    }
+                    if (code == status::no_content || code == status::not_modified) {
+                        if (const Error send_ec = co_await res.send(std::string{})) {
+                            observe_result.error = send_ec;
+                            co_return;
+                        }
+                        observe_result.status = code;
+                        proxy_notify(cfg,
+                                     [&](proxy::ProxyObserver &observer) { observer.on_response_committed(info); });
+                        co_return;
                     }
                     if (const Error begin_ec = co_await res.begin()) {
                         observe_result.error = begin_ec;
@@ -847,8 +910,12 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
         wt.preserve_inbound_forwarding = cfg.forwarded != proxy::ForwardedPolicy::Rewrite;
         wt.verify_peer = cfg.target.verify_peer;
         wt.ca_file = cfg.target.ca_file;
+        wt.certificate_chain_file = cfg.target.certificate_chain_file;
+        wt.private_key_file = cfg.target.private_key_file;
         wt.resolve = cfg.target.resolve;
+        wt.dial_context = cfg.target.dial_context;
         wt.connect_timeout = cfg.target.connect_timeout;
+        wt.tls_handshake_timeout = cfg.target.tls_handshake_timeout;
         wt.handshake_timeout = cfg.target.response_header_timeout.count() > 0 ? cfg.target.response_header_timeout
                                                                               : std::chrono::milliseconds{10000};
         wt.idle_timeout = cfg.upgrade_idle_timeout;
@@ -869,8 +936,9 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
             if (proxy_downstream_cancelled(req)) {
                 co_return;
             }
-            observe_result.status = status::bad_gateway;
-            co_await proxy_send_error(req, res, cfg, status::bad_gateway, tunnel.ec);
+            const int code = proxy_is_timeout(tunnel.ec) ? status::gateway_timeout : status::bad_gateway;
+            observe_result.status = code;
+            co_await proxy_send_error(req, res, cfg, code, tunnel.ec);
             co_return;
         }
         if (tunnel.status != status::switching_protocols) {
@@ -1051,9 +1119,14 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                 for (;;) {
                     auto [bec, chunk] = co_await req.body().read();
                     if (bec) {
-                        state.upload_error = bec;
-                        state.upload_error_from_body = true;
-                        state.upload_failed = true;
+                        const bool sibling_cancelled =
+                            (state.download_failed || state.download_completed) &&
+                            (bec == std::errc::operation_canceled || bec == capy::cond::canceled);
+                        if (!sibling_cancelled) {
+                            state.upload_error = bec;
+                            state.upload_error_from_body = true;
+                            state.upload_failed = true;
+                        }
                         co_return capy::results<>{};
                     }
                     if (chunk.eof) {

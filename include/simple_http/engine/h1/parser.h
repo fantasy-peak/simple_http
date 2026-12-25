@@ -108,6 +108,83 @@ inline std::string_view next_line(std::string_view block, std::size_t &pos) {
 // Why a header line was rejected (the callers report it differently).
 enum class FieldLine { Ok, Malformed, NameTooLong };
 
+// RFC 9112 §3.2.2 / Go's httpguts.ValidHostHeader: a lenient byte set, because
+// the Host field historically carries zone ids and sub-delims.
+inline bool valid_host_bytes(std::string_view value) {
+    for (const unsigned char c : value) {
+        const bool alnum = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        if (alnum) {
+            continue;
+        }
+        switch (c) {
+        case '!':
+        case '$':
+        case '%':
+        case '&':
+        case '\'':
+        case '(':
+        case ')':
+        case '*':
+        case '+':
+        case ',':
+        case '-':
+        case '.':
+        case ':':
+        case ';':
+        case '=':
+        case '[':
+        case ']':
+        case '_':
+        case '~':
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+// RFC 9112 §3.2.3 authority-form = uri-host ":" port, used only by CONNECT.
+// Userinfo, an empty port and an unbracketed IPv6 host are host-confusion
+// vectors for a tunnel target; reject them before routing.
+inline bool valid_authority_form(std::string_view target) {
+    if (target.empty() || target.find_first_of("/?#@\\") != std::string_view::npos) {
+        return false;
+    }
+    const auto colon = target.rfind(':');
+    if (colon == std::string_view::npos || colon == 0 || colon + 1 == target.size()) {
+        return false;
+    }
+    const std::string_view host = target.substr(0, colon);
+    const std::string_view port = target.substr(colon + 1);
+    if (host.empty() || !valid_host_bytes(host)) {
+        return false;
+    }
+    if (host.front() == '[') {
+        if (host.back() != ']') {
+            return false;
+        }
+    } else if (host.find(':') != std::string_view::npos) {
+        return false; // IPv6 literals must be bracketed
+    }
+    for (char ch : port) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+// RFC 9112 §2.3: a server must treat HTTP/1.x (x > 1) as its highest supported
+// minor version (1.1); HTTP/1.0 stays 1.0. Anything else is malformed.
+inline bool parse_http_version(std::string_view version, Version &out) noexcept {
+    if (version.size() != 8 || version.substr(0, 7) != "HTTP/1." || version[7] < '0' || version[7] > '9') {
+        return false;
+    }
+    out = version[7] == '0' ? Version::Http1 : Version::Http11;
+    return true;
+}
+
 // Whether a field value carries a byte it may not (RFC 9110 §5.5): a control
 // character other than HTAB, or DEL. obs-text (0x80-0xFF) stays legal. Letting
 // one through would put it into whatever the handler or the reverse proxy
@@ -170,9 +247,6 @@ inline FieldLine parse_field_line(std::string_view line, Headers &out) {
     }
     value = value.substr(0, vend);
 
-    if (key.size() > 200) { // sanity bound on field-name length
-        return FieldLine::NameTooLong;
-    }
     if (has_forbidden_field_value_byte(value)) {
         return FieldLine::Malformed;
     }
@@ -187,7 +261,8 @@ struct ParsedHead {
     std::string method_token; // raw token, so unknown/extension methods survive
     std::string target;       // always origin-form (or CONNECT's authority-form)
     // For an absolute-form request-target: the authority from the request line,
-    // which RFC 9112 §3.2.2 says overrides the Host field. Empty for other forms.
+    // which RFC 9112 §3.2.2 says overrides the Host field. For CONNECT it holds
+    // the authority-form target, which likewise overrides Host. Empty otherwise.
     std::string authority;
     bool absolute_form{false};
     Version version = Version::Http11;
@@ -394,11 +469,7 @@ class H1Parser {
             return false;
         }
 
-        if (version == "HTTP/1.1") {
-            m_head.version = Version::Http11;
-        } else if (version == "HTTP/1.0") {
-            m_head.version = Version::Http1;
-        } else {
+        if (!detail::parse_http_version(version, m_head.version)) {
             // A version this server does not speak, or no version at all — both are
             // malformed request lines and a 400 says so. A listener that serves
             // HTTP/2 only never reaches here: it does not sniff, so its peer's
@@ -420,12 +491,12 @@ class H1Parser {
     // the Host-override rule (§3.2.2).
     bool normalize_target(std::string_view target) {
         if (m_head.method == Method::Connect) {
-            if (target.empty() || target.find('/') != std::string_view::npos ||
-                target.find('?') != std::string_view::npos || target.find('#') != std::string_view::npos) {
+            if (!detail::valid_authority_form(target)) {
                 m_error = 40002;
                 return false;
             }
             m_head.target.assign(target);
+            m_head.authority.assign(target);
             return true;
         }
         if (target == "*") {
@@ -615,11 +686,7 @@ class H1ResponseParser {
         std::string_view code =
             (sp2 == std::string_view::npos) ? line.substr(sp1 + 1) : line.substr(sp1 + 1, sp2 - sp1 - 1);
 
-        if (version == "HTTP/1.1") {
-            m_head.version = Version::Http11;
-        } else if (version == "HTTP/1.0") {
-            m_head.version = Version::Http1;
-        } else {
+        if (!detail::parse_http_version(version, m_head.version)) {
             return false;
         }
 
@@ -631,8 +698,9 @@ class H1ResponseParser {
                 return false;
             status = status * 10 + (c - '0');
         }
-        if (status < 100 || status > (m_accept_any_status ? 999 : 599))
+        if (!m_accept_any_status && (status < 100 || status > 599)) {
             return false;
+        }
         // RFC 9112 §4.1 reason-phrase: only HTAB/SP/VCHAR/obs-text; a bare CR
         // or other control byte lets a front end split the head elsewhere.
         if (sp2 != std::string_view::npos) {

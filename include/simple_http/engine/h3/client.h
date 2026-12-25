@@ -361,7 +361,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     void shutdown() noexcept {
         drop_pending_stream_data();
         if (m_conn) {
-            m_conn->close(NGHTTP3_H3_NO_ERROR, "client done");
+            m_conn->close(m_close_code.value_or(NGHTTP3_H3_NO_ERROR), "client done");
         }
         m_stop.request_stop();
         m_send_wake.set();
@@ -451,9 +451,11 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
             SIMPLE_HTTP_ERROR_LOG("h3 client: read_stream2 failed: {} (stream={})",
                                   nghttp3_strerror(static_cast<int>(consumed)), stream_id);
             m_h3_dead = true;
-            fail(make_error_code(std::errc::protocol_error));
+            const std::uint64_t code =
+                m_close_code.value_or(nghttp3_err_infer_quic_app_error_code(static_cast<int>(consumed)));
+            fail(make_error_code(std::errc::protocol_error), code);
             if (m_conn) {
-                m_conn->close(nghttp3_err_infer_quic_app_error_code(static_cast<int>(consumed)), "http3");
+                m_conn->close(code, "http3");
             }
             return;
         }
@@ -560,16 +562,23 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     }
 
     // The peer refused the early data. ngtcp2 already discarded every early
-    // stream, so nghttp3 cannot be reused; fail the exchange rather than
-    // replaying the request, matching the old client's zero_rtt_rejected.
+    // stream, so nghttp3 cannot be reused; if a request was actually sent as
+    // early data, fail the exchange rather than replaying it. If nothing was
+    // submitted (e.g. 0-RTT bidi credit was unavailable), wait for the
+    // handshake to complete and submit normally in 1-RTT.
     void on_early_data_rejected() noexcept override {
         m_early_rejected = true;
+        const bool sent_early = m_sent_early;
         m_sent_early = false;
         if (m_h3 != nullptr) {
             nghttp3_conn_del(m_h3);
             m_h3 = nullptr;
         }
-        fail(make_client_error(ClientErrc::zero_rtt_rejected));
+        m_pending_stream_credit.clear();
+        drop_pending_stream_data();
+        if (sent_early) {
+            fail(make_client_error(ClientErrc::zero_rtt_rejected));
+        }
     }
 
     void on_handshake_complete() noexcept override {
@@ -625,6 +634,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         m_header_tmp.clear();
         if (m_config.max_header_bytes != 0 && h3() != nullptr &&
             nghttp3_conn_get_frame_payload_left2(h3(), stream_id) > m_config.max_header_bytes) {
+            m_close_code = NGHTTP3_H3_EXCESSIVE_LOAD;
             return false;
         }
         return true;
@@ -645,18 +655,18 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
             return;
         }
         if (!h3_valid_response_field_name(name)) {
-            fail(make_error_code(std::errc::protocol_error));
+            fail(make_error_code(std::errc::protocol_error), NGHTTP3_H3_MESSAGE_ERROR);
             return;
         }
         // RFC 9114 §4.2: connection-specific fields (including TE) are not
         // valid in a response. nghttp3 already rejects most; TE: trailers slips
         // through shared request/response validation.
         if (is_connection_specific_field(name) || name == field::te) {
-            fail(make_error_code(std::errc::protocol_error));
+            fail(make_error_code(std::errc::protocol_error), NGHTTP3_H3_MESSAGE_ERROR);
             return;
         }
         if (contains_invalid_field_value(value)) {
-            fail(make_error_code(std::errc::protocol_error));
+            fail(make_error_code(std::errc::protocol_error), NGHTTP3_H3_MESSAGE_ERROR);
             return;
         }
         m_header_tmp.emplace_back(std::string{name}, std::string{value});
@@ -676,7 +686,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
             std::from_chars(m_status_text.data(), m_status_text.data() + m_status_text.size(), status);
         if (ec != std::errc{} || ptr != m_status_text.data() + m_status_text.size() || status < 100 || status > 999) {
             SIMPLE_HTTP_ERROR_LOG("h3 client: invalid :status '{}'", m_status_text);
-            fail(make_error_code(std::errc::protocol_error));
+            fail(make_error_code(std::errc::protocol_error), NGHTTP3_H3_MESSAGE_ERROR);
             return;
         }
         if (status < 200) {
@@ -703,9 +713,9 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
             return;
         }
         if (m_config.max_body_bytes != 0 && data.size() > m_config.max_body_bytes - m_response.body.size()) {
-            fail(make_error_code(std::errc::message_size));
+            fail(make_error_code(std::errc::message_size), NGHTTP3_H3_EXCESSIVE_LOAD);
             if (m_conn) {
-                m_conn->close(NGHTTP3_H3_INTERNAL_ERROR, "response too large");
+                m_conn->close(NGHTTP3_H3_EXCESSIVE_LOAD, "response too large");
             }
             return;
         }
@@ -846,7 +856,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
                 outbound.iov.iov_base = item.data.data();
                 outbound.iov.iov_len = item.data.size();
                 outbound.segment_size = item.gso_size;
-                auto [ec, sent] = co_await self->m_udp->send(&outbound, 1);
+                auto [ec, sent] = co_await self->m_udp->send(&outbound, 1, self->m_stop.get_token());
                 (void)sent;
                 if (ec) {
                     // UDP loss is QUIC's business; only teardown stops the loop.
@@ -872,12 +882,15 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         }
     }
 
-    void fail(Error ec) noexcept {
+    void fail(Error ec, std::optional<std::uint64_t> close_code = std::nullopt) noexcept {
         if (m_completed) {
             return;
         }
         m_completed = true;
         m_error = ec;
+        if (close_code.has_value()) {
+            m_close_code = *close_code;
+        }
         drop_pending_stream_data();
         m_done_event.set();
         m_progress_event.set();
@@ -915,7 +928,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
             return true; // no extra limit, matching the h1 path
         }
         if (m_decoded_field_bytes > limit || cost > limit - m_decoded_field_bytes) {
-            fail(make_error_code(std::errc::message_size));
+            fail(make_error_code(std::errc::message_size), NGHTTP3_H3_EXCESSIVE_LOAD);
             return false;
         }
         m_decoded_field_bytes += cost;
@@ -1131,6 +1144,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
 
     H3Response m_response;
     Error m_error{};
+    std::optional<std::uint64_t> m_close_code;
     bool m_completed{false};
     bool m_handshake_complete{false};
     bool m_head_seen{false};

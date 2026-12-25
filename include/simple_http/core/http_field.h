@@ -44,6 +44,7 @@ inline constexpr std::string_view content_range = "content-range";
 inline constexpr std::string_view content_security_policy = "content-security-policy";
 inline constexpr std::string_view content_type = "content-type";
 inline constexpr std::string_view cookie = "cookie";
+inline constexpr std::string_view cookie2 = "cookie2";
 inline constexpr std::string_view cross_origin_opener_policy = "cross-origin-opener-policy";
 inline constexpr std::string_view cross_origin_resource_policy = "cross-origin-resource-policy";
 inline constexpr std::string_view date = "date";

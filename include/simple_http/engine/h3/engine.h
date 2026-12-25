@@ -407,7 +407,11 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
             if (auto stream = ensure_stream(stream_id))
                 stream->used_zero_rtt = true;
         }
-        if (h3() == nullptr) {
+        // Once bytes are queued for replay, new arrivals must join the queue:
+        // nghttp3 was created inside an ngtcp2 callback and pending data is
+        // only drained later by dispatch_loop, so passing new data straight
+        // through would deliver stream bytes out of order.
+        if (h3() == nullptr || !m_pending_reads.empty()) {
             if (m_h3_dead)
                 return;
             if (m_pending_read_bytes + data.size() > kMaxPendingReadBytes) {
@@ -509,11 +513,20 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
                 return;
             }
             stream.cancel_reason = CancelReason::PeerReset;
+            stream.read_stopped = true;
             cancel_active_request(stream, CancelReason::PeerReset);
+            if (stream.body) {
+                stream.body->fail(make_error_code(std::errc::operation_canceled));
+                stream.body->clear();
+            }
+            stream.paused_frames.clear();
             stream.out_space.set();
         }
-        if (h3() != nullptr)
+        if (h3() != nullptr) {
             (void)nghttp3_conn_shutdown_stream_write(m_h3, stream_id);
+            (void)nghttp3_conn_shutdown_stream_read(m_h3, stream_id);
+        }
+        m_conn->shutdown_stream_read(stream_id, kH3RequestCancelled);
         m_conn->shutdown_stream_write(stream_id, app_error_code);
     }
 
@@ -829,6 +842,12 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
                 reset_stream(stream_id, app_error_code);
                 return;
             }
+            stream.read_stopped = true;
+            if (stream.body) {
+                stream.body->fail(make_error_code(std::errc::operation_canceled));
+                stream.body->clear();
+            }
+            stream.paused_frames.clear();
             stream.out_space.set();
         }
     }
@@ -1289,13 +1308,19 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
             return make_error_code(std::errc::not_connected);
         }
         cancel_stream_write_timer(*it->second);
-        it->second->write_deadline = deadline;
+        Stream &stream = *it->second;
+        stream.write_deadline = deadline;
+        // SetWriteDeadline only governs future I/O; a response that already
+        // reached nghttp3 must not be reset retroactively.
+        if (stream.reset || stream.end_stream_sent || stream.out_eof) {
+            return Error{};
+        }
         if (expired(deadline)) {
-            it->second->write_timed_out = true;
+            stream.write_timed_out = true;
             reset_stream(stream_id, kH3InternalError, CancelReason::WriteTimeout);
             return Error{};
         }
-        schedule_stream_write_timer(stream_id, *it->second);
+        schedule_stream_write_timer(stream_id, stream);
         return Error{};
     }
 
@@ -1305,6 +1330,8 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         if (it == m_streams.end())
             return;
         Stream &stream = *it->second;
+        if (stream.reset || stream.end_stream_sent || stream.out_eof)
+            return;
         stream.end_stream_sent = true;
         stream.reset = true;
         stream.cancel_reason = reason;

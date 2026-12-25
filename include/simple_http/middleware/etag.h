@@ -61,9 +61,10 @@ class EtagSink final : public ResponseSink {
 
     EtagSink(ResponseSink &inner, const Request &req, EtagConfig config) : m_inner(inner), m_config(config) {
         // Copy the field: handlers and middleware may mutate the request header
-        // map while this sink is alive, invalidating a stored view.
-        if (const auto inm = req.header(field::if_none_match); inm) {
-            m_if_none_match.emplace(*inm);
+        // map while this sink is alive, invalidating a stored view. Repeated
+        // field lines are combined per RFC 9110 §5.3.
+        if (auto inm = simple_http::detail::combined_header_value(req.headers(), field::if_none_match)) {
+            m_if_none_match.emplace(std::move(*inm));
         }
     }
 
@@ -185,7 +186,31 @@ class EtagSink final : public ResponseSink {
         }
         return inner;
     }
-    capy::task<Error> flush() override { co_return co_await m_inner.flush(); }
+    capy::task<Error> flush() override {
+        if (m_mode == Mode::buffering) {
+            // Send what has been held so far and continue as a passthrough:
+            // flush() pushes bytes but does not end the message.
+            m_mode = Mode::passthrough;
+            if (auto ec = co_await m_inner.send_head(m_status, std::move(m_headers), m_length, false, m_trailers)) {
+                co_return ec;
+            }
+            if (!m_body.empty()) {
+                if (auto ec = co_await m_inner.write_body(m_body)) {
+                    co_return ec;
+                }
+                m_body.clear();
+            }
+        }
+        co_return co_await m_inner.flush();
+    }
+    capy::task<Error> abort() override {
+        m_body.clear();
+        m_mode = Mode::passthrough;
+        co_return co_await m_inner.abort();
+    }
+    capy::task<Error> send_informational(int status_code, Headers headers) override {
+        co_return co_await m_inner.send_informational(status_code, std::move(headers));
+    }
     [[nodiscard]] bool keep_alive() const noexcept override { return m_inner.keep_alive(); }
     void close_after() noexcept override { m_inner.close_after(); }
     [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_inner.upgrade_capability(); }

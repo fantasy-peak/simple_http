@@ -30,6 +30,8 @@
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/io_backend.h"
 #include "simple_http/core/logging.h"
+#include "simple_http/core/openssl_init.h"
+#include "simple_http/detail/deadline.h"
 #include "simple_http/engine/h1/session.h"
 #include "simple_http/engine/h2/session.h"
 #include "simple_http/http/router.h"
@@ -384,6 +386,7 @@ class Server {
             return make_error_code(std::errc::invalid_argument);
         }
         try {
+            detail::ensure_openssl_initialized();
             build_listeners();
             for (auto &extension : m_listener_extensions) {
                 if (auto ec = extension->prepare(*this)) {
@@ -476,22 +479,22 @@ class Server {
     // Go net/http Server.Shutdown analogue: stop accepting, wait up to
     // `grace` for in-flight requests, then cancel keep-alive sessions and
     // tear down. Returns timed_out if requests were still running at the
-    // deadline. Calling from a handler worker is deferred (returns
-    // operation_not_permitted) because joining the current thread would
-    // terminate.
+    // deadline. Calling from a handler worker returns operation_not_permitted
+    // without stopping the worker contexts: the current handler still needs
+    // to finish and other workers may have in-flight requests.
     Error shutdown(std::chrono::milliseconds grace) noexcept {
         if (!m_started) {
             return Error{};
         }
         if (on_worker_thread()) {
-            request_worker_stop();
-            SIMPLE_HTTP_ERROR_LOG("Server::shutdown() from a worker thread; deferring shutdown");
+            SIMPLE_HTTP_ERROR_LOG("Server::shutdown() from a worker thread; call from a non-worker thread");
             return make_error_code(std::errc::operation_not_permitted);
         }
         m_started = false;
         m_runtime.draining.store(true, std::memory_order_relaxed);
         const auto start = std::chrono::steady_clock::now();
-        const auto deadline = start + std::max(grace, std::chrono::milliseconds{0});
+        const auto deadline =
+            detail::deadline_from(start, std::max(grace, std::chrono::milliseconds{0})).value_or(start);
         wait_until([this] { return m_runtime.active_requests.load(std::memory_order_relaxed) == 0; }, deadline);
         const bool drained = m_runtime.active_requests.load(std::memory_order_relaxed) == 0;
         // Cancel idle keep-alive sessions once the handler grace expires (or
@@ -524,14 +527,14 @@ class Server {
     }
 
     // Go net/http Server.Close analogue: stop accepting and close connections
-    // immediately without waiting for handlers.
+    // immediately without waiting for handlers. Like shutdown(), calls from a
+    // handler worker return without stopping the contexts.
     void close() noexcept {
         if (!m_started) {
             return;
         }
         if (on_worker_thread()) {
-            request_worker_stop();
-            SIMPLE_HTTP_ERROR_LOG("Server::close() from a worker thread; deferring shutdown");
+            SIMPLE_HTTP_ERROR_LOG("Server::close() from a worker thread; call from a non-worker thread");
             return;
         }
         m_started = false;

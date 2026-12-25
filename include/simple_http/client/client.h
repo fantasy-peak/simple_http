@@ -125,6 +125,7 @@ class Client {
   public:
     explicit Client(corosio::io_context &context, ClientConfig config = {})
         : m_context(context), m_config(std::move(config)), m_budget(std::make_shared<PoolBudget>()) {
+        detail::ensure_openssl_initialized();
         m_stream_pool = std::make_shared<StreamPool>(context, m_config, m_budget, this);
     }
 
@@ -240,12 +241,13 @@ class Client {
     capy::task<WebSocketResult> open_websocket(std::string url, WebSocketOptions options, Headers headers = {}) {
         const CancelToken bound_token = options.cancel_token;
         const Deadline bound_deadline = options.deadline;
+        std::shared_ptr<detail::ClientObservation> observation;
         auto perform = [&]() -> capy::task<WebSocketResult> {
             auto parsed = detail::parse_url(url);
             if (!parsed.has_value() || (parsed->scheme != "ws" && parsed->scheme != "wss")) {
                 co_return WebSocketResult{make_error_code(std::errc::invalid_argument), nullptr};
             }
-            auto observation = detail::ClientObservation::start(
+            observation = detail::ClientObservation::start(
                 m_config.observer, Method::Get, {}, parsed->tls ? "https" : "http", parsed->authority,
                 parsed->path_query,
                 m_config.proxy.kind != ProxyKind::None && !detail::proxy_bypassed(m_config, *parsed),
@@ -255,20 +257,20 @@ class Client {
             if (!ec && ws && bound_token.valid()) {
                 ws->bind_cancel_token(bound_token, m_context);
             }
-            if (observation) {
-                if (ec) {
-                    const bool cancelled = ec == make_error_code(std::errc::operation_canceled);
-                    const CancelReason reason = cancelled && bound_token.valid() && bound_token.cancelled()
-                                                    ? bound_token.cause()
-                                                    : CancelReason::CallerCanceled;
-                    observation->finish(ec, cancelled, false, false, reason);
-                } else {
-                    observation->finish(Error{}, false, true, false);
-                }
-            }
             co_return WebSocketResult{ec, std::move(ws)};
         };
-        co_return co_await detail::run_with_cancel<WebSocketResult>(bound_token, bound_deadline, std::move(perform));
+        auto [ec, ws] =
+            co_await detail::run_with_cancel<WebSocketResult>(bound_token, bound_deadline, std::move(perform));
+        ec = normalize_cancel_error(ec);
+        if (observation && !observation->finished()) {
+            if (ec) {
+                const bool cancelled = ec == make_error_code(std::errc::operation_canceled);
+                observation->finish(ec, cancelled, false, false, cancel_reason_for(ec, bound_token));
+            } else {
+                observation->finish(Error{}, false, true, false);
+            }
+        }
+        co_return WebSocketResult{ec, std::move(ws)};
     }
 
     capy::task<WebSocketResult> open_websocket_negotiated(const detail::ParsedUrl &parsed, WebSocketOptions options,
@@ -317,6 +319,9 @@ class Client {
             if (bound_deadline.has_value() && *bound_deadline <= std::chrono::steady_clock::now()) {
                 co_return Result<ClientResponse>{make_error_code(std::errc::timed_out), {}};
             }
+            if (options.method_token.empty() && method == Method::Unknown) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
+            }
             const std::string_view method_text = options.method_token.empty() ? std::string_view{to_string(method)}
                                                                               : std::string_view{options.method_token};
             if (!is_http_token(method_text)) {
@@ -327,6 +332,9 @@ class Client {
             if (is_zero_rtt(method)) {
                 options.allow_zero_rtt = true;
             }
+            if (!options.method_token.empty()) {
+                method = method_from_string(options.method_token);
+            }
             method = wire_method(method);
             if (options.allow_zero_rtt && (method != Method::Get && method != Method::Head
                                                ? true
@@ -335,15 +343,7 @@ class Client {
                 co_return Result<ClientResponse>{make_error_code(std::errc::invalid_argument), {}};
             }
             auto observation_slot = std::make_shared<SendObservationSlot>();
-            const auto normalize_cancel = [](Error ec) {
-                if (ec == capy::cond::canceled) {
-                    return make_error_code(std::errc::operation_canceled);
-                }
-                if (ec == capy::cond::timeout) {
-                    return make_error_code(std::errc::timed_out);
-                }
-                return ec;
-            };
+            const auto normalize_cancel = [](Error ec) { return normalize_cancel_error(ec); };
             // Client.Timeout plus an explicit per-request Deadline collapse to
             // one budget; expiry returns timed_out (not a cancellation).
             std::chrono::milliseconds request_budget = m_config.request_timeout;
@@ -397,6 +397,7 @@ class Client {
     capy::task<SseResult> open_sse(std::string url, SseOptions options = {}) {
         const CancelToken bound_token = options.cancel_token;
         const Deadline bound_deadline = options.deadline;
+        std::shared_ptr<detail::ClientObservation> observation;
         auto perform = [&]() -> capy::task<SseResult> {
             auto parsed = detail::parse_url(url);
             if (!parsed.has_value() || (parsed->scheme != "http" && parsed->scheme != "https")) {
@@ -416,7 +417,7 @@ class Client {
                 options.request_timeout = detail::remaining_budget(effective);
             }
             maybe_sweep();
-            auto observation = detail::ClientObservation::start(
+            observation = detail::ClientObservation::start(
                 m_config.observer, Method::Get, {}, parsed->scheme, parsed->authority, parsed->path_query,
                 m_config.proxy.kind != ProxyKind::None && !detail::proxy_bypassed(m_config, *parsed),
                 options.user_context, options.headers, initial_observation_version(options.version));
@@ -427,16 +428,16 @@ class Client {
             if (!ec && stream && bound_token.valid()) {
                 stream->bind_cancel_token(bound_token, m_context);
             }
-            if (ec && observation) {
-                const bool cancelled = ec == make_error_code(std::errc::operation_canceled);
-                const CancelReason reason = cancelled && bound_token.valid() && bound_token.cancelled()
-                                                ? bound_token.cause()
-                                                : CancelReason::CallerCanceled;
-                observation->finish(ec, cancelled, false, false, reason);
-            }
             co_return SseResult{ec, std::move(stream)};
         };
-        co_return co_await detail::run_with_cancel<SseResult>(bound_token, bound_deadline, std::move(perform));
+        auto [ec, stream] =
+            co_await detail::run_with_cancel<SseResult>(bound_token, bound_deadline, std::move(perform));
+        ec = normalize_cancel_error(ec);
+        if (ec && observation && !observation->finished()) {
+            const bool cancelled = ec == make_error_code(std::errc::operation_canceled);
+            observation->finish(ec, cancelled, false, false, cancel_reason_for(ec, bound_token));
+        }
+        co_return SseResult{ec, std::move(stream)};
     }
 
     capy::task<SseResult> open_sse_negotiated(const detail::ParsedUrl &parsed, SseOptions options,
@@ -642,6 +643,7 @@ class Client {
     capy::task<StreamResult> open_stream(std::string url, StreamOptions options) {
         const CancelToken bound_token = options.cancel_token;
         const Deadline bound_deadline = options.deadline;
+        std::shared_ptr<detail::ClientObservation> observation;
         auto perform = [&]() -> capy::task<StreamResult> {
             auto parsed = detail::parse_url(url);
             if (!parsed.has_value() || (parsed->scheme != "http" && parsed->scheme != "https")) {
@@ -660,7 +662,11 @@ class Client {
                 options.deadline = effective;
                 options.request_timeout = detail::remaining_budget(effective);
             }
-            if (!options.method_token.empty()) {
+            if (options.method_token.empty()) {
+                if (options.method == Method::Unknown) {
+                    co_return StreamResult{make_error_code(std::errc::invalid_argument), nullptr};
+                }
+            } else {
                 if (!is_http_token(options.method_token)) {
                     co_return StreamResult{make_error_code(std::errc::invalid_argument), nullptr};
                 }
@@ -690,7 +696,7 @@ class Client {
             }
 
             options.expect_continue_timeout = m_config.expect_continue_timeout;
-            auto observation = detail::ClientObservation::start(
+            observation = detail::ClientObservation::start(
                 m_config.observer, options.method, {}, parsed->scheme, parsed->authority, parsed->path_query,
                 m_config.proxy.kind != ProxyKind::None && !detail::proxy_bypassed(m_config, *parsed),
                 options.user_context, options.headers);
@@ -701,16 +707,16 @@ class Client {
             if (!ec && stream && bound_token.valid()) {
                 stream->bind_cancel_token(bound_token, m_context);
             }
-            if (ec && observation) {
-                const bool cancelled = ec == make_error_code(std::errc::operation_canceled);
-                const CancelReason reason = cancelled && bound_token.valid() && bound_token.cancelled()
-                                                ? bound_token.cause()
-                                                : CancelReason::CallerCanceled;
-                observation->finish(ec, cancelled, false, false, reason);
-            }
             co_return StreamResult{ec, std::move(stream)};
         };
-        co_return co_await detail::run_with_cancel<StreamResult>(bound_token, bound_deadline, std::move(perform));
+        auto [ec, stream] =
+            co_await detail::run_with_cancel<StreamResult>(bound_token, bound_deadline, std::move(perform));
+        ec = normalize_cancel_error(ec);
+        if (ec && observation && !observation->finished()) {
+            const bool cancelled = ec == make_error_code(std::errc::operation_canceled);
+            observation->finish(ec, cancelled, false, false, cancel_reason_for(ec, bound_token));
+        }
+        co_return StreamResult{ec, std::move(stream)};
     }
 
     capy::task<StreamResult> open_stream_negotiated(const detail::ParsedUrl &parsed, StreamOptions options,
@@ -736,6 +742,7 @@ class Client {
         }
         const bool auto_policy = policy == HttpVersionPolicy::Auto;
         const bool want_h2 = policy == HttpVersionPolicy::Http2 || (auto_policy && m_config.enable_http2);
+        const bool request_end_stream = !options.request_has_body && options.connect_protocol.empty();
         if (!options.connect_protocol.empty() && !want_h2) {
             co_return StreamResult{make_error_code(std::errc::operation_not_supported), nullptr};
         }
@@ -776,7 +783,7 @@ class Client {
                     co_return StreamResult{budget_ec, nullptr};
                 }
                 auto transport = std::make_shared<detail::H2SessionStreamTransport>(
-                    session, method, parsed.path_query, options, m_config, /*end_stream=*/false, observation);
+                    session, method, parsed.path_query, options, m_config, request_end_stream, observation);
                 if (const auto ec = co_await transport->start(m_context)) {
                     transport->close();
                     if (attempt == 0 && is_idempotent(method) && detail::is_retryable_transport_error(ec)) {
@@ -832,9 +839,8 @@ class Client {
             if (const auto budget_ec = apply_remaining()) {
                 co_return StreamResult{budget_ec, nullptr};
             }
-            auto transport =
-                std::make_shared<detail::H2StreamTransport>(std::move(h2_stream), parsed, std::move(options), m_config,
-                                                            /*end_stream=*/false, observation);
+            auto transport = std::make_shared<detail::H2StreamTransport>(
+                std::move(h2_stream), parsed, std::move(options), m_config, request_end_stream, observation);
             if (const auto ec = co_await transport->start(m_context)) {
                 co_return StreamResult{ec, nullptr};
             }
@@ -2737,6 +2743,24 @@ class Client {
         return dest.host[suffix - 1] == '.' && iequals_ci(dest.host.substr(suffix), initial.host);
     }
 
+    static Error normalize_cancel_error(Error ec) {
+        if (ec == capy::cond::canceled) {
+            return make_error_code(std::errc::operation_canceled);
+        }
+        if (ec == capy::cond::timeout) {
+            return make_error_code(std::errc::timed_out);
+        }
+        return ec;
+    }
+
+    static CancelReason cancel_reason_for(Error ec, const CancelToken &token) {
+        if (ec == make_error_code(std::errc::operation_canceled) && token.valid() && token.cancelled() &&
+            token.cause() != CancelReason::None) {
+            return token.cause();
+        }
+        return CancelReason::CallerCanceled;
+    }
+
     struct SendObservationSlot {
         std::shared_ptr<detail::ClientObservation> observation;
         ~SendObservationSlot() {
@@ -2810,11 +2834,28 @@ class Client {
                 }
             }
         };
+        const auto hop_cookie_url = [](const detail::ParsedUrl &current, const Headers &hop_headers) {
+            std::string_view authority = current.authority;
+            if (hop_headers.count(field::host) == 1) {
+                if (const auto host = hop_headers.get(field::host);
+                    host.has_value() && !host->empty() && detail::valid_request_authority(*host)) {
+                    authority = *host;
+                }
+            }
+            std::string out;
+            out.reserve(current.scheme.size() + 3 + authority.size() + current.path_query.size());
+            out += current.scheme;
+            out += "://";
+            out += authority;
+            out += current.path_query;
+            return out;
+        };
         for (;;) {
+            const std::string cookie_url = hop_cookie_url(*parsed, headers);
             if (m_config.cookies) {
                 headers.erase(field::cookie);
                 std::string cookie = copy_manual_cookie ? manual_cookie : std::string{};
-                const std::string jar = m_cookies.cookie_header(url);
+                const std::string jar = m_cookies.cookie_header(cookie_url);
                 if (!jar.empty()) {
                     if (!cookie.empty()) {
                         cookie += "; ";
@@ -2882,7 +2923,10 @@ class Client {
                     }
                 }
                 if (wait.count() > 0) {
-                    (void)co_await corosio::delay(wait);
+                    auto [wait_ec] = co_await corosio::delay(wait);
+                    if (wait_ec) {
+                        co_return Result<ClientResponse>{normalize_cancel_error(wait_ec), {}};
+                    }
                 }
             }
             if (observation) {
@@ -2913,7 +2957,7 @@ class Client {
                 observation->finish();
             }
             if (m_config.cookies) {
-                m_cookies.store(url, response.headers);
+                m_cookies.store(cookie_url, response.headers);
                 if (copy_manual_cookie && !manual_cookie.empty()) {
                     for (const auto &[name, value] : response.headers) {
                         if (name != field::set_cookie) {
@@ -2974,7 +3018,10 @@ class Client {
                 // keeps them.
                 headers.erase(field::authorization);
                 headers.erase(field::cookie);
+                headers.erase(field::cookie2);
                 headers.erase(field::proxy_authorization);
+                headers.erase(field::proxy_authenticate);
+                headers.erase(field::www_authenticate);
                 copy_manual_cookie = false;
             }
             // Go's redirectBehavior: 301/302/303 always drop the body and its
@@ -3117,7 +3164,7 @@ class Client {
                 observation->note_got_conn(false);
             }
             co_return co_await detail::h2c_upgrade_exchange(raw, method, url, std::move(headers), body, m_config,
-                                                            options);
+                                                            options, observation);
         }
         if (policy == HttpVersionPolicy::Http2 && h2_h1_only) {
             co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
@@ -3171,7 +3218,8 @@ class Client {
                     if (observation) {
                         observation->note_got_conn(false);
                     }
-                    co_return co_await detail::exchange(*stream, method, url, headers, body, m_config, options);
+                    co_return co_await detail::exchange(*stream, method, url, headers, body, m_config, options, nullptr,
+                                                        nullptr, {}, {}, observation);
                 }
                 if (observation) {
                     observation->note_got_conn(session_reused);
@@ -3266,7 +3314,8 @@ class Client {
             observation->note_got_conn(false);
         }
         if (h2 && (!url.tls || alpn_h2)) {
-            co_return co_await detail::h2_exchange(*stream, method, url, std::move(headers), body, m_config, options);
+            co_return co_await detail::h2_exchange(*stream, method, url, std::move(headers), body, m_config, options,
+                                                   observation);
         }
         if (policy == HttpVersionPolicy::Http2 && url.tls) {
             co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
@@ -3278,7 +3327,7 @@ class Client {
             authorization = proxy_authorization_value();
         }
         co_return co_await detail::exchange(*stream, method, url, headers, body, m_config, options, nullptr, nullptr,
-                                            target, authorization);
+                                            target, authorization, observation);
     }
 
     corosio::io_context &m_context;

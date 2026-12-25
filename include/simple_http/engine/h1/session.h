@@ -354,7 +354,7 @@ enum class H1PreDrainOutcome { KeepAlive, Close, TooLarge };
 // request-level protocol/size rejection).
 inline bool is_peer_disconnect_error(const Error &ec) noexcept {
     return ec == std::errc::connection_reset || ec == std::errc::broken_pipe || ec == std::errc::connection_aborted ||
-           ec == std::errc::not_connected || ec == capy::cond::eof;
+           ec == std::errc::not_connected || ec == capy::cond::eof || ec == capy::cond::stream_truncated;
 }
 
 template <ByteStream Stream> class H1Sink final : public ResponseSink {
@@ -675,7 +675,9 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
         out += reason_phrase(status_code);
         out += "\r\n";
         for (const auto &[name, value] : headers.fields()) {
-            if (is_hop_by_hop_field(name) || !is_http_token(name) || contains_invalid_field_value(value)) {
+            // RFC 9110 §8.6: 1xx responses must not carry Content-Length.
+            if (is_hop_by_hop_field(name) || name == field::content_length || !is_http_token(name) ||
+                contains_invalid_field_value(value)) {
                 continue;
             }
             append_header(out, name, value);
@@ -1182,41 +1184,6 @@ template <ByteStream Stream> class H1BodyPump {
 
 namespace detail {
 
-// RFC 9112 §3.2.2 / Go's httpguts.ValidHostHeader: a lenient byte set, because
-// the Host field historically carries zone ids and sub-delims.
-inline bool valid_host_bytes(std::string_view value) {
-    for (const unsigned char c : value) {
-        const bool alnum = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-        if (alnum) {
-            continue;
-        }
-        switch (c) {
-        case '!':
-        case '$':
-        case '%':
-        case '&':
-        case '(':
-        case ')':
-        case '*':
-        case '+':
-        case ',':
-        case '-':
-        case '.':
-        case ':':
-        case ';':
-        case '=':
-        case '[':
-        case ']':
-        case '_':
-        case '~':
-            break;
-        default:
-            return false;
-        }
-    }
-    return true;
-}
-
 inline bool request_keep_alive(const ParsedHead &head) {
     bool close = false;
     bool keep = false;
@@ -1258,7 +1225,7 @@ inline bool is_h2c_upgrade(const ParsedHead &head) {
 // Candidate upgrade only: key/version are validated by WebSocketUpgrade, so a
 // route can answer a malformed handshake itself.
 inline bool is_websocket_upgrade(const ParsedHead &head) {
-    if (head.method != Method::Get) {
+    if (head.method != Method::Get || head.version != Version::Http11) {
         return false;
     }
     bool connection_upgrade = false;
@@ -1659,7 +1626,7 @@ template <ByteStream Stream> class H1PreparedUpgrade final : public PreparedUpgr
           m_limits(limits) {}
 
     capy::task<Result<std::unique_ptr<WebSocket>>> accept() override {
-        if (m_done) {
+        if (m_done || m_response.started()) {
             co_return Result<std::unique_ptr<WebSocket>>{make_error_code(WebSocketErrc::already_started), nullptr};
         }
         m_done = true;
@@ -1676,12 +1643,12 @@ template <ByteStream Stream> class H1PreparedUpgrade final : public PreparedUpgr
         }
         co_return Result<std::unique_ptr<WebSocket>>{
             Error{}, std::make_unique<WebSocket>(capy::any_stream(&m_stream), std::move(m_options), std::move(m_input),
-                                                 std::string{}, std::move(cancel_transport))};
+                                                 std::move(m_protocol), std::move(cancel_transport))};
     }
 
     capy::task<Result<std::unique_ptr<TunnelStream>>> accept_tunnel(Headers response_headers,
                                                                     TunnelOptions options) override {
-        if (m_done) {
+        if (m_done || m_response.started()) {
             co_return Result<std::unique_ptr<TunnelStream>>{make_error_code(WebSocketErrc::already_started), nullptr};
         }
         m_done = true;
@@ -2002,8 +1969,9 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             break;
         }
 
-        // RFC 9112 §3.2.2: absolute-form overrides the Host field.
-        if (head.absolute_form) {
+        // RFC 9112 §3.2.2/§3.2.3: absolute-form and CONNECT authority-form
+        // override the Host field with the request-target authority.
+        if (head.absolute_form || head.method == Method::Connect) {
             if (!detail::valid_host_bytes(head.authority)) {
                 co_await detail::send_plain(stream, status::bad_request, "bad host\n",
                                             detail::deadline_after(limits.effective_write_timeout()),

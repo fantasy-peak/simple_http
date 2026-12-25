@@ -270,3 +270,10 @@ add_test_binary("test_manual_realworld_client", "test/manual/realworld_client_te
     http3 = true,
     packages = { "zlib", "brotli", "ngtcp2", "nghttp3" },
 })
+
+-- Fresh independent review probes (2026-12-24). Standalone target, not part of test_unit.
+add_test_binary("test_fresh_review", "test/fresh_review/test_fresh_review.cpp", {
+    group = "test/unit",
+    http3 = true,
+    packages = { "glaze", "zlib", "brotli", "ngtcp2", "nghttp3" },
+})

@@ -177,8 +177,7 @@ TEST_CASE("h1/parser: malformed heads are rejected with a reason code", "[h1]") 
     {
         H1Parser parser;
         parser.feed("GET / HTTP/1.1\r\n" + std::string(201, 'a') + ": v\r\n\r\n");
-        CHECK(parser.parse_head() == H1Parser::State::Error);
-        CHECK(parser.error() == 40004); // field names are bounded
+        CHECK(parser.parse_head() == H1Parser::State::Done); // bounded by max_header_bytes, not 200
     }
     {
         H1Parser parser;

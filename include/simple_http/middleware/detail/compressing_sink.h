@@ -104,6 +104,7 @@ class CompressingSink final : public ResponseSink {
                 headers.erase(field::content_length);
                 co_return co_await m_inner.send_head(status, std::move(headers), std::nullopt, bodyless, trailers);
             }
+            maybe_vary(headers, status);
             co_return co_await m_inner.send_head(status, std::move(headers), content_length, bodyless, trailers);
         }
 
@@ -118,11 +119,13 @@ class CompressingSink final : public ResponseSink {
                 }
             }
             m_mode = Mode::Passthrough;
+            maybe_vary(headers, status);
             co_return co_await m_inner.send_head(status, std::move(headers), content_length, bodyless, trailers);
         }
 
         if ((*content_length < m_config.min_bytes && !m_require_encoding) || !eligible(status, headers)) {
             m_mode = Mode::Passthrough;
+            maybe_vary(headers, status);
             co_return co_await m_inner.send_head(status, std::move(headers), content_length, bodyless, trailers);
         }
 
@@ -140,6 +143,7 @@ class CompressingSink final : public ResponseSink {
                 }
             }
             m_mode = Mode::Passthrough;
+            maybe_vary(headers, status);
             co_return co_await m_inner.send_head(status, std::move(headers), content_length, bodyless, trailers);
         }
 
@@ -170,6 +174,7 @@ class CompressingSink final : public ResponseSink {
         const bool streamed = m_config.max_buffer_bytes != 0 && length > m_config.max_buffer_bytes;
         if (!eligible(status, headers) || (streamed ? (!m_config.compress_streamed && !m_require_encoding)
                                                     : (length < m_config.min_bytes && !m_require_encoding))) {
+            maybe_vary(headers, status);
             co_return co_await m_inner.send_head_and_body(status, std::move(headers), content_length, true, trailers,
                                                           std::move(body));
         }
@@ -187,6 +192,7 @@ class CompressingSink final : public ResponseSink {
                                                               std::move(packed));
             }
         }
+        maybe_vary(headers, status);
         co_return co_await m_inner.send_head_and_body(status, std::move(headers), content_length, true, trailers,
                                                       std::move(body));
     }
@@ -254,13 +260,51 @@ class CompressingSink final : public ResponseSink {
     capy::task<Error> flush() override {
         if (m_mode == Mode::Buffering) {
             // A fixed-length response has not emitted its head yet. Flush the
-            // held representation now so flush-then-hijack does not discard it.
-            const Error ec = co_await finish_buffered({}, m_trailers);
-            if (!ec) {
-                m_mode = Mode::Passthrough;
-                m_buffer.clear();
+            // held representation without ending the message: streaming
+            // compression continues in Compressing, identity passthrough keeps
+            // the declared length and continues in Passthrough.
+            if (m_config.compress_streamed || m_require_encoding) {
+                if (auto encoder = make_encoder(m_encoding, m_config)) {
+                    m_encoder = std::move(encoder);
+                    m_mode = Mode::Compressing;
+                    decorate(m_headers);
+                    m_headers.erase(field::content_length);
+                    if (auto ec = co_await m_inner.send_head(m_status, std::move(m_headers), std::nullopt, m_bodyless,
+                                                             m_trailers)) {
+                        co_return ec;
+                    }
+                    std::string buffered = std::move(m_buffer);
+                    m_buffer.clear();
+                    std::string out = m_encoder->write(buffered);
+                    if (!m_encoder->ok()) {
+                        co_return make_error_code(std::errc::io_error);
+                    }
+                    out += m_encoder->flush();
+                    if (!m_encoder->ok()) {
+                        co_return make_error_code(std::errc::io_error);
+                    }
+                    if (!out.empty()) {
+                        co_return co_await m_inner.write_body(out);
+                    }
+                    co_return Error{};
+                }
             }
-            co_return ec;
+            m_mode = Mode::Passthrough;
+            if (m_config.vary) {
+                merge_vary(m_headers);
+            }
+            if (auto ec = co_await m_inner.send_head(m_status, std::move(m_headers), m_content_length, m_bodyless,
+                                                     m_trailers)) {
+                co_return ec;
+            }
+            std::string buffered = std::move(m_buffer);
+            m_buffer.clear();
+            if (!buffered.empty()) {
+                if (auto ec = co_await m_inner.write_body(buffered)) {
+                    co_return ec;
+                }
+            }
+            co_return co_await m_inner.flush();
         }
         if (m_mode == Mode::Compressing && m_encoder) {
             if (!m_encoder->ok()) {
@@ -310,6 +354,14 @@ class CompressingSink final : public ResponseSink {
         return response_eligible(status_code, headers, m_config);
     }
 
+    // Identity passthrough still depends on Accept-Encoding whenever the
+    // response could have been compressed.
+    void maybe_vary(Headers &headers, int status_code) const {
+        if (m_config.vary && eligible(status_code, headers)) {
+            merge_vary(headers);
+        }
+    }
+
     capy::task<Error> finish_buffered(std::string_view last, Headers trailers) {
         m_buffer.append(last);
         if (m_buffer.size() >= m_config.min_bytes || m_require_encoding) {
@@ -332,6 +384,9 @@ class CompressingSink final : public ResponseSink {
             }
         }
 
+        if (m_config.vary) {
+            merge_vary(m_headers);
+        }
         if (auto ec =
                 co_await m_inner.send_head(m_status, std::move(m_headers), m_content_length, m_bodyless, m_trailers)) {
             co_return ec;

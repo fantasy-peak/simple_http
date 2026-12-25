@@ -45,6 +45,8 @@
 #include <unordered_map>
 #include <utility>
 
+#include "simple_http/core/openssl_init.h"
+
 #include <openssl/rand.h>
 
 #include "simple_http/core/async_types.h"
@@ -66,6 +68,7 @@ inline constexpr std::size_t kSessionTokenBytes = 32;
 // RAND_bytes is the primary source; a random_device fallback keeps a broken RNG
 // from turning into a predictable id.
 inline std::string random_token(std::size_t bytes = kSessionTokenBytes) {
+    simple_http::detail::ensure_openssl_initialized();
     std::string raw(bytes, '\0');
     if (RAND_bytes(reinterpret_cast<unsigned char *>(raw.data()), static_cast<int>(bytes)) != 1) {
         std::random_device rd;
@@ -381,15 +384,16 @@ class SessionCommit {
             co_return;
         }
         const std::string current{m_session->id()};
-        if (!m_persisted_id.empty() && current != m_persisted_id) {
-            if (auto ec = co_await m_store->destroy(m_persisted_id)) {
-                SIMPLE_HTTP_ERROR_LOG("session: destroy failed: {}", ec.message());
-            }
-        }
         SessionData out = m_session->data();
         out.expires_unix = m_expires;
         if (auto ec = co_await m_store->save(current, std::move(out))) {
             SIMPLE_HTTP_ERROR_LOG("session: save failed: {}", ec.message());
+            co_return;
+        }
+        if (!m_persisted_id.empty() && current != m_persisted_id) {
+            if (auto ec = co_await m_store->destroy(m_persisted_id)) {
+                SIMPLE_HTTP_ERROR_LOG("session: destroy failed: {}", ec.message());
+            }
         }
         m_persisted_id = current;
         m_session->clear_dirty();
@@ -435,6 +439,8 @@ class SessionSink final : public ForwardingSink {
         co_return co_await m_inner.send_head_and_body(status, std::move(headers), content_length, bodyless, trailers,
                                                       std::move(body));
     }
+
+    [[nodiscard]] bool finish_body_needed() const noexcept override { return m_inner.finish_body_needed(); }
 
   private:
     SessionCommit &m_commit;

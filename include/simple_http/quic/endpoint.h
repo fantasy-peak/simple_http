@@ -46,6 +46,7 @@
 
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/logging.h"
+#include "simple_http/core/openssl_init.h"
 #include "simple_http/core/span.h"
 #include "simple_http/core/types.h"
 #include "simple_http/quic/connection.h"
@@ -231,6 +232,7 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
                  std::shared_ptr<SharedCidRegistry<Connection>> shared_cids = nullptr)
         : m_context(context), m_ssl_ctx(ssl_ctx), m_config(std::move(config)), m_serve(std::move(serve)),
           m_shared_cids(std::move(shared_cids)) {
+        simple_http::detail::ensure_openssl_initialized();
         if (m_config.use_shared_secret) {
             m_secret = m_config.shared_secret;
         } else if (RAND_bytes(m_secret.data(), static_cast<int>(m_secret.size())) != 1) {
@@ -424,6 +426,21 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
             return;
         default:
             return;
+        }
+        // ngtcp2 accepts every version the library knows (including QUIC v2);
+        // the listener's configured set is what governs. Answer unsupported
+        // long-header versions of a valid Initial size with Version
+        // Negotiation, and ignore a Version Negotiation packet itself.
+        if ((data[0] & 0x80U) != 0) {
+            if (vc.version == 0)
+                return;
+            const bool supported = std::find(m_config.supported_versions.begin(), m_config.supported_versions.end(),
+                                             vc.version) != m_config.supported_versions.end();
+            if (!supported) {
+                if (data.size() >= NGTCP2_MAX_UDP_PAYLOAD_SIZE)
+                    send_version_negotiation(vc, remote);
+                return;
+            }
         }
 
         const CidKey key = cid_key(vc.dcid, vc.dcidlen);

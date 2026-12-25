@@ -54,7 +54,8 @@ inline capy::task<bool> maybe_not_modified(Request &req, Response &res, std::str
     }
 
     bool not_modified = false;
-    if (const auto inm = req.header(field::if_none_match); inm && !inm->empty()) {
+    if (const auto inm = simple_http::detail::combined_header_value(req.headers(), field::if_none_match);
+        inm && !inm->empty()) {
         not_modified = etag_matches(*inm, etag);
     } else if (const auto ims = req.header(field::if_modified_since); ims && last_modified_unix > 0) {
         const auto since = parse_http_date(*ims);

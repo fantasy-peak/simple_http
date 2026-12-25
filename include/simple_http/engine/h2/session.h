@@ -456,6 +456,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     }
 
     void reset_stream_now(std::uint32_t id, std::uint32_t code, CancelReason reason = CancelReason::PeerReset) {
+        m_ws_tombstones.erase(id);
         const auto it = m_streams.find(id);
         if (it != m_streams.end()) {
             const auto stream = it->second;
@@ -1003,6 +1004,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 append_frame(0, H2FrameType::WindowUpdate, 0, encode_u32(restore));
             };
             m_pending_stream_credit.erase(frame.stream_id);
+            remove_ws_tombstone(frame.stream_id);
             const auto it = m_streams.find(frame.stream_id);
             if (it != m_streams.end()) {
                 it->second->reset = true;
@@ -1082,6 +1084,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             // in m_streams. Keep in-flight client streams draining; a client
             // GOAWAY only requests connection shutdown once they complete.
             m_peer_goaway = true;
+            m_ws_tombstones.clear();
+            m_ws_tombstone_order.clear();
             if (m_streams.empty()) {
                 // Nothing left to drain; finish as soon as the writer flushes.
                 m_closing = true;
@@ -1470,8 +1474,10 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 // RFC 8441 §3: extended CONNECT selects a protocol, and carries
                 // :scheme and :path like a normal request.
                 if (!m_limits.enable_connect_protocol) {
-                    co_await send_goaway(H2_PROTOCOL_ERROR);
-                    co_return false;
+                    // RFC 8441 §3 / RFC 9113 §8.1.1: an unsupported :protocol is
+                    // a malformed request (stream error), not a connection error.
+                    (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
+                    co_return true;
                 }
                 if (!has_scheme || !valid_scheme(scheme) || !has_path || !valid_pseudo_path(stream->target)) {
                     (void)co_await reset_stream(stream->id, H2_PROTOCOL_ERROR);
@@ -1665,6 +1671,28 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 
         const auto it = m_streams.find(frame.stream_id);
         if (it == m_streams.end()) {
+            // RFC 9113 §5.1: a WebSocket stream that sent END_STREAM is still
+            // half-closed(local) until the peer ends it. Discard trailing DATA
+            // (the peer's Close frame or empty END_STREAM), return both window
+            // credits, and do not answer with RST_STREAM(STREAM_CLOSED).
+            if (const auto tomb = m_ws_tombstones.find(frame.stream_id); tomb != m_ws_tombstones.end()) {
+                const bool end_stream = (frame.flags & H2_FLAG_END_STREAM) != 0;
+                if (tomb->second < flow) {
+                    m_ws_tombstones.erase(tomb);
+                    return_connection_credit(frame.length);
+                    (void)co_await reset_stream(frame.stream_id, H2_FLOW_CONTROL_ERROR);
+                    co_return;
+                }
+                return_connection_credit(frame.length);
+                if (frame.length != 0) {
+                    append_frame(frame.stream_id, H2FrameType::WindowUpdate, 0,
+                                 encode_u32(static_cast<std::uint32_t>(frame.length)));
+                }
+                if (end_stream) {
+                    remove_ws_tombstone(frame.stream_id);
+                }
+                co_return;
+            }
             // RFC 9113 §5.1: DATA on a closed stream is a stream error of type
             // STREAM_CLOSED. The connection-level bytes still get their credit.
             return_connection_credit(frame.length);
@@ -2006,6 +2034,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             (void)co_await sink.reset(incomplete_reset_code);
         }
         if (!stream->remote_end && !stream->reset) {
+            // RFC 8441 §5: a normally completed WebSocket is closed with
+            // DATA(END_STREAM) by the branch below, not RST_STREAM. Abnormal
+            // termination (exception / cancellation) resets with CANCEL.
+            const bool websocket_normal_close = stream->websocket && !stream->local_end && response.finished() &&
+                                                !threw && !request.transport_cancelled();
             // The handler answered without reading the rest of the body. Those
             // bytes are lost with the stream, but the connection window they
             // consumed is shared: return it before resetting the stream.
@@ -2014,12 +2047,14 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 stream->recv_unconsumed = 0;
                 m_recv_window += static_cast<std::int64_t>(restore);
                 append_frame(0, H2FrameType::WindowUpdate, 0, encode_u32(static_cast<std::uint32_t>(restore)));
+                if (websocket_normal_close) {
+                    // The stream stays half-closed(local) as a tombstone, so its
+                    // own receive window also has to be restored.
+                    stream->recv_window += static_cast<std::int64_t>(restore);
+                    append_frame(stream->id, H2FrameType::WindowUpdate, 0,
+                                 encode_u32(static_cast<std::uint32_t>(restore)));
+                }
             }
-            // RFC 8441 §5: a normally completed WebSocket is closed with
-            // DATA(END_STREAM) by the branch below, not RST_STREAM. Abnormal
-            // termination (exception / cancellation) resets with CANCEL.
-            const bool websocket_normal_close = stream->websocket && !stream->local_end && response.finished() &&
-                                                !threw && !request.transport_cancelled();
             if (!websocket_normal_close) {
                 // RFC 9113 §8.1: a complete response is followed by NO_ERROR.
                 bool complete = response.finished() || stream->local_end;
@@ -2229,7 +2264,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             auto cancel_transport = [stream]() noexcept { stream->cancel(); };
             co_return Result<std::unique_ptr<WebSocket>>{
                 Error{}, std::make_unique<WebSocket>(capy::any_stream(SharedWebSocketH2Stream{std::move(stream)}),
-                                                     std::move(options), std::string{}, std::string{},
+                                                     std::move(options), std::string{}, std::move(m_protocol),
                                                      std::move(cancel_transport))};
         }
 
@@ -2353,9 +2388,40 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         co_await self->finish_stream(stream);
     }
 
+    // Bounded half-closed(local) tombstones for completed WebSocket streams.
+    // The peer may legally still send DATA/END_STREAM until it closes its side.
+    void add_ws_tombstone(std::uint32_t id, std::int64_t recv_window) {
+        constexpr std::size_t kMaxWsTombstones = 128;
+        while (m_ws_tombstones.size() >= kMaxWsTombstones && !m_ws_tombstone_order.empty()) {
+            const auto victim = m_ws_tombstone_order.front();
+            m_ws_tombstone_order.pop_front();
+            m_ws_tombstones.erase(victim);
+        }
+        m_ws_tombstones[id] = recv_window;
+        m_ws_tombstone_order.push_back(id);
+    }
+
+    void remove_ws_tombstone(std::uint32_t id) {
+        m_ws_tombstones.erase(id);
+        // Drop stale ids once the FIFO outgrows twice the live bound so
+        // sequential WebSocket sessions cannot grow it without bound.
+        if (m_ws_tombstone_order.size() > 256) {
+            std::deque<std::uint32_t> live;
+            for (const auto pending : m_ws_tombstone_order) {
+                if (m_ws_tombstones.find(pending) != m_ws_tombstones.end()) {
+                    live.push_back(pending);
+                }
+            }
+            m_ws_tombstone_order.swap(live);
+        }
+    }
+
     capy::task<void> finish_stream(std::shared_ptr<H2Stream> stream) {
         const std::uint32_t id = stream->id;
         cancel_stream_deadlines(stream);
+        if (!m_closing && stream->websocket && stream->local_end && !stream->remote_end && !stream->reset) {
+            add_ws_tombstone(id, stream->recv_window);
+        }
         m_streams.erase(id);
         m_pending_stream_credit.erase(id);
         refresh_idle_deadline();
@@ -2662,6 +2728,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     Deadline m_first_settings_deadline;
     bool m_idle_blocked_on_output = false;
     std::unordered_map<std::uint32_t, std::shared_ptr<H2Stream>> m_streams;
+    // Half-closed(local) WebSocket streams whose peer has not ended yet.
+    std::unordered_map<std::uint32_t, std::int64_t> m_ws_tombstones;
+    std::deque<std::uint32_t> m_ws_tombstone_order;
     std::string m_in;
     std::size_t m_in_off = 0;
     std::array<char, 65536> m_read_buffer;
@@ -2809,7 +2878,7 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
         if (m_stream->reset || m_stream->local_end) {
             co_return Error{}; // stream already reset/closed; never send a second RST_STREAM
         }
-        co_return co_await m_connection->reset_stream(m_stream->id, h2::H2_CANCEL);
+        co_return co_await m_connection->reset_stream(m_stream->id, h2::H2_CANCEL, CancelReason::HandlerAbort);
     }
     capy::task<Error> send_informational(int status_code, Headers headers) override {
         if (m_finished) {

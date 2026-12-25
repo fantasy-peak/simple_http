@@ -399,11 +399,12 @@ void emit_type(JsonOut &j, type_list<Seen...> seen = {}, std::size_t depth = 0, 
 
 // The value-or-null shape used by optional and the owning pointers.
 template <typename V, typename... Seen>
-void emit_nullable(JsonOut &j, type_list<Seen...> seen, std::size_t depth, bool skip_default_format = false) {
+void emit_nullable(JsonOut &j, type_list<Seen...> seen, std::size_t depth, bool skip_default_format = false,
+                   bool skip_string_enum = false) {
     j.key("anyOf");
     j.begin_array();
     j.begin_object();
-    emit_type<V>(j, seen, depth + 1, skip_default_format);
+    emit_type<V>(j, seen, depth + 1, skip_default_format, skip_string_enum);
     j.end_object();
     j.begin_object();
     j.key("type");
@@ -413,10 +414,14 @@ void emit_nullable(JsonOut &j, type_list<Seen...> seen, std::size_t depth, bool 
 }
 
 template <typename D, typename... Seen, std::size_t... I>
-void emit_variant(JsonOut &j, type_list<Seen...> seen, std::size_t depth, std::index_sequence<I...>) {
+void emit_variant(JsonOut &j, type_list<Seen...> seen, std::size_t depth, std::index_sequence<I...>,
+                  bool skip_default_format = false, bool skip_string_enum = false) {
     j.key("anyOf");
     j.begin_array();
-    ((j.begin_object(), emit_type<std::variant_alternative_t<I, D>>(j, seen, depth + 1), j.end_object()), ...);
+    ((j.begin_object(),
+      emit_type<std::variant_alternative_t<I, D>>(j, seen, depth + 1, skip_default_format, skip_string_enum),
+      j.end_object()),
+     ...);
     j.end_array();
 }
 
@@ -507,9 +512,9 @@ void emit_type(JsonOut &j, type_list<Seen...>, std::size_t depth, bool skip_defa
                 emit_type<typename D::rep>(j, next_list{}, depth + 1, skip_default_format);
             }
         } else if constexpr (is_optional<D>::value) {
-            emit_nullable<typename D::value_type>(j, next_list{}, depth, skip_default_format);
+            emit_nullable<typename D::value_type>(j, next_list{}, depth, skip_default_format, skip_string_enum);
         } else if constexpr (is_shared_ptr<D>::value || is_unique_ptr<D>::value) {
-            emit_nullable<typename D::element_type>(j, next_list{}, depth, skip_default_format);
+            emit_nullable<typename D::element_type>(j, next_list{}, depth, skip_default_format, skip_string_enum);
         } else if constexpr (glz::array_char_t<D>) {
             // std::array<char,N> is serialized as a JSON string by Glaze.
             j.key("type");
@@ -567,7 +572,8 @@ void emit_type(JsonOut &j, type_list<Seen...>, std::size_t depth, bool skip_defa
             j.key("maxItems");
             j.uinteger(2);
         } else if constexpr (is_variant<D>::value) {
-            emit_variant<D>(j, next_list{}, depth, std::make_index_sequence<std::variant_size_v<D>>{});
+            emit_variant<D>(j, next_list{}, depth, std::make_index_sequence<std::variant_size_v<D>>{},
+                            skip_default_format, skip_string_enum);
         } else if constexpr (std::is_aggregate_v<D> || glz::glaze_object_t<D>) {
             j.key("type");
             j.str("object");

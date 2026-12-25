@@ -122,7 +122,7 @@ namespace detail {
         }
         return std::string_view{"referer invalid"};
     }
-    if (parsed->scheme == "http") {
+    if (parsed->scheme != "https") {
         return std::string_view{"referer invalid"};
     }
     if (!parsed->authority.empty() && !iequals_ci(parsed->authority, request_host) &&

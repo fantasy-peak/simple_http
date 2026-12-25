@@ -27,6 +27,7 @@ class StreamCancelBinding {
 
     template <typename CancelFn> void bind(const CancelToken &token, corosio::io_context &io, CancelFn cancel_fn) {
         if (!token.valid()) {
+            clear();
             return;
         }
         bind(token.stop_token(), io, std::move(cancel_fn), token);
@@ -35,6 +36,7 @@ class StreamCancelBinding {
     template <typename CancelFn>
     void bind(std::stop_token token, corosio::io_context &io, CancelFn cancel_fn, CancelToken saved = {}) {
         if (!token.stop_possible() && !token.stop_requested()) {
+            clear();
             return;
         }
         clear();

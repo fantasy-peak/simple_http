@@ -36,6 +36,7 @@ inline capy::task<void> answer_after_throw(Response &res) {
         res.sink().close_after();
         co_return;
     }
+    res.clear_bad_status();
     res.status(status::internal_server_error);
     co_await res.send({});
 }

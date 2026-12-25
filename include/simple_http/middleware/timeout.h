@@ -16,6 +16,7 @@
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/logging.h"
+#include "simple_http/detail/deadline.h"
 #include "simple_http/detail/linked_stop.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
@@ -37,7 +38,8 @@ inline Middleware timeout(std::chrono::milliseconds budget) {
         const CancelToken previous_token = req.cancel_token();
         const Deadline previous_deadline = req.deadline();
         CancelToken child = previous_token.valid() ? previous_token.child() : CancelToken::root();
-        const auto budget_deadline = now + std::max(budget, std::chrono::milliseconds{0});
+        const Deadline budget_deadline =
+            budget.count() > 0 ? simple_http::detail::deadline_from(now, budget) : Deadline{now};
         Deadline effective = previous_deadline.has_value() && *previous_deadline < budget_deadline
                                  ? previous_deadline
                                  : Deadline{budget_deadline};

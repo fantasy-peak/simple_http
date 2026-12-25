@@ -42,6 +42,11 @@ inline Middleware clean_path() {
             co_await res.send({});
             co_return;
         }
+        // decode_and_normalize drops a trailing slash; preserve it so
+        // redirect_slashes and exact "/path/" routes see the original shape.
+        if (path.size() > 1 && path.back() == '/' && normalized->size() > 1 && normalized->back() != '/') {
+            normalized->push_back('/');
+        }
         if (*normalized != req.path()) {
             req.set_normalized_path(std::move(*normalized));
         }

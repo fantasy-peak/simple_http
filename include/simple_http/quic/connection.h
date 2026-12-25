@@ -184,10 +184,30 @@ struct QuicBootstrap {
     ngtcp2_token_type token_type{NGTCP2_TOKEN_TYPE_UNKNOWN};
 };
 
-// QUIC version 1 (RFC 9000). The only one this library speaks. Lives here
-// rather than in endpoint.h because the client connection has no endpoint and
-// still needs a version to offer.
+// QUIC versions with distinct long-header type encodings (RFC 9369 §3.2).
+// Lives here rather than in endpoint.h because the client connection has no
+// endpoint and still needs a version to offer.
 inline constexpr std::uint32_t kQuicVersion1 = 0x00000001;
+inline constexpr std::uint32_t kQuicVersion2 = 0x6B3343CF;
+
+// Normalize the long-header packet type to the v1 numbering (Initial=0, 0-RTT=1,
+// Handshake=2, Retry=3). Version 2 permutes the two-bit field.
+inline std::uint8_t quic_long_packet_type(std::uint32_t version, std::uint8_t first) noexcept {
+    const std::uint8_t type = (first >> 4) & 0x03U;
+    if (version == kQuicVersion2) {
+        switch (type) {
+        case 0:
+            return 3; // Retry
+        case 1:
+            return 0; // Initial
+        case 2:
+            return 1; // 0-RTT
+        default:
+            return 2; // Handshake
+        }
+    }
+    return type;
+}
 
 // Whether a received datagram contains a long-header 0-RTT packet. ngtcp2's
 // NGTCP2_STREAM_DATA_FLAG_0RTT is computed at delivery time from whether the
@@ -231,10 +251,10 @@ inline bool split_quic_packets(span<const std::uint8_t> datagram, std::vector<Qu
                                       (static_cast<std::uint32_t>(datagram[pos + 2]) << 16) |
                                       (static_cast<std::uint32_t>(datagram[pos + 3]) << 8) |
                                       static_cast<std::uint32_t>(datagram[pos + 4]);
-        if (version != kQuicVersion1) {
+        if (version != kQuicVersion1 && version != kQuicVersion2) {
             return false;
         }
-        const std::uint8_t type = (first >> 4) & 0x03U;
+        const std::uint8_t type = quic_long_packet_type(version, first);
         if (type == 3) {
             return false; // Retry has no length field
         }
@@ -293,10 +313,10 @@ inline bool datagram_has_0rtt_packet(span<const std::uint8_t> datagram) noexcept
                                       (static_cast<std::uint32_t>(datagram[pos + 2]) << 16) |
                                       (static_cast<std::uint32_t>(datagram[pos + 3]) << 8) |
                                       static_cast<std::uint32_t>(datagram[pos + 4]);
-        if (version != kQuicVersion1) {
+        if (version != kQuicVersion1 && version != kQuicVersion2) {
             return false;
         }
-        return ((first >> 4) & 0x03U) == 1;
+        return quic_long_packet_type(version, first) == 1;
     }
     return false;
 }
@@ -368,8 +388,8 @@ struct PendingStreamData {
 // QuicBootstrap: the two exist because the roles differ in what they must
 // remember, not because the transport logic differs.
 struct QuicClientOptions {
-    // The QUIC version to offer. Version negotiation is ngtcp2's business; this
-    // library only speaks v1.
+    // The QUIC version to offer. Defaults to v1; version negotiation is
+    // ngtcp2's business.
     std::uint32_t version{kQuicVersion1};
     // Runs on the per-connection SSL before the handshake starts: SNI, host-name
     // verification, ALPN. The QUIC layer deliberately has no TLS-client policy

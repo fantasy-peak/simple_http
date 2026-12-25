@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <stop_token>
 #include <system_error>
 #include <vector>
 
@@ -22,6 +23,7 @@
 #endif
 
 #include "simple_http/core/async_types.h"
+#include <boost/capy/ex/run.hpp>
 #include <boost/corosio/endpoint.hpp>
 #include <boost/corosio/family.hpp>
 #include <boost/corosio/io_context.hpp>
@@ -86,6 +88,21 @@ class QuicUdp {
     // Sends up to `count` datagrams. On EAGAIN it waits for writability once and
     // retries the same batch; the caller keeps unsent items.
     capy::task<Result<std::size_t>> send(const UdpSendItem *items, std::size_t count) {
+        co_return co_await send_impl(items, count);
+    }
+
+    // As above, but the writability wait is also cancelled by `token`. The
+    // send loop uses this so shutdown() can wake it while the socket buffer is
+    // full.
+    capy::task<Result<std::size_t>> send(const UdpSendItem *items, std::size_t count, std::stop_token token) {
+        if (token.stop_requested()) {
+            co_return Result<std::size_t>{make_error_code(std::errc::operation_canceled), 0};
+        }
+        co_return co_await capy::run(token)(send_impl(items, count));
+    }
+
+  private:
+    capy::task<Result<std::size_t>> send_impl(const UdpSendItem *items, std::size_t count) {
         m_send_messages.resize(count);
         m_send_iovecs.resize(count);
         auto &messages = m_send_messages;
@@ -143,7 +160,6 @@ class QuicUdp {
         }
     }
 
-  private:
     corosio::udp_socket m_socket;
     // Reused across batches; send_loop is the only sender on one QuicUdp.
     std::vector<mmsghdr> m_send_messages;

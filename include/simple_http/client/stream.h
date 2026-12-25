@@ -295,6 +295,9 @@ class ClientStream {
         }
         if (m_expect && !m_continue_done) {
             if (auto ec = co_await await_continue()) {
+                if (m_cancelled) {
+                    ec = make_error_code(std::errc::operation_canceled);
+                }
                 finish_observation(ec);
                 co_return ec;
             }
@@ -337,8 +340,14 @@ class ClientStream {
     }
 
     capy::task<Error> finish() {
+        if (m_cancelled) {
+            co_return make_error_code(std::errc::operation_canceled);
+        }
         if (m_transport) {
-            const Error ec = co_await m_transport->finish();
+            Error ec = co_await m_transport->finish();
+            if (ec && m_cancelled) {
+                ec = make_error_code(std::errc::operation_canceled);
+            }
             if (ec) {
                 finish_observation(ec);
             }
@@ -375,15 +384,19 @@ class ClientStream {
         }
         if (m_expect && !m_continue_done) {
             if (auto ec = co_await await_continue()) {
+                if (m_cancelled) {
+                    ec = make_error_code(std::errc::operation_canceled);
+                }
                 finish_observation(ec);
                 co_return ec;
             }
         }
         const Error ec = co_await write_all("0\r\n\r\n");
         if (ec) {
-            m_request_error = ec;
-            finish_observation(ec);
-            co_return ec;
+            const Error final_ec = m_cancelled ? make_error_code(std::errc::operation_canceled) : ec;
+            m_request_error = final_ec;
+            finish_observation(final_ec);
+            co_return final_ec;
         }
         m_request_finished = true;
         m_request_complete = true;
@@ -397,8 +410,14 @@ class ClientStream {
     // Terminates the chunked request with a trailer section:
     //   0\r\n<name>: <value>\r\n...\r\n
     capy::task<Error> finish_trailers(Headers fields) {
+        if (m_cancelled) {
+            co_return make_error_code(std::errc::operation_canceled);
+        }
         if (m_transport) {
-            const Error ec = co_await m_transport->finish_trailers(std::move(fields));
+            Error ec = co_await m_transport->finish_trailers(std::move(fields));
+            if (ec && m_cancelled) {
+                ec = make_error_code(std::errc::operation_canceled);
+            }
             if (ec) {
                 finish_observation(ec);
             }
@@ -418,6 +437,9 @@ class ClientStream {
         }
         if (m_expect && !m_continue_done) {
             if (auto ec = co_await await_continue()) {
+                if (m_cancelled) {
+                    ec = make_error_code(std::errc::operation_canceled);
+                }
                 finish_observation(ec);
                 co_return ec;
             }
@@ -436,9 +458,10 @@ class ClientStream {
         frame += "\r\n";
         const Error ec = co_await write_all(frame);
         if (ec) {
-            m_request_error = ec;
-            finish_observation(ec);
-            co_return ec;
+            const Error final_ec = m_cancelled ? make_error_code(std::errc::operation_canceled) : ec;
+            m_request_error = final_ec;
+            finish_observation(final_ec);
+            co_return final_ec;
         }
         m_request_finished = true;
         m_request_complete = true;
@@ -487,7 +510,8 @@ class ClientStream {
         }
         const detail::H1HeadReadOptions head_options{.max_header_bytes = m_max_header_bytes,
                                                      .absolute_deadline = head_deadline,
-                                                     .reset_on_read_error = policy == ReadErrorPolicy::reset};
+                                                     .reset_on_read_error = policy == ReadErrorPolicy::reset,
+                                                     .observation = m_observation};
         if (const auto head_ec = co_await detail::read_h1_response_head(*m_stream, parser, head_options)) {
             // A head timeout caused by the whole-stream budget is a request
             // deadline, not the narrower ResponseHeaderTimeout.
@@ -659,6 +683,9 @@ class ClientStream {
         for (;;) {
             auto [ec, head] = co_await read_one_head(ReadErrorPolicy::reset, true, phase_deadline);
             if (ec) {
+                if (m_cancelled) {
+                    ec = make_error_code(std::errc::operation_canceled);
+                }
                 finish_observation(ec);
                 co_return ec;
             }
@@ -692,6 +719,9 @@ class ClientStream {
                 co_return Result<ReadResult>{ec, {}};
             }
         }
+        if (m_terminal_error) {
+            co_return Result<ReadResult>{m_terminal_error, {}};
+        }
         if (m_done) {
             co_return Result<ReadResult>{Error{}, ReadResult::end()};
         }
@@ -710,6 +740,8 @@ class ClientStream {
             std::string decoded;
             if (const auto decode_ec = decode_chunk(chunk.data, chunk.eof, decoded)) {
                 m_failed = true;
+                m_done = true;
+                m_terminal_error = decode_ec;
                 finish_observation(decode_ec);
                 co_return Result<ReadResult>{decode_ec, {}};
             }
@@ -717,7 +749,9 @@ class ClientStream {
         } else if (m_max_body_bytes != 0 && !chunk.data.empty()) {
             if (m_decoded_bytes > m_max_body_bytes || chunk.data.size() > m_max_body_bytes - m_decoded_bytes) {
                 m_failed = true;
+                m_done = true;
                 const auto size_ec = make_error_code(std::errc::message_size);
+                m_terminal_error = size_ec;
                 finish_observation(size_ec);
                 co_return Result<ReadResult>{size_ec, {}};
             }
@@ -756,6 +790,7 @@ class ClientStream {
                 m_failed = true;
                 m_done = true;
                 const auto size_ec = make_error_code(std::errc::message_size);
+                m_terminal_error = size_ec;
                 finish_observation(size_ec);
                 co_return Result<std::string>{size_ec, {}};
             }
@@ -959,6 +994,7 @@ class ClientStream {
     bool m_head_read = false;
     bool m_done = false;
     bool m_failed = false;
+    Error m_terminal_error{};
     bool m_cancelled = false;
     CancelReason m_cancel_reason{CancelReason::CallerCanceled};
     bool m_self_delimited = false;
@@ -985,8 +1021,8 @@ class ClientStream {
 
 namespace detail {
 
-template <ByteStream Stream> capy::task<bool> cs_write_all(Stream &stream, std::string_view bytes) {
-    co_return !static_cast<bool>(co_await stream_write_all(stream, bytes));
+template <ByteStream Stream> capy::task<Error> cs_write_all(Stream &stream, std::string_view bytes) {
+    co_return co_await stream_write_all(stream, bytes);
 }
 
 template <ByteStream Stream>
@@ -999,15 +1035,18 @@ stream_handshake(Stream stream, const ParsedUrl &url, StreamOptions options, std
     request.reserve(256);
     const std::string method_text =
         options.method_token.empty() ? std::string{to_string(options.method)} : options.method_token;
-    request += method_text.empty() ? std::string{"GET"} : method_text;
+    if (!is_http_token(method_text)) {
+        co_return Result<std::unique_ptr<ClientStream>>{make_error_code(std::errc::invalid_argument), nullptr};
+    }
+    request += method_text;
     request += ' ';
     request += absolute_target.empty() ? url.path_query : absolute_target;
     request += " HTTP/1.1\r\nhost: ";
     request += options.host_header.empty() ? std::string_view(url.authority) : std::string_view(options.host_header);
     request += "\r\n";
     const auto skip = [](std::string_view name) {
-        return is_hop_by_hop_field(name) || name == field::host || name == field::content_length ||
-               name == field::transfer_encoding || name == field::expect;
+        return (is_hop_by_hop_field(name) && name != field::te && name != field::trailer) || name == field::host ||
+               name == field::content_length || name == field::transfer_encoding || name == field::expect;
     };
     if (!detail::append_serialized_headers(request, options.headers, skip)) {
         co_return Result<std::unique_ptr<ClientStream>>{make_error_code(std::errc::invalid_argument), nullptr};
@@ -1051,13 +1090,16 @@ stream_handshake(Stream stream, const ParsedUrl &url, StreamOptions options, std
             co_return Result<std::unique_ptr<ClientStream>>{make_error_code(std::errc::timed_out), nullptr};
         }
         if (ec) {
-            co_return Result<std::unique_ptr<ClientStream>>{make_error_code(std::errc::broken_pipe), nullptr};
+            co_return Result<std::unique_ptr<ClientStream>>{ec, nullptr};
         }
-    } else if (!co_await cs_write_all(stream, request)) {
-        co_return Result<std::unique_ptr<ClientStream>>{make_error_code(std::errc::broken_pipe), nullptr};
+    } else if (const auto write_ec = co_await cs_write_all(stream, request)) {
+        co_return Result<std::unique_ptr<ClientStream>>{write_ec, nullptr};
     }
     if (observation) {
         observation->note_wrote_headers();
+        if (!options.request_has_body) {
+            observation->note_wrote_request(Error{});
+        }
     }
 
     auto body_request_timeout = options.request_timeout;

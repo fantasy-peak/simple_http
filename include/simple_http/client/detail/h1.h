@@ -63,16 +63,19 @@ inline bool is_retryable_transport_error(const std::error_code &ec) noexcept {
 // write_all plus the byte count actually written, including on failure.
 // `written` is accumulated across calls; the caller supplies the initial value.
 template <ByteStream Stream>
-capy::task<bool> write_all_counted(Stream &stream, std::string_view bytes, std::size_t &written) {
+capy::task<Error> write_all_counted(Stream &stream, std::string_view bytes, std::size_t &written) {
     while (!bytes.empty()) {
         auto [ec, n] = co_await stream.write_some(capy::const_buffer(bytes.data(), bytes.size()));
-        if (ec || n == 0) {
-            co_return false;
+        if (ec) {
+            co_return ec;
+        }
+        if (n == 0) {
+            co_return make_error_code(std::errc::broken_pipe);
         }
         written += n;
         bytes.remove_prefix(n);
     }
-    co_return true;
+    co_return Error{};
 }
 
 // RequestOptions::max_body_bytes overrides ClientConfig for one call.
@@ -201,6 +204,19 @@ read_body(Stream &stream, std::string initial, std::size_t content_length, bool 
                     co_return Result<std::string>{make_error_code(std::errc::protocol_error), {}};
                 }
                 const bool empty = trailer_end == pos;
+                if (!empty) {
+                    const std::string_view line{out.data() + pos, trailer_end - pos};
+                    const std::size_t colon = line.find(':');
+                    if (colon == std::string_view::npos) {
+                        co_return Result<std::string>{make_error_code(std::errc::protocol_error), {}};
+                    }
+                    const std::string_view name = line.substr(0, colon);
+                    const std::string_view value = trim_ows(line.substr(colon + 1));
+                    if (!is_http_token(name) || contains_invalid_field_value(value) ||
+                        is_forbidden_trailer_field(name)) {
+                        co_return Result<std::string>{make_error_code(std::errc::protocol_error), {}};
+                    }
+                }
                 trailer_bytes += trailer_end - pos + 2;
                 if (max_trailer_bytes != 0 && trailer_bytes > max_trailer_bytes) {
                     co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
@@ -357,8 +373,10 @@ inline Error build_h1_request(std::string &request, Method method, std::string_v
     request += host_value;
     request += "\r\n";
     const auto skip = [](std::string_view name) {
-        return is_hop_by_hop_field(name) || name == field::host || name == field::content_length ||
-               name == field::transfer_encoding;
+        // TE and Trailer are meaningful request fields, not proxy hop-by-hop
+        // metadata the client should strip.
+        return (is_hop_by_hop_field(name) && name != field::te && name != field::trailer) || name == field::host ||
+               name == field::content_length || name == field::transfer_encoding;
     };
     if (!append_serialized_headers(request, headers, skip)) {
         return make_error_code(std::errc::invalid_argument);
@@ -426,7 +444,8 @@ inline bool h1_initial_has_complete_head(std::string_view initial, std::size_t m
 template <ByteStream Stream>
 capy::task<Result<ClientResponse>> read_h1_response(Stream &stream, Method method, const ClientConfig &config,
                                                     const RequestOptions &options, std::string initial = {},
-                                                    bool *reusable = nullptr, Deadline absolute_head_deadline = {}) {
+                                                    bool *reusable = nullptr, Deadline absolute_head_deadline = {},
+                                                    std::shared_ptr<detail::ClientObservation> observation = nullptr) {
     if (reusable != nullptr) {
         *reusable = false;
     }
@@ -440,7 +459,8 @@ capy::task<Result<ClientResponse>> read_h1_response(Stream &stream, Method metho
     const H1HeadReadOptions head_options{.max_header_bytes = config.max_header_bytes,
                                          .head_timeout = effective_head_timeout,
                                          .absolute_deadline = absolute_head_deadline,
-                                         .skip_informational = true};
+                                         .skip_informational = true,
+                                         .observation = observation};
     if (const auto head_ec = co_await read_h1_response_head(stream, parser, head_options)) {
         co_return Result<ClientResponse>{head_ec, {}};
     }
@@ -448,14 +468,15 @@ capy::task<Result<ClientResponse>> read_h1_response(Stream &stream, Method metho
     const std::size_t max_body_bytes = effective_max_body_bytes(config, options);
 
     const auto &head = parser.head();
-    bool can_reuse = config.keep_alive && head.version == Version::Http11 && head.status != 101;
-    if (header_has_token(head.headers, field::connection, "close")) {
-        can_reuse = false;
-    }
+    const bool connection_close = header_has_token(head.headers, field::connection, "close");
+    const bool connection_keep_alive = header_has_token(head.headers, field::connection, "keep-alive");
+    const bool response_keep_alive = head.version == Version::Http11 ? !connection_close : connection_keep_alive;
+    bool can_reuse = config.keep_alive && response_keep_alive && head.status != 101;
     const bool no_body = method == Method::Head || head.status == 204 || head.status == 304 || head.status == 101;
     if (!no_body) {
         const auto transfer_encoding = head.headers.get(field::transfer_encoding);
-        const bool body_chunked = transfer_encoding.has_value() && transfer_encoding_is_chunked(*transfer_encoding);
+        const bool body_chunked = head.version == Version::Http11 && transfer_encoding.has_value() &&
+                                  transfer_encoding_is_chunked(*transfer_encoding);
         if (!body_chunked && !head.headers.contains(field::content_length)) {
             can_reuse = false;
         }
@@ -471,11 +492,11 @@ capy::task<Result<ClientResponse>> read_h1_response(Stream &stream, Method metho
 }
 
 template <ByteStream Stream>
-capy::task<Result<ClientResponse>> exchange(Stream &stream, Method method, const detail::ParsedUrl &url,
-                                            Headers headers, const std::string &body, const ClientConfig &config,
-                                            const RequestOptions &options = {}, bool *reusable = nullptr,
-                                            std::size_t *bytes_written = nullptr, std::string_view absolute_target = {},
-                                            std::string_view proxy_authorization = {}) {
+capy::task<Result<ClientResponse>>
+exchange(Stream &stream, Method method, const detail::ParsedUrl &url, Headers headers, const std::string &body,
+         const ClientConfig &config, const RequestOptions &options = {}, bool *reusable = nullptr,
+         std::size_t *bytes_written = nullptr, std::string_view absolute_target = {},
+         std::string_view proxy_authorization = {}, std::shared_ptr<detail::ClientObservation> observation = nullptr) {
     if (reusable != nullptr) {
         *reusable = false;
     }
@@ -486,25 +507,34 @@ capy::task<Result<ClientResponse>> exchange(Stream &stream, Method method, const
     if (const auto build_ec =
             detail::build_h1_request(request, method, url.path_query, url.authority, headers, body.size(),
                                      config.keep_alive, absolute_target, proxy_authorization, options.method_token)) {
+        if (observation) {
+            observation->note_wrote_request(build_ec);
+        }
         co_return Result<ClientResponse>{build_ec, {}};
     }
     std::size_t written = 0;
-    if (!co_await detail::write_all_counted(stream, request, written)) {
-        if (bytes_written != nullptr) {
-            *bytes_written = written;
+    Error write_ec = co_await detail::write_all_counted(stream, request, written);
+    if (!write_ec) {
+        if (observation) {
+            observation->note_wrote_headers();
         }
-        co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
-    }
-    if (!body.empty() && !co_await detail::write_all_counted(stream, body, written)) {
-        if (bytes_written != nullptr) {
-            *bytes_written = written;
+        if (!body.empty()) {
+            write_ec = co_await detail::write_all_counted(stream, body, written);
         }
-        co_return Result<ClientResponse>{make_error_code(std::errc::broken_pipe), {}};
     }
     if (bytes_written != nullptr) {
         *bytes_written = written;
     }
-    co_return co_await detail::read_h1_response(stream, method, config, options, {}, reusable);
+    if (write_ec) {
+        if (observation) {
+            observation->note_wrote_request(write_ec);
+        }
+        co_return Result<ClientResponse>{write_ec, {}};
+    }
+    if (observation) {
+        observation->note_wrote_request(Error{});
+    }
+    co_return co_await detail::read_h1_response(stream, method, config, options, {}, reusable, {}, observation);
 }
 
 // Persistent HTTP/1.1 connection driven by three long-lived coroutines (reader,
@@ -758,11 +788,11 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
                 // Set before writing: the reader may receive the response as
                 // soon as the request hits the wire.
                 m_awaiting_response = true;
-                if (!co_await write_all_counted(*m_stream, request, job->written)) {
+                if (const auto write_ec = co_await write_all_counted(*m_stream, request, job->written)) {
                     job->write_finished = true;
                     job->write_done.set();
                     if (job->observation) {
-                        job->observation->note_wrote_request(make_error_code(std::errc::broken_pipe));
+                        job->observation->note_wrote_request(write_ec);
                     }
                     co_await fail_write(job);
                     break;
@@ -770,14 +800,16 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
                 if (job->observation) {
                     job->observation->note_wrote_headers();
                 }
-                if (!job->body.empty() && !co_await write_all_counted(*m_stream, job->body, job->written)) {
-                    job->write_finished = true;
-                    job->write_done.set();
-                    if (job->observation) {
-                        job->observation->note_wrote_request(make_error_code(std::errc::broken_pipe));
+                if (!job->body.empty()) {
+                    if (const auto write_ec = co_await write_all_counted(*m_stream, job->body, job->written)) {
+                        job->write_finished = true;
+                        job->write_done.set();
+                        if (job->observation) {
+                            job->observation->note_wrote_request(write_ec);
+                        }
+                        co_await fail_write(job);
+                        break;
                     }
-                    co_await fail_write(job);
-                    break;
                 }
                 if (job->observation) {
                     job->observation->note_wrote_request(Error{});

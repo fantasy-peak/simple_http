@@ -143,16 +143,31 @@ class SseParser {
     // WHATWG HTML, "Interpreting an event stream": at end of file any pending
     // data is discarded. An event only exists once its terminating blank line
     // arrived, so flushing the buffer here would turn a truncated stream into
-    // a valid event.
+    // a valid event. A final bare CR is a line terminator on its own, though:
+    // "data: x\r\r" leaves the last CR pending until EOF, and it terminates
+    // the blank line that dispatches the already-complete event.
     std::vector<SseEvent> finish() {
+        std::vector<SseEvent> out;
+        if (!m_overflow && !m_buf.empty() && m_buf.back() == '\r') {
+            const std::string_view line{m_buf.data(), m_buf.size() - 1};
+            if (line.size() > max_line_bytes) {
+                set_overflow();
+            } else {
+                process_line(line, out);
+            }
+        }
         m_buf.clear();
         m_scan_from = 0;
         m_data.clear();
         m_event.clear();
         m_retry.reset();
         m_has_data = false;
-        return {};
+        return out;
     }
+
+    // Latest valid retry field seen on the stream (WHATWG reconnection time).
+    // Unlike SseEvent::retry_ms this outlives a retry-only block and finish().
+    [[nodiscard]] std::optional<int> retry_ms() const noexcept { return m_reconnection_retry; }
 
   private:
     void reset_event_state() {
@@ -161,6 +176,7 @@ class SseParser {
         m_data.clear();
         m_event.clear();
         m_retry.reset();
+        m_reconnection_retry.reset();
         m_has_data = false;
     }
 
@@ -213,6 +229,7 @@ class SseParser {
                 const auto [ptr, ec] = std::from_chars(first, last, parsed);
                 if (ec == std::errc{} && ptr == last) {
                     m_retry = parsed;
+                    m_reconnection_retry = parsed;
                 }
             }
         }
@@ -220,7 +237,10 @@ class SseParser {
 
     void dispatch(std::vector<SseEvent> &out) {
         if (!m_has_data) {
+            // retry is stream-level state, not an event field; a retry-only
+            // block must not leak into the next unrelated event.
             m_event.clear();
+            m_retry.reset();
             return;
         }
         SseEvent event;
@@ -246,6 +266,7 @@ class SseParser {
     std::string m_event;
     std::string m_id;
     std::optional<int> m_retry;
+    std::optional<int> m_reconnection_retry;
     bool m_has_data{false};
 };
 
@@ -304,6 +325,8 @@ class SseStream {
     [[nodiscard]] int status() const noexcept { return m_status; }
     [[nodiscard]] const Headers &headers() const noexcept { return m_headers; }
     [[nodiscard]] bool overflowed() const noexcept { return m_parser.overflowed(); }
+    // Latest valid retry field seen while reading (WHATWG reconnection time).
+    [[nodiscard]] std::optional<int> retry_ms() const noexcept { return m_parser.retry_ms(); }
 
     // nullopt means the stream ended.
     [[nodiscard]] capy::task<Result<std::optional<SseEvent>>> read() {

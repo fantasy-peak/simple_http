@@ -11,7 +11,9 @@
 // inert one is only a semantic downgrade — and marked here so that nobody
 // spends an afternoon looking for where they went.
 
+#include "simple_http/core/openssl_init.h"
 #include <ngtcp2/ngtcp2.h>
+
 #include <openssl/rand.h>
 
 #include <algorithm>
@@ -110,6 +112,7 @@ inline Ngtcp2Params make_ngtcp2_params(const QuicConnectionConfig &cfg, ngtcp2_t
                                                                    : millis_to_ngtcp2(cfg.handshake_timeout_ms);
     // RFC 9000 §5.3: initial packet numbers should be randomized; ngtcp2
     // requires the value to fit a positive 31-bit integer.
+    simple_http::detail::ensure_openssl_initialized();
     std::uint32_t initial_pkt_num = 0;
     if (RAND_bytes(reinterpret_cast<unsigned char *>(&initial_pkt_num), static_cast<int>(sizeof(initial_pkt_num))) ==
         1) {

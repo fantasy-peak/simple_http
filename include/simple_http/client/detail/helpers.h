@@ -31,6 +31,7 @@
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/base64.h"
 #include "simple_http/core/ip.h"
+#include "simple_http/core/openssl_init.h"
 #include "simple_http/core/url_parse.h"
 #include "simple_http/encoding/content_encoding.h"
 #include "simple_http/sse/stream.h"
@@ -292,16 +293,47 @@ inline bool has_uri_scheme(std::string_view reference) noexcept {
     return false;
 }
 
+// Normalizes the path component of a hierarchical reference while keeping its
+// query string verbatim.
+inline std::string normalize_reference_path(std::string_view prefix, std::string_view rest) {
+    std::string_view path = rest;
+    std::string_view query;
+    if (const auto question = rest.find('?'); question != std::string_view::npos) {
+        path = rest.substr(0, question);
+        query = rest.substr(question);
+    }
+    std::string out;
+    out.reserve(prefix.size() + path.size() + query.size());
+    out.append(prefix);
+    out += remove_dot_segments(path);
+    out.append(query);
+    return out;
+}
+
 // Resolves a Location reference against the request URL (RFC 3986 §5.2.2).
 inline std::string resolve_redirect_location(const ParsedUrl &base, std::string_view reference) {
     if (const auto fragment = reference.find('#'); fragment != std::string_view::npos) {
         reference = reference.substr(0, fragment);
     }
     if (has_uri_scheme(reference)) {
-        return std::string(reference);
+        const auto scheme_end = reference.find("://");
+        if (scheme_end == std::string_view::npos) {
+            return std::string(reference);
+        }
+        const auto split = reference.find_first_of("/?", scheme_end + 3);
+        if (split == std::string_view::npos) {
+            return std::string(reference);
+        }
+        return normalize_reference_path(reference.substr(0, split), reference.substr(split));
     }
     if (reference.starts_with("//")) {
-        return base.scheme + ":" + std::string(reference);
+        const auto split = reference.find_first_of("/?", 2);
+        if (split == std::string_view::npos) {
+            return base.scheme + ":" + std::string(reference);
+        }
+        std::string prefix = base.scheme + ":";
+        prefix.append(reference.substr(0, split));
+        return normalize_reference_path(prefix, reference.substr(split));
     }
 
     std::string_view base_path = base.path_query;
@@ -623,6 +655,7 @@ websocket_handshake(Stream stream, const ParsedUrl &url, WebSocketOptions option
     const detail::Deadline handshake_deadline = detail::deadline_after(handshake_timeout);
 
     std::array<unsigned char, 16> nonce{};
+    simple_http::detail::ensure_openssl_initialized();
     if (RAND_bytes(nonce.data(), static_cast<int>(nonce.size())) != 1) {
         co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::io_error), nullptr};
     }
@@ -666,8 +699,8 @@ websocket_handshake(Stream stream, const ParsedUrl &url, WebSocketOptions option
         if (ec) {
             co_return Result<std::unique_ptr<WebSocket>>{ec, nullptr};
         }
-    } else if (!co_await write_all(stream, request)) {
-        co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::broken_pipe), nullptr};
+    } else if (const auto write_ec = co_await stream_write_all(stream, request)) {
+        co_return Result<std::unique_ptr<WebSocket>>{write_ec, nullptr};
     }
     if (observation) {
         observation->note_wrote_headers();
@@ -686,7 +719,8 @@ websocket_handshake(Stream stream, const ParsedUrl &url, WebSocketOptions option
     const H1HeadReadOptions head_options{.max_header_bytes = max_header_bytes,
                                          .head_timeout = head_timeout,
                                          .skip_informational = true,
-                                         .reset_on_read_error = true};
+                                         .reset_on_read_error = true,
+                                         .observation = observation};
     if (const auto head_ec = co_await read_h1_response_head(stream, parser, head_options)) {
         if (handshake_deadline.has_value() && head_ec == make_client_error(ClientErrc::response_head_timeout)) {
             co_return Result<std::unique_ptr<WebSocket>>{make_client_error(ClientErrc::websocket_handshake_timeout),
@@ -821,10 +855,10 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
             co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::timed_out), nullptr};
         }
         if (ec) {
-            co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::broken_pipe), nullptr};
+            co_return Result<std::unique_ptr<SseStream>>{ec, nullptr};
         }
-    } else if (!co_await write_all(stream, request)) {
-        co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::broken_pipe), nullptr};
+    } else if (const auto write_ec = co_await stream_write_all(stream, request)) {
+        co_return Result<std::unique_ptr<SseStream>>{write_ec, nullptr};
     }
     if (observation) {
         observation->note_wrote_headers();
@@ -847,7 +881,8 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
     const H1HeadReadOptions head_options{.max_header_bytes = max_header_bytes,
                                          .head_timeout = effective_head_timeout,
                                          .skip_informational = true,
-                                         .reset_on_read_error = true};
+                                         .reset_on_read_error = true,
+                                         .observation = observation};
     if (const auto head_ec = co_await read_h1_response_head(stream, parser, head_options)) {
         // The whole-request budget, not ResponseHeaderTimeout, produced this.
         if (head_ec == make_client_error(ClientErrc::response_head_timeout) && head_limited_by_request) {
@@ -935,8 +970,9 @@ inline void erase_manual_cookie(std::string &cookie_header, std::string_view nam
     std::size_t pos = 0;
     for (;;) {
         const std::size_t semi = cookie_header.find(';', pos);
+        const std::string_view cookie_view{cookie_header};
         const std::string_view item =
-            trim_ows(cookie_header.substr(pos, semi == std::string::npos ? std::string::npos : semi - pos));
+            trim_ows(cookie_view.substr(pos, semi == std::string::npos ? std::string::npos : semi - pos));
         if (!item.empty()) {
             const std::size_t eq = item.find('=');
             const std::string_view item_name = trim_ows(item.substr(0, eq));
