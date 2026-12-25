@@ -24,12 +24,18 @@
 using namespace simple_http;
 using namespace simple_http::coro_test;
 
-namespace {
+namespace review_2026_12_25_types {
 
 struct Pet {
     std::int64_t id{};
     std::string name;
 };
+
+} // namespace review_2026_12_25_types
+
+using review_2026_12_25_types::Pet;
+
+namespace {
 
 capy::task<> write_json_task(Response &res, Error &ec) {
     ec = co_await async_write_json(res, Pet{1, "rex"});

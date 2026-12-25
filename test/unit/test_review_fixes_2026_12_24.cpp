@@ -52,7 +52,7 @@
 
 using namespace simple_http;
 
-namespace {
+namespace review_2026_12_24_types {
 
 struct SimpleJson {
     std::string name;
@@ -69,7 +69,9 @@ struct WeirdTypes {
     std::pair<int, std::string> pair_value;
 };
 
-} // namespace
+} // namespace review_2026_12_24_types
+
+using namespace review_2026_12_24_types;
 
 template <> struct glz::meta<NullableRequired> {
     using T = NullableRequired;

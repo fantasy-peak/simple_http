@@ -331,7 +331,7 @@ TEST_CASE("[review-fix] h3 client connect_timeout bounds DNS resolution", "[h3][
 #endif
 
 #if SIMPLE_HTTP_HAS_GLAZE
-namespace {
+namespace openapi_review_types {
 enum class PlainColor { red = 0, green = 1, blue = 2 };
 struct WithPlainEnum {
     PlainColor c{};
@@ -354,7 +354,9 @@ struct TagHolder {
 struct GlobalAnnotated {
     int x{};
 };
-} // namespace
+} // namespace openapi_review_types
+
+using namespace openapi_review_types;
 
 template <> struct glz::meta<HiddenField> {
     using T = HiddenField;

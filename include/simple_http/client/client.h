@@ -1323,7 +1323,10 @@ class Client {
             }
             wake_one(*state);
             if (state->conns == 0 && state->idle.empty() && state->waiters.empty()) {
-                m_states.erase(it);
+                // park_idle() starts watch_idle(), which may complete inline and
+                // erase this entry (via remove_idle_slot) before we get here, so
+                // the iterator `it` may already be invalid. Erase by key.
+                m_states.erase(key);
             }
         }
 

@@ -458,6 +458,11 @@ capy::task<> one_h2_get(std::shared_ptr<detail::H2ClientSession> session) {
     (void)co_await session->request(Method::Get, "/x", Headers{}, std::string{}, RequestOptions{});
 }
 
+capy::task<> one_h2_get_counted(std::shared_ptr<detail::H2ClientSession> session, std::atomic<int> *finished) {
+    (void)co_await session->request(Method::Get, "/x", Headers{}, std::string{}, RequestOptions{});
+    ++*finished;
+}
+
 TEST_CASE("M-104: read_header_timeout bounds a dribbled request head", "[repro][h1][medium]") {
     ScriptedStream stream;
     stream.in = "GET / HTTP/1.1\r\nHost: x\r\n"; // no terminating blank line
@@ -742,8 +747,9 @@ TEST_CASE("repro M-503: h2 starts with Go's 100-stream cap", "[repro][client][h2
         context, std::make_unique<capy::any_stream>(std::move(scripted)), config, "example.com", "http");
     session->start();
 
+    std::atomic<int> finished{0};
     for (int i = 0; i < 150; ++i) {
-        capy::run_async(context.get_executor())(one_h2_get(session));
+        capy::run_async(context.get_executor())(one_h2_get_counted(session, &finished));
     }
     std::size_t headers = 0;
     auto probe = [&]() -> capy::task<> {
@@ -756,7 +762,10 @@ TEST_CASE("repro M-503: h2 starts with Go's 100-stream cap", "[repro][client][h2
             }
         }
         session->close();
-        // Let the parked requests observe the close before stopping the loop.
+        // Let every parked request observe the close before stopping the loop.
+        for (int i = 0; i < 1000 && finished.load() < 150; ++i) {
+            (void)co_await corosio::delay(std::chrono::milliseconds{1});
+        }
         co_await corosio::delay(std::chrono::milliseconds{20});
         context.stop();
         co_return;

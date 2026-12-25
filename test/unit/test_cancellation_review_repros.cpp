@@ -79,6 +79,7 @@ TEST_CASE("repro: h2 set_write_deadline cancels the active request as WriteTimeo
           "[review][cancel][h2][write-timeout]") {
     review_test::ScriptedStream stream;
     stream.hold_reads->store(true);
+    auto hold_reads = stream.hold_reads;
     stream.in = std::string(h2::kH2ClientPreface);
     stream.in += review_test::h2_frame(4, 0, 0, {}); // SETTINGS
     stream.in += review_test::h2_frame(1, 0x5, 1, h2_request_block("GET", "/x"));
@@ -109,6 +110,11 @@ TEST_CASE("repro: h2 set_write_deadline cancels the active request as WriteTimeo
         for (int i = 0; i < 500 && !done; ++i) {
             (void)co_await corosio::delay(1ms);
         }
+        // Unblock the session read loop so its coroutine frames finish before
+        // the context is stopped (LeakSanitizer would otherwise see them as
+        // abandoned when the test exits).
+        hold_reads->store(false);
+        (void)co_await corosio::delay(20ms);
         context.stop();
     };
     capy::run_async(context.get_executor())(session());
@@ -191,10 +197,12 @@ TEST_CASE("repro: h2 parked stream read canceled by token reports operation_canc
     config.worker_threads = 1;
     config.shutdown_grace = 50ms;
     Server server{std::move(config)};
-    server.router().get("/hold", [](Request &, Response &res) -> capy::task<void> {
+    server.router().get("/hold", [](Request &req, Response &res) -> capy::task<void> {
         res.status(200).content_type("text/plain");
         co_await res.begin();
-        (void)co_await corosio::delay(1000ms);
+        for (int i = 0; i < 200 && !req.cancelled(); ++i) {
+            (void)co_await corosio::delay(10ms);
+        }
     });
     REQUIRE(server.start() == Error{});
 
