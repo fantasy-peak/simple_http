@@ -140,6 +140,22 @@ def check_boundaries(graph: dict[str, list[str]]) -> list[str]:
             if any(dep.startswith(prefix) for prefix in forbidden_prefixes):
                 errors.append(f"{header}: transitive dependency on {dep}")
 
+    # QUIC/H3 public headers must not carry OS socket headers or Linux-only
+    # branches; those belong in quic/detail/udp_*.h and udp_address.h.
+    os_header_re = re.compile(
+        r'#\s*include\s*<(?:sys/(?:socket|uio)\.h|netinet/|linux/udp\.h|winsock2\.h|ws2tcpip\.h)'
+    )
+    for rel in graph:
+        if not (rel.startswith("quic/") or rel.startswith("engine/h3/")):
+            continue
+        if rel.startswith("quic/detail/udp_"):
+            continue
+        text = (PKG / rel).read_text(errors="ignore")
+        if os_header_re.search(text):
+            errors.append(f"{rel}: OS socket header outside quic/detail/udp_*")
+        if "__linux__" in text:
+            errors.append(f"{rel}: Linux-only branch outside quic/detail/udp_*")
+
     return errors
 
 

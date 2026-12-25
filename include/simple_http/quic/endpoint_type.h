@@ -2,20 +2,19 @@
 
 // The address value the corosio QUIC transport hands to ngtcp2 and the kernel.
 //
-// ngtcp2 and ngtcp2_crypto speak raw `sockaddr`, and the batched send/receive
-// paths (sendmmsg/recvmmsg) exchange `sockaddr_storage` with the kernel.
-// corosio::endpoint is the opposite shape: a family-tagged address plus a
-// host-order port with no native storage. This wrapper keeps one
-// zero-initialised sockaddr_storage and exposes the few operations the endpoint
-// and connection need, with lossless conversion in both directions.
+// ngtcp2 and ngtcp2_crypto speak raw `sockaddr`, and the UDP platform backends
+// exchange the native address storage with the kernel. corosio::endpoint is
+// the opposite shape: a family-tagged address plus a host-order port with no
+// native storage. This wrapper keeps one zero-initialised native storage and
+// exposes the few operations the endpoint and connection need, with lossless
+// conversion in both directions.
 
 #include <boost/corosio/endpoint.hpp>
 #include <boost/corosio/ip_address.hpp>
 #include <boost/corosio/ipv4_address.hpp>
 #include <boost/corosio/ipv6_address.hpp>
 
-#include <netinet/in.h>
-#include <sys/socket.h>
+#include "simple_http/quic/detail/udp_address.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -30,8 +29,8 @@ class Endpoint {
   public:
     Endpoint() noexcept = default;
 
-    // The native address storage, laid out exactly as `sockaddr_storage`.
-    // recvmmsg writes into it; ngtcp2_path_storage_init reads from it.
+    // The native address storage. Platform receive fills it and
+    // ngtcp2_path_storage_init reads from it.
     [[nodiscard]] void *data() noexcept { return &m_storage; }
     [[nodiscard]] const void *data() const noexcept { return &m_storage; }
 
@@ -40,9 +39,7 @@ class Endpoint {
 
     // Set the length of the address actually stored in data(). Values past
     // capacity() are clamped rather than corrupting the storage.
-    void resize(std::size_t length) noexcept {
-        m_length = static_cast<socklen_t>(std::min<std::size_t>(length, capacity()));
-    }
+    void resize(std::size_t length) noexcept { m_length = std::min<std::size_t>(length, capacity()); }
 
     // The native length of the stored address, as `socklen_t`.
     [[nodiscard]] std::size_t size() const noexcept { return m_length; }
@@ -124,12 +121,12 @@ class Endpoint {
             return a->sin6_port == b->sin6_port && a->sin6_scope_id == b->sin6_scope_id &&
                    std::memcmp(&a->sin6_addr, &b->sin6_addr, sizeof a->sin6_addr) == 0;
         }
-        const std::size_t common = std::min<std::size_t>(lhs.m_length, sizeof(sockaddr_storage));
+        const std::size_t common = std::min<std::size_t>(lhs.m_length, sizeof(m_storage));
         return lhs.m_length == rhs.m_length && std::memcmp(&lhs.m_storage, &rhs.m_storage, common) == 0;
     }
 
-    sockaddr_storage m_storage{};
-    socklen_t m_length{0};
+    detail::native_sockaddr_storage m_storage{};
+    std::size_t m_length{0};
 };
 
 } // namespace simple_http::quic

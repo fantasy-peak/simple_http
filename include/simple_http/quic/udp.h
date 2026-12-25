@@ -1,28 +1,20 @@
 #pragma once
 
-#if defined(__linux__)
+// QUIC UDP socket facade. It owns a corosio::udp_socket for lifecycle and
+// readiness waits, and delegates non-blocking batched send/receive to the
+// selected platform backend (see detail/udp_platform.h). Protocol code only
+// sees UdpDatagram / ReceivedDatagram; no OS socket structs or syscalls leak
+// here.
 
-// QUIC UDP data plane on corosio: readiness from udp_socket::wait(), with raw
-// batching and GSO (sendmmsg + UDP_SEGMENT, recvmmsg). POSIX only.
-
-#include <array>
-#include <cerrno>
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
-#include <stop_token>
-#include <system_error>
-#include <vector>
-
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <sys/uio.h>
-
-#if defined(__linux__)
-#include <linux/udp.h>
-#endif
+#if defined(unix) || defined(__unix__) || defined(__APPLE__)
 
 #include "simple_http/core/async_types.h"
+#include "simple_http/core/span.h"
+#include "simple_http/quic/datagram.h"
+#include "simple_http/quic/detail/udp_platform.h"
+#include "simple_http/quic/detail/udp_types.h"
+#include "simple_http/quic/endpoint_type.h"
+
 #include <boost/capy/ex/run.hpp>
 #include <boost/corosio/endpoint.hpp>
 #include <boost/corosio/family.hpp>
@@ -31,19 +23,22 @@
 #include <boost/corosio/udp_socket.hpp>
 #include <boost/corosio/wait_type.hpp>
 
-namespace simple_http {
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <stop_token>
+#include <system_error>
+#include <vector>
 
-struct UdpSendItem {
-    sockaddr_storage address{};
-    socklen_t address_length = 0;
-    iovec iov{};
-    std::uint16_t segment_size = 0; // 0 = no GSO
-};
+namespace simple_http {
 
 class QuicUdp {
   public:
     // Throws std::system_error on open/bind failure (startup-time error).
-    QuicUdp(corosio::io_context &context, corosio::endpoint bind_address, bool reuse_port = true) : m_socket(context) {
+    QuicUdp(corosio::io_context &context, corosio::endpoint bind_address, bool reuse_port = true,
+            QuicUdpOptions options = {})
+        : m_socket(context) {
         const corosio::family family = bind_address.is_v4() ? corosio::family::v4 : corosio::family::v6;
         if (auto ec = m_socket.open(family)) {
             throw std::system_error(ec);
@@ -55,6 +50,14 @@ class QuicUdp {
             m_socket.close();
             throw std::system_error(ec);
         }
+        m_platform.emplace(m_socket, options);
+        m_caps = m_platform->capabilities();
+        m_recv_slot_size = std::max<std::size_t>(1, options.max_datagram_size);
+        if (m_caps.max_gro_segments > 1) {
+            m_recv_slot_size *= m_caps.max_gro_segments;
+        }
+        m_recv_scratch.resize(m_caps.max_receive_batch * m_recv_slot_size);
+        m_received.resize(m_caps.max_receive_batch);
     }
 
     QuicUdp(const QuicUdp &) = delete;
@@ -62,96 +65,102 @@ class QuicUdp {
     QuicUdp(QuicUdp &&) = delete;
     QuicUdp &operator=(QuicUdp &&) = delete;
 
-    ~QuicUdp() { m_socket.close(); }
+    ~QuicUdp() {
+        m_platform.reset();
+        m_socket.close();
+    }
 
-    [[nodiscard]] int native_handle() const noexcept { return m_socket.native_handle(); }
+    [[nodiscard]] UdpCapabilities capabilities() const noexcept { return m_caps; }
     [[nodiscard]] corosio::endpoint local_endpoint() const noexcept { return m_socket.local_endpoint(); }
 
-    // Waits for readability, then drains up to `count` datagrams.
-    capy::task<Result<std::size_t>> receive(mmsghdr *messages, std::size_t count) {
-        for (;;) {
-            auto [wait_ec] = co_await m_socket.wait(corosio::wait_type::read);
-            if (wait_ec) {
-                co_return Result<std::size_t>{wait_ec, 0};
-            }
-            const int n =
-                ::recvmmsg(native_handle(), messages, static_cast<unsigned int>(count), MSG_DONTWAIT, nullptr);
-            if (n >= 0) {
-                co_return Result<std::size_t>{Error{}, static_cast<std::size_t>(n)};
-            }
-            if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                co_return Result<std::size_t>{std::error_code(errno, std::generic_category()), 0};
+    [[nodiscard]] Error set_receive_buffer(std::size_t bytes) noexcept {
+        return quic::detail::UdpPlatform::set_receive_buffer(m_socket, bytes);
+    }
+
+    // Non-blocking prefix send. Returns the number of leading logical items
+    // accepted; a zero count with ec == udp_would_block_error() means retry
+    // after writability. If a GSO item has to be split because segmentation
+    // was unavailable/failed, a WouldBlock mid-split reports the item as
+    // unsent, so a retry can duplicate already-sent segments; QUIC deduplicates
+    // by packet number.
+    [[nodiscard]] Result<std::size_t> try_send(span<const UdpDatagram> items) noexcept {
+        if (items.empty()) {
+            return Result<std::size_t>{Error{}, 0};
+        }
+        const std::size_t limit = std::min(items.size(), m_caps.max_send_batch);
+        if (limit == 0) {
+            return Result<std::size_t>{Error{}, 0};
+        }
+        bool any_segmented = false;
+        for (std::size_t i = 0; i < limit; ++i) {
+            if (items[i].segment_size != 0) {
+                any_segmented = true;
+                break;
             }
         }
+        if (any_segmented && !m_caps.supports_segmentation()) {
+            return try_send_split(items, limit);
+        }
+
+        Error ec;
+        const std::size_t sent = m_platform->send(items.subspan(0, limit), ec);
+        if (ec && any_segmented && m_platform->should_disable_gso(ec)) {
+            m_platform->disable_gso();
+            m_caps.max_gso_segments = 1;
+            return try_send_split(items, limit);
+        }
+        if (sent > 0) {
+            return Result<std::size_t>{Error{}, sent};
+        }
+        return Result<std::size_t>{ec ? ec : udp_would_block_error(), 0};
     }
 
-    // Sends up to `count` datagrams. On EAGAIN it waits for writability once and
-    // retries the same batch; the caller keeps unsent items.
-    capy::task<Result<std::size_t>> send(const UdpSendItem *items, std::size_t count) {
-        co_return co_await send_impl(items, count);
-    }
+    // Async send: only WouldBlock retries after waiting for writability.
+    capy::task<Result<std::size_t>> send(span<const UdpDatagram> items) { co_return co_await send_impl(items); }
 
-    // As above, but the writability wait is also cancelled by `token`. The
-    // send loop uses this so shutdown() can wake it while the socket buffer is
-    // full.
-    capy::task<Result<std::size_t>> send(const UdpSendItem *items, std::size_t count, std::stop_token token) {
+    // As above, with the writability wait also cancelled by `token`.
+    capy::task<Result<std::size_t>> send(span<const UdpDatagram> items, std::stop_token token) {
         if (token.stop_requested()) {
             co_return Result<std::size_t>{make_error_code(std::errc::operation_canceled), 0};
         }
-        co_return co_await capy::run(token)(send_impl(items, count));
+        co_return co_await capy::run(token)(send_impl(items));
+    }
+
+    // Waits for readability, then returns up to one platform receive batch.
+    // The returned span points into internal scratch and is valid until the
+    // next receive() call.
+    capy::task<Result<span<const ReceivedDatagram>>> receive() {
+        for (;;) {
+            auto [wait_ec] = co_await m_socket.wait(corosio::wait_type::read);
+            if (wait_ec) {
+                co_return Result<span<const ReceivedDatagram>>{wait_ec, span<const ReceivedDatagram>{}};
+            }
+            Error ec;
+            span<std::uint8_t> scratch{m_recv_scratch.data(), m_recv_scratch.size()};
+            span<ReceivedDatagram> output{m_received.data(), m_received.size()};
+            const std::size_t count = m_platform->receive(scratch, m_recv_slot_size, output, ec);
+            if (count > 0) {
+                co_return Result<span<const ReceivedDatagram>>{Error{},
+                                                               span<const ReceivedDatagram>{m_received.data(), count}};
+            }
+            if (ec && ec != udp_would_block_error()) {
+                co_return Result<span<const ReceivedDatagram>>{ec, span<const ReceivedDatagram>{}};
+            }
+        }
     }
 
   private:
-    capy::task<Result<std::size_t>> send_impl(const UdpSendItem *items, std::size_t count) {
-        m_send_messages.resize(count);
-        m_send_iovecs.resize(count);
-        auto &messages = m_send_messages;
-        auto &iovecs = m_send_iovecs;
-#if defined(__linux__)
-        m_send_control.resize(count);
-        auto &control = m_send_control;
-#endif
-        for (std::size_t i = 0; i < count; ++i) {
-            iovecs[i] = items[i].iov;
-            std::memset(&messages[i], 0, sizeof(messages[i]));
-            messages[i].msg_hdr.msg_name =
-                const_cast<sockaddr *>(reinterpret_cast<const sockaddr *>(&items[i].address));
-            messages[i].msg_hdr.msg_namelen = items[i].address_length;
-            messages[i].msg_hdr.msg_iov = &iovecs[i];
-            messages[i].msg_hdr.msg_iovlen = 1;
-#if defined(__linux__)
-            if (items[i].segment_size != 0) {
-                messages[i].msg_hdr.msg_control = control[i].data();
-                messages[i].msg_hdr.msg_controllen = control[i].size();
-                cmsghdr *cmsg = CMSG_FIRSTHDR(&messages[i].msg_hdr);
-                cmsg->cmsg_level = IPPROTO_UDP;
-                cmsg->cmsg_type = UDP_SEGMENT;
-                cmsg->cmsg_len = CMSG_LEN(sizeof(std::uint16_t));
-                std::memcpy(CMSG_DATA(cmsg), &items[i].segment_size, sizeof(std::uint16_t));
-            }
-#else
-            (void)items[i].segment_size;
-#endif
-        }
-
+    capy::task<Result<std::size_t>> send_impl(span<const UdpDatagram> items) {
         for (;;) {
-            int n = 0;
-#if defined(__linux__)
-            n = ::sendmmsg(native_handle(), messages.data(), static_cast<unsigned int>(count), MSG_DONTWAIT);
-#else
-            for (std::size_t i = 0; i < count; ++i) {
-                const int r = ::sendmsg(native_handle(), &messages[i].msg_hdr, MSG_DONTWAIT);
-                if (r < 0) {
-                    break;
-                }
-                ++n;
+            auto [ec, sent] = try_send(items);
+            if (!ec) {
+                co_return Result<std::size_t>{Error{}, sent};
             }
-#endif
-            if (n >= 0) {
-                co_return Result<std::size_t>{Error{}, static_cast<std::size_t>(n)};
+            if (sent > 0) {
+                co_return Result<std::size_t>{Error{}, sent};
             }
-            if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                co_return Result<std::size_t>{std::error_code(errno, std::generic_category()), 0};
+            if (ec != udp_would_block_error()) {
+                co_return Result<std::size_t>{ec, 0};
             }
             auto [wait_ec] = co_await m_socket.wait(corosio::wait_type::write);
             if (wait_ec) {
@@ -160,15 +169,63 @@ class QuicUdp {
         }
     }
 
+    // Fallback for a platform/socket without segmentation: send each
+    // segment_size chunk as an independent datagram. Returns the number of
+    // complete logical items sent; if at least one completed, a later failure
+    // is left for the next call so callers can consume the prefix.
+    Result<std::size_t> try_send_split(span<const UdpDatagram> items, std::size_t limit) noexcept {
+        std::size_t completed = 0;
+        for (; completed < limit; ++completed) {
+            const UdpDatagram &item = items[completed];
+            if (item.destination == nullptr) {
+                return completed > 0 ? Result<std::size_t>{Error{}, completed}
+                                     : Result<std::size_t>{make_error_code(std::errc::invalid_argument), 0};
+            }
+            if (item.segment_size == 0 || item.segment_size >= item.data.size()) {
+                Error ec;
+                const std::size_t sent = m_platform->send(span<const UdpDatagram>{&item, 1}, ec);
+                if (sent == 1) {
+                    continue;
+                }
+                if (!ec) {
+                    ec = udp_would_block_error();
+                }
+                return completed > 0 ? Result<std::size_t>{Error{}, completed} : Result<std::size_t>{ec, 0};
+            }
+            std::size_t offset = 0;
+            Error failure{};
+            bool complete = true;
+            while (offset < item.data.size()) {
+                const std::size_t len = std::min<std::size_t>(item.segment_size, item.data.size() - offset);
+                UdpDatagram part{};
+                part.destination = item.destination;
+                part.data = item.data.subspan(offset, len);
+                part.segment_size = 0;
+                Error ec;
+                const std::size_t sent = m_platform->send(span<const UdpDatagram>{&part, 1}, ec);
+                if (sent == 1) {
+                    offset += len;
+                    continue;
+                }
+                failure = ec ? ec : udp_would_block_error();
+                complete = false;
+                break;
+            }
+            if (!complete) {
+                return completed > 0 ? Result<std::size_t>{Error{}, completed} : Result<std::size_t>{failure, 0};
+            }
+        }
+        return Result<std::size_t>{Error{}, completed};
+    }
+
     corosio::udp_socket m_socket;
-    // Reused across batches; send_loop is the only sender on one QuicUdp.
-    std::vector<mmsghdr> m_send_messages;
-    std::vector<iovec> m_send_iovecs;
-#if defined(__linux__)
-    std::vector<std::array<char, CMSG_SPACE(sizeof(std::uint16_t))>> m_send_control;
-#endif
+    std::optional<quic::detail::UdpPlatform> m_platform;
+    UdpCapabilities m_caps;
+    std::size_t m_recv_slot_size{0};
+    std::vector<std::uint8_t> m_recv_scratch;
+    std::vector<ReceivedDatagram> m_received;
 };
 
 } // namespace simple_http
 
-#endif // __linux__
+#endif // POSIX

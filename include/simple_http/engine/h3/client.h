@@ -2,13 +2,12 @@
 
 // HTTP/3 client for the coroutine backend: one QUIC connection per exchange,
 // buffered request and response. nghttp3 owns framing/QPACK; ngtcp2 owns QUIC.
-// Linux only, like the QUIC data plane in quic/udp.h.
 //
 // Requests are limited to an up-front body and a buffered response. 0-RTT early
 // data is supported when the caller opts in and a ticket is cached; there is no
 // request trailers, no proxies and no connection reuse.
 
-#if defined(SIMPLE_HTTP_ENABLE_HTTP3) && defined(__linux__)
+#if defined(SIMPLE_HTTP_ENABLE_HTTP3)
 
 #include <nghttp3/nghttp3.h>
 #include <openssl/ssl.h>
@@ -39,9 +38,6 @@
 #include <utility>
 #include <vector>
 
-#include <sys/socket.h>
-#include <sys/uio.h>
-
 #include "simple_http/client/errors.h"
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/http_field.h"
@@ -54,6 +50,7 @@
 #include "simple_http/engine/h3/callbacks.h"
 #include "simple_http/proto/headers.h"
 #include "simple_http/quic/connection.h"
+#include "simple_http/quic/datagram.h"
 #include "simple_http/quic/tls.h"
 #include "simple_http/quic/udp.h"
 #include <boost/capy/cond.hpp>
@@ -800,69 +797,59 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     }
 
   private:
-    struct RecvState {
-        explicit RecvState(std::size_t slot_size) : datagram_size(slot_size) {
-            scratch.resize(quic::kRecvBatch * slot_size);
-        }
-        std::size_t datagram_size;
-        std::vector<std::uint8_t> scratch;
-        std::array<quic::Endpoint, quic::kRecvBatch> from{};
-        std::array<iovec, quic::kRecvBatch> iov{};
-        std::array<mmsghdr, quic::kRecvBatch> msgs{};
-    };
-
     static capy::task<> receive_loop(std::shared_ptr<Exchange> self) {
-        RecvState state(quic::max_datagram_size(self->m_config.max_udp_payload_size));
-        for (std::size_t i = 0; i < quic::kRecvBatch; ++i) {
-            state.iov[i].iov_base = state.scratch.data() + (i * state.datagram_size);
-            state.iov[i].iov_len = state.datagram_size;
-            state.msgs[i].msg_hdr.msg_iov = &state.iov[i];
-            state.msgs[i].msg_hdr.msg_iovlen = 1;
-            state.msgs[i].msg_hdr.msg_name = state.from[i].data();
-            state.msgs[i].msg_hdr.msg_namelen = static_cast<socklen_t>(state.from[i].capacity());
-        }
         for (;;) {
             if (self->m_stop.stop_requested()) {
                 break;
             }
-            auto [ec, count] = co_await self->m_udp->receive(state.msgs.data(), quic::kRecvBatch);
+            auto [ec, received] = co_await self->m_udp->receive();
             if (ec) {
                 if (self->m_stop.stop_requested() || ec == capy::cond::canceled) {
                     break;
                 }
                 continue;
             }
-            for (std::size_t i = 0; i < count; ++i) {
-                if (state.msgs[i].msg_len == 0) {
-                    continue;
-                }
-                state.from[i].resize(state.msgs[i].msg_hdr.msg_namelen);
-                self->m_conn->on_datagram(span<const std::uint8_t>{state.scratch.data() + (i * state.datagram_size),
-                                                                   static_cast<std::size_t>(state.msgs[i].msg_len)},
-                                          state.from[i]);
-                state.msgs[i].msg_hdr.msg_namelen = static_cast<socklen_t>(state.from[i].capacity());
+            for (const auto &datagram : received) {
+                for_each_datagram(datagram, [&](span<const std::uint8_t> payload) {
+                    if (!payload.empty()) {
+                        self->m_conn->on_datagram(payload, datagram.from);
+                    }
+                });
             }
         }
     }
 
     static capy::task<> send_loop(std::shared_ptr<Exchange> self) {
+        const std::size_t send_batch = std::max<std::size_t>(1, self->m_udp->capabilities().max_send_batch);
+        std::vector<quic::SendItem> inflight;
+        inflight.reserve(send_batch);
+        std::vector<UdpDatagram> batch;
+        batch.reserve(send_batch);
         for (;;) {
             while (!self->m_out.empty()) {
-                quic::SendItem item = std::move(self->m_out.front());
-                self->m_out.pop_front();
-                UdpSendItem outbound{};
-                std::memcpy(&outbound.address, item.to.data(), item.to.size());
-                outbound.address_length = static_cast<socklen_t>(item.to.size());
-                outbound.iov.iov_base = item.data.data();
-                outbound.iov.iov_len = item.data.size();
-                outbound.segment_size = item.gso_size;
-                auto [ec, sent] = co_await self->m_udp->send(&outbound, 1, self->m_stop.get_token());
-                (void)sent;
+                inflight.clear();
+                while (!self->m_out.empty() && inflight.size() < send_batch) {
+                    inflight.push_back(std::move(self->m_out.front()));
+                    self->m_out.pop_front();
+                }
+                batch.resize(inflight.size());
+                for (std::size_t i = 0; i < inflight.size(); ++i) {
+                    batch[i].destination = &inflight[i].to;
+                    batch[i].data = span<const std::uint8_t>{inflight[i].data.data(), inflight[i].data.size()};
+                    batch[i].segment_size = inflight[i].segment_size;
+                }
+                auto [ec, sent] = co_await self->m_udp->send(batch, self->m_stop.get_token());
                 if (ec) {
                     // UDP loss is QUIC's business; only teardown stops the loop.
                     if (ec == capy::cond::canceled) {
                         co_return;
                     }
+                    continue;
+                }
+                // The platform may have accepted only a prefix; retain the
+                // unsent suffix in order for the next iteration.
+                for (std::size_t i = inflight.size(); i > sent; --i) {
+                    self->m_out.push_front(std::move(inflight[i - 1]));
                 }
             }
             if (self->m_stop.stop_requested()) {
@@ -1290,7 +1277,9 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
     };
     std::shared_ptr<QuicUdp> udp;
     try {
-        udp = std::make_shared<QuicUdp>(context, local, /*reuse_port=*/false);
+        QuicUdpOptions udp_options{};
+        udp_options.max_datagram_size = quic::max_datagram_size(config.max_udp_payload_size);
+        udp = std::make_shared<QuicUdp>(context, local, /*reuse_port=*/false, udp_options);
     } catch (const std::system_error &error) {
         trace_connect_failed(error.code());
         co_return Result<H3Response>{error.code(), H3Response{}};
@@ -1355,9 +1344,9 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
     auto engine = std::make_shared<detail::Exchange>(context, std::move(config), std::move(request));
     engine->set_setup_deadline(setup_deadline);
     engine->attach_udp(udp);
-    auto conn =
-        std::make_shared<quic::QuicConnection>(context, ssl_ctx, qcfg, std::move(options), engine->local_endpoint(),
-                                               quic::Endpoint::from(remote), engine->make_sink());
+    auto conn = std::make_shared<quic::QuicConnection>(context, ssl_ctx, qcfg, std::move(options),
+                                                       engine->local_endpoint(), quic::Endpoint::from(remote),
+                                                       engine->make_sink(), udp->capabilities().max_gso_segments);
     if (conn->init_failed() || !conn->init()) {
         SIMPLE_HTTP_ERROR_LOG("h3 client: could not create the QUIC connection");
         const auto ec = make_error_code(std::errc::protocol_error);
@@ -1402,4 +1391,4 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
 
 } // namespace simple_http::h3
 
-#endif // SIMPLE_HTTP_ENABLE_HTTP3 && __linux__
+#endif // SIMPLE_HTTP_ENABLE_HTTP3

@@ -30,7 +30,7 @@
 // Corosio shape: every endpoint of one server lives on the same single-threaded
 // io_context (model A). Receive and send are coroutines started with
 // `capy::run_async`; the socket is a QuicUdp (corosio udp_socket readiness plus
-// recvmmsg/sendmmsg with UDP_SEGMENT). The send queue is drained by the send
+// the selected platform's batching/GSO). The send queue is drained by the send
 // coroutine; a closed endpoint is signalled through a std::stop_source so a
 // parked socket wait is cancelled instead of hanging on a socket that is
 // deliberately not closed underneath its own awaitables.
@@ -50,6 +50,7 @@
 #include "simple_http/core/span.h"
 #include "simple_http/core/types.h"
 #include "simple_http/quic/connection.h"
+#include "simple_http/quic/datagram.h"
 #include "simple_http/quic/endpoint_type.h"
 #include "simple_http/quic/udp.h"
 #include <boost/capy/cond.hpp>
@@ -72,17 +73,12 @@
 #include <utility>
 #include <vector>
 
-#include <sys/socket.h> // setsockopt, sockaddr_storage
-
 namespace simple_http::quic {
 
 // How long a Retry token stays valid. Bounded because the token is what proves
 // the client owned its address at some point, and "some point" has to expire.
 inline constexpr ngtcp2_duration kRetryTokenTimeout = 30 * NGTCP2_SECONDS;
 
-// How many queued datagrams one send() call hands to sendmmsg. QuicUdp only
-// batches within one call; the deque stays the queue of record.
-inline constexpr std::size_t kSendBatch = 32;
 // Bound on queued outbound datagram bytes. A sender that stops reading or a
 // flood of stateless replies must not grow the queue without limit; dropped
 // datagrams are indistinguishable from network loss for QUIC.
@@ -252,7 +248,9 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
     // that back into the error_code the old open() contract promised.
     bool open(const Endpoint &endpoint, bool reuse_port, error_code &ec) {
         try {
-            m_socket = std::make_unique<QuicUdp>(m_context, endpoint.to_corosio(), reuse_port);
+            QuicUdpOptions options{};
+            options.max_datagram_size = max_datagram_size(m_config.connection.max_udp_payload_size);
+            m_socket = std::make_unique<QuicUdp>(m_context, endpoint.to_corosio(), reuse_port, options);
         } catch (const std::system_error &error) {
             ec = error.code();
             return false;
@@ -263,9 +261,8 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
         // A generous receive buffer: QUIC's own flow control is the real limit,
         // and a small kernel buffer turns a burst into avoidable loss. The
         // socket is already open and bound, so this is a post-bind tuning
-        // knob; QuicUdp itself sets SO_REUSEPORT before bind when asked.
-        const int receive_buffer = 8 * 1024 * 1024;
-        (void)::setsockopt(m_socket->native_handle(), SOL_SOCKET, SO_RCVBUF, &receive_buffer, sizeof receive_buffer);
+        // knob; the platform backend owns the OS socket option call.
+        (void)m_socket->set_receive_buffer(8 * 1024 * 1024);
         return true;
     }
 
@@ -329,8 +326,8 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
         // it. Flush it best-effort, like every other send on this path: a full
         // socket buffer means the peer gets the timeout instead. If a send is
         // in flight its wait was just cancelled, and send_loop performs this
-        // flush on the way out — touching the deque here would race the
-        // iovecs it handed to the kernel.
+        // flush on the way out — touching the deque here would race the views
+        // it handed to the platform backend.
         if (!m_send_inflight) {
             flush_send_queue();
         }
@@ -341,66 +338,33 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
 
     // --- datagram in -------------------------------------------------------
 
-    struct RecvState {
-        // `datagram_size` follows the max_udp_payload_size this endpoint
-        // advertises: the peer may send up to it, so a fixed kMaxDatagram slot
-        // would truncate larger datagrams.
-        explicit RecvState(std::size_t slot_size) : datagram_size(slot_size) {
-            // One large scratch the batch reads into (reused across calls: every
-            // datagram is consumed synchronously and copied where it needs to
-            // live, so nothing references it after the batch is processed).
-            scratch.resize(kRecvBatch * slot_size);
-        }
-        std::size_t datagram_size;
-        std::vector<std::uint8_t> scratch;
-        std::array<Endpoint, kRecvBatch> from{};
-        std::array<iovec, kRecvBatch> iov{};
-        std::array<mmsghdr, kRecvBatch> msgs{};
-    };
-
     static capy::task<> receive_loop(std::shared_ptr<QuicEndpoint> self) {
-        RecvState state(max_datagram_size(self->m_config.connection.max_udp_payload_size));
-        for (std::size_t i = 0; i < kRecvBatch; ++i) {
-            state.iov[i].iov_base = state.scratch.data() + (i * state.datagram_size);
-            state.iov[i].iov_len = state.datagram_size;
-            state.msgs[i].msg_hdr.msg_iov = &state.iov[i];
-            state.msgs[i].msg_hdr.msg_iovlen = 1;
-            state.msgs[i].msg_hdr.msg_name = state.from[i].data();
-            state.msgs[i].msg_hdr.msg_namelen = static_cast<socklen_t>(state.from[i].capacity());
-        }
-
         for (;;) {
-            if (self->m_closed)
+            if (self->m_closed) {
                 break;
-            // QuicUdp waits for readability, then drains one recvmmsg batch.
+            }
+            // QuicUdp waits for readability, then drains one receive batch.
             // Looping here keeps a burst from costing one event-loop wake-up
             // per packet; the readiness wait is satisfied immediately while
             // the socket still has datagrams queued.
-            auto [ec, count] = co_await self->m_socket->receive(state.msgs.data(), kRecvBatch);
+            auto [ec, received] = co_await self->m_socket->receive();
             if (ec) {
                 // Cancellation / teardown ends the loop. Everything else is
                 // transient and must not kill the listener: a previous send
                 // can draw an ICMP port-unreachable, which surfaces here as
-                // ECONNREFUSED on the next recvmmsg (the old loop re-armed on
-                // it too), and EINTR is likewise not a reason to stop.
+                // ECONNREFUSED on the next receive, and EINTR is likewise not
+                // a reason to stop.
                 if (self->m_closed || ec == capy::cond::canceled || ec == std::errc::bad_file_descriptor) {
                     break;
                 }
                 continue;
             }
-            if (count == 0)
-                continue;
-            for (std::size_t i = 0; i < count; ++i) {
-                if (state.msgs[i].msg_len == 0) {
-                    continue;
-                }
-                state.from[i].resize(state.msgs[i].msg_hdr.msg_namelen);
-                self->handle_datagram(span<const std::uint8_t>{state.scratch.data() + (i * state.datagram_size),
-                                                               static_cast<std::size_t>(state.msgs[i].msg_len)},
-                                      state.from[i]);
-                // recvmmsg overwrites msg_namelen only for the datagrams it
-                // returns; restore capacity for this slot's next use.
-                state.msgs[i].msg_hdr.msg_namelen = static_cast<socklen_t>(state.from[i].capacity());
+            for (const auto &datagram : received) {
+                for_each_datagram(datagram, [&](span<const std::uint8_t> payload) {
+                    if (!payload.empty()) {
+                        self->handle_datagram(payload, datagram.from);
+                    }
+                });
             }
         }
     }
@@ -560,14 +524,15 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
         std::shared_ptr<Connection> conn;
         try {
             auto self = this->shared_from_this();
-            conn = std::make_shared<Connection>(m_context, m_ssl_ctx, m_config.connection, bootstrap,
-                                                m_config.supported_versions, local, remote,
-                                                span<const std::uint8_t>{m_secret.data(), m_secret.size()},
-                                                [weak = std::weak_ptr<QuicEndpoint>(self)](SendItem &&item) {
-                                                    if (auto endpoint = weak.lock()) {
-                                                        endpoint->queue_datagram(std::move(item));
-                                                    }
-                                                });
+            conn = std::make_shared<Connection>(
+                m_context, m_ssl_ctx, m_config.connection, bootstrap, m_config.supported_versions, local, remote,
+                span<const std::uint8_t>{m_secret.data(), m_secret.size()},
+                [weak = std::weak_ptr<QuicEndpoint>(self)](SendItem &&item) {
+                    if (auto endpoint = weak.lock()) {
+                        endpoint->queue_datagram(std::move(item));
+                    }
+                },
+                m_socket != nullptr ? m_socket->capabilities().max_gso_segments : 1);
         } catch (const std::bad_alloc &) {
             release_connection();
             SIMPLE_HTTP_ERROR_LOG("quic: allocation failed for a new connection");
@@ -870,31 +835,42 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
             m_send_queue_bytes = 0;
             return;
         }
-        const int fd = m_socket->native_handle();
         while (!m_send_queue.empty()) {
             SendItem item = std::move(m_send_queue.front());
             const std::size_t bytes = item.data.size();
             m_send_queue.pop_front();
             m_send_queue_bytes = m_send_queue_bytes > bytes ? m_send_queue_bytes - bytes : 0;
-            (void)raw_send_datagram(fd, item);
+            UdpDatagram view{};
+            view.destination = &item.to;
+            view.data = span<const std::uint8_t>{item.data.data(), item.data.size()};
+            view.segment_size = item.segment_size;
+            auto [ec, sent] = m_socket->try_send(span<const UdpDatagram>{&view, 1});
+            if (ec || sent == 0) {
+                break;
+            }
         }
+        // Best-effort shutdown flush: whatever the kernel would not take now
+        // is dropped, like any other send failure on an unreliable transport.
+        m_send_queue.clear();
+        m_send_queue_bytes = 0;
     }
 
     static capy::task<> send_loop(std::shared_ptr<QuicEndpoint> self) {
         // Reused across batches to avoid per-batch allocations. The items must
-        // stay alive and unmoved until send() completes: its iovecs point into
-        // them.
+        // stay alive and unmoved until send() completes: the platform views
+        // point into them.
+        const std::size_t send_batch = std::max<std::size_t>(1, self->m_socket->capabilities().max_send_batch);
         std::vector<SendItem> inflight;
-        inflight.reserve(kSendBatch);
-        std::vector<UdpSendItem> batch;
-        batch.reserve(kSendBatch);
+        inflight.reserve(send_batch);
+        std::vector<UdpDatagram> batch;
+        batch.reserve(send_batch);
         for (;;) {
             if (self->m_closed && self->m_send_queue.empty())
                 break;
 
             if (!self->m_send_queue.empty()) {
                 inflight.clear();
-                while (!self->m_send_queue.empty() && inflight.size() < kSendBatch) {
+                while (!self->m_send_queue.empty() && inflight.size() < send_batch) {
                     SendItem item = std::move(self->m_send_queue.front());
                     const std::size_t bytes = item.data.size();
                     self->m_send_queue.pop_front();
@@ -904,21 +880,19 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
 
                 batch.resize(inflight.size());
                 for (std::size_t i = 0; i < inflight.size(); ++i) {
-                    std::memcpy(&batch[i].address, inflight[i].to.data(), inflight[i].to.size());
-                    batch[i].address_length = static_cast<socklen_t>(inflight[i].to.size());
-                    batch[i].iov.iov_base = inflight[i].data.data();
-                    batch[i].iov.iov_len = inflight[i].data.size();
-                    batch[i].segment_size = inflight[i].gso_size;
+                    batch[i].destination = &inflight[i].to;
+                    batch[i].data = span<const std::uint8_t>{inflight[i].data.data(), inflight[i].data.size()};
+                    batch[i].segment_size = inflight[i].segment_size;
                 }
 
                 self->m_send_inflight = true;
-                auto [ec, sent] = co_await self->m_socket->send(batch.data(), batch.size());
+                auto [ec, sent] = co_await self->m_socket->send(batch);
                 self->m_send_inflight = false;
 
                 if (self->m_closed) {
                     // close_on_executor() deferred the flush to us; return the
-                    // part sendmmsg did not take and flush the rest. This is
-                    // the last chance for the CONNECTION_CLOSE datagrams.
+                    // part send did not take and flush the rest. This is the
+                    // last chance for the CONNECTION_CLOSE datagrams.
                     for (std::size_t i = inflight.size(); i > sent; --i) {
                         self->m_send_queue_bytes += inflight[i - 1].data.size();
                         self->m_send_queue.push_front(std::move(inflight[i - 1]));
@@ -928,12 +902,11 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
                 }
                 if (ec) {
                     // A send error is not fatal: QUIC retransmits and ngtcp2
-                    // owns the deadline. Drop the batch (like a non-EAGAIN
-                    // errno on the old path) and keep draining.
+                    // owns the deadline. Drop the batch and keep draining.
                     continue;
                 }
-                // sendmmsg may have accepted only a prefix; return the rest to
-                // the front, order preserved, and retry.
+                // The platform may have accepted only a prefix; return the
+                // rest to the front, order preserved, and retry.
                 for (std::size_t i = inflight.size(); i > sent; --i) {
                     self->m_send_queue_bytes += inflight[i - 1].data.size();
                     self->m_send_queue.push_front(std::move(inflight[i - 1]));
@@ -967,7 +940,8 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
     capy::async_event m_send_wake;
     std::stop_source m_stop;
     // True while send_loop is parked inside QuicUdp::send(). close() must not
-    // touch the queue then: the iovecs handed to the kernel point into it.
+    // touch the queue then: the platform views handed to the kernel point into
+    // it.
     bool m_send_inflight{false};
     bool m_started{false};
     bool m_closed{false};

@@ -41,6 +41,7 @@
 #include "simple_http/core/logging.h"
 #include "simple_http/core/span.h"
 #include "simple_http/core/types.h"
+#include "simple_http/quic/datagram.h"
 #include "simple_http/quic/endpoint_type.h"
 #include "simple_http/quic/ngtcp2_config.h"
 #include "simple_http/quic/ngtcp2_crypto.h"
@@ -64,93 +65,7 @@
 #include <utility>
 #include <vector>
 
-#include <netinet/in.h>
-
-#if defined(__linux__)
-// The GSO knobs (SOL_UDP, UDP_SEGMENT) have to be visible before the
-// `kPacketsPerFlush` probe below evaluates. The corosio data plane
-// (quic/udp.h) already includes the kernel header, and the libc <netinet/udp.h>
-// must not be mixed with it: both declare `struct udphdr`, and the redefinition
-// is a compile error. Include the same header here so raw_send_datagram keeps
-// UDP_SEGMENT when it is used on its own (the old client sink and the
-// synchronous shutdown flush).
-#include <linux/udp.h>  // SOL_UDP, UDP_SEGMENT
-#include <sys/socket.h> // sendmsg, cmsghdr, CMSG_LEN
-#include <sys/uio.h>    // iovec
-#endif
-
 namespace simple_http::quic {
-
-// One datagram in flight, and where it goes.
-//
-// When `gso_size` is nonzero, `data` is a GSO segment: several QUIC packets
-// written back to back, which the kernel splits into separate datagrams on the
-// wire (UDP_SEGMENT). The connection allocates the buffer; from here on the
-// endpoint owns it, and it is *moved* into the send queue, never copied.
-struct SendItem {
-    std::vector<std::uint8_t> data;
-    Endpoint to;
-    std::uint16_t gso_size{0};
-};
-
-// Hand one datagram to the kernel. With `gso_size` set, `data` is a GSO
-// segment — several QUIC packets the kernel splits into separate datagrams
-// (UDP_SEGMENT) — so a whole send burst costs one syscall instead of one per
-// packet. Shared by the server endpoint (which queues sends) and the HTTP/3
-// client (which sends inline from its sink).
-inline int raw_send_datagram(int fd, const SendItem &item) {
-    if (item.to.size() > sizeof(sockaddr_storage)) {
-        errno = EINVAL;
-        return -1;
-    }
-    sockaddr_storage ss{};
-    std::memcpy(&ss, item.to.data(), item.to.size());
-#if defined(__linux__) && defined(UDP_SEGMENT)
-    iovec iov{const_cast<std::uint8_t *>(item.data.data()), item.data.size()};
-    msghdr mh{};
-    mh.msg_name = &ss;
-    mh.msg_namelen = static_cast<socklen_t>(item.to.size());
-    mh.msg_iov = &iov;
-    mh.msg_iovlen = 1;
-    // The UDP_SEGMENT control message, as a POD with the same layout as
-    // `struct cmsghdr` (len/level/type) plus the segment size. It cannot embed
-    // a real cmsghdr — glibc ends that with a flexible array member, so it can
-    // never be the first member of a wrapper.
-    //
-    // Declared at function scope, not inside the `if`: msg_control points at it
-    // and sendmsg below reads it after the `if` ends, so its lifetime must
-    // cover the call. Scoping it inside the `if` was a genuine use-after-scope
-    // — ASan flagged it outright, and at -O2 it read stale stack bytes
-    // (EINVAL) because the compiler is free to reuse the dead slot. The `asm`
-    // barrier is belt-and-braces against the same class of -O2 store elision
-    // (GCC 16 trunk) and costs nothing.
-    struct cmsg_gso {
-        std::size_t cmsg_len; // cmsghdr: 8-byte len, 4-byte level, 4-byte type
-        int cmsg_level;
-        int cmsg_type;
-        std::uint16_t seg; // the GSO segment size
-    } c{};
-    if (item.gso_size > 0) {
-        c.cmsg_len = CMSG_LEN(sizeof(std::uint16_t));
-        c.cmsg_level = IPPROTO_UDP;
-        c.cmsg_type = UDP_SEGMENT;
-        c.seg = item.gso_size;
-        static_assert(sizeof(c) >= sizeof(cmsghdr) + sizeof(std::uint16_t));
-        mh.msg_control = &c;
-        mh.msg_controllen = sizeof(c);
-    }
-    asm volatile("" : : "r"(&c) : "memory");
-    return static_cast<int>(::sendmsg(fd, &mh, 0));
-#else
-    (void)item.gso_size;
-    return static_cast<int>(
-        ::sendto(fd, item.data.data(), item.data.size(), 0, reinterpret_cast<const sockaddr *>(&ss), item.to.size()));
-#endif
-}
-
-// The connection hands finished datagrams to the endpoint, which owns the
-// socket.
-using DatagramSink = std::function<void(SendItem &&)>;
 
 // What the endpoint learned from the client's first Initial, before a
 // connection existed to hold it.
@@ -341,31 +256,12 @@ constexpr std::size_t max_datagram_size(std::uint64_t configured) noexcept {
     return static_cast<std::size_t>(capped);
 }
 
-// The receive batch. recvmmsg gathers up to this many datagrams per syscall,
-// which is what keeps the receive side from being one event-loop wake-up per
-// packet; the scratch it reads into is `kRecvBatch * max_datagram_size(...)`
-// bytes per endpoint/connection. Shared by the server endpoint and the HTTP/3
-// client.
-#if defined(__linux__)
-inline constexpr std::size_t kRecvBatch = 64;
-#endif
-
-// How many packets the send loop packs into one UDP datagram. Each packet in a
-// batch is padded to the path MTU (see the PADDING flag in `write_pkt`), which
-// is what makes ngtcp2's packet aggregation engage — `write_aggregate_pkt2`
-// only batches when the first packet is full. Both the server endpoint and the
-// HTTP/3 client send the batch with UDP_SEGMENT, so every packet still lands as
-// its own datagram on the wire, for the price of one syscall instead of one per
-// packet.
-//
-// On platforms without GSO (non-Linux), batching is off: one packet per
-// datagram, exactly what the stack has always done — the aggregation above
-// exists only because GSO can deliver it.
-#if defined(__linux__) && defined(UDP_SEGMENT)
-inline constexpr std::size_t kPacketsPerFlush = 8;
-#else
-inline constexpr std::size_t kPacketsPerFlush = 1;
-#endif
+// Preferred number of packets packed into one send item when the platform
+// supports segmentation. The platform reports the hard ceiling (64 on Linux,
+// 512 for Windows USO, 32 for Apple's sendmsg_x); 8 keeps padding/bursts
+// moderate and matches the measured Linux tuning. Connections without
+// segmentation use 1.
+inline constexpr std::size_t kPreferredPacketsPerFlush = 8;
 
 // What `ngtcp2_conn_get_expiry2` returns when the connection has no timer
 // armed.
@@ -477,10 +373,11 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
 
     QuicConnection(corosio::io_context &context, SSL_CTX *ssl_ctx, QuicConnectionConfig config, QuicBootstrap bootstrap,
                    std::vector<std::uint32_t> versions, Endpoint local, Endpoint remote,
-                   span<const std::uint8_t> reset_secret, DatagramSink sink)
+                   span<const std::uint8_t> reset_secret, DatagramSink sink, std::size_t max_gso_segments = 1)
         : m_context(context), m_timer(context), m_config(config), m_bootstrap(std::move(bootstrap)),
           m_versions(std::move(versions)), m_local(std::move(local)), m_remote(std::move(remote)),
           m_sink(std::move(sink)), m_crypto(this) {
+        m_packets_per_flush = std::clamp<std::size_t>(max_gso_segments, 1, kPreferredPacketsPerFlush);
         m_reset_secret_len = std::min(reset_secret.size(), m_reset_secret.size());
         std::copy_n(reset_secret.begin(), m_reset_secret_len, m_reset_secret.begin());
         ngtcp2_ccerr_default(&m_last_error);
@@ -496,9 +393,11 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
     // endpoint reset secret and no CID routing table — a client has one socket
     // and one peer, so every datagram on it belongs to this connection.
     QuicConnection(corosio::io_context &context, SSL_CTX *ssl_ctx, QuicConnectionConfig config,
-                   QuicClientOptions client, Endpoint local, Endpoint remote, DatagramSink sink)
+                   QuicClientOptions client, Endpoint local, Endpoint remote, DatagramSink sink,
+                   std::size_t max_gso_segments = 1)
         : m_context(context), m_timer(context), m_config(config), m_client_options(std::move(client)),
           m_local(std::move(local)), m_remote(std::move(remote)), m_sink(std::move(sink)), m_crypto(this) {
+        m_packets_per_flush = std::clamp<std::size_t>(max_gso_segments, 1, kPreferredPacketsPerFlush);
         ngtcp2_ccerr_default(&m_last_error);
         m_client = true;
         // Matches the ngtcp2 ossl reference order: QuicCrypto::init calls
@@ -853,9 +752,11 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
     QuicClientOptions m_client_options;
     std::vector<std::uint32_t> m_versions;
     // Which side of the handshake this connection is. It decides how ngtcp2 is
-    // asked to build the connection, which callbacks are installed, and whether
-    // the send path may aggregate packets (the client's sink does not do GSO).
+    // asked to build the connection and which callbacks are installed.
     bool m_client{false};
+    // How many QUIC packets one send item may aggregate; derived from the UDP
+    // platform's max_gso_segments and clamped to kPreferredPacketsPerFlush.
+    std::size_t m_packets_per_flush{1};
     // Convert the path address ngtcp2 selected back into an Endpoint. The
     // storage is already a sockaddr, so this is a bounded copy plus the
     // native length.
@@ -1538,7 +1439,7 @@ inline ngtcp2_ssize QuicConnection::write_pkt(ngtcp2_path *path, ngtcp2_pkt_info
         std::uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE;
         if (fin != 0)
             flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
-        if constexpr (kPacketsPerFlush > 1) {
+        if (m_packets_per_flush > 1) {
             // Pad 1-RTT ack-eliciting packets to the path MTU: ngtcp2 only
             // aggregates (`write_aggregate_pkt2`) when the first packet in the
             // buffer is full-size, and padding is how a small response becomes
@@ -1546,10 +1447,9 @@ inline ngtcp2_ssize QuicConnection::write_pkt(ngtcp2_path *path, ngtcp2_pkt_info
             // anti-amplification limit is untouched; ACK-only packets are not
             // ack-eliciting and are likewise left alone.
             //
-            // Both roles aggregate; the HTTP/3 client's sink now emits the
-            // batch with UDP_SEGMENT just like the server endpoint. The extra
-            // padding is the price of one syscall per burst instead of one per
-            // packet.
+            // Both roles aggregate when the UDP platform reports segmentation
+            // support. The extra padding is the price of one syscall per burst
+            // instead of one per packet.
             flags |= NGTCP2_WRITE_STREAM_FLAG_PADDING;
         }
 
@@ -1601,14 +1501,14 @@ inline bool QuicConnection::flush_writes() {
         return false;
 
     for (;;) {
-        // The aggregate buffer: up to kPacketsPerFlush full datagrams, one GSO
+        // The aggregate buffer: up to m_packets_per_flush full datagrams, one
         // segment when there is that much to say. Both roles reuse a
         // per-connection scratch and copy the bytes ngtcp2 produced into the
         // SendItem: most loop iterations have nothing to write, so allocating
         // (and zero-initialising) `needed` bytes before ngtcp2 says whether a
         // packet is pending would charge every wake-up for nothing. It would
         // also leave every queued packet holding a `needed`-sized capacity.
-        const std::size_t packets_per_flush = kPacketsPerFlush;
+        const std::size_t packets_per_flush = m_packets_per_flush;
         // ngtcp2 is told to use `max_udp_payload_size` as both the MTU and the
         // shaping ceiling (see make_ngtcp2_params). Allocating kMaxDatagram
         // per segment would let it write past the buffer whenever the
@@ -1650,7 +1550,11 @@ inline bool QuicConnection::flush_writes() {
         item.to = endpoint_from_addr(ps.path.remote);
         if (item.to.port() == 0)
             item.to = m_remote;
-        item.gso_size = static_cast<std::uint16_t>(gso_size);
+        if (packets_per_flush > 1 && gso_size > 0 && static_cast<std::size_t>(n) > gso_size) {
+            item.segment_size = static_cast<std::uint16_t>(gso_size);
+        } else {
+            item.segment_size = 0;
+        }
         // Copy exactly what ngtcp2 produced: the next loop iteration reuses the
         // scratch, and the queued item must not keep the full aggregate
         // capacity alive.

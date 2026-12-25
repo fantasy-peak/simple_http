@@ -76,40 +76,20 @@ struct ClientIo {
     std::shared_ptr<quic::QuicConnection> connection;
 };
 
-constexpr std::size_t kClientRecvBatch = 8;
-
 // Pull datagrams from the client socket and hand them to the connection. Runs
 // until the socket wait is cancelled (io_context teardown) or errors.
 http::capy::task<> client_receive(std::shared_ptr<ClientIo> io) {
-    const std::size_t datagram_size = quic::max_datagram_size(quic::QuicConnectionConfig{}.max_udp_payload_size);
-    std::vector<std::uint8_t> scratch(kClientRecvBatch * datagram_size);
-    std::array<quic::Endpoint, kClientRecvBatch> from{};
-    std::array<iovec, kClientRecvBatch> iov{};
-    std::array<mmsghdr, kClientRecvBatch> messages{};
-
-    for (std::size_t i = 0; i < kClientRecvBatch; ++i) {
-        iov[i].iov_base = scratch.data() + (i * datagram_size);
-        iov[i].iov_len = datagram_size;
-        messages[i].msg_hdr.msg_iov = &iov[i];
-        messages[i].msg_hdr.msg_iovlen = 1;
-        messages[i].msg_hdr.msg_name = from[i].data();
-        messages[i].msg_hdr.msg_namelen = static_cast<socklen_t>(from[i].capacity());
-    }
-
     for (;;) {
-        auto [ec, count] = co_await io->udp.receive(messages.data(), kClientRecvBatch);
+        auto [ec, received] = co_await io->udp.receive();
         if (ec) {
             co_return;
         }
-        for (std::size_t i = 0; i < count; ++i) {
-            if (messages[i].msg_len == 0) {
-                continue;
-            }
-            from[i].resize(messages[i].msg_hdr.msg_namelen);
-            io->connection->on_datagram(http::span<const std::uint8_t>{scratch.data() + (i * datagram_size),
-                                                                       static_cast<std::size_t>(messages[i].msg_len)},
-                                        from[i]);
-            messages[i].msg_hdr.msg_namelen = static_cast<socklen_t>(from[i].capacity());
+        for (const auto &datagram : received) {
+            http::for_each_datagram(datagram, [&](http::span<const std::uint8_t> payload) {
+                if (!payload.empty()) {
+                    io->connection->on_datagram(payload, datagram.from);
+                }
+            });
         }
     }
 }
@@ -189,12 +169,21 @@ bool start_exchange(corosio::io_context &context, Fixture &fixture, ClientTls &c
 
     const quic::Endpoint client_local = quic::Endpoint::from(fixture.io->udp.local_endpoint());
     // The sink sends inline: flush_writes() has already copied the bytes into
-    // the SendItem, so a synchronous sendmsg is enough (what the old h3 client
-    // did).
-    const int client_fd = fixture.io->udp.native_handle();
+    // the SendItem, so a non-blocking socket send is enough for this loopback
+    // transport slice.
     auto connection = std::make_shared<quic::QuicConnection>(
         context, client_tls.native_handle(), quic::QuicConnectionConfig{}, std::move(options), client_local,
-        server_address, [client_fd](quic::SendItem &&item) { (void)quic::raw_send_datagram(client_fd, item); });
+        server_address,
+        [weak_io = std::weak_ptr<ClientIo>(fixture.io)](quic::SendItem &&item) {
+            if (auto io = weak_io.lock()) {
+                http::UdpDatagram view{};
+                view.destination = &item.to;
+                view.data = http::span<const std::uint8_t>{item.data.data(), item.data.size()};
+                view.segment_size = item.segment_size;
+                (void)io->udp.try_send(http::span<const http::UdpDatagram>{&view, 1});
+            }
+        },
+        fixture.io->udp.capabilities().max_gso_segments);
     fixture.io->connection = connection;
     if (connection->init_failed() || !connection->init()) {
         std::fprintf(stderr, "client connection init failed\n");

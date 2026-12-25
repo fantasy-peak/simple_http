@@ -130,7 +130,8 @@ include/
       h1/                           parser.h session.h chunked_line.h
       h2/                           frame.h hpack_decoder.h hpack_encoder.h hpack_huffman.h hpack_static_table.h session.h
       h3/                           engine.h client.h callbacks.h settings.h stream.h
-    quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（宏门控）
+    quic/                           ngtcp2/nghttp3、TLS、UDP 数据面（宏门控；udp.h 为平台门面，
+                                      detail/udp_linux.h / udp_posix.h 为平台后端）
     core/                           协议无关基础设施（types/async_types/cancel/cancel_token/deadline/limits/http_*/url_*/ip/logging/observer.h 等）
     detail/                         跨协议内部 helper（async_queue/deadline/deadline_queue/stream_util/observer_runtime/
                                       linked_stop/stop_cancel/stream_cancel/run_with_cancel）
@@ -977,6 +978,12 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   `used_zero_rtt()`。
 - QUIC 收发缓冲按 `max_udp_payload_size` 定尺寸；缺
   `quic_transport_parameters` 按 RFC 9001 §8.2 关闭。
+- UDP 数据面由 `quic/udp.h`（`QuicUdp` 门面，负责 corosio `udp_socket` 的
+  open/bind/wait、能力探测、EAGAIN 重试与 GSO 失败拆包）和 `quic/detail/udp_*.h`
+  后端组成：Linux 后端用 `sendmmsg` + `UDP_SEGMENT`、`recvmmsg`（可选 `UDP_GRO`）；
+  POSIX 回退逐包 `sendmsg`/`recvmsg`。Connection 依据平台上报的
+  `max_gso_segments` 动态决定聚合包数（上限 `kPreferredPacketsPerFlush = 8`），
+  协议头不得直接包含 OS socket 头或 `__linux__` 分支（`test/lint_headers.py` 检查）。
 - 0-RTT 在 nghttp3 就绪前有 64 KiB 待处理缓冲；已知会误杀 64–256 KiB 的
   合法 0-RTT 上传。
 - 响应中的 `te`（及连接特定字段）由 h3 客户端拒绝；请求 trailer 中的禁止字段由
