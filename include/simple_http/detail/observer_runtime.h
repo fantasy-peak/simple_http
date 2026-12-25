@@ -137,16 +137,26 @@ struct ServerObservationState {
 
 inline capy::task<Error> ObservingResponseSink::send_head(int status, Headers headers,
                                                           std::optional<std::size_t> content_length, bool bodyless) {
+    const bool tracked = m_inner.reports_sent_response();
+    const std::size_t before = tracked ? m_inner.sent_body_bytes() : 0;
     const Error ec = co_await m_inner.send_head(status, std::move(headers), content_length, bodyless);
-    m_state->note_head(status, ec);
+    m_state->note_head(tracked && m_inner.sent_status() != 0 ? m_inner.sent_status() : status, ec);
+    if (tracked) {
+        m_state->note_write(m_inner.sent_body_bytes() - before, ec);
+    }
     co_return ec;
 }
 
 inline capy::task<Error> ObservingResponseSink::send_head(int status, Headers headers,
                                                           std::optional<std::size_t> content_length, bool bodyless,
                                                           const Headers &trailers) {
+    const bool tracked = m_inner.reports_sent_response();
+    const std::size_t before = tracked ? m_inner.sent_body_bytes() : 0;
     const Error ec = co_await m_inner.send_head(status, std::move(headers), content_length, bodyless, trailers);
-    m_state->note_head(status, ec);
+    m_state->note_head(tracked && m_inner.sent_status() != 0 ? m_inner.sent_status() : status, ec);
+    if (tracked) {
+        m_state->note_write(m_inner.sent_body_bytes() - before, ec);
+    }
     co_return ec;
 }
 
@@ -154,29 +164,37 @@ inline capy::task<Error> ObservingResponseSink::send_head_and_body(int status, H
                                                                    std::optional<std::size_t> content_length,
                                                                    bool bodyless, const Headers &trailers,
                                                                    std::string body) {
+    const bool tracked = m_inner.reports_sent_response();
+    const std::size_t before = tracked ? m_inner.sent_body_bytes() : 0;
     const std::size_t body_size = bodyless ? 0 : body.size();
     const Error ec = co_await m_inner.send_head_and_body(status, std::move(headers), content_length, bodyless, trailers,
                                                          std::move(body));
-    m_state->note_head(status, ec);
-    m_state->note_write(body_size, ec);
+    m_state->note_head(tracked && m_inner.sent_status() != 0 ? m_inner.sent_status() : status, ec);
+    m_state->note_write(tracked ? m_inner.sent_body_bytes() - before : body_size, ec);
     co_return ec;
 }
 
 inline capy::task<Error> ObservingResponseSink::write_body(std::string_view data) {
+    const bool tracked = m_inner.reports_sent_response();
+    const std::size_t before = tracked ? m_inner.sent_body_bytes() : 0;
     const Error ec = co_await m_inner.write_body(data);
-    m_state->note_write(data.size(), ec);
+    m_state->note_write(tracked ? m_inner.sent_body_bytes() - before : data.size(), ec);
     co_return ec;
 }
 
 inline capy::task<Error> ObservingResponseSink::finish_body(std::string_view last) {
+    const bool tracked = m_inner.reports_sent_response();
+    const std::size_t before = tracked ? m_inner.sent_body_bytes() : 0;
     const Error ec = co_await m_inner.finish_body(last);
-    m_state->note_write(last.size(), ec);
+    m_state->note_write(tracked ? m_inner.sent_body_bytes() - before : last.size(), ec);
     co_return ec;
 }
 
 inline capy::task<Error> ObservingResponseSink::finish_body(std::string_view last, Headers trailers) {
+    const bool tracked = m_inner.reports_sent_response();
+    const std::size_t before = tracked ? m_inner.sent_body_bytes() : 0;
     const Error ec = co_await m_inner.finish_body(last, std::move(trailers));
-    m_state->note_write(last.size(), ec);
+    m_state->note_write(tracked ? m_inner.sent_body_bytes() - before : last.size(), ec);
     co_return ec;
 }
 

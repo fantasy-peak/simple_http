@@ -346,7 +346,12 @@ inline std::optional<std::size_t> h2_response_content_length(const Headers &head
 }
 
 inline bool h2_response_has_body(Method method, int status) noexcept {
-    return method != Method::Head && method != Method::Connect && status != 204 && status != 304;
+    // RFC 9113 §8.5: only a 2xx response to CONNECT is a tunnel with no HTTP
+    // body; a non-2xx CONNECT response is an ordinary response with a body.
+    if (method == Method::Connect && status / 100 == 2) {
+        return false;
+    }
+    return method != Method::Head && status != 204 && status != 304;
 }
 
 // std::nullopt: the data seen so far is consistent with Content-Length.
@@ -678,6 +683,8 @@ capy::task<Result<H2ReadFrame>> read_h2_frame(Reader &reader, const H2ResponseRe
     co_return Result<H2ReadFrame>{Error{}, H2ReadFrame{frame, std::move(payload)}};
 }
 
+inline Error h2_rst_stream_error(std::string_view payload);
+
 // Handles the frames that drive the response state machine (HEADERS, DATA,
 // RST_STREAM, GOAWAY). Returns the completed response when one of them ends the
 // exchange, or nullopt when the caller should keep reading.
@@ -718,10 +725,14 @@ handle_h2_response_frame(Stream &stream, Reader &reader, H2ResponseReader &respo
     }
     case h2::H2FrameType::RstStream:
         if (frame.stream_id == 1) {
-            co_return std::make_optional(
-                Result<ClientResponse>{make_error_code(std::errc::connection_reset), response.take()});
+            co_return std::make_optional(Result<ClientResponse>{h2_rst_stream_error(payload), response.take()});
         }
         break;
+    case h2::H2FrameType::PushPromise:
+        // This client advertises SETTINGS_ENABLE_PUSH=0; a promised stream is
+        // never valid for it (RFC 9113 §6.5.2 / §8.4).
+        co_return std::make_optional(
+            Result<ClientResponse>{make_error_code(std::errc::protocol_error), response.take()});
     case h2::H2FrameType::Goaway: {
         // RFC 9113 §6.8: a GOAWAY with last-stream-id >= 1 (this exchange's
         // only stream) leaves the stream eligible to complete; only a smaller
@@ -739,7 +750,6 @@ handle_h2_response_frame(Stream &stream, Reader &reader, H2ResponseReader &respo
     }
     case h2::H2FrameType::Priority:
     case h2::H2FrameType::Settings:
-    case h2::H2FrameType::PushPromise:
     case h2::H2FrameType::Ping:
     case h2::H2FrameType::WindowUpdate:
         break;
@@ -796,8 +806,9 @@ capy::task<Result<ClientResponse>> read_h2_stream1(Stream &stream, Reader &reade
             break;
         }
         case h2::H2FrameType::Priority:
-        case h2::H2FrameType::PushPromise:
             break;
+        case h2::H2FrameType::PushPromise:
+            co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
         default:
             break;
         }
@@ -1053,8 +1064,9 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
             break;
         }
         case h2::H2FrameType::Priority:
-        case h2::H2FrameType::PushPromise:
             break;
+        case h2::H2FrameType::PushPromise:
+            co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
         default:
             break;
         }

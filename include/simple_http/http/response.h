@@ -124,6 +124,14 @@ class ResponseSink {
 
     // Non-null when this protocol can switch to a WebSocket or raw tunnel.
     [[nodiscard]] virtual UpgradeCapability *upgrade_capability() noexcept { return nullptr; }
+
+    // Optional actual-wire accounting. Sinks that may rewrite a response before
+    // writing (for example HTTP/1 pre-drain replacing a response with 413)
+    // override this so observers record the bytes and status that really went
+    // out; the default lets decorators keep using the call arguments.
+    [[nodiscard]] virtual bool reports_sent_response() const noexcept { return false; }
+    [[nodiscard]] virtual int sent_status() const noexcept { return 0; }
+    [[nodiscard]] virtual std::size_t sent_body_bytes() const noexcept { return 0; }
 };
 
 // Base for a sink that decorates another sink: every method forwards. A
@@ -171,6 +179,9 @@ class ForwardingSink : public ResponseSink {
     [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_inner.upgrade_capability(); }
     Error set_read_deadline(Deadline deadline) override { return m_inner.set_read_deadline(deadline); }
     Error set_write_deadline(Deadline deadline) override { return m_inner.set_write_deadline(deadline); }
+    [[nodiscard]] bool reports_sent_response() const noexcept override { return m_inner.reports_sent_response(); }
+    [[nodiscard]] int sent_status() const noexcept override { return m_inner.sent_status(); }
+    [[nodiscard]] std::size_t sent_body_bytes() const noexcept override { return m_inner.sent_body_bytes(); }
 
   protected:
     ResponseSink &m_inner;

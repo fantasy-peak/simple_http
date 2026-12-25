@@ -40,6 +40,8 @@ struct WebSocketReverseProxyTarget {
     std::function<std::string(const Request &)> rewrite_target;
     std::chrono::milliseconds connect_timeout{10000};
     std::chrono::milliseconds tls_handshake_timeout{10000};
+    // Maximum response-header bytes accepted from the backend (0 disables).
+    std::size_t max_response_header_bytes{64 * 1024};
     // Absolute budget for the TLS handshake, upgrade request write, response
     // head and the refusal body read after TCP connect (<= 0 disables it).
     std::chrono::milliseconds handshake_timeout{10000};

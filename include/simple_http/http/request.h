@@ -123,6 +123,11 @@ class Request {
     [[nodiscard]] std::string_view peer_address() const noexcept { return m_peer; }
     [[nodiscard]] bool keep_alive() const noexcept { return m_keep_alive; }
     [[nodiscard]] bool secure() const noexcept { return m_secure; }
+    // True when the engine already knows the request has no body (for example
+    // h2/h3 END_STREAM arrived on HEADERS with no DATA). Lets the reverse proxy
+    // choose bodyless framing instead of inventing chunked.
+    [[nodiscard]] bool body_known_empty() const noexcept { return m_body_known_empty; }
+    void set_body_known_empty(bool known) noexcept { m_body_known_empty = known; }
     [[nodiscard]] corosio::io_context *io_context() const noexcept { return m_context; }
     [[nodiscard]] bool used_zero_rtt() const noexcept { return m_used_zero_rtt; }
     void set_used_zero_rtt(bool value) noexcept { m_used_zero_rtt = value; }
@@ -351,6 +356,7 @@ class Request {
     const AppStateRegistry *m_app_state = nullptr;
     bool m_used_zero_rtt = false;
     bool m_websocket = false;
+    bool m_body_known_empty = false;
     std::string_view m_matched_route;
     std::shared_ptr<void> m_user_context;
     std::shared_ptr<ServerObserver> m_server_observer_override;

@@ -1244,7 +1244,7 @@ class Router {
                 ::close(dir);
                 return -1;
             }
-            const int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (last ? 0 : O_DIRECTORY);
+            const int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (last ? O_NONBLOCK : O_DIRECTORY);
             const int next = ::openat(dir, part.c_str(), flags);
             ::close(dir);
             dir = next;
@@ -1252,6 +1252,11 @@ class Router {
                 return -1;
             }
             if (last) {
+                struct stat info{};
+                if (::fstat(dir, &info) != 0 || !S_ISREG(info.st_mode)) {
+                    ::close(dir);
+                    return -1;
+                }
                 return dir;
             }
             rel.remove_prefix(slash + 1);

@@ -502,13 +502,13 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             ControlFrame frame = std::move(m_control_frames.front());
             m_control_frames.pop_front();
             Error lock_ec;
-            bool written = false;
+            Error write_ec;
             {
                 auto [ec, guard] = co_await m_write.scoped_lock();
                 lock_ec = ec;
                 if (!ec) {
-                    written = co_await write_frame_progress(*m_stream, frame.type, frame.flags, frame.id, frame.payload,
-                                                            m_config.write_byte_timeout);
+                    write_ec = co_await write_frame_progress_error(*m_stream, frame.type, frame.flags, frame.id,
+                                                                   frame.payload, m_config.write_byte_timeout);
                 }
             }
             if (lock_ec) {
@@ -517,8 +517,8 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                 }
                 continue;
             }
-            if (!written) {
-                close(make_error_code(std::errc::broken_pipe));
+            if (write_ec) {
+                close(write_ec);
                 co_return;
             }
         }
@@ -527,20 +527,21 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
 
     capy::task<void> write_preface(std::shared_ptr<H2ClientSession> self) {
         Error lock_ec;
-        bool ok = false;
+        Error write_ec;
         {
             auto [ec, guard] = co_await m_write.scoped_lock();
             lock_ec = ec;
             if (!ec) {
-                ok = co_await write_all_progress(*m_stream, h2::kH2ClientPreface, m_config.write_byte_timeout);
-                if (ok) {
-                    ok = co_await write_frame_progress(*m_stream, h2::H2FrameType::Settings, 0, 0, h2_client_settings(),
-                                                       m_config.write_byte_timeout);
+                write_ec =
+                    co_await write_all_progress_error(*m_stream, h2::kH2ClientPreface, m_config.write_byte_timeout);
+                if (!write_ec) {
+                    write_ec = co_await write_frame_progress_error(*m_stream, h2::H2FrameType::Settings, 0, 0,
+                                                                   h2_client_settings(), m_config.write_byte_timeout);
                 }
             }
         }
-        if (lock_ec || !ok) {
-            m_start_error = lock_ec ? lock_ec : make_error_code(std::errc::broken_pipe);
+        if (lock_ec || write_ec) {
+            m_start_error = lock_ec ? lock_ec : write_ec;
             m_closed = true;
             // The read loop may already be parked on the socket; stop it too.
             m_stop.request_stop();
@@ -1268,6 +1269,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                                         std::string_view payload, Deadline absolute, const StreamState *state) {
         Error lock_ec;
         Error abort_ec;
+        Error write_ec;
         bool written = false;
         bool timed_out = false;
         bool started = false;
@@ -1286,9 +1288,10 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                     std::stop_source write_stop;
                     std::stop_callback on_close(m_stop.get_token(),
                                                 [&write_stop]() noexcept { write_stop.request_stop(); });
-                    written = co_await write_frame_progress(*m_stream, type, flags, id, payload,
-                                                            m_config.write_byte_timeout, absolute, &write_stop);
-                    if (!written && expired(absolute)) {
+                    write_ec = co_await write_frame_progress_error(*m_stream, type, flags, id, payload,
+                                                                   m_config.write_byte_timeout, absolute, &write_stop);
+                    written = !write_ec;
+                    if (write_ec == std::errc::timed_out || (!written && expired(absolute))) {
                         timed_out = true;
                     }
                 }
@@ -1315,8 +1318,9 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             co_return make_error_code(std::errc::timed_out);
         }
         if (!written) {
-            close(make_error_code(std::errc::broken_pipe));
-            co_return make_error_code(std::errc::broken_pipe);
+            const Error final_ec = write_ec ? write_ec : make_error_code(std::errc::broken_pipe);
+            close(final_ec);
+            co_return final_ec;
         }
         co_return Error{};
     }
@@ -1400,6 +1404,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                                              Deadline absolute, const StreamState *state) {
         Error lock_ec;
         Error abort_ec;
+        Error write_ec;
         bool written = false;
         bool timed_out = false;
         bool started = false;
@@ -1418,9 +1423,10 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                     std::stop_source write_stop;
                     std::stop_callback on_close(m_stop.get_token(),
                                                 [&write_stop]() noexcept { write_stop.request_stop(); });
-                    written = co_await write_header_block_progress(*m_stream, block, id, end_stream,
-                                                                   m_config.write_byte_timeout, absolute, &write_stop);
-                    if (!written && expired(absolute)) {
+                    write_ec = co_await write_header_block_progress_error(
+                        *m_stream, block, id, end_stream, m_config.write_byte_timeout, absolute, &write_stop);
+                    written = !write_ec;
+                    if (write_ec == std::errc::timed_out || (!written && expired(absolute))) {
                         timed_out = true;
                     }
                 }
@@ -1445,8 +1451,9 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             co_return make_error_code(std::errc::timed_out);
         }
         if (!written) {
-            close(make_error_code(std::errc::broken_pipe));
-            co_return make_error_code(std::errc::broken_pipe);
+            const Error final_ec = write_ec ? write_ec : make_error_code(std::errc::broken_pipe);
+            close(final_ec);
+            co_return final_ec;
         }
         co_return Error{};
     }
@@ -1500,20 +1507,20 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         if (!authority.has_value()) {
             co_return Result<std::shared_ptr<StreamState>>{make_error_code(std::errc::invalid_argument), {}};
         }
+        if (!connect_protocol.empty() && !is_http_token(connect_protocol)) {
+            co_return Result<std::shared_ptr<StreamState>>{make_error_code(std::errc::invalid_argument), {}};
+        }
         std::string block;
         h2::hpack_append_literal(block, ":method",
                                  method_token.empty() ? std::string{to_string(method)} : std::string{method_token});
         h2::hpack_append_literal(block, ":path", path_query);
         h2::hpack_append_literal(block, ":scheme", m_scheme);
         h2::hpack_append_literal(block, ":authority", *authority);
+        if (!connect_protocol.empty()) {
+            h2::hpack_append_literal(block, ":protocol", connect_protocol);
+        }
         if (content_length.has_value()) {
             h2::hpack_append_literal(block, field::content_length, std::to_string(*content_length));
-        }
-        if (!connect_protocol.empty()) {
-            if (!is_http_token(connect_protocol)) {
-                co_return Result<std::shared_ptr<StreamState>>{make_error_code(std::errc::invalid_argument), {}};
-            }
-            h2::hpack_append_literal(block, ":protocol", connect_protocol);
         }
         if (te_trailers) {
             h2::hpack_append_literal(block, field::te, "trailers");
@@ -1761,12 +1768,15 @@ class H2SessionStreamTransport final : public StreamingTransport,
                 : (m_options.request_timeout.count() > 0 ? deadline_after(m_options.request_timeout) : Deadline{});
         auto [ec, state] = co_await m_session->open_stream_exchange(
             m_method, std::move(m_path_query), m_options.headers, m_request_deadline, m_end_stream, m_observation,
-            m_options.method_token, m_options.request_content_length, m_options.connect_protocol, m_options.te_trailers,
-            m_on_informational);
+            m_options.method_token, m_options.request_has_body ? m_options.request_content_length : std::nullopt,
+            m_options.connect_protocol, m_options.te_trailers, m_on_informational);
         if (ec) {
             co_return ec;
         }
         m_state = std::move(state);
+        if (m_options.request_has_body && m_options.request_content_length.has_value()) {
+            m_request_content_length = m_options.request_content_length;
+        }
         if (m_on_informational) {
             m_state->on_informational = m_on_informational;
         }
@@ -1825,6 +1835,10 @@ class H2SessionStreamTransport final : public StreamingTransport,
         }
         if (m_error) {
             co_return m_error;
+        }
+        if (m_request_content_length.has_value() && (m_request_written > *m_request_content_length ||
+                                                     data.size() > *m_request_content_length - m_request_written)) {
+            co_return make_error_code(std::errc::invalid_argument);
         }
         std::size_t offset = 0;
         while (offset < data.size()) {
@@ -1899,6 +1913,7 @@ class H2SessionStreamTransport final : public StreamingTransport,
                 co_return post;
             }
             offset += chunk;
+            m_request_written += chunk;
         }
         co_return Error{};
     }
@@ -1924,6 +1939,18 @@ class H2SessionStreamTransport final : public StreamingTransport,
         if (expired(m_request_deadline)) {
             const auto err = make_error_code(std::errc::timed_out);
             fail_state(err);
+            note_request_write(err);
+            maybe_release();
+            co_return err;
+        }
+        if (m_request_content_length.has_value() && m_request_written != *m_request_content_length) {
+            const auto err = make_error_code(std::errc::message_size);
+            if (m_state->headers_sent && !m_state->reset_queued && !m_state->error) {
+                m_session->queue_stream_reset(*m_state, H2ClientSession::kRstCancel);
+            }
+            m_session->finish_state(*m_state, err);
+            m_error = err;
+            m_deadline_stop.request_stop();
             note_request_write(err);
             maybe_release();
             co_return err;
@@ -1971,6 +1998,18 @@ class H2SessionStreamTransport final : public StreamingTransport,
         if (m_state->error) {
             maybe_release();
             co_return m_state->error;
+        }
+        if (m_request_content_length.has_value() && m_request_written != *m_request_content_length) {
+            const auto err = make_error_code(std::errc::message_size);
+            if (m_state->headers_sent && !m_state->reset_queued && !m_state->error) {
+                m_session->queue_stream_reset(*m_state, H2ClientSession::kRstCancel);
+            }
+            m_session->finish_state(*m_state, err);
+            m_error = err;
+            m_deadline_stop.request_stop();
+            note_request_write(err);
+            maybe_release();
+            co_return err;
         }
         std::string block;
         for (const auto &field : fields.fields()) {
@@ -2203,6 +2242,8 @@ class H2SessionStreamTransport final : public StreamingTransport,
     bool m_end_stream = false;
     bool m_request_ended = false;
     bool m_request_noted = false;
+    std::optional<std::size_t> m_request_content_length;
+    std::size_t m_request_written = 0;
     std::shared_ptr<ClientObservation> m_observation;
     bool m_closed = false;
     Error m_error{};

@@ -284,9 +284,11 @@ class CompressingSink final : public ResponseSink {
                         co_return make_error_code(std::errc::io_error);
                     }
                     if (!out.empty()) {
-                        co_return co_await m_inner.write_body(out);
+                        if (auto ec = co_await m_inner.write_body(out)) {
+                            co_return ec;
+                        }
                     }
-                    co_return Error{};
+                    co_return co_await m_inner.flush();
                 }
             }
             m_mode = Mode::Passthrough;
@@ -315,9 +317,11 @@ class CompressingSink final : public ResponseSink {
                 co_return make_error_code(std::errc::io_error);
             }
             if (!out.empty()) {
-                co_return co_await m_inner.write_body(out);
+                if (auto ec = co_await m_inner.write_body(out)) {
+                    co_return ec;
+                }
             }
-            co_return Error{};
+            co_return co_await m_inner.flush();
         }
         co_return co_await m_inner.flush();
     }

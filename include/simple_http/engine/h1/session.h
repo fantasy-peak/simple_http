@@ -422,8 +422,12 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
         if (bodyless || body.empty()) {
             co_return co_await write_all(out);
         }
-        co_return co_await write_all(capy::const_buffer(out.data(), out.size()),
-                                     capy::const_buffer(body.data(), body.size()));
+        const Error ec = co_await write_all(capy::const_buffer(out.data(), out.size()),
+                                            capy::const_buffer(body.data(), body.size()));
+        if (!ec && !bodyless) {
+            m_actual_body_bytes += body.size();
+        }
+        co_return ec;
     }
 
   private:
@@ -465,8 +469,12 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
         if (m_head_request) {
             co_return co_await write_all(out);
         }
-        co_return co_await write_all(capy::const_buffer(out.data(), out.size()),
-                                     capy::const_buffer(body.data(), body.size()));
+        const Error ec = co_await write_all(capy::const_buffer(out.data(), out.size()),
+                                            capy::const_buffer(body.data(), body.size()));
+        if (!ec) {
+            m_actual_body_bytes += body.size();
+        }
+        co_return ec;
     }
 
     // Builds the response head. Kept separate so the one-shot path can append
@@ -477,6 +485,8 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
         m_chunked = false;
         m_declared_length.reset();
         m_body_written = 0;
+        m_actual_status = status_code;
+        m_actual_body_bytes = 0;
         // Decide reuse before the head goes out: an unread fixed body at or over
         // the drain limit is not drained (Go's maxPostHandlerReadBytes), so the
         // connection must already say close.
@@ -592,7 +602,11 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
                 }
                 m_body_written += data.size();
             }
-            co_return co_await write_all(data);
+            const Error ec = co_await write_all(data);
+            if (!ec) {
+                m_actual_body_bytes += data.size();
+            }
+            co_return ec;
         }
         if (data.empty()) {
             co_return Error{};
@@ -602,7 +616,11 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
         append_chunk_size(frame, data.size());
         frame.append(data);
         frame.append("\r\n");
-        co_return co_await write_all(frame);
+        const Error ec = co_await write_all(frame);
+        if (!ec) {
+            m_actual_body_bytes += data.size();
+        }
+        co_return ec;
     }
 
     capy::task<Error> finish_body(std::string_view last, Headers trailers) override {
@@ -685,6 +703,9 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
         out += "\r\n";
         co_return co_await write_all(out);
     }
+    [[nodiscard]] bool reports_sent_response() const noexcept override { return true; }
+    [[nodiscard]] int sent_status() const noexcept override { return m_actual_status.value_or(0); }
+    [[nodiscard]] std::size_t sent_body_bytes() const noexcept override { return m_actual_body_bytes; }
     void set_upgrade_capability(UpgradeCapability *capability) noexcept { m_upgrade = capability; }
     [[nodiscard]] UpgradeCapability *upgrade_capability() noexcept override { return m_upgrade; }
 
@@ -836,7 +857,7 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
             if (!ec) {
                 co_return std::tuple<Error, std::size_t>{ec, written};
             }
-            if (expired(m_deadlines->write) || expired(parked_deadline) || timer->write_aborted(generation)) {
+            if (expired(m_deadlines->write) || timer->write_aborted(generation)) {
                 co_return std::tuple<Error, std::size_t>{make_error_code(std::errc::timed_out), 0};
             }
             if (ec == std::errc::operation_canceled && timer->write_generation() != generation) {
@@ -875,6 +896,8 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
     bool m_pre_drained = false;
     std::optional<std::size_t> m_declared_length;
     std::size_t m_body_written = 0;
+    std::optional<int> m_actual_status;
+    std::size_t m_actual_body_bytes = 0;
     UpgradeCapability *m_upgrade = nullptr;
     std::string *m_head_buffer = nullptr;
     Request *m_request = nullptr;

@@ -177,6 +177,9 @@ inline Middleware csrf(CsrfConfig config = {}) {
             }
             if (normalized.has_value()) {
                 for (const auto &prefix : config.exempt_paths) {
+                    if (prefix.empty()) {
+                        continue;
+                    }
                     std::string_view boundary{prefix};
                     while (boundary.size() > 1 && boundary.back() == '/') {
                         boundary.remove_suffix(1);

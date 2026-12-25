@@ -58,7 +58,10 @@ template <typename T> capy::task<Error> async_write_json(Response &response, con
     if (!json) {
         co_return make_error_code(std::errc::invalid_argument);
     }
-    response.status(status_code).content_type(mime::app_json);
+    response.status(status_code);
+    if (!response.headers().contains(field::content_type)) {
+        response.content_type(mime::app_json);
+    }
     co_return co_await response.send(std::move(*json));
 }
 

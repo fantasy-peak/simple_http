@@ -382,8 +382,8 @@ class SseStream {
     using BodyChunk = detail::H1BodyReader::Chunk;
 
     void cancel_with_reason(CancelReason reason) noexcept {
-        if (m_done && m_error == make_error_code(std::errc::operation_canceled)) {
-            return;
+        if (m_done) {
+            return; // already ended (clean EOF or an earlier failure/cancel)
         }
         m_cancel_reason = reason == CancelReason::None ? CancelReason::CallerCanceled : reason;
         m_error = make_error_code(std::errc::operation_canceled);

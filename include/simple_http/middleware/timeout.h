@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <stop_token>
@@ -88,11 +89,19 @@ inline Middleware timeout(std::chrono::milliseconds budget) {
             auto run_chain = [&]() -> capy::task<capy::results<>> {
                 co_return co_await capy::run(linked.get_token())(detail::chain_result(std::move(next)));
             };
-            (void)co_await run_chain();
+            std::exception_ptr failure;
+            try {
+                (void)co_await run_chain();
+            } catch (...) {
+                failure = std::current_exception();
+            }
             timer_state->finished = true;
             timer_stop.request_stop();
             auto wait_timer = [timer_done]() -> capy::task<> { (void)co_await timer_done->wait(); };
             co_await capy::run(std::stop_token{})(wait_timer());
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
             timed_out = timer_state->fired;
         }
         if (!timed_out) {

@@ -374,7 +374,7 @@ TEST_CASE("batch2: h2 stream control writes honor write_byte_timeout", "[review]
 
         CHECK(finished);
         CHECK(done);
-        CHECK(result == std::errc::broken_pipe);
+        CHECK(result == std::errc::timed_out);
     }
 
     SECTION("WINDOW_UPDATE on consume") {
@@ -426,6 +426,6 @@ TEST_CASE("batch2: h2 stream control writes honor write_byte_timeout", "[review]
 
         CHECK(finished);
         CHECK(done);
-        CHECK(result == std::errc::broken_pipe);
+        CHECK(result == std::errc::timed_out);
     }
 }

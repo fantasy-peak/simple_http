@@ -333,14 +333,14 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
             nva.push_back(make_nv(name, value));
         }
 
-        stream.trailers_pending = true;
-        stream.out_eof = true;
-        arm_ack_progress_timer(stream_id, stream);
         if (nghttp3_conn_submit_trailers(m_h3, stream_id, nva.data(), nva.size()) != 0) {
             SIMPLE_HTTP_ERROR_LOG("h3: submit_trailers failed (stream={})", stream_id);
             reset_stream(stream_id, kH3InternalError);
             co_return make_error_code(std::errc::io_error);
         }
+        stream.trailers_pending = true;
+        stream.out_eof = true;
+        arm_ack_progress_timer(stream_id, stream);
         stream.end_stream_sent = true;
         (void)nghttp3_conn_resume_stream(m_h3, stream_id);
         m_conn->flush();
@@ -1614,6 +1614,7 @@ inline capy::task<> H3Engine::run_handler(std::shared_ptr<H3Engine> self, std::i
     // therefore report false; true always means "delivered early" and is the
     // conservative signal. See AGENTS.md §10.
     request.set_used_zero_rtt(stream->used_zero_rtt);
+    request.set_body_known_empty(stream->request_complete && stream->body_received == 0);
     std::weak_ptr<H3Engine> weak_self = self;
     request.set_cancel_handler([weak_self, stream_id] {
         if (auto engine = weak_self.lock())

@@ -2877,7 +2877,25 @@ class Client {
                                                  headers, initial_version, redirects),
                 observation_slot);
             auto &observation = observation_guard.observation;
+            const auto store_hop_cookies = [&](const Headers &hop_headers) {
+                if (!m_config.cookies) {
+                    return;
+                }
+                m_cookies.store(cookie_url, hop_headers);
+                if (copy_manual_cookie && !manual_cookie.empty()) {
+                    for (const auto &[name, value] : hop_headers) {
+                        if (name != field::set_cookie) {
+                            continue;
+                        }
+                        const auto cookie_name = detail::set_cookie_field_name(value);
+                        if (!cookie_name.empty()) {
+                            detail::erase_manual_cookie(manual_cookie, cookie_name);
+                        }
+                    }
+                }
+            };
             ClientResponse response;
+            Error body_error{};
             for (int attempt = 0;; ++attempt) {
                 if (observation) {
                     observation->set_retry_attempt(attempt);
@@ -2900,6 +2918,25 @@ class Client {
                             observation_slot->observation = observation;
                         } else {
                             observation->finish(ec);
+                        }
+                    }
+                    if (attempt_response.status != 0) {
+                        // CookieJar is populated from the response head, like
+                        // Go's Client, even if reading the body later failed.
+                        store_hop_cookies(attempt_response.headers);
+                        const bool redirect_status = attempt_response.status == 301 || attempt_response.status == 302 ||
+                                                     attempt_response.status == 303 || attempt_response.status == 307 ||
+                                                     attempt_response.status == 308;
+                        const int max_redirects = options.max_redirects.value_or(m_config.max_redirects);
+                        const bool cancellable = ec == capy::cond::canceled || ec == capy::cond::timeout ||
+                                                 ec == std::errc::operation_canceled || ec == std::errc::timed_out;
+                        if (redirect_status && max_redirects > 0 && !cancellable &&
+                            attempt_response.headers.contains(field::location)) {
+                            // A failed/truncated 3xx body must not prevent the
+                            // redirect; Go drains and discards it best-effort.
+                            response = std::move(attempt_response);
+                            body_error = ec;
+                            break;
                         }
                     }
                     co_return Result<ClientResponse>{ec, std::move(attempt_response)};
@@ -2929,56 +2966,48 @@ class Client {
                     }
                 }
             }
-            if (observation) {
-                if (observation->wants_body_events()) {
-                    observation->note_request_body_write(body.size());
-                } else {
-                    observation->set_request_body_bytes(body.size());
-                }
-                observation->note_response_head(response.status, response.version, response.headers);
-            }
-            if (decode_encoding) {
-                const std::size_t decoded_cap =
-                    options.max_body_bytes != 0 ? options.max_body_bytes : m_config.max_body_bytes;
-                if (const auto ec = detail::decode_response_body(response, method, decoded_cap)) {
-                    if (observation) {
-                        observation->finish(ec);
-                    }
-                    co_return Result<ClientResponse>{ec, std::move(response)};
-                }
-            }
-            if (observation) {
-                if (observation->wants_body_events()) {
-                    observation->note_response_body_read(response.body.size());
-                } else {
-                    observation->set_response_body_bytes(response.body.size());
-                }
-                observation->note_eof();
-                observation->finish();
-            }
-            if (m_config.cookies) {
-                m_cookies.store(cookie_url, response.headers);
-                if (copy_manual_cookie && !manual_cookie.empty()) {
-                    for (const auto &[name, value] : response.headers) {
-                        if (name != field::set_cookie) {
-                            continue;
-                        }
-                        const auto cookie_name = detail::set_cookie_field_name(value);
-                        if (!cookie_name.empty()) {
-                            detail::erase_manual_cookie(manual_cookie, cookie_name);
-                        }
-                    }
-                }
-            }
             const bool redirect_status = response.status == 301 || response.status == 302 || response.status == 303 ||
                                          response.status == 307 || response.status == 308;
             const int max_redirects = options.max_redirects.value_or(m_config.max_redirects);
-            if (!redirect_status || max_redirects <= 0) {
-                co_return Result<ClientResponse>{Error{}, std::move(response)};
-            }
             const auto location = response.headers.get(field::location);
+            const bool follow_redirect = redirect_status && max_redirects > 0 && location.has_value();
+            if (!body_error) {
+                if (observation) {
+                    if (observation->wants_body_events()) {
+                        observation->note_request_body_write(body.size());
+                    } else {
+                        observation->set_request_body_bytes(body.size());
+                    }
+                    observation->note_response_head(response.status, response.version, response.headers);
+                }
+                // CookieJar updates from the response head, before body
+                // decoding can fail.
+                store_hop_cookies(response.headers);
+                if (decode_encoding && !follow_redirect) {
+                    const std::size_t decoded_cap =
+                        options.max_body_bytes != 0 ? options.max_body_bytes : m_config.max_body_bytes;
+                    if (const auto ec = detail::decode_response_body(response, method, decoded_cap)) {
+                        if (observation) {
+                            observation->finish(ec);
+                        }
+                        co_return Result<ClientResponse>{ec, std::move(response)};
+                    }
+                }
+                if (observation) {
+                    if (observation->wants_body_events()) {
+                        observation->note_response_body_read(response.body.size());
+                    } else {
+                        observation->set_response_body_bytes(response.body.size());
+                    }
+                    observation->note_eof();
+                    observation->finish();
+                }
+            }
+            if (!redirect_status || max_redirects <= 0) {
+                co_return Result<ClientResponse>{body_error, std::move(response)};
+            }
             if (!location.has_value()) {
-                co_return Result<ClientResponse>{Error{}, std::move(response)};
+                co_return Result<ClientResponse>{body_error, std::move(response)};
             }
             std::string next_url = detail::resolve_redirect_location(*parsed, *location);
             // Go allows one follow per max_redirects; the next 3xx over the

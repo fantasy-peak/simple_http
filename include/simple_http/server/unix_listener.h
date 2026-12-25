@@ -338,7 +338,16 @@ class UnixListenerExtension final : public ServerListenerExtension {
             return ec;
         }
         if (runtime.config.listener_setup) {
-            runtime.config.listener_setup(acceptor);
+            try {
+                runtime.config.listener_setup(acceptor);
+            } catch (...) {
+                // The acceptor references the worker's io_context. Start()
+                // destroys that local worker while unwinding, before its catch
+                // invokes cleanup_extensions(), so release the acceptor here
+                // while the context is still alive.
+                m_acceptor.reset();
+                throw;
+            }
         }
         return Error{};
     }

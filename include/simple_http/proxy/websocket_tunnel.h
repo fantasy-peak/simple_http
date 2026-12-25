@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -254,18 +255,26 @@ inline std::string build_websocket_tunnel_head(const Request &req, const WebSock
 }
 
 template <ByteStream Stream>
-capy::task<Error> tunnel_write_all(Stream &stream, std::string_view data, detail::Deadline deadline = {}) {
-    if (!deadline.has_value()) {
-        co_return co_await stream_write_all(stream, data);
-    }
+capy::task<Error> tunnel_write_all(Stream &stream, std::string_view data, detail::Deadline deadline = {},
+                                   const std::function<void()> &on_progress = {}) {
     while (!data.empty()) {
-        if (detail::expired(deadline)) {
+        if (deadline.has_value() && detail::expired(deadline)) {
             co_return make_error_code(std::errc::timed_out);
         }
-        auto [ec, written] =
-            co_await corosio::timeout(stream.write_some(capy::const_buffer(data.data(), data.size())), *deadline);
-        if (ec == capy::cond::timeout) {
-            co_return make_error_code(std::errc::timed_out);
+        Error ec;
+        std::size_t written = 0;
+        if (!deadline.has_value()) {
+            auto [write_ec, n] = co_await stream.write_some(capy::const_buffer(data.data(), data.size()));
+            ec = write_ec;
+            written = n;
+        } else {
+            auto [write_ec, n] =
+                co_await corosio::timeout(stream.write_some(capy::const_buffer(data.data(), data.size())), *deadline);
+            if (write_ec == capy::cond::timeout) {
+                co_return make_error_code(std::errc::timed_out);
+            }
+            ec = write_ec;
+            written = n;
         }
         if (ec) {
             co_return ec;
@@ -274,6 +283,9 @@ capy::task<Error> tunnel_write_all(Stream &stream, std::string_view data, detail
             co_return make_error_code(std::errc::broken_pipe);
         }
         data.remove_prefix(written);
+        if (on_progress) {
+            on_progress();
+        }
     }
     co_return Error{};
 }
@@ -462,6 +474,7 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
     }
 
     h1::H1ResponseParser parser(true);
+    const std::size_t max_header_bytes = target.max_response_header_bytes;
     std::size_t prior_header_bytes = 0;
     for (;;) {
         const auto state = parser.parse_head();
@@ -469,14 +482,15 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
             const int parsed_status = parser.head().status;
             if (parsed_status >= 100 && parsed_status < 200 && parsed_status != 101) {
                 prior_header_bytes += parser.consumed();
-                if (prior_header_bytes > kMaxWebSocketTunnelHeaderBytes) {
+                if (max_header_bytes != 0 && prior_header_bytes > max_header_bytes) {
                     out.ec = make_error_code(std::errc::message_size);
                     co_return out;
                 }
                 parser.reset_after_head();
                 continue;
             }
-            if (prior_header_bytes + parser.consumed() > kMaxWebSocketTunnelHeaderBytes) {
+            if (max_header_bytes != 0 &&
+                (prior_header_bytes > max_header_bytes || parser.consumed() > max_header_bytes - prior_header_bytes)) {
                 out.ec = make_error_code(std::errc::message_size);
                 co_return out;
             }
@@ -486,7 +500,7 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
             out.ec = make_error_code(std::errc::protocol_error);
             co_return out;
         }
-        if (parser.buffered() > kMaxWebSocketTunnelHeaderBytes || prior_header_bytes > kMaxWebSocketTunnelHeaderBytes) {
+        if (max_header_bytes != 0 && (parser.buffered() > max_header_bytes || prior_header_bytes > max_header_bytes)) {
             out.ec = make_error_code(std::errc::message_size);
             co_return out;
         }
@@ -547,7 +561,7 @@ inline capy::task<WebSocketTunnel> open_websocket_tunnel(corosio::io_context &co
         }
         auto run = [&]() {
             return read_body(*backend, std::move(out.body), 0, true, kMaxWebSocketTunnelRefusalBody,
-                             std::chrono::milliseconds{0}, kMaxWebSocketTunnelHeaderBytes);
+                             std::chrono::milliseconds{0}, max_header_bytes);
         };
         if (handshake_deadline.has_value()) {
             if (expired(handshake_deadline)) {
@@ -659,7 +673,7 @@ capy::task<void> splice_websocket_tunnel(Frontend &frontend, Backend &backend, s
     const auto touch = [&last_activity] { last_activity = std::chrono::steady_clock::now(); };
     auto up = [&]() -> capy::task<capy::results<>> {
         if (!to_backend.empty()) {
-            if (auto ec = co_await tunnel_write_all(backend, to_backend); ec) {
+            if (auto ec = co_await tunnel_write_all(backend, to_backend, {}, touch); ec) {
                 co_return capy::results<>{};
             }
             touch();
@@ -672,7 +686,8 @@ capy::task<void> splice_websocket_tunnel(Frontend &frontend, Backend &backend, s
                 break;
             }
             touch();
-            if (auto write_ec = co_await tunnel_write_all(backend, std::string_view(buffer.data(), n)); write_ec) {
+            if (auto write_ec = co_await tunnel_write_all(backend, std::string_view(buffer.data(), n), {}, touch);
+                write_ec) {
                 break;
             }
             touch();
@@ -682,7 +697,7 @@ capy::task<void> splice_websocket_tunnel(Frontend &frontend, Backend &backend, s
 
     auto down = [&]() -> capy::task<capy::results<>> {
         if (!to_frontend.empty()) {
-            if (auto ec = co_await tunnel_write_all(frontend, to_frontend); ec) {
+            if (auto ec = co_await tunnel_write_all(frontend, to_frontend, {}, touch); ec) {
                 co_return capy::results<>{};
             }
             touch();
@@ -695,7 +710,8 @@ capy::task<void> splice_websocket_tunnel(Frontend &frontend, Backend &backend, s
                 break;
             }
             touch();
-            if (auto write_ec = co_await tunnel_write_all(frontend, std::string_view(buffer.data(), n)); write_ec) {
+            if (auto write_ec = co_await tunnel_write_all(frontend, std::string_view(buffer.data(), n), {}, touch);
+                write_ec) {
                 break;
             }
             touch();
