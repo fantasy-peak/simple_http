@@ -45,6 +45,7 @@
 #include "simple_http/encoding/accept_encoding.h"
 #include "simple_http/http/app_state.h"
 #include "simple_http/http/conditional.h"
+#include "simple_http/http/error_body.h"
 #include "simple_http/http/file_response.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
@@ -57,6 +58,99 @@ using Next = std::function<capy::task<void>()>;
 using Middleware = std::function<capy::task<void>(Request &, Response &, Next)>;
 
 namespace detail {
+
+template <class R> struct handler_return_traits {
+    using inner = R;
+    static constexpr bool is_task = false;
+};
+
+template <class T> struct handler_return_traits<capy::task<T>> {
+    using inner = T;
+    static constexpr bool is_task = true;
+};
+
+template <class T> struct is_json_result_type : std::false_type {};
+
+// Whether a handler invocation result is a coroutine task whose value is one
+// of the supported shapes: void, HttpError, or (with json.h) JsonResult<T>.
+// Handlers are coroutine-only; sync callables are not accepted.
+template <class R> struct handler_result_supported {
+    using inner = typename handler_return_traits<R>::inner;
+    static constexpr bool value =
+        handler_return_traits<R>::is_task &&
+        (std::is_void_v<inner> || std::is_same_v<inner, HttpError> || is_json_result_type<inner>::value);
+};
+
+// Invokes fn(args...) and normalizes a direct return or a capy::task<Expected>
+// return to capy::task<Expected>.
+template <class Expected, class Fn, class... Args> capy::task<Expected> await_handler_call(Fn &fn, Args &&...args) {
+    using R = std::invoke_result_t<Fn &, Args...>;
+    if constexpr (handler_return_traits<R>::is_task) {
+        static_assert(std::is_same_v<typename handler_return_traits<R>::inner, Expected>,
+                      "handler return type does not match the expected result type");
+        co_return co_await fn(std::forward<Args>(args)...);
+    } else {
+        static_assert(std::is_same_v<R, Expected>, "handler return type does not match the expected result type");
+        co_return fn(std::forward<Args>(args)...);
+    }
+}
+
+} // namespace detail
+
+// ADL customization point for auto-wrapped handlers: the HttpError overload is
+// here, and json.h adds the JsonResult<T> overload when glaze is available.
+inline capy::task<void> write_adapted_handler_result(Response &res, HttpError error) {
+    if (!error.failed()) {
+        co_return;
+    }
+    if (res.started()) {
+        res.sink().close_after();
+        co_return;
+    }
+    (void)co_await render_http_error(res, std::move(error));
+}
+
+namespace detail {
+
+template <class R> struct adapted_handler_result {
+    using inner = typename handler_return_traits<R>::inner;
+    static constexpr bool value =
+        handler_return_traits<R>::is_task &&
+        (std::is_void_v<inner> || std::is_same_v<inner, HttpError> || is_json_result_type<inner>::value);
+};
+
+template <class F, class = void> struct is_adapted_callable : std::false_type {};
+template <class F>
+struct is_adapted_callable<F, std::void_t<std::invoke_result_t<F &, Request &, Response &>>>
+    : std::bool_constant<adapted_handler_result<std::invoke_result_t<F &, Request &, Response &>>::value> {};
+
+template <typename Fn, typename... Args>
+capy::task<void> invoke_adapted_callable(Fn &fn, Response &res, Args &&...args) {
+    using R = std::invoke_result_t<Fn &, Args...>;
+    using Inner = typename handler_return_traits<R>::inner;
+    if constexpr (std::is_void_v<Inner>) {
+        co_await fn(std::forward<Args>(args)...);
+        co_return;
+    } else if constexpr (std::is_same_v<Inner, HttpError>) {
+        HttpError error = co_await fn(std::forward<Args>(args)...);
+        co_await write_adapted_handler_result(res, std::move(error));
+        co_return;
+    } else if constexpr (is_json_result_type<Inner>::value) {
+        Inner result = co_await fn(std::forward<Args>(args)...);
+        co_await write_adapted_handler_result(res, std::move(result));
+        co_return;
+    } else {
+        static_assert(sizeof(Fn) == 0,
+                      "route handler must be a coroutine returning capy::task<void | HttpError | JsonResult<T>>");
+    }
+}
+
+template <typename Fn> Handler make_adapted_handler(Fn &&fn) {
+    auto held = std::make_shared<std::decay_t<Fn>>(std::forward<Fn>(fn));
+    return Handler([held](Request &req, Response &res) -> capy::task<void> {
+        co_await invoke_adapted_callable(*held, res, req, res);
+    });
+}
 
 // RFC 9110 §5.3: repeated field lines (HTTP/2 may split a list field) combine
 // in order into one comma-separated value.
@@ -78,6 +172,8 @@ inline std::optional<std::string> combined_header_value(const Headers &headers, 
 
 } // namespace detail
 
+class Server;
+
 class Router {
   public:
     Router() = default;
@@ -92,6 +188,18 @@ class Router {
 
     // Handlers hold raw pointers into app state; reject late replacement.
     void freeze_state() { m_app_state->freeze(); }
+
+    // Registration is frozen when the server starts; further mutation would
+    // race with worker threads reading the route table.
+    void freeze() {
+        m_frozen = true;
+        for (auto &route : m_hosts) {
+            if (route.router) {
+                route.router->freeze();
+            }
+        }
+    }
+    [[nodiscard]] bool frozen() const noexcept { return m_frozen; }
 
     Router &get(std::string pattern, Handler handler) {
         return add(Method::Get, std::move(pattern), std::move(handler));
@@ -109,22 +217,103 @@ class Router {
         return add(Method::Patch, std::move(pattern), std::move(handler));
     }
 
+    // Registers every standard method on one path (gin Any).
+    Router &any(std::string pattern, Handler handler) {
+        return route(all_methods(), std::move(pattern), std::move(handler));
+    }
+
+    // Auto-wrapped coroutine handlers: capy::task<void | HttpError | JsonResult<T>>.
+    template <typename F>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Router &get(std::string pattern, F &&handler) {
+        return get(std::move(pattern), detail::make_adapted_handler(std::forward<F>(handler)));
+    }
+    template <typename F>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Router &post(std::string pattern, F &&handler) {
+        return post(std::move(pattern), detail::make_adapted_handler(std::forward<F>(handler)));
+    }
+    template <typename F>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Router &put(std::string pattern, F &&handler) {
+        return put(std::move(pattern), detail::make_adapted_handler(std::forward<F>(handler)));
+    }
+    template <typename F>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Router &del(std::string pattern, F &&handler) {
+        return del(std::move(pattern), detail::make_adapted_handler(std::forward<F>(handler)));
+    }
+    template <typename F>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Router &patch(std::string pattern, F &&handler) {
+        return patch(std::move(pattern), detail::make_adapted_handler(std::forward<F>(handler)));
+    }
+    template <typename F>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Router &any(std::string pattern, F &&handler) {
+        return any(std::move(pattern), detail::make_adapted_handler(std::forward<F>(handler)));
+    }
+
     Router &add(Method method, std::string pattern, Handler handler) {
+        ensure_mutable();
         auto [full, middleware] = scoped(std::move(pattern));
         return add_scoped(method, std::move(full), std::move(handler), std::move(middleware));
     }
 
+    // Custom HTTP method tokens (e.g. PROPFIND); standard tokens map to Method.
+    Router &add(std::string_view method_token, std::string pattern, Handler handler) {
+        ensure_mutable();
+        const Method standard = method_from_string(method_token);
+        if (standard != Method::Unknown) {
+            return add(standard, std::move(pattern), std::move(handler));
+        }
+        validate_method_token(method_token);
+        auto [full, middleware] = scoped(std::move(pattern));
+        return add_scoped_with_token(Method::Unknown, std::string(method_token), std::move(full), std::move(handler),
+                                     std::move(middleware));
+    }
+
+    template <typename F>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Router &add(std::string_view method_token, std::string pattern, F &&handler) {
+        return add(method_token, std::move(pattern), detail::make_adapted_handler(std::forward<F>(handler)));
+    }
+
+    template <typename F>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Router &add(Method method, std::string pattern, F &&handler) {
+        return add(method, std::move(pattern), detail::make_adapted_handler(std::forward<F>(handler)));
+    }
+
     // Path prefix + middleware inherited by every route registered inside.
-    void group(std::string prefix, std::vector<Middleware> middleware, std::function<void(Router &)> registrar) {
+    // `use()` called inside the registrar scopes its middleware to this group.
+    Router &group(std::string prefix, std::vector<Middleware> middleware, std::function<void(Router &)> registrar) {
+        ensure_mutable();
         if (!prefix.empty() && prefix.front() != '/') {
             prefix.insert(prefix.begin(), '/');
         }
         while (prefix.size() > 1 && prefix.back() == '/') {
             prefix.pop_back();
         }
+        struct ScopeGuard {
+            std::vector<Scope> &scopes;
+            ~ScopeGuard() { scopes.pop_back(); }
+        } guard{m_scopes};
         m_scopes.push_back(Scope{std::move(prefix), std::move(middleware)});
         registrar(*this);
-        m_scopes.pop_back();
+        return *this;
+    }
+
+    Router &group(std::string prefix, std::function<void(Router &)> registrar) {
+        return group(std::move(prefix), {}, std::move(registrar));
     }
 
     // Route registration with an optional OpenAPI descriptor. A route without
@@ -167,11 +356,12 @@ class Router {
     template <typename Doc = openapi::NoDoc>
     Router &route(const std::vector<Method> &methods, std::string pattern, std::vector<Middleware> middleware,
                   Handler handler, Doc doc = {}) {
+        ensure_mutable();
         auto [full, inherited] = scoped(std::move(pattern));
         if constexpr (!std::is_same_v<std::decay_t<Doc>, openapi::NoDoc>) {
             if (!doc.path_params_match(full)) {
-                SIMPLE_HTTP_ERROR_LOG("route [{}]: template {{name}}s do not match the Params fields", full);
-                return *this;
+                throw std::runtime_error("simple_http: route [" + full +
+                                         "]: template {name}s do not match the Params fields");
             }
         }
         inherited.insert(inherited.end(), std::make_move_iterator(middleware.begin()),
@@ -183,6 +373,82 @@ class Router {
             openapi::record_operation(*m_openapi, doc, methods, full);
         }
         return *this;
+    }
+
+    // Auto-wrapped handler overloads mirroring route(): callables returning
+    // void, HttpError, JsonResult<T>, or a task of those.
+    template <typename F, typename Doc = openapi::NoDoc>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Router &route(Method method, std::string pattern, F &&handler, Doc doc = {}) {
+        return route(std::vector<Method>{method}, std::move(pattern), {},
+                     detail::make_adapted_handler(std::forward<F>(handler)), std::move(doc));
+    }
+
+    template <typename F, typename Doc = openapi::NoDoc>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Router &route(Method method, std::string pattern, std::vector<Middleware> middleware, F &&handler, Doc doc = {}) {
+        return route(std::vector<Method>{method}, std::move(pattern), std::move(middleware),
+                     detail::make_adapted_handler(std::forward<F>(handler)), std::move(doc));
+    }
+
+    template <typename F, typename Doc = openapi::NoDoc>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Router &route(std::initializer_list<Method> methods, std::string pattern, F &&handler, Doc doc = {}) {
+        return route(std::vector<Method>(methods), std::move(pattern), {},
+                     detail::make_adapted_handler(std::forward<F>(handler)), std::move(doc));
+    }
+
+    template <typename F, typename Doc = openapi::NoDoc>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Router &route(std::initializer_list<Method> methods, std::string pattern, std::vector<Middleware> middleware,
+                  F &&handler, Doc doc = {}) {
+        return route(std::vector<Method>(methods), std::move(pattern), std::move(middleware),
+                     detail::make_adapted_handler(std::forward<F>(handler)), std::move(doc));
+    }
+
+    template <typename F, typename Doc = openapi::NoDoc>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Router &route(const std::vector<Method> &methods, std::string pattern, F &&handler, Doc doc = {}) {
+        return route(methods, std::move(pattern), {}, detail::make_adapted_handler(std::forward<F>(handler)),
+                     std::move(doc));
+    }
+
+    template <typename F, typename Doc = openapi::NoDoc>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Router &route(const std::vector<Method> &methods, std::string pattern, std::vector<Middleware> middleware,
+                  F &&handler, Doc doc = {}) {
+        return route(methods, std::move(pattern), std::move(middleware),
+                     detail::make_adapted_handler(std::forward<F>(handler)), std::move(doc));
+    }
+
+    template <typename Doc = openapi::NoDoc>
+    Router &route(std::string_view method_token, std::string pattern, Handler handler, Doc doc = {}) {
+        const Method standard = method_from_string(method_token);
+        if (standard != Method::Unknown) {
+            return route(standard, std::move(pattern), std::move(handler), std::move(doc));
+        }
+        validate_method_token(method_token);
+        if constexpr (!std::is_same_v<std::decay_t<Doc>, openapi::NoDoc>) {
+            throw std::runtime_error("simple_http: custom methods cannot carry an OpenAPI descriptor");
+        }
+        auto [full, inherited] = scoped(std::move(pattern));
+        add_scoped_with_token(Method::Unknown, std::string(method_token), std::move(full), std::move(handler),
+                              std::move(inherited));
+        return *this;
+    }
+
+    template <typename F, typename Doc = openapi::NoDoc>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Router &route(std::string_view method_token, std::string pattern, F &&handler, Doc doc = {}) {
+        return route(method_token, std::move(pattern), detail::make_adapted_handler(std::forward<F>(handler)),
+                     std::move(doc));
     }
 
     // A regular-expression path stage, evaluated after exact/template matching
@@ -215,6 +481,7 @@ class Router {
 
     Router &route_regex(const std::vector<Method> &methods, std::string pattern, std::vector<Middleware> middleware,
                         Handler handler) {
+        ensure_mutable();
         auto [full, inherited] = scoped(std::move(pattern));
         inherited.insert(inherited.end(), std::make_move_iterator(middleware.begin()),
                          std::make_move_iterator(middleware.end()));
@@ -262,6 +529,7 @@ class Router {
     }
 
     Router &serve_swagger_ui(std::string path = "/swagger", std::string spec_url = "/openapi.json") {
+        ensure_mutable();
         auto html = openapi::swagger_ui_html(spec_url);
         add(Method::Get, std::move(path), [html = std::move(html)](Request &, Response &res) -> capy::task<void> {
             res.status(status::ok).content_type("text/html; charset=utf-8");
@@ -273,6 +541,7 @@ class Router {
     // Origin-form fallback for requests no stage claims. Without one the
     // router answers with net/http's implicit 404 ("404 page not found\n").
     Router &fallback(Handler handler) {
+        ensure_mutable();
         m_fallback = std::move(handler);
         return *this;
     }
@@ -282,36 +551,49 @@ class Router {
     // host route is dispatched only inside that router, matching the Asio
     // tree's precedence.
     void host(std::string pattern, std::function<void(Router &)> registrar) {
+        ensure_mutable();
         auto sub = std::make_shared<Router>(m_openapi, m_app_state);
         registrar(*sub);
         m_hosts.push_back(HostRoute{std::move(pattern), std::move(sub)});
     }
 
-    void use(Middleware mw) { m_middleware.push_back(std::move(mw)); }
+    // Inside a group, use() attaches the middleware to that group's scope so
+    // routes registered after it inherit it (gin Group.Use semantics).
+    void use(Middleware mw) {
+        ensure_mutable();
+        if (!m_scopes.empty()) {
+            m_scopes.back().middleware.push_back(std::move(mw));
+        } else {
+            m_middleware.push_back(std::move(mw));
+        }
+    }
 
-    // Serves files under `root` at URL paths under `prefix`. Lookup happens
-    // after exact/template routing and before the 404.
+    // Serves files under `root` at URL paths under `prefix`. Multiple mounts
+    // are allowed; the longest matching prefix wins. Lookup happens after
+    // route/regex matching and before the 404.
     Router &static_files(std::string prefix, std::filesystem::path root, std::size_t max_bytes = 64 * 1024 * 1024) {
+        ensure_mutable();
         auto [full, middleware] = scoped(std::move(prefix));
-        PathError error = PathError::None;
-        auto key = decode_and_normalize(full.empty() ? "/" : full, error);
-        if (!key.has_value()) {
-            return *this;
-        }
-        std::string mount_pattern = *key;
-        if (mount_pattern.empty() || mount_pattern.back() != '/') {
-            mount_pattern.push_back('/');
-        }
-        mount_pattern += "{*path}";
-        StaticMount mount{*key,      std::move(mount_pattern), std::move(root), {}, {}, false,
-                          max_bytes, std::move(middleware)};
-        std::error_code ec;
-        mount.canonical_root = std::filesystem::weakly_canonical(mount.root, ec);
-        if (!ec) {
-            mount.root_text = mount.canonical_root.string();
-            mount.canonical_ready = true;
-        }
-        m_static = std::move(mount);
+        add_static_mount(std::move(full), std::move(root), max_bytes, std::move(middleware), {});
+        return *this;
+    }
+
+    // Combines another router's routes into this one. The other router's
+    // global middleware is prepended to each imported route, so its chain
+    // still runs at the right nesting depth.
+    Router &merge(Router other) {
+        ensure_mutable();
+        auto [prefix, scope_middleware] = scoped({});
+        import_router(std::move(prefix), std::move(scope_middleware), std::move(other), false);
+        return *this;
+    }
+
+    // Mounts another router under `prefix`. Routes are combined under the
+    // prefix; the other router's fallback only answers under that prefix.
+    Router &nest(std::string prefix, Router other) {
+        ensure_mutable();
+        auto [full, scope_middleware] = scoped(std::move(prefix));
+        import_router(std::move(full), std::move(scope_middleware), std::move(other), true);
         return *this;
     }
 
@@ -385,15 +667,37 @@ class Router {
     }
 
   private:
+    static constexpr std::size_t kNoNode = static_cast<std::size_t>(-1);
+    static constexpr std::size_t kMethodSlots = static_cast<std::size_t>(Method::Head0RTT) + 1;
+    static_assert(static_cast<std::size_t>(Method::Unknown) < kMethodSlots);
+
+    struct TransparentHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view text) const noexcept { return std::hash<std::string_view>{}(text); }
+    };
+    struct TransparentEqual {
+        using is_transparent = void;
+        bool operator()(std::string_view left, std::string_view right) const noexcept { return left == right; }
+    };
+
+    enum class SegmentKind : std::uint8_t { Literal, Param, Wildcard };
+
+    struct Segment {
+        SegmentKind kind = SegmentKind::Literal;
+        std::string literal;
+        std::string name;
+    };
+
     struct Pattern {
-        std::vector<std::string> segments;
-        std::vector<std::string> names; // empty entry = literal segment
+        std::vector<Segment> segments;
+        std::vector<std::string> param_names;
         bool templated = false;
     };
 
     struct Route : Pattern {
         std::string pattern;
         Method method = Method::Unknown;
+        std::string method_token; // non-empty for custom methods outside Method
         Handler handler;
         std::vector<Middleware> middleware;
     };
@@ -409,6 +713,7 @@ class Router {
         std::regex regex;
         Handler handler;
         std::vector<Middleware> middleware;
+        std::string mount_prefix; // set by nest(); matched against the stripped path
     };
 
     struct HostRoute {
@@ -416,14 +721,285 @@ class Router {
         std::shared_ptr<Router> router;
     };
 
+    struct TrieNode {
+        std::unordered_map<std::string, std::size_t, TransparentHash, TransparentEqual> literals;
+        std::size_t param = kNoNode;
+        std::size_t wildcard = kNoNode;
+        std::array<std::ptrdiff_t, kMethodSlots> routes{};
+        std::vector<std::size_t> custom_routes;
+
+        TrieNode() { routes.fill(-1); }
+    };
+
+    struct StaticMount {
+        std::string prefix;
+        std::string pattern;
+        std::filesystem::path root;
+        std::filesystem::path canonical_root;
+        std::string root_text;
+        bool canonical_ready = false;
+        std::size_t max_bytes = 64 * 1024 * 1024;
+        std::vector<Middleware> middleware;
+    };
+
+    struct NestedFallback {
+        std::string prefix;
+        Handler handler;
+    };
+
+    void ensure_mutable() const {
+        if (m_frozen) {
+            throw std::runtime_error("simple_http: router is frozen after server start");
+        }
+    }
+
+    void thaw() noexcept { m_frozen = false; }
+
+    // Normalizes a route pattern and rejects malformed template syntax at
+    // registration time: partial `{name}` segments, empty/duplicate names, and
+    // `{*rest}` outside the final segment all throw std::runtime_error.
+    static void parse_route_pattern(std::string text, std::string &normalized, Pattern &out) {
+        if (text.empty()) {
+            text = "/";
+        }
+        if (text.front() != '/') {
+            text.insert(text.begin(), '/');
+        }
+        normalized = text;
+
+        std::vector<std::string> raw;
+        if (text != "/") {
+            std::size_t pos = 1;
+            for (;;) {
+                const std::size_t slash = text.find('/', pos);
+                if (slash == std::string::npos) {
+                    raw.push_back(text.substr(pos));
+                    break;
+                }
+                raw.push_back(text.substr(pos, slash - pos));
+                pos = slash + 1;
+            }
+        }
+
+        out.segments.clear();
+        out.param_names.clear();
+        out.templated = false;
+        out.segments.reserve(raw.size());
+        const auto invalid = [&](std::string_view why) -> std::runtime_error {
+            return std::runtime_error("simple_http: invalid route pattern [" + normalized + "]: " + std::string(why));
+        };
+        for (std::size_t i = 0; i < raw.size(); ++i) {
+            const std::string &part = raw[i];
+            Segment segment;
+            const bool has_brace = part.find('{') != std::string::npos || part.find('}') != std::string::npos;
+            if (has_brace) {
+                if (part.size() < 2 || part.front() != '{' || part.back() != '}') {
+                    throw invalid("a wildcard must occupy a whole path segment");
+                }
+                const std::string inner = part.substr(1, part.size() - 2);
+                if (inner.empty()) {
+                    throw invalid("empty wildcard name");
+                }
+                if (inner.find('{') != std::string::npos || inner.find('}') != std::string::npos) {
+                    throw invalid("invalid wildcard name");
+                }
+                if (inner.front() == '*') {
+                    const std::string name = inner.substr(1);
+                    if (name.empty() || name.find('*') != std::string::npos) {
+                        throw invalid("invalid catch-all name");
+                    }
+                    if (i + 1 != raw.size()) {
+                        throw invalid("a catch-all wildcard must be the final segment");
+                    }
+                    if (std::find(out.param_names.begin(), out.param_names.end(), name) != out.param_names.end()) {
+                        throw invalid("duplicate parameter name {" + name + "}");
+                    }
+                    segment.kind = SegmentKind::Wildcard;
+                    segment.name = name;
+                } else {
+                    if (inner.find('*') != std::string::npos) {
+                        throw invalid("invalid parameter name");
+                    }
+                    if (std::find(out.param_names.begin(), out.param_names.end(), inner) != out.param_names.end()) {
+                        throw invalid("duplicate parameter name {" + inner + "}");
+                    }
+                    segment.kind = SegmentKind::Param;
+                    segment.name = inner;
+                }
+                out.param_names.push_back(segment.name);
+                out.templated = true;
+            } else {
+                if (part.empty() && i + 1 != raw.size()) {
+                    throw invalid("empty path segment");
+                }
+                segment.kind = SegmentKind::Literal;
+                segment.literal = part;
+            }
+            out.segments.push_back(std::move(segment));
+        }
+    }
+
+    static void parse_route_pattern(std::string text, Route &route) {
+        std::string normalized;
+        parse_route_pattern(std::move(text), normalized, static_cast<Pattern &>(route));
+        route.pattern = std::move(normalized);
+    }
+
+    std::size_t new_trie_node() {
+        m_nodes.push_back(std::make_unique<TrieNode>());
+        return m_nodes.size() - 1;
+    }
+
+    void ensure_root() {
+        if (m_nodes.empty()) {
+            (void)new_trie_node();
+        }
+    }
+
+    const Route *route_at(const TrieNode &node, Method method, std::string_view method_token) const {
+        auto slot = [&](Method candidate) -> std::ptrdiff_t {
+            return node.routes[static_cast<std::size_t>(candidate)];
+        };
+        if (const std::ptrdiff_t direct = slot(method); direct >= 0) {
+            return &m_routes[static_cast<std::size_t>(direct)];
+        }
+        // An explicit method always wins over the GET fallback used for HEAD.
+        if (method == Method::Head) {
+            if (const std::ptrdiff_t get = slot(Method::Get); get >= 0) {
+                return &m_routes[static_cast<std::size_t>(get)];
+            }
+        }
+        if (!method_token.empty()) {
+            for (const std::size_t index : node.custom_routes) {
+                if (m_routes[index].method_token == method_token) {
+                    return &m_routes[index];
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    std::ptrdiff_t find_conflicting_route(const Route &route) const {
+        if (m_nodes.empty()) {
+            return -1;
+        }
+        std::size_t node = 0;
+        for (const Segment &segment : route.segments) {
+            const TrieNode &current = *m_nodes[node];
+            switch (segment.kind) {
+            case SegmentKind::Literal: {
+                const auto it = current.literals.find(segment.literal);
+                if (it == current.literals.end()) {
+                    return -1;
+                }
+                node = it->second;
+                break;
+            }
+            case SegmentKind::Param:
+                if (current.param == kNoNode) {
+                    return -1;
+                }
+                node = current.param;
+                break;
+            case SegmentKind::Wildcard:
+                if (current.wildcard == kNoNode) {
+                    return -1;
+                }
+                node = current.wildcard;
+                break;
+            }
+        }
+        if (route.method_token.empty()) {
+            return m_nodes[node]->routes[static_cast<std::size_t>(route.method)];
+        }
+        for (const std::size_t index : m_nodes[node]->custom_routes) {
+            if (m_routes[index].method_token == route.method_token) {
+                return static_cast<std::ptrdiff_t>(index);
+            }
+        }
+        return -1;
+    }
+
+    void insert_into_trie(const Route &route, std::size_t route_index) {
+        ensure_root();
+        std::size_t node = 0;
+        for (const Segment &segment : route.segments) {
+            switch (segment.kind) {
+            case SegmentKind::Literal: {
+                auto &literals = m_nodes[node]->literals;
+                auto it = literals.find(segment.literal);
+                if (it == literals.end()) {
+                    const std::size_t child = new_trie_node();
+                    // Re-fetch after push_back: m_nodes may have reallocated.
+                    m_nodes[node]->literals.emplace(segment.literal, child);
+                    node = child;
+                } else {
+                    node = it->second;
+                }
+                break;
+            }
+            case SegmentKind::Param: {
+                if (m_nodes[node]->param == kNoNode) {
+                    const std::size_t child = new_trie_node();
+                    m_nodes[node]->param = child;
+                    node = child;
+                } else {
+                    node = m_nodes[node]->param;
+                }
+                break;
+            }
+            case SegmentKind::Wildcard: {
+                if (m_nodes[node]->wildcard == kNoNode) {
+                    const std::size_t child = new_trie_node();
+                    m_nodes[node]->wildcard = child;
+                    node = child;
+                } else {
+                    node = m_nodes[node]->wildcard;
+                }
+                break;
+            }
+            }
+        }
+        if (route.method_token.empty()) {
+            m_nodes[node]->routes[static_cast<std::size_t>(route.method)] = static_cast<std::ptrdiff_t>(route_index);
+        } else {
+            m_nodes[node]->custom_routes.push_back(route_index);
+        }
+    }
+
+    // Adds a prepared Route, rejecting a duplicate method+shape at registration
+    // time (Go 1.22 ServeMux / axum conflict semantics).
+    void store_route(Route route) {
+        const std::size_t slot = static_cast<std::size_t>(route.method);
+        if (slot >= kMethodSlots) {
+            throw std::runtime_error("simple_http: invalid route method for pattern [" + route.pattern + "]");
+        }
+        if (const std::ptrdiff_t existing = find_conflicting_route(route); existing >= 0) {
+            const std::string token =
+                route.method_token.empty() ? std::string(to_string(route.method)) : route.method_token;
+            throw std::runtime_error("simple_http: conflicting route " + token + " " + route.pattern +
+                                     ": already registered as [" +
+                                     m_routes[static_cast<std::size_t>(existing)].pattern + "]");
+        }
+        const std::size_t index = m_routes.size();
+        insert_into_trie(route, index);
+        m_routes.push_back(std::move(route));
+    }
+
     Router &add_scoped(Method method, std::string pattern, Handler handler, std::vector<Middleware> middleware) {
+        return add_scoped_with_token(method, {}, std::move(pattern), std::move(handler), std::move(middleware));
+    }
+
+    Router &add_scoped_with_token(Method method, std::string method_token, std::string pattern, Handler handler,
+                                  std::vector<Middleware> middleware) {
+        ensure_mutable();
         Route route;
-        route.pattern = pattern;
         route.method = method;
+        route.method_token = std::move(method_token);
         route.handler = std::move(handler);
         route.middleware = std::move(middleware);
-        split_pattern(pattern, route);
-        (route.templated ? m_templated : m_exact).push_back(std::move(route));
+        parse_route_pattern(std::move(pattern), route);
+        store_route(std::move(route));
         return *this;
     }
 
@@ -453,18 +1029,6 @@ class Router {
             full = "/";
         }
         return {std::move(full), std::move(middleware)};
-    }
-
-    static void split_pattern(const std::string &pattern, Pattern &route) {
-        split_owned(pattern, route.segments);
-        for (const auto &segment : route.segments) {
-            if (segment.size() >= 2 && segment.front() == '{' && segment.back() == '}') {
-                route.names.push_back(segment.substr(1, segment.size() - 2));
-                route.templated = true;
-            } else {
-                route.names.emplace_back();
-            }
-        }
     }
 
     // Segments are views into `path`. Small paths stay on the stack so the
@@ -518,26 +1082,46 @@ class Router {
         }
     }
 
-    // Registration-time variant that owns the segments.
-    static void split_owned(std::string_view path, std::vector<std::string> &out) {
-        PathParts parts;
-        split(path, parts);
-        out.reserve(parts.size());
-        for (std::size_t i = 0; i < parts.size(); ++i) {
-            out.emplace_back(parts[i]);
+    static std::string join_mount_prefix(std::string_view prefix, std::string_view child) {
+        if (prefix.empty() || prefix == "/") {
+            return child.empty() ? std::string{"/"} : std::string{child};
+        }
+        std::string out{prefix};
+        while (out.size() > 1 && out.back() == '/') {
+            out.pop_back();
+        }
+        if (child.empty() || child == "/") {
+            return out;
+        }
+        if (child.front() == '/') {
+            out.append(child);
+        } else {
+            out.push_back('/');
+            out.append(child);
+        }
+        return out;
+    }
+
+    static bool is_http_token_char(unsigned char c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '!' || c == '#' ||
+               c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' ||
+               c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
+    }
+
+    static void validate_method_token(std::string_view token) {
+        if (token.empty()) {
+            throw std::runtime_error("simple_http: empty HTTP method token");
+        }
+        for (const char ch : token) {
+            if (!is_http_token_char(static_cast<unsigned char>(ch))) {
+                throw std::runtime_error("simple_http: invalid HTTP method token [" + std::string(token) + "]");
+            }
         }
     }
 
-    static bool segments_equal(const std::vector<std::string> &pattern, const PathParts &parts) {
-        if (pattern.size() != parts.size()) {
-            return false;
-        }
-        for (std::size_t i = 0; i < pattern.size(); ++i) {
-            if (std::string_view{pattern[i]} != parts[i]) {
-                return false;
-            }
-        }
-        return true;
+    static std::vector<Method> all_methods() {
+        return {Method::Get,     Method::Head,  Method::Post,  Method::Put,    Method::Delete,
+                Method::Options, Method::Patch, Method::Trace, Method::Connect};
     }
 
     static bool method_matches(Method route, Method request) {
@@ -549,131 +1133,157 @@ class Router {
                            [request](Method route) { return method_matches(route, request); });
     }
 
-    const Route *find_route(std::string_view path, Method method,
-                            std::vector<std::pair<std::string, std::string>> &params) const {
-        PathParts parts;
-        split(path, parts);
-        if (const Route *route = find_in(m_exact, parts, method, params); route != nullptr) {
-            return route;
+    bool regex_matches_path(const RegexRoute &route, std::string_view path) const {
+        if (route.mount_prefix.empty() || route.mount_prefix == "/") {
+            return std::regex_match(path.begin(), path.end(), route.regex);
         }
-        return find_in(m_templated, parts, method, params);
-    }
-
-    static const Route *find_in(const std::vector<Route> &routes, const PathParts &parts, Method method,
-                                std::vector<std::pair<std::string, std::string>> &params) {
-        // An explicit method always wins over the GET fallback used for HEAD.
-        for (const auto &route : routes) {
-            if (route.method == method && match_route(route, parts, params)) {
-                return &route;
-            }
-        }
-        if (method != Method::Head) {
-            return nullptr;
-        }
-        for (const auto &route : routes) {
-            if (route.method == Method::Get && match_route(route, parts, params)) {
-                return &route;
-            }
-        }
-        return nullptr;
-    }
-
-    static bool match_route(const Pattern &route, const PathParts &parts,
-                            std::vector<std::pair<std::string, std::string>> &params) {
-        params.clear();
-        const std::size_t count = route.segments.size();
-        const bool wildcard = count != 0 && !route.names.back().empty() && route.names.back().front() == '*';
-        if ((!wildcard && count != parts.size()) || (wildcard && parts.size() + 1 < count)) {
+        if (path.size() < route.mount_prefix.size() ||
+            path.compare(0, route.mount_prefix.size(), route.mount_prefix) != 0) {
             return false;
         }
-        for (std::size_t i = 0; i < count; ++i) {
-            const std::string &name = route.names[i];
-            if (!name.empty() && name.front() == '*') {
-                std::string rest;
-                for (std::size_t j = i; j < parts.size(); ++j) {
-                    if (j != i) {
-                        rest.push_back('/');
-                    }
-                    rest += parts[j];
-                }
-                params.emplace_back(name.substr(1), std::move(rest));
-                return true;
-            }
-            if (name.empty()) {
-                if (std::string_view{route.segments[i]} != parts[i]) {
-                    return false;
-                }
-            } else {
-                // `{param}` must name a non-empty segment; an empty one falls
-                // through to a `{*rest}` sibling (or no match).
-                if (parts[i].empty()) {
-                    return false;
-                }
-                params.emplace_back(name, parts[i]);
-            }
+        if (path.size() > route.mount_prefix.size() && path[route.mount_prefix.size()] != '/') {
+            return false;
         }
-        return true;
+        const std::string_view rest = path.substr(route.mount_prefix.size());
+        return std::regex_match(rest.begin(), rest.end(), route.regex);
     }
 
-    bool serves_route(Method method, std::string_view path) const {
-        PathParts parts;
-        std::vector<std::pair<std::string, std::string>> params;
-        split(path, parts);
-        for (const auto &route : m_exact) {
-            if (method_matches(route.method, method) && match_route(route, parts, params)) {
+    // Segment trie lookup: literal child > `{param}` child > `{*rest}` child.
+    // Specificity is structural, so registration order does not change which
+    // matching route wins. Values are collected in pattern order into `values`.
+    bool match_trie(std::size_t node_index, const PathParts &parts, std::size_t part_index, std::string_view path,
+                    Method method, std::string_view method_token, const Route *&out,
+                    std::vector<std::string_view> &values) const {
+        const TrieNode &node = *m_nodes[node_index];
+        if (part_index == parts.size()) {
+            if (const Route *route = route_at(node, method, method_token); route != nullptr) {
+                out = route;
+                return true;
+            }
+            if (node.wildcard != kNoNode) {
+                if (const Route *route = route_at(*m_nodes[node.wildcard], method, method_token); route != nullptr) {
+                    out = route;
+                    values.push_back(std::string_view{});
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        const std::string_view segment = parts[part_index];
+        if (const auto it = node.literals.find(segment); it != node.literals.end()) {
+            if (match_trie(it->second, parts, part_index + 1, path, method, method_token, out, values)) {
                 return true;
             }
         }
-        for (const auto &route : m_templated) {
-            if (method_matches(route.method, method) && match_route(route, parts, params)) {
+        if (node.param != kNoNode && !segment.empty()) {
+            const std::size_t mark = values.size();
+            values.push_back(segment);
+            if (match_trie(node.param, parts, part_index + 1, path, method, method_token, out, values)) {
                 return true;
             }
+            values.resize(mark);
         }
-        for (const auto &route : m_regex) {
-            if (methods_match(route.methods, method) && std::regex_match(path.begin(), path.end(), route.regex)) {
+        if (node.wildcard != kNoNode) {
+            if (const Route *route = route_at(*m_nodes[node.wildcard], method, method_token); route != nullptr) {
+                const std::size_t offset = static_cast<std::size_t>(parts[part_index].data() - path.data());
+                values.push_back(path.substr(offset));
+                out = route;
                 return true;
             }
         }
         return false;
     }
 
-    // Returns the sorted, unique Allow tokens, or nullopt when no route matches
-    // this path. Sorted like net/http's ServeMux (slices.Sorted).
-    std::optional<std::vector<std::string>> allowed(std::string_view path) const {
-        PathParts parts;
-        std::vector<std::pair<std::string, std::string>> params;
-        std::vector<Method> methods;
-        split(path, parts);
-        bool matched = false;
-        auto add_method = [&methods](Method method) {
-            for (const Method existing : methods) {
-                if (existing == method) {
-                    return;
-                }
-            }
-            methods.push_back(method);
-        };
-        for (const auto &route : m_exact) {
-            if (segments_equal(route.segments, parts)) {
-                matched = true;
-                add_method(route.method);
-            }
+    const Route *find_route(std::string_view path, Method method, std::string_view method_token,
+                            std::vector<std::pair<std::string, std::string>> &params) const {
+        params.clear();
+        if (m_nodes.empty()) {
+            return nullptr;
         }
-        for (const auto &route : m_templated) {
-            if (match_route(route, parts, params)) {
-                matched = true;
-                add_method(route.method);
+        PathParts parts;
+        split(path, parts);
+        std::vector<std::string_view> values;
+        const Route *route = nullptr;
+        if (!match_trie(0, parts, 0, path, method, method_token, route, values) || route == nullptr) {
+            return nullptr;
+        }
+        const std::size_t count = std::min(values.size(), route->param_names.size());
+        params.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            params.emplace_back(route->param_names[i], std::string(values[i]));
+        }
+        return route;
+    }
+
+    bool serves_route(Method method, std::string_view path, std::string_view method_token = {}) const {
+        if (!m_nodes.empty()) {
+            PathParts parts;
+            split(path, parts);
+            std::vector<std::string_view> values;
+            const Route *route = nullptr;
+            if (match_trie(0, parts, 0, path, method, method_token, route, values)) {
+                return true;
             }
         }
         for (const auto &route : m_regex) {
-            if (std::regex_match(path.begin(), path.end(), route.regex)) {
-                matched = true;
+            if (methods_match(route.methods, method) && regex_matches_path(route, path)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void collect_methods(std::size_t node_index, const PathParts &parts, std::size_t part_index,
+                         std::vector<Method> &methods, std::vector<std::string> &custom_methods) const {
+        const TrieNode &node = *m_nodes[node_index];
+        const auto add_slots = [&](const TrieNode &leaf) {
+            for (std::size_t i = 0; i < kMethodSlots; ++i) {
+                if (leaf.routes[i] >= 0) {
+                    methods.push_back(static_cast<Method>(i));
+                }
+            }
+            for (const std::size_t index : leaf.custom_routes) {
+                custom_methods.push_back(m_routes[index].method_token);
+            }
+        };
+        if (part_index == parts.size()) {
+            add_slots(node);
+            if (node.wildcard != kNoNode) {
+                add_slots(*m_nodes[node.wildcard]);
+            }
+            return;
+        }
+        const std::string_view segment = parts[part_index];
+        if (const auto it = node.literals.find(segment); it != node.literals.end()) {
+            collect_methods(it->second, parts, part_index + 1, methods, custom_methods);
+        }
+        if (node.param != kNoNode && !segment.empty()) {
+            collect_methods(node.param, parts, part_index + 1, methods, custom_methods);
+        }
+        if (node.wildcard != kNoNode) {
+            add_slots(*m_nodes[node.wildcard]);
+        }
+    }
+
+    // Returns the sorted, unique Allow tokens, or nullopt when no route matches
+    // this path. Sorted like net/http's ServeMux (slices.Sorted).
+    std::optional<std::vector<std::string>> allowed(std::string_view path) const {
+        std::vector<Method> methods;
+        std::vector<std::string> custom_methods;
+        if (!m_nodes.empty()) {
+            PathParts parts;
+            split(path, parts);
+            collect_methods(0, parts, 0, methods, custom_methods);
+        }
+        for (const auto &route : m_regex) {
+            if (regex_matches_path(route, path)) {
                 for (const Method method : route.methods) {
-                    add_method(method);
+                    methods.push_back(method);
                 }
             }
         }
-        if (!matched) {
+        if (methods.empty() && custom_methods.empty()) {
             return std::nullopt;
         }
 
@@ -720,12 +1330,158 @@ class Router {
             has_get = has_get || method == Method::Get;
             has_head = has_head || method == Method::Head;
         }
+        for (const auto &token_text : custom_methods) {
+            add(token_text);
+        }
         if (has_get && !has_head) {
             add("HEAD");
         }
         std::sort(tokens.begin(), tokens.end());
         tokens.erase(std::unique(tokens.begin(), tokens.end()), tokens.end());
         return tokens;
+    }
+
+    void add_static_mount(std::string prefix_text, std::filesystem::path root, std::size_t max_bytes,
+                          std::vector<Middleware> middleware, std::vector<Middleware> leading) {
+        PathError error = PathError::None;
+        auto key = decode_and_normalize(prefix_text.empty() ? "/" : prefix_text, error);
+        if (!key.has_value()) {
+            throw std::runtime_error("simple_http: invalid static mount prefix [" + prefix_text + "]");
+        }
+        for (const auto &existing : m_static) {
+            if (existing.prefix == *key) {
+                throw std::runtime_error("simple_http: duplicate static mount prefix [" + *key + "]");
+            }
+        }
+        std::vector<Middleware> combined;
+        combined.reserve(leading.size() + middleware.size());
+        combined.insert(combined.end(), std::make_move_iterator(leading.begin()),
+                        std::make_move_iterator(leading.end()));
+        combined.insert(combined.end(), std::make_move_iterator(middleware.begin()),
+                        std::make_move_iterator(middleware.end()));
+        std::string mount_pattern = *key;
+        if (mount_pattern.empty() || mount_pattern.back() != '/') {
+            mount_pattern.push_back('/');
+        }
+        mount_pattern += "{*path}";
+        StaticMount mount;
+        mount.prefix = *key;
+        mount.pattern = std::move(mount_pattern);
+        mount.root = std::move(root);
+        mount.max_bytes = max_bytes;
+        mount.middleware = std::move(combined);
+        std::error_code ec;
+        mount.canonical_root = std::filesystem::weakly_canonical(mount.root, ec);
+        if (!ec) {
+            mount.root_text = mount.canonical_root.string();
+            mount.canonical_ready = true;
+        }
+        m_static.push_back(std::move(mount));
+    }
+
+    static Handler wrap_handler(const std::vector<Middleware> &middleware, Handler handler) {
+        if (middleware.empty()) {
+            return handler;
+        }
+        auto mw = std::make_shared<std::vector<Middleware>>(middleware);
+        auto held = std::make_shared<Handler>(std::move(handler));
+        return [mw, held](Request &req, Response &res) -> capy::task<void> {
+            co_await run_route_chain(*mw, 0, req, res, *held);
+        };
+    }
+
+    void import_router(std::string scope_prefix, std::vector<Middleware> scope_middleware, Router other,
+                       bool nest_mode) {
+        if (&other == this) {
+            throw std::runtime_error("simple_http: a router cannot merge or nest itself");
+        }
+        if (other.m_frozen) {
+            throw std::runtime_error("simple_http: cannot import a frozen router");
+        }
+        if (!other.m_scopes.empty()) {
+            throw std::runtime_error("simple_http: import a router outside a group scope");
+        }
+        if (nest_mode && !other.m_hosts.empty()) {
+            throw std::runtime_error("simple_http: nest() does not accept a router with host routes");
+        }
+        if (scope_prefix.empty()) {
+            scope_prefix = "/";
+        }
+        const bool prefixed = scope_prefix != "/";
+        const auto compose = [&](std::vector<Middleware> route_middleware) {
+            std::vector<Middleware> combined;
+            combined.reserve(scope_middleware.size() + other.m_middleware.size() + route_middleware.size());
+            combined.insert(combined.end(), scope_middleware.begin(), scope_middleware.end());
+            combined.insert(combined.end(), other.m_middleware.begin(), other.m_middleware.end());
+            combined.insert(combined.end(), std::make_move_iterator(route_middleware.begin()),
+                            std::make_move_iterator(route_middleware.end()));
+            return combined;
+        };
+
+        for (auto &route : other.m_routes) {
+            Route imported = std::move(route);
+            if (prefixed) {
+                parse_route_pattern(join_mount_prefix(scope_prefix, imported.pattern), imported);
+            }
+            imported.middleware = compose(std::move(imported.middleware));
+            store_route(std::move(imported));
+        }
+        for (auto &route : other.m_regex) {
+            RegexRoute imported = std::move(route);
+            if (prefixed) {
+                imported.mount_prefix = imported.mount_prefix.empty()
+                                            ? scope_prefix
+                                            : join_mount_prefix(scope_prefix, imported.mount_prefix);
+            }
+            imported.middleware = compose(std::move(imported.middleware));
+            m_regex.push_back(std::move(imported));
+        }
+        for (auto &mount : other.m_static) {
+            const std::string combined_prefix = join_mount_prefix(scope_prefix, mount.prefix);
+            add_static_mount(combined_prefix, std::move(mount.root), mount.max_bytes,
+                             compose(std::move(mount.middleware)), {});
+        }
+        std::vector<Middleware> fallback_mw = scope_middleware;
+        fallback_mw.insert(fallback_mw.end(), other.m_middleware.begin(), other.m_middleware.end());
+        for (auto &nested : other.m_nested_fallbacks) {
+            NestedFallback imported;
+            imported.prefix = join_mount_prefix(scope_prefix, nested.prefix);
+            imported.handler = wrap_handler(fallback_mw, std::move(nested.handler));
+            m_nested_fallbacks.push_back(std::move(imported));
+        }
+        if (other.m_fallback) {
+            Handler wrapped = wrap_handler(fallback_mw, std::move(other.m_fallback));
+            if (prefixed) {
+                m_nested_fallbacks.push_back(NestedFallback{scope_prefix, std::move(wrapped)});
+            } else {
+                if (m_fallback) {
+                    throw std::runtime_error("simple_http: both routers define a fallback handler");
+                }
+                m_fallback = std::move(wrapped);
+            }
+        }
+        for (auto &host : other.m_hosts) {
+            for (const auto &existing : m_hosts) {
+                if (existing.pattern == host.pattern) {
+                    throw std::runtime_error("simple_http: conflicting host route [" + host.pattern + "]");
+                }
+            }
+            m_hosts.push_back(std::move(host));
+        }
+    }
+
+    const StaticMount *find_static_mount(std::string_view path) const {
+        const StaticMount *best = nullptr;
+        std::string_view key = path;
+        if (key.size() > 1 && key.back() == '/') {
+            key.remove_suffix(1);
+        }
+        for (const auto &mount : m_static) {
+            if (under_prefix(key, mount.prefix) && (best == nullptr || mount.prefix.size() > best->prefix.size())) {
+                best = &mount;
+            }
+        }
+        return best;
     }
 
     capy::task<void> dispatch_route(Request &req, Response &res) {
@@ -740,7 +1496,7 @@ class Router {
             co_return;
         }
 
-        const Route *route = find_route(req.path(), req.method(), req.path_params_mutable());
+        const Route *route = find_route(req.path(), req.method(), req.method_token(), req.path_params_mutable());
         if (route != nullptr) {
             req.set_matched_route(route->pattern);
             if (route->handler) {
@@ -757,8 +1513,7 @@ class Router {
         // regex/static/fallback handlers must not see them.
         req.clear_path_params();
         for (const auto &regex_route : m_regex) {
-            if (methods_match(regex_route.methods, req.method()) &&
-                std::regex_match(req.path().begin(), req.path().end(), regex_route.regex)) {
+            if (methods_match(regex_route.methods, req.method()) && regex_matches_path(regex_route, req.path())) {
                 req.set_matched_route(regex_route.pattern);
                 if (regex_route.handler) {
                     co_await run_route_chain(regex_route.middleware, 0, req, res, regex_route.handler);
@@ -802,6 +1557,10 @@ class Router {
             co_return;
         }
         if (co_await serve_static(req, res)) {
+            co_return;
+        }
+        if (const Handler *nested = find_nested_fallback(req.path())) {
+            co_await (*nested)(req, res);
             co_return;
         }
         if (m_fallback) {
@@ -871,19 +1630,27 @@ class Router {
     // Whether the static mount covers this path. Used only for the 405
     // decision: net/http's method-pattern file server matches the path whether
     // or not a file exists.
-    [[nodiscard]] bool static_covers(std::string_view path) const {
-        if (!m_static.has_value()) {
-            return false;
-        }
+    [[nodiscard]] bool static_covers(std::string_view path) const { return find_static_mount(path) != nullptr; }
+
+    const Handler *find_nested_fallback(std::string_view path) const {
+        const Handler *best = nullptr;
+        std::size_t best_length = 0;
         std::string_view key = path;
         if (key.size() > 1 && key.back() == '/') {
             key.remove_suffix(1);
         }
-        return under_prefix(key, m_static->prefix);
+        for (const auto &nested : m_nested_fallbacks) {
+            if (under_prefix(key, nested.prefix) && (best == nullptr || nested.prefix.size() > best_length)) {
+                best = &nested.handler;
+                best_length = nested.prefix.size();
+            }
+        }
+        return best;
     }
 
     capy::task<bool> serve_static(Request &req, Response &res) {
-        if (!m_static.has_value()) {
+        const StaticMount *mount = find_static_mount(req.path());
+        if (mount == nullptr) {
             co_return false;
         }
         if (req.method() != Method::Get && req.method() != Method::Head) {
@@ -896,13 +1663,13 @@ class Router {
         if (key.size() > 1 && key.back() == '/') {
             key.remove_suffix(1);
         }
-        if (!under_prefix(key, m_static->prefix)) {
+        if (!under_prefix(key, mount->prefix)) {
             co_return false;
         }
-        req.set_matched_route(m_static->pattern);
+        req.set_matched_route(mount->pattern);
         const bool trailing_slash = raw_path.size() > 1 && raw_path.back() == '/';
-        if (m_static->middleware.empty()) {
-            const bool served = co_await serve_static_inner(req, res, key, trailing_slash);
+        if (mount->middleware.empty()) {
+            const bool served = co_await serve_static_inner(req, res, *mount, key, trailing_slash);
             if (!served && !res.started()) {
                 req.set_matched_route({});
             }
@@ -910,11 +1677,11 @@ class Router {
         }
         bool served = false;
         const std::string path{key};
-        Handler handler = [this, &served, &path, trailing_slash](Request &inner_req,
-                                                                 Response &inner_res) -> capy::task<void> {
-            served = co_await serve_static_inner(inner_req, inner_res, path, trailing_slash);
+        Handler handler = [this, &served, &path, trailing_slash, mount](Request &inner_req,
+                                                                        Response &inner_res) -> capy::task<void> {
+            served = co_await serve_static_inner(inner_req, inner_res, *mount, path, trailing_slash);
         };
-        co_await run_route_chain(m_static->middleware, 0, req, res, handler);
+        co_await run_route_chain(mount->middleware, 0, req, res, handler);
         const bool result = served || res.started();
         if (!result) {
             req.set_matched_route({});
@@ -922,23 +1689,25 @@ class Router {
         co_return result;
     }
 
-    capy::task<bool> serve_static_inner(Request &req, Response &res, std::string_view normalized, bool trailing_slash) {
-        std::string relative{normalized.substr(m_static->prefix.size())};
+    capy::task<bool> serve_static_inner(Request &req, Response &res, const StaticMount &mount,
+                                        std::string_view normalized, bool trailing_slash) {
+        std::string relative{normalized.substr(mount.prefix.size())};
         const bool directory_request = relative.empty() || relative == "/" || trailing_slash;
         if (relative.empty() || relative == "/") {
             relative = "/index.html";
         } else if (trailing_slash) {
             relative += "/index.html";
         }
-        // The canonical root is computed at registration; fall back only when
-        // it could not be resolved then.
+        // Resolve everything through openat(O_NOFOLLOW) beneath the canonical
+        // root: one walk per candidate and no weakly_canonical/stat round
+        // trips on the event-loop thread.
         std::filesystem::path fallback_root;
         std::string fallback_root_text;
-        const std::filesystem::path *root = &m_static->canonical_root;
-        const std::string *root_text = &m_static->root_text;
-        if (!m_static->canonical_ready) {
+        [[maybe_unused]] const std::filesystem::path *root = &mount.canonical_root;
+        const std::string *root_text = &mount.root_text;
+        if (!mount.canonical_ready) {
             std::error_code root_ec;
-            fallback_root = std::filesystem::weakly_canonical(m_static->root, root_ec);
+            fallback_root = std::filesystem::weakly_canonical(mount.root, root_ec);
             if (root_ec) {
                 co_return false;
             }
@@ -946,46 +1715,116 @@ class Router {
             root = &fallback_root;
             root_text = &fallback_root_text;
         }
-        std::string_view relative_key = relative;
-        if (!relative_key.empty() && relative_key.front() == '/') {
-            relative_key.remove_prefix(1);
-        }
-        std::error_code ec;
-        auto file = std::filesystem::weakly_canonical(*root / relative_key, ec);
-        if (ec) {
-            co_return false;
-        }
-        auto file_text = file.string();
-        // A bare string prefix lets a symlink escape into a sibling whose path
-        // merely starts with the root's text ("/srv/www" vs "/srv/www2").
-        const auto is_under_root = [root_text](std::string_view text) {
-            const auto separator = std::filesystem::path::preferred_separator;
-            return text == *root_text ||
-                   (text.size() > root_text->size() && text.compare(0, root_text->size(), *root_text) == 0 &&
-                    ((!root_text->empty() && root_text->back() == separator) || text[root_text->size()] == separator));
-        };
-        if (!is_under_root(file_text)) {
-            co_return false;
-        }
-
+        int fd = -1;
+        std::string file_text;
         struct stat original{};
-        if (::stat(file_text.c_str(), &original) != 0 || !S_ISREG(original.st_mode)) {
+        struct FdCloser {
+            int &fd;
+            ~FdCloser() {
+                if (fd >= 0) {
+                    ::close(fd);
+                }
+            }
+        } fd_closer{fd};
+        const auto rooted_path = [&](std::string_view rel) {
+            std::string_view stripped = rel;
+            while (!stripped.empty() && stripped.front() == '/') {
+                stripped.remove_prefix(1);
+            }
+            std::string out = *root_text;
+            if (out.empty() || out.back() != '/') {
+                out.push_back('/');
+            }
+            out.append(stripped);
+            return out;
+        };
+#if defined(_WIN32)
+        (void)rooted_path;
+#endif
+        // Opens a candidate without disturbing the currently selected fd, so a
+        // failed `.br`/`.gz` probe leaves the identity file intact.
+        const auto try_open_candidate = [&](std::string_view rel, int &out_fd, struct stat &out_stat,
+                                            std::string &out_path) -> bool {
+            out_fd = -1;
+#if !defined(_WIN32)
+            std::string abs = rooted_path(rel);
+            const int handle = open_under_root_nofollow(*root_text, abs);
+            if (handle < 0) {
+                return false;
+            }
+            struct stat st{};
+            if (::fstat(handle, &st) != 0 || !S_ISREG(st.st_mode)) {
+                ::close(handle);
+                return false;
+            }
+            out_fd = handle;
+            out_stat = st;
+            out_path = std::move(abs);
+            return true;
+#else
+            std::error_code ec;
+            auto candidate = std::filesystem::weakly_canonical(*root / std::string{rel}, ec);
+            if (ec) {
+                return false;
+            }
+            const auto separator = std::filesystem::path::preferred_separator;
+            const auto text = candidate.string();
+            const bool under =
+                text == *root_text ||
+                (text.size() > root_text->size() && text.compare(0, root_text->size(), *root_text) == 0 &&
+                 ((!root_text->empty() && root_text->back() == separator) || text[root_text->size()] == separator));
+            if (!under || ::stat(text.c_str(), &out_stat) != 0 || !S_ISREG(out_stat.st_mode)) {
+                return false;
+            }
+            out_path = text;
+            return true;
+#endif
+        };
+        const auto open_candidate = [&](std::string_view rel) -> bool {
+            int next_fd = -1;
+            struct stat next_stat{};
+            std::string next_path;
+            if (!try_open_candidate(rel, next_fd, next_stat, next_path)) {
+                return false;
+            }
+            if (fd >= 0) {
+                ::close(fd);
+            }
+            fd = next_fd;
+            original = next_stat;
+            file_text = std::move(next_path);
+            return true;
+        };
+        const auto candidate_exists = [&](std::string_view rel) -> bool {
+            int next_fd = -1;
+            struct stat next_stat{};
+            std::string next_path;
+            if (!try_open_candidate(rel, next_fd, next_stat, next_path)) {
+                return false;
+            }
+#if !defined(_WIN32)
+            if (next_fd >= 0) {
+                ::close(next_fd);
+            }
+#endif
+            return true;
+        };
+
+        const std::string requested_relative = relative;
+        std::string served_relative = relative;
+        if (!open_candidate(served_relative)) {
             // SPA fallback: an extensionless path that names no file serves
             // index.html (the Go reference's staticHandler rule). A trailing
             // slash is a directory request appended with index.html, not a
             // literal ".html" file path.
             if (!directory_request) {
-                const std::filesystem::path base = std::filesystem::path(relative).filename();
+                const std::filesystem::path base = std::filesystem::path(requested_relative).filename();
                 if (base.string().find('.') != std::string::npos) {
                     co_return false;
                 }
             }
-            file = std::filesystem::weakly_canonical(*root / "index.html", ec);
-            if (ec) {
-                co_return false;
-            }
-            file_text = file.string();
-            if (!is_under_root(file_text) || ::stat(file_text.c_str(), &original) != 0 || !S_ISREG(original.st_mode)) {
+            served_relative = "/index.html";
+            if (!open_candidate(served_relative)) {
                 co_return false;
             }
         }
@@ -997,28 +1836,18 @@ class Router {
         // actually served, so a later miss/416/fallback cannot inherit
         // Content-Encoding for a body that never carried that representation.
         const auto accept_values = req.headers().get_all(field::accept_encoding);
-        const bool vary_accept_encoding = !accept_values.empty();
         std::string selected_encoding;
         bool refuse_identity = false;
         if (!accept_values.empty()) {
             refuse_identity = identity_q(parse_accept_encoding(accept_values)) == 0.0;
             const auto try_sibling = [&](std::string_view suffix, std::string_view coding) {
-                std::string sibling_text = file_text;
-                sibling_text.append(suffix);
-                std::error_code sibling_ec;
-                const auto sibling = std::filesystem::weakly_canonical(sibling_text, sibling_ec);
-                if (sibling_ec || !is_under_root(sibling.string())) {
+                std::string sibling_relative = served_relative;
+                sibling_relative.append(suffix);
+                if (!open_candidate(sibling_relative)) {
                     return false;
                 }
-                sibling_text = sibling.string();
-                struct stat st{};
-                if (::stat(sibling_text.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
-                    file_text = std::move(sibling_text);
-                    original = st;
-                    selected_encoding.assign(coding);
-                    return true;
-                }
-                return false;
+                selected_encoding.assign(coding);
+                return true;
             };
             const AcceptEncoding ae = parse_accept_encoding(accept_values);
             const double br_q = coding_q(ae.br, ae);
@@ -1042,18 +1871,11 @@ class Router {
             // Whether a compressed sibling exists decides the identity
             // response's Vary too: a shared cache must not reuse it for a
             // client that accepts gzip/br.
-            const auto sibling_exists = [&](std::string_view suffix) {
-                std::string sibling_text = file_text;
-                sibling_text.append(suffix);
-                std::error_code sibling_ec;
-                const auto sibling = std::filesystem::weakly_canonical(sibling_text, sibling_ec);
-                if (sibling_ec || !is_under_root(sibling.string())) {
-                    return false;
-                }
-                struct stat st{};
-                return ::stat(sibling.string().c_str(), &st) == 0 && S_ISREG(st.st_mode);
-            };
-            has_encoded_variant = sibling_exists(".br") || sibling_exists(".gz");
+            std::string br_relative = served_relative;
+            br_relative.append(".br");
+            std::string gz_relative = served_relative;
+            gz_relative.append(".gz");
+            has_encoded_variant = candidate_exists(br_relative) || candidate_exists(gz_relative);
         }
         const bool should_vary = encoding_chosen || refuse_identity || has_encoded_variant;
         if (!encoding_chosen && refuse_identity) {
@@ -1071,7 +1893,7 @@ class Router {
         };
 
         const auto size = static_cast<std::uint64_t>(original.st_size);
-        if (size > m_static->max_bytes) {
+        if (size > mount.max_bytes) {
             co_return false;
         }
 
@@ -1174,17 +1996,16 @@ class Router {
             add_vary();
         }
 
-        // Open and verify the descriptor once, then stream that fd: checking a
-        // path and reopening it later is a symlink TOCTOU window.
+        // The descriptor opened during candidate selection is streamed
+        // directly: the path is not resolved a second time (no TOCTOU swap).
         Error send_ec{};
 #if !defined(_WIN32)
-        {
-            const int fd = open_under_root_nofollow(*root_text, file_text);
-            if (fd < 0) {
-                send_ec = make_error_code(std::errc::no_such_file_or_directory);
-            } else {
-                send_ec = co_await async_send_file_fd(res, fd, file_text, content_type, range);
-            }
+        if (fd < 0) {
+            send_ec = make_error_code(std::errc::no_such_file_or_directory);
+        } else {
+            const int send_fd = fd;
+            fd = -1;
+            send_ec = co_await async_send_file_fd(res, send_fd, file_text, content_type, range);
         }
 #else
         send_ec = co_await async_send_file(res, file_text, content_type, range);
@@ -1282,14 +2103,24 @@ class Router {
         CounterGuard &operator=(const CounterGuard &) = delete;
     };
 
+    // The Next lambdas capture one pointer to a stack context so they fit in
+    // std::function's small buffer and do not allocate per request.
     static capy::task<void> run_route_chain(const std::vector<Middleware> &middleware, std::size_t index, Request &req,
                                             Response &res, const Handler &handler) {
         if (index >= middleware.size()) {
             co_await handler(req, res);
             co_return;
         }
-        Next next = [&middleware, index, &req, &res, &handler]() -> capy::task<void> {
-            co_await run_route_chain(middleware, index + 1, req, res, handler);
+        struct ChainContext {
+            const std::vector<Middleware> *middleware;
+            const Handler *handler;
+            Request *req;
+            Response *res;
+            std::size_t index;
+        };
+        ChainContext context{&middleware, &handler, &req, &res, index + 1};
+        Next next = [&context]() -> capy::task<void> {
+            co_await run_route_chain(*context.middleware, context.index, *context.req, *context.res, *context.handler);
         };
         co_await middleware[index](req, res, std::move(next));
     }
@@ -1299,33 +2130,35 @@ class Router {
             co_await dispatch_route(req, res);
             co_return;
         }
-        Next next = [this, index, &req, &res]() -> capy::task<void> { co_await run_chain(index + 1, req, res); };
+        struct ChainContext {
+            Router *router;
+            Request *req;
+            Response *res;
+            std::size_t index;
+        };
+        ChainContext context{this, &req, &res, index + 1};
+        Next next = [&context]() -> capy::task<void> {
+            co_await context.router->run_chain(context.index, *context.req, *context.res);
+        };
         co_await m_middleware[index](req, res, std::move(next));
     }
 
-    struct StaticMount {
-        std::string prefix;
-        std::string pattern;
-        std::filesystem::path root;
-        std::filesystem::path canonical_root;
-        std::string root_text;
-        bool canonical_ready = false;
-        std::size_t max_bytes = 64 * 1024 * 1024;
-        std::vector<Middleware> middleware;
-    };
-
     std::shared_ptr<ServerObserver> m_server_observer;
-    std::optional<StaticMount> m_static;
-    std::vector<Route> m_exact;
-    std::vector<Route> m_templated;
+    std::vector<StaticMount> m_static;
+    std::vector<NestedFallback> m_nested_fallbacks;
+    std::vector<Route> m_routes;
+    std::vector<std::unique_ptr<TrieNode>> m_nodes;
     std::vector<RegexRoute> m_regex;
     std::vector<HostRoute> m_hosts;
     std::vector<Middleware> m_middleware;
     std::vector<Scope> m_scopes;
     Handler m_fallback;
+    bool m_frozen = false;
     std::shared_ptr<openapi::OpenApiSpec> m_openapi{std::make_shared<openapi::OpenApiSpec>()};
     std::shared_ptr<AppStateRegistry> m_app_state{std::make_shared<AppStateRegistry>()};
     std::atomic<std::size_t> *m_request_counter = nullptr;
+
+    friend class Server;
 };
 
 } // namespace simple_http

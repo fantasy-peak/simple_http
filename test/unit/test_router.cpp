@@ -19,6 +19,7 @@
 #include <simple_http/core/http_field.h>
 #include <simple_http/core/http_status.h>
 #include <simple_http/core/types.h>
+#include <simple_http/http/json.h>
 #include <simple_http/http/request.h>
 #include <simple_http/http/response.h>
 #include <simple_http/http/router.h>
@@ -554,12 +555,227 @@ TEST_CASE("router: a fallback proxy runs after local routes", "[router]") {
     CHECK(dispatch(router, "/other")->last_status == status::internal_server_error);
 }
 
-TEST_CASE("router: a registered handler is found by path, first registration wins", "[router]") {
+TEST_CASE("router: conflicting duplicate registrations throw at startup", "[router]") {
     Router router;
     router.route(Method::Get, "/dup", body_handler("first"));
-    router.route(Method::Get, "/dup", body_handler("second"));
-
+    CHECK_THROWS_AS(router.route(Method::Get, "/dup", body_handler("second")), std::runtime_error);
     CHECK(dispatch(router, "/dup")->last_body == "first");
+
+    // Same shape with a different parameter name is still a conflict.
+    router.route(Method::Get, "/t/{id}", body_handler("id"));
+    CHECK_THROWS_AS(router.route(Method::Get, "/t/{name}", body_handler("name")), std::runtime_error);
+    CHECK(dispatch(router, "/t/7")->last_body == "id");
+
+    // Different methods on one path are allowed.
+    router.route(Method::Post, "/dup", body_handler("post"));
+    CHECK(dispatch(router, "/dup", Method::Post)->last_body == "post");
+}
+
+TEST_CASE("router: specificity beats registration order", "[router]") {
+    Router router;
+    router.route(Method::Get, "/a/{x}/b", body_handler("param-first"));
+    router.route(Method::Get, "/a/c/{y}", body_handler("literal-c"));
+
+    CHECK(dispatch(router, "/a/c/b")->last_body == "literal-c");
+    CHECK(dispatch(router, "/a/d/b")->last_body == "param-first");
+
+    router.route(Method::Get, "/files/{*rest}", body_handler("wild"));
+    router.route(Method::Get, "/files/{id}", body_handler("one"));
+
+    CHECK(dispatch(router, "/files/a")->last_body == "one");
+    CHECK(dispatch(router, "/files/a/b/c")->last_body == "wild");
+}
+
+TEST_CASE("router: malformed patterns are rejected at registration", "[router]") {
+    Router router;
+    CHECK_THROWS_AS(router.get("/a/{}", body_handler("x")), std::runtime_error);
+    CHECK_THROWS_AS(router.get("/a/{id}.json", body_handler("x")), std::runtime_error);
+    CHECK_THROWS_AS(router.get("/a/{a}{b}", body_handler("x")), std::runtime_error);
+    CHECK_THROWS_AS(router.get("/a/{id}/{id}", body_handler("x")), std::runtime_error);
+    CHECK_THROWS_AS(router.get("/a/{*rest}/tail", body_handler("x")), std::runtime_error);
+    CHECK_THROWS_AS(router.get("/a//b", body_handler("x")), std::runtime_error);
+
+    router.get("/ok/{id}", body_handler("ok"));
+    CHECK(dispatch(router, "/ok/42")->last_body == "ok");
+}
+
+TEST_CASE("router: registration is frozen after freeze()", "[router]") {
+    Router router;
+    router.get("/x", body_handler("x"));
+    router.freeze();
+    CHECK(router.frozen());
+    CHECK_THROWS_AS(router.get("/y", body_handler("y")), std::runtime_error);
+    CHECK_THROWS_AS(router.use([](Request &, Response &, Next next) -> Task { co_await next(); }), std::runtime_error);
+    CHECK_THROWS_AS(router.fallback(body_handler("f")), std::runtime_error);
+    CHECK_THROWS_AS(router.static_files("/s", std::filesystem::temp_directory_path()), std::runtime_error);
+    CHECK_THROWS_AS(router.nest("/n", Router{}), std::runtime_error);
+    CHECK(dispatch(router, "/x")->last_body == "x");
+}
+
+TEST_CASE("router: use() inside a group is scoped to that group", "[router]") {
+    Router router;
+    std::vector<std::string> trace;
+    router.use([&](Request &, Response &, Next next) -> Task {
+        trace.push_back("global");
+        co_await next();
+    });
+    router.group("/api", [&](Router &api) {
+        api.use([&](Request &, Response &, Next next) -> Task {
+            trace.push_back("group");
+            co_await next();
+        });
+        api.get("/x", [&](Request &, Response &res) -> Task {
+            trace.push_back("handler");
+            res.status(status::ok);
+            co_await res.send("x");
+        });
+    });
+    router.get("/outside", [&](Request &, Response &res) -> Task {
+        trace.push_back("outside");
+        res.status(status::ok);
+        co_await res.send("o");
+    });
+
+    CHECK(dispatch(router, "/api/x")->last_body == "x");
+    CHECK(trace == std::vector<std::string>{"global", "group", "handler"});
+    trace.clear();
+    CHECK(dispatch(router, "/outside")->last_body == "o");
+    CHECK(trace == std::vector<std::string>{"global", "outside"});
+}
+
+TEST_CASE("router: merge imports routes, middleware, regex and fallback", "[router]") {
+    Router child;
+    std::vector<std::string> trace;
+    child.use([&](Request &, Response &, Next next) -> Task {
+        trace.push_back("child-mw");
+        co_await next();
+    });
+    child.get("/ping", [&](Request &, Response &res) -> Task {
+        trace.push_back("ping");
+        res.status(status::ok);
+        co_await res.send("pong");
+    });
+    child.route_regex(Method::Get, "/items/.*", body_handler("items"));
+    child.fallback(body_handler("child-fallback"));
+
+    Router parent;
+    parent.merge(std::move(child));
+
+    CHECK(dispatch(parent, "/ping")->last_body == "pong");
+    CHECK(trace == std::vector<std::string>{"child-mw", "ping"});
+    CHECK(dispatch(parent, "/items/1")->last_body == "items");
+    CHECK(dispatch(parent, "/missing")->last_body == "child-fallback");
+}
+
+TEST_CASE("router: nest mounts routes and fallback under a prefix", "[router]") {
+    Router api;
+    std::vector<std::string> trace;
+    api.use([&](Request &, Response &, Next next) -> Task {
+        trace.push_back("api-mw");
+        co_await next();
+    });
+    api.get("/", [&](Request &, Response &res) -> Task {
+        trace.push_back("root");
+        res.status(status::ok);
+        co_await res.send("api-root");
+    });
+    api.get("/users", [&](Request &, Response &res) -> Task {
+        trace.push_back("users");
+        res.status(status::ok);
+        co_await res.send("users");
+    });
+    api.route_regex(Method::Get, "/raw.*", body_handler("raw"));
+    api.fallback(body_handler("api-fallback"));
+
+    Router root;
+    root.get("/api/health", body_handler("health"));
+    root.nest("/api", std::move(api));
+
+    CHECK(dispatch(root, "/api")->last_body == "api-root");
+    CHECK(trace == std::vector<std::string>{"api-mw", "root"});
+    trace.clear();
+    CHECK(dispatch(root, "/api/users")->last_body == "users");
+    CHECK(trace == std::vector<std::string>{"api-mw", "users"});
+    CHECK(dispatch(root, "/api/health")->last_body == "health");
+    CHECK(dispatch(root, "/api/raw/1")->last_body == "raw");
+    CHECK(dispatch(root, "/api/missing")->last_body == "api-fallback");
+    CHECK(dispatch(root, "/missing")->last_status == status::not_found);
+}
+
+TEST_CASE("router: auto-wrapped handlers cover the supported return forms", "[router][handler]") {
+    Router router;
+    router.get("/http-error", [](Request &, Response &) -> capy::task<HttpError> {
+        co_return HttpError{status::bad_request, "bad", "bad input"};
+    });
+    router.get("/task-error", [](Request &, Response &) -> capy::task<HttpError> {
+        co_return HttpError{status::forbidden, "denied", "nope"};
+    });
+    router.get("/json-sync",
+               [](Request &, Response &) -> capy::task<JsonResult<int>> { co_return JsonResult<int>{7}; });
+    router.get("/json-task", [](Request &, Response &) -> capy::task<JsonResult<std::string>> {
+        co_return JsonResult<std::string>{"ok"};
+    });
+
+    const auto bad = dispatch(router, "/http-error");
+    CHECK(bad->last_status == status::bad_request);
+    CHECK(bad->header("content-type") == "application/json");
+    CHECK(bad->last_body.find("\"code\":\"bad\"") != std::string::npos);
+
+    const auto denied = dispatch(router, "/task-error");
+    CHECK(denied->last_status == status::forbidden);
+
+    const auto sync_json = dispatch(router, "/json-sync");
+    CHECK(sync_json->last_status == status::ok);
+    CHECK(sync_json->header("content-type") == "application/json");
+    CHECK(sync_json->last_body == "7");
+
+    const auto task_json = dispatch(router, "/json-task");
+    CHECK(task_json->last_status == status::ok);
+    CHECK(task_json->last_body == "\"ok\"");
+}
+
+TEST_CASE("router: custom HTTP method tokens register and match", "[router]") {
+    Router router;
+    router.add("PROPFIND", "/dav/{id}", [](Request &req, Response &res) -> capy::task<void> {
+        res.status(status::ok);
+        co_await res.send(std::string(req.path_param("id")));
+    });
+    router.route("MKCOL", "/col", [](Request &, Response &res) -> capy::task<void> {
+        res.status(status::created);
+        co_await res.send("col");
+    });
+    router.add("GET", "/std", body_handler("std"));
+
+    auto custom_request = [](std::string path, std::string token) {
+        return std::make_shared<Request>(Method::Unknown, std::move(token), Version::Http11, std::move(path), Headers{},
+                                         Body(Body::Reader{}), "", true, false, nullptr, nullptr);
+    };
+
+    CHECK(dispatch(router, custom_request("/dav/7", "PROPFIND"))->last_body == "7");
+    CHECK(dispatch(router, custom_request("/col", "MKCOL"))->last_status == status::created);
+    CHECK(dispatch(router, "/std")->last_body == "std");
+
+    const auto not_allowed = dispatch(router, "/dav/7");
+    CHECK(not_allowed->last_status == status::method_not_allowed);
+    CHECK(not_allowed->header(field::allow) == "PROPFIND");
+
+    CHECK_THROWS_AS(router.add("BAD METHOD", "/bad", body_handler("x")), std::runtime_error);
+    CHECK_THROWS_AS(router.add("PROPFIND", "/dav/{other}", body_handler("dup")), std::runtime_error);
+    CHECK_THROWS_AS(router.add("GET", "/std", body_handler("dup")), std::runtime_error);
+}
+
+TEST_CASE("router: any() registers every standard method", "[router]") {
+    Router router;
+    router.any("/all", [](Request &, Response &res) -> capy::task<void> {
+        res.status(status::ok);
+        co_await res.send("all");
+    });
+
+    for (const Method method : {Method::Get, Method::Head, Method::Post, Method::Put, Method::Delete, Method::Options,
+                                Method::Patch, Method::Trace, Method::Connect}) {
+        CHECK(dispatch(router, "/all", method)->last_status == status::ok);
+    }
+    CHECK(dispatch(router, "/all", Method::Get)->last_body == "all");
 }
 
 TEST_CASE("router: the static stage sits between the routes and the fallback", "[router][static]") {

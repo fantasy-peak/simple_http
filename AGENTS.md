@@ -104,7 +104,7 @@ include/
     proto.h                         轻量 HTTP 模型/core 辅助聚合头（不含编码、WebSocket、glaze）
     http/                           版本无关 HTTP 模型与 Web 框架
                                       request.h response.h body.h router.h extract.h validation.h params.h
-                                      app_state.h conditional.h error_body.h typed_handler.h json.h json_handler.h
+                                      app_state.h conditional.h error_body.h json.h
                                       multipart.h multipart_stream.h upload.h file_response.h hijack.h
     server/                         服务端门面与监听
                                       server.h unix_listener.h detail/observer_runtime.h
@@ -139,7 +139,7 @@ include/
     jwks.h  jwks_fetch.h
 test/
   support/ws_test_support.h         测试用 router.ws 兼容包装
-  unit/                             Catch2 单测（957 个 TEST_CASE，61,569 条断言）
+  unit/                             Catch2 单测（973 个 TEST_CASE，61,655 条断言）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/proxy_matrix/proxy_stream/…）
   manual/                           手工联网冒烟（真实站点客户端测试，不在 CI）
@@ -182,9 +182,8 @@ test/
   `xmake project -k compile_commands` 生成）逐个 `-fsyntax-only` 编译全部头并打印耗时，
   同时验证强制 fallback 的 C++20 探针与强制 std 的 C++23 探针；
   `--max-total-seconds` 可把并行总耗时作为基线门限。
-- `typed_handler.h` 不依赖 glaze；`JsonResult<T>` 与 `make_json_handler<T>` 在
-  `json_handler.h`，受 `SIMPLE_HTTP_HAS_GLAZE` 门控。`no_glaze.h` 只包含前者，
-  因此不会因 typed handler 拉入 glaze。
+- `JsonResult<T>` 在 `json.h`，受 `SIMPLE_HTTP_HAS_GLAZE` 门控；`no_glaze.h`
+  不包含它，不会拉入 glaze。
 - `detail/` 是内部实现，公共头可以包含，用户代码不应直接包含。
 
 ---
@@ -340,7 +339,7 @@ server.listen(unix);
   `operation_not_supported`，运行时初始化失败则返回 `io_context` 的错误。
 - HTTP/3：`cfg.quic.enable = true; cfg.quic.port = p; cfg.quic.tls = ...;`
   （仅 `SIMPLE_HTTP_ENABLE_HTTP3`，Linux）。
-- 路由配置应在 `start()` 前完成；启动后修改路由不受支持。
+- 路由配置应在 `start()` 前完成；`start()` 会冻结路由，之后注册/修改路由抛 `std::runtime_error`。
 - `ServerConfig::max_connections` 对显式 `TcpListenerConfig` / `UnixListenerConfig` 也生效
   （listener 自有非 0 上限时取两者较小值）。accept 瞬时错误（EMFILE/ECONNABORTED 等）
   退避重试而非退出循环；`socket_setup` 异常被隔离且回滚连接计数；`start()` 失败路径
@@ -365,11 +364,22 @@ router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
 - `route(method, pattern, handler[, doc])`、`route(method, pattern, {mw...}, handler)`、
   `route({methods...}, pattern, handler)`；
   `route_regex(method|{methods...}, pattern, [{mw...},] handler)`。正则路由在
-  exact/template 之后、静态文件/fallback 之前按注册顺序匹配；非法正则在注册期抛
+  trie 匹配之后、静态文件/fallback 之前按注册顺序匹配；非法正则在注册期抛
   `std::runtime_error`。
-- 其他路由入口：`route_regex` / `static_files` / `fallback` / `host` / `group` / `use`。
+- 路由存储为段 trie（`literal > {param} > {*rest}`，与注册顺序无关）。模式语法在
+  注册期校验（`{}`、部分段通配、非末尾 `{*rest}`、重复参数名、空段抛
+  `std::runtime_error`）；重复的“方法+形状”注册同样抛错（Go 1.22 ServeMux 语义）。
+- 其他路由入口：`route_regex` / `static_files` / `fallback` / `host` / `group` / `use` /
+  `nest(prefix, router)` / `merge(router)` / `any(pattern, handler)` / `add(method_token, ...)`。
+  `nest`/`merge` 把子路由器的路由、全局中间件、正则、静态挂载与 fallback 展平导入；
+  `nest` 的 fallback 只在其前缀下生效，导入后 handler 仍看到完整请求路径。
+  `any` 注册全部标准方法；`add`/`route` 接受自定义 HTTP method token（如 `PROPFIND`）。
   反向代理是普通 `Handler`（通过 `HttpReverseProxy::handler()` 注册到 route/group/fallback）。
-- `use()` 按注册顺序嵌套；`Next` 调用剩余链。
+- `get`/`post`/`put`/`del`/`patch`/`add`/`route`/`any` 接受自动包装的协程 handler：
+  返回 `capy::task<void>` / `capy::task<HttpError>` / `capy::task<JsonResult<T>>`；
+  同步 callable 被拒绝（`is_adapted_callable` 要求 `capy::task`）。
+- `use()` 按注册顺序嵌套；在 `group()` 的 registrar 内调用 `use()` 只作用于该分组后续
+  注册的路由（gin `Group.Use` 语义）；`Next` 调用剩余链。
 - `{name}` 匹配非空段，末尾 `{*rest}` 捕获剩余路径；GET 隐含 HEAD；
   方法不符（含 `OPTIONS`）返回 405 + `Allow`（与 net/http 一致，不自动
   应答 OPTIONS）；`OPTIONS *` 作用于整个服务器，在路由和中间件之前直接返回 200。
@@ -440,7 +450,8 @@ server.router().route(Method::Post, "/users/{id}",
             -> capy::task<> { ... }));
 ```
 
-- 提取值按模板参数顺序排在 `Request &` / `Response &` 之前。
+- 提取值按模板参数顺序排在 `Request &` / `Response &` 之前；末尾的 `Request &` /
+  `Response &` 可省略（`(values...)`、`(values..., Request &)`、`(values..., Request &, Response &)`）。
 - 同一次提取最多一个 body extractor（`Json` / `Form`）。
 - 提取器：`Path` / `Query` / `Json` / `Form` / `State` / `Header<T, "Name">` /
   `Cookie<T, "name">` / `Valid<E>`。
@@ -839,20 +850,21 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   提取器共享的错误类型（`ExtractError` 为其别名），`render_http_error` 输出标准
   错误体。`JsonError::details` 按 JSON 字符串转义；已序列化的数组/对象放
   `details_json`，原样输出（校验错误用它）。
-- typed handler：`typed_handler.h` 的 `make_typed_handler(fn[, mapper])`
-  （无 glaze；handler 自己写成功响应，返回 `HttpError`）与 `json_handler.h` 的
-  `make_json_handler<T>(fn[, mapper][, status])`（glaze 门控，返回
-  `JsonResult<T>` 自动序列化）；两者都在响应已开始（`res.started()`）时只关闭
-  连接。handler 收到 `Response&`，可调用 `res.header(...)` 设置响应头；
-  `make_json_handler` 只在 handler 未设置 `Content-Type` 时补
-  `application/json`。`extract<...>` 的 handler 同样接受 `HttpError` /
-  `JsonResult<T>` 返回值。
+- typed handler：路由注册可直接接收返回 `capy::task<HttpError>` /
+  `capy::task<JsonResult<T>>` 的协程 handler（自动渲染错误 / JSON；`JsonResult`
+  在 `json.h`，受 glaze 门控）；`make_typed_handler` / `make_json_handler` 已移除，
+  `typed_handler.h` / `json_handler.h` 已删除。响应已开始（`res.started()`）时返回
+  错误只关闭连接。handler 收到 `Response&`，可调用 `res.header(...)` 设置响应头；
+  `JsonResult` 只在 handler 未设置 `Content-Type` 时补 `application/json`。
+  `extract<...>` 的 handler 同样接受 `capy::task<HttpError>` /
+  `capy::task<JsonResult<T>>` 返回值。
 - multipart：
   - 服务端整块：`parse_multipart(...)` 解析（`multipart.h`）；`MultipartForm` 是内存编码器；
   - 服务端增量：`MultipartStreamParser` / `read_multipart_stream`；
   - 客户端流式上传：`client/multipart_stream.h` 的 `MultipartStreamWriter`。
 - 上传：`upload.h` 的 `async_read_body_to_file`（corosio 异步文件写入）。
-- 静态文件：`router.static_files(prefix, root, max_bytes)`；按块异步流式发送；支持
+- 静态文件：`router.static_files(prefix, root, max_bytes)` 可挂载多个前缀（最长前缀优先）；
+  路径解析通过 `openat(O_NOFOLLOW)` 一次完成并复用已打开的 fd；按块异步流式发送；支持
   `index.html` SPA 回退与 `.br` / `.gz` 预压缩兄弟文件。静态挂载也参与 405
   判定：非 GET/HEAD 命中挂载前缀时返回 405 + `Allow: GET, HEAD`（与 net/http
   的方法模式一致），GET/HEAD 仍落到静态阶段。
@@ -1133,7 +1145,7 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（957 个 `TEST_CASE`，61,569 条断言） |
+| `unit` | fast | Catch2 单测（973 个 `TEST_CASE`，61,655 条断言） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |
@@ -1380,7 +1392,7 @@ conformance/stress 仍需手工运行。单独的 `sanitizer` job 仅在
   存活的 keep-alive 会话并返回 `timed_out`（`stop()` 忽略返回值）；`close()` 立即强制关闭。
   超过 grace 的 handler 仍可能被 `context.stop()` 强制停止；worker 线程内同步调用会延后并
   返回 `operation_not_permitted`。不要在 worker 线程上销毁 `Server`。
-- 启动后修改路由/中间件不受支持，且当前没有运行时拒绝（SRV-02）。
+- 启动后修改路由/中间件不受支持：`Server::start()` 冻结路由，之后注册/修改抛 `std::runtime_error`。
 - HTTP/1.x Hijack 为 handler 作用域：接管后的原始流不能越过 handler 返回后继续使用（h2/h3 不支持）。
 - CMake 仅在 CI 做 configure smoke（不构建/安装产物）；h3 需要显式 `SIMPLE_HTTP_ENABLE_HTTP3=ON`。
 - 超时默认值是本库的生产安全值，不是 Go 的默认值（Go 服务端默认全部为 0）。

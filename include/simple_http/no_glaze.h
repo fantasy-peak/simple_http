@@ -16,7 +16,6 @@
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
 #include "simple_http/http/router.h"
-#include "simple_http/http/typed_handler.h"
 #include "simple_http/http/upload.h"
 #include "simple_http/http/validation.h"
 #include "simple_http/middleware/middleware.h"

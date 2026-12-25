@@ -397,8 +397,18 @@ server.router()
 - `{name}` 匹配一个非空段；末尾 `{*rest}` 捕获剩余路径。GET 同时服务 HEAD。
   已知路径但方法不符（包括 `OPTIONS`）返回 405 + `Allow`；`OPTIONS *`
   作用于整个服务器并返回 200。
+- 路由存储在段 trie 中：静态段优先于 `{param}`，`{param}` 优先于 `{*rest}`，
+  与注册顺序无关。非法模式与重复的“方法+形状”注册会在启动期抛
+  `std::runtime_error`；`Server::start()` 后注册被冻结。
 - 路由级中间件：`route(method, pattern, {middleware...}, handler)`。
-  `group(prefix, middleware, registrar)` 嵌套前缀。
+  `group(prefix, middleware, registrar)` 嵌套前缀，registrar 内的 `use()`
+  作用域限于该分组。`nest(prefix, router)` / `merge(router)` 组合子路由器，
+  `any(pattern, handler)` 注册所有标准方法，`add("PROPFIND", pattern, handler)`
+  / `route("PROPFIND", ...)` 支持自定义方法 token。
+- `static_files` 可挂载多个前缀，匹配最长前缀。
+- 通过 `get` / `post` / `put` / `del` / `patch` / `add` / `route` / `any` 注册的
+  handler 必须返回协程：`capy::task<void>`、`capy::task<HttpError>` 或
+  `capy::task<JsonResult<T>>`，适配器自动渲染错误与 JSON；同步 callable 不被接受。
 - 内置中间件：`access_log`、`request_id`、`recovery`、`timeout`、
   `basic_auth`、`real_ip`、`clean_path`、`strip_prefix`、`redirect_slashes`、
   `secure_headers`、`cors`（或 `server.cors(cfg)`）、
@@ -423,7 +433,9 @@ server.router().route(Method::Post, "/users/{id}",
         }));
 ```
 
-提取值按模板参数顺序排在 `Request &` / `Response &` 之前；同一次提取最多一个
+提取值按模板参数顺序排在 `Request &` / `Response &` 之前；末尾的
+`Request &` / `Response &` 可省略（handler 可只接收 `(values...)`、
+`(values..., Request &)` 或 `(values..., Request &, Response &)`）；同一次提取最多一个
 body extractor（`Json` / `Form`）。可用提取器：`Path`、`Query`、`Json`、
 `Form`、`State`、`Header<T, "Name">`、`Cookie<T, "name">`、`Valid<E>`。
 `Path` / `Query` / `Json` / `Form` 需要 glaze。`Validator<T>` 提供
@@ -436,26 +448,23 @@ handler 可以不手写每个错误响应，而是直接返回错误值。`HttpE
 共用（`ExtractError` 是它的别名），因此两条路径渲染同一个 `JsonError` 包装：
 
 ```cpp
-router.get("/users/{id}", make_json_handler<User>(
+router.get("/users/{id}",
     [&repo](Request &req, Response &) -> capy::task<JsonResult<User>> {
         auto user = co_await repo.find(req.path_param("id"));
         if (!user) co_return HttpError{404, "user_not_found", "no such user"};
         co_return *user; // glaze 序列化为 200 application/json
-    }));
+    });
 ```
 
-`make_typed_handler(fn[, mapper])` 是不依赖 glaze 的形态：`fn` 自己写成功响应，
-返回 `HttpError{}`（或错误）；`make_json_handler<T>` 用 glaze 序列化 `T`，受
-`SIMPLE_HTTP_HAS_GLAZE` 门控。`extract<...>(fn)` 也接受同样的返回形态
-（`void`、`HttpError`、`JsonResult<T>`，直接返回或包在 `capy::task` 中）。
-一旦 `res.started()` 为真，返回错误只能关闭连接。可传自定义 mapper 输出
-`ProblemDetails` 或其他错误体；默认输出 `JsonError`。handler 收到 `Response&`，
-成功与错误路径都可用 `res.header(...)` 设置响应头；错误路径保留
-`WWW-Authenticate`、`Retry-After` 等头，默认渲染器用 `application/json`
-替换 `Content-Type`（不追加重复字段）。`make_json_handler` 在成功路径只在
-handler 未设置 `Content-Type` 时补 `application/json`。`make_typed_handler` 在
-`typed_handler.h`（不依赖 glaze），`JsonResult<T>` 与 `make_json_handler` 在
-`json_handler.h`。
+路由 handler 只接受协程：`route`/`get`/`post`/... 可接收 `capy::task<void>`
+（自行写响应）、`capy::task<HttpError>`（渲染标准 `JsonError` 包装）与
+`capy::task<JsonResult<T>>`（glaze 序列化，受 `SIMPLE_HTTP_HAS_GLAZE` 门控）。
+`extract<...>(fn)` 接受同样的协程返回形态。一旦 `res.started()` 为真，返回错误只能
+关闭连接。handler 收到 `Response&`，成功与错误路径都可用 `res.header(...)` 设置
+响应头；错误路径保留 `WWW-Authenticate`、`Retry-After` 等头，默认渲染器用
+`application/json` 替换 `Content-Type`（不追加重复字段）。`JsonResult` 在成功路径
+只在 handler 未设置 `Content-Type` 时补 `application/json`。`JsonResult<T>` 位于
+`json.h`。
 
 ### 请求、响应与 body
 

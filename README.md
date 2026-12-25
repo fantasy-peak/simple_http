@@ -432,8 +432,22 @@ server.router()
   remainder. GET also serves HEAD. A known path with the wrong method
   (including `OPTIONS`) answers 405 with `Allow`; `OPTIONS *` addresses the
   whole server with a 200 response.
+- Routes live in a segment trie: literal segments beat `{param}` which beats
+  `{*rest}`, independent of registration order. Malformed patterns and
+  duplicate method+shape registrations throw `std::runtime_error` at startup,
+  and registration is frozen once `Server::start()` runs.
 - Route-level middleware: `route(method, pattern, {middleware...}, handler)`.
-  `group(prefix, middleware, registrar)` nests a prefix.
+  `group(prefix, middleware, registrar)` nests a prefix; `use()` inside the
+  registrar is scoped to that group. `nest(prefix, router)` and `merge(router)`
+  compose subrouters, `any(pattern, handler)` registers every standard method,
+  and `add("PROPFIND", pattern, handler)` / `route("PROPFIND", ...)` accept
+  custom method tokens.
+- `static_files` may be mounted at multiple prefixes; the longest matching
+  prefix wins.
+- Handlers registered through `get` / `post` / `put` / `del` / `patch` / `add` /
+  `route` / `any` may be coroutines returning `capy::task<void>`,
+  `capy::task<HttpError>`, or `capy::task<JsonResult<T>>`; the adapter renders
+  errors and JSON automatically. Sync callables are rejected.
 - Built-in middleware: `access_log`, `request_id`, `recovery`, `timeout`,
   `basic_auth`, `real_ip`, `clean_path`, `strip_prefix`, `redirect_slashes`,
   `secure_headers`, `cors` (or `server.cors(cfg)`),
@@ -460,7 +474,10 @@ server.router().route(Method::Post, "/users/{id}",
         }));
 ```
 
-Extracted values come before `Request &` / `Response &`, in template order.
+Extracted values come before `Request &` / `Response &`, in template order;
+the trailing `Request &` / `Response &` parameters are optional (a handler may
+take `(values...)`, `(values..., Request &)`, or
+`(values..., Request &, Response &)`).
 At most one body extractor (`Json` / `Form`) is allowed per extraction.
 Available extractors: `Path`, `Query`, `Json`, `Form`, `State`,
 `Header<T, "Name">`, `Cookie<T, "name">`, and `Valid<E>`. `Path` / `Query` /
@@ -475,29 +492,25 @@ Handlers can return errors instead of writing every error response by hand.
 render the same `JsonError` envelope:
 
 ```cpp
-router.get("/users/{id}", make_json_handler<User>(
+router.get("/users/{id}",
     [&repo](Request &req, Response &) -> capy::task<JsonResult<User>> {
         auto user = co_await repo.find(req.path_param("id"));
         if (!user) co_return HttpError{404, "user_not_found", "no such user"};
         co_return *user; // glaze -> 200 application/json
-    }));
+    });
 ```
 
-`make_typed_handler(fn[, mapper])` is the glaze-free form where `fn` writes the
-success response and returns `HttpError{}` (or an error); `make_json_handler<T>`
-serializes `T` with glaze and is gated on `SIMPLE_HTTP_HAS_GLAZE`.
-`extract<...>(fn)` accepts the same return shapes (`void`, `HttpError`,
-`JsonResult<T>`, directly or as `capy::task`). Once `res.started()` is true, a
-returned error can only close the connection. A custom mapper can emit
-`ProblemDetails` or any other error body; the default renders `JsonError`.
-Handlers receive `Response&`, so they can set response headers with
-`res.header(...)` on both success and error; error headers such as
-`WWW-Authenticate` or `Retry-After` are preserved and the default renderer
-replaces `Content-Type` with `application/json`. `make_json_handler` defaults
-`Content-Type` to `application/json` on success only when the handler did not
-set one. `make_typed_handler`
-lives in `typed_handler.h` (no glaze); `JsonResult<T>` and `make_json_handler`
-live in `json_handler.h`.
+Route handlers are coroutine-only: `route`/`get`/`post`/... accept
+`capy::task<void>` (write the response yourself), `capy::task<HttpError>` (the
+standard `JsonError` envelope is rendered), and `capy::task<JsonResult<T>>`
+(serialized with glaze, gated on `SIMPLE_HTTP_HAS_GLAZE`). `extract<...>(fn)`
+accepts the same coroutine return shapes. Once `res.started()` is true, a
+returned error can only close the connection. Handlers receive `Response&`, so
+they can set response headers with `res.header(...)` on both success and error;
+error headers such as `WWW-Authenticate` or `Retry-After` are preserved and the
+default renderer replaces `Content-Type` with `application/json`. `JsonResult`
+serializes with `Content-Type: application/json` on success only when the
+handler did not set one. `JsonResult<T>` lives in `json.h`.
 
 ### Request, response and body
 

@@ -626,3 +626,38 @@ TEST_CASE("static: Last-Modified replaces an earlier value instead of appending"
     REQUIRE(values.size() == 1);
     CHECK(values.front() != "Thu, 01 Jan 1970 00:00:00 GMT");
 }
+
+TEST_CASE("static: multiple mounts are allowed and the longest prefix wins", "[static]") {
+    TempRoot site;
+    site.write("hello.txt", "site");
+    site.write("assets/shared.txt", "site-assets");
+    TempRoot assets;
+    assets.write("shared.txt", "assets");
+    assets.write("logo.svg", "<svg/>");
+
+    Router router;
+    router.static_files("/", site.path);
+    router.static_files("/assets", assets.path);
+    CHECK_THROWS_AS(router.static_files("/assets", site.path), std::runtime_error);
+
+    CHECK(dispatch(router, "/hello.txt")->last_body == "site");
+    CHECK(dispatch(router, "/assets/shared.txt")->last_body == "assets");
+    CHECK(dispatch(router, "/assets/logo.svg")->last_body == "<svg/>");
+}
+
+TEST_CASE("static: nest moves a child static mount under the prefix", "[static]") {
+    TempRoot root;
+    root.write("hello.txt", "nested");
+
+    Router child;
+    child.static_files("/files", root.path);
+    Router router;
+    router.get("/api/health", [](Request &, Response &res) -> capy::task<void> {
+        res.status(status::ok);
+        co_await res.send("ok");
+    });
+    router.nest("/api", std::move(child));
+
+    CHECK(dispatch(router, "/api/files/hello.txt")->last_body == "nested");
+    CHECK(dispatch(router, "/api/health")->last_body == "ok");
+}

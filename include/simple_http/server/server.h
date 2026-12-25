@@ -456,18 +456,22 @@ class Server {
             }
 #endif
             m_router.freeze_state();
+            m_router.freeze();
             for (auto &worker : m_workers) {
                 worker->thread = std::thread([context = &worker->context] { context->run(); });
             }
             m_started = true;
         } catch (const std::system_error &error) {
             cleanup_workers();
+            m_router.thaw();
             return error.code();
         } catch (const std::exception &) {
             cleanup_workers();
+            m_router.thaw();
             return make_error_code(std::errc::io_error);
         } catch (...) {
             cleanup_workers();
+            m_router.thaw();
             return make_error_code(std::errc::io_error);
         }
         return Error{};
@@ -624,6 +628,59 @@ class Server {
         return *this;
     }
 
+    // Auto-wrapped callables: void, HttpError, JsonResult<T>, or a task of
+    // those, directly on Server like Router::route.
+    template <typename F, typename Doc = openapi::NoDoc>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Server &route(Method method, std::string pattern, F &&handler, Doc doc = {}) {
+        m_router.route(method, std::move(pattern), std::forward<F>(handler), std::move(doc));
+        return *this;
+    }
+
+    template <typename F, typename Doc = openapi::NoDoc>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Server &route(std::initializer_list<Method> methods, std::string pattern, F &&handler, Doc doc = {}) {
+        m_router.route(methods, std::move(pattern), std::forward<F>(handler), std::move(doc));
+        return *this;
+    }
+
+    template <typename F, typename Doc = openapi::NoDoc>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Server &route(const std::vector<Method> &methods, std::string pattern, F &&handler, Doc doc = {}) {
+        m_router.route(methods, std::move(pattern), std::forward<F>(handler), std::move(doc));
+        return *this;
+    }
+
+    template <typename Doc = openapi::NoDoc>
+    Server &route(std::string_view method_token, std::string pattern, Handler handler, Doc doc = {}) {
+        m_router.route(method_token, std::move(pattern), std::move(handler), std::move(doc));
+        return *this;
+    }
+
+    template <typename F, typename Doc = openapi::NoDoc>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Server &route(std::string_view method_token, std::string pattern, F &&handler, Doc doc = {}) {
+        m_router.route(method_token, std::move(pattern), std::forward<F>(handler), std::move(doc));
+        return *this;
+    }
+
+    Server &any(std::string pattern, Handler handler) {
+        m_router.any(std::move(pattern), std::move(handler));
+        return *this;
+    }
+
+    template <typename F>
+        requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
+                 detail::is_adapted_callable<std::decay_t<F>>::value)
+    Server &any(std::string pattern, F &&handler) {
+        m_router.any(std::move(pattern), std::forward<F>(handler));
+        return *this;
+    }
+
     Server &use(Middleware middleware) {
         m_router.use(std::move(middleware));
         return *this;
@@ -640,6 +697,20 @@ class Server {
 
     Server &group(std::string prefix, std::vector<Middleware> middleware, std::function<void(Server &)> registrar) {
         m_router.group(std::move(prefix), std::move(middleware), [this, &registrar](Router &) { registrar(*this); });
+        return *this;
+    }
+
+    Server &group(std::string prefix, std::function<void(Server &)> registrar) {
+        return group(std::move(prefix), {}, std::move(registrar));
+    }
+
+    Server &merge(Router other) {
+        m_router.merge(std::move(other));
+        return *this;
+    }
+
+    Server &nest(std::string prefix, Router other) {
+        m_router.nest(std::move(prefix), std::move(other));
         return *this;
     }
 

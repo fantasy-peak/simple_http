@@ -39,12 +39,11 @@
 #include "simple_http/core/glaze_support.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/http/error_body.h"
-#include "simple_http/http/json_handler.h"
+#include "simple_http/http/json.h"
 #include "simple_http/http/params.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
 #include "simple_http/http/router.h" // Handler
-#include "simple_http/http/typed_handler.h"
 #include "simple_http/http/validation.h"
 
 namespace simple_http {
@@ -313,15 +312,34 @@ template <std::size_t I, typename E, typename... Rest> struct type_at<I, E, Rest
 
 template <typename... Es> using extracted_values = std::tuple<typename Extractor<Es>::value_type...>;
 
-// Whether F is callable as (extracted..., Request&, Response&) and returns a
-// supported handler result: void, HttpError, or JsonResult<T>, directly or as
-// capy::task<...>.
-template <typename F, typename Tuple, typename = void> struct is_extract_handler : std::false_type {};
+// Arity of an extract handler: 2 = (values..., Request&, Response&),
+// 1 = (values..., Request&), 0 = (values...). Request/Response are optional
+// trailing parameters so handlers that do not touch them can omit them.
+template <typename Fn, typename... Vs> constexpr int extract_call_arity() noexcept {
+    if constexpr (std::is_invocable_v<Fn &, Vs &&..., Request &, Response &>) {
+        if constexpr (handler_result_supported<std::invoke_result_t<Fn &, Vs &&..., Request &, Response &>>::value) {
+            return 2;
+        }
+    }
+    if constexpr (std::is_invocable_v<Fn &, Vs &&..., Request &>) {
+        if constexpr (handler_result_supported<std::invoke_result_t<Fn &, Vs &&..., Request &>>::value) {
+            return 1;
+        }
+    }
+    if constexpr (std::is_invocable_v<Fn &, Vs &&...>) {
+        if constexpr (handler_result_supported<std::invoke_result_t<Fn &, Vs &&...>>::value) {
+            return 0;
+        }
+    }
+    return -1;
+}
+
+template <typename F, typename Tuple> struct extract_handler_arity;
 template <typename F, typename... Vs>
-struct is_extract_handler<
-    F, std::tuple<Vs...>,
-    std::enable_if_t<handler_result_supported<std::invoke_result_t<F &, Vs &&..., Request &, Response &>>::value>>
-    : std::true_type {};
+struct extract_handler_arity<F, std::tuple<Vs...>> : std::integral_constant<int, extract_call_arity<F, Vs...>()> {};
+
+template <typename F, typename Tuple>
+struct is_extract_handler : std::bool_constant<(extract_handler_arity<F, Tuple>::value >= 0)> {};
 
 // Runs the extractors in order, stopping at the first failure.
 template <std::size_t I, typename Tuple, typename... Es>
@@ -341,38 +359,23 @@ capy::task<std::optional<ExtractError>> run_extractors(Tuple &values, Request &r
 
 template <typename Fn, typename Tuple, std::size_t... Is>
 capy::task<void> invoke_extracted(Fn &fn, Tuple values, Request &req, Response &res, std::index_sequence<Is...>) {
-    using Result = std::invoke_result_t<Fn &, decltype(std::move(std::get<Is>(values)))..., Request &, Response &>;
-    using Inner = typename handler_return_traits<Result>::inner;
-    if constexpr (std::is_same_v<Result, capy::task<void>>) {
-        co_await fn(std::move(std::get<Is>(values))..., req, res);
-        co_return;
-    } else if constexpr (std::is_void_v<Result>) {
-        fn(std::move(std::get<Is>(values))..., req, res);
-        co_return;
-    } else if constexpr (std::is_same_v<Inner, HttpError>) {
-        HttpError error = co_await await_handler_call<HttpError>(fn, std::move(std::get<Is>(values))..., req, res);
-        if (error.failed()) {
-            co_await respond_http_error(res, std::move(error), &render_http_error);
-        }
-        co_return;
-    } else if constexpr (is_json_result_type<Inner>::value) {
-#if SIMPLE_HTTP_HAS_GLAZE
-        Inner result = co_await await_handler_call<Inner>(fn, std::move(std::get<Is>(values))..., req, res);
-        co_await respond_json_result(res, std::move(result), &render_http_error, status::ok);
-        co_return;
-#else
-        static_assert(sizeof(Fn) == 0, "returning JsonResult<T> from extract handlers requires glaze");
-#endif
+    constexpr int arity = extract_call_arity<Fn, std::tuple_element_t<Is, Tuple>...>();
+    if constexpr (arity == 2) {
+        co_await invoke_adapted_callable(fn, res, std::move(std::get<Is>(values))..., req, res);
+    } else if constexpr (arity == 1) {
+        co_await invoke_adapted_callable(fn, res, std::move(std::get<Is>(values))..., req);
     } else {
-        static_assert(sizeof(Fn) == 0,
-                      "extract handler must return void, HttpError, or JsonResult<T> (directly or as capy::task)");
+        static_assert(arity == 0,
+                      "extract handler must be callable as (extracted..., [Request&, Response&]) with a supported "
+                      "return type");
+        co_await invoke_adapted_callable(fn, res, std::move(std::get<Is>(values))...);
     }
 }
 
 } // namespace detail
 
 // Wraps a handler with extractors. The handler receives the extracted values
-// first, then Request& and Response&.
+// first; Request& and Response& are optional trailing parameters.
 template <typename... Es, typename F> Handler extract(F &&fn) {
     static_assert((std::size_t{0} + ... + (detail::is_body_extractor<Es>::value ? std::size_t{1} : std::size_t{0})) <=
                       std::size_t{1},
@@ -382,7 +385,7 @@ template <typename... Es, typename F> Handler extract(F &&fn) {
     using Values = detail::extracted_values<Es...>;
     static_assert(
         detail::is_extract_handler<Fn, Values>::value,
-        "extract handler must be callable as (extracted..., Request&, Response&) with a supported return type");
+        "extract handler must be callable as (extracted..., [Request&, Response&]) with a supported return type");
 
     auto function = std::make_shared<Fn>(std::forward<F>(fn));
     return [function](Request &req, Response &res) -> capy::task<void> {
