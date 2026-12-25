@@ -412,3 +412,75 @@ TEST_CASE("openapi: components are named after their C++ types", "[openapi]") {
     CHECK(doc.find(R"("$ref":"#/components/schemas/openapi_types.RichTypes")") != std::string::npos);
     CHECK(doc.find(R"("$ref":"#/components/schemas/openapi_types.ErrorBody")") != std::string::npos);
 }
+
+TEST_CASE("openapi: nest and merge carry child operations under the prefix", "[openapi][router]") {
+    Router child;
+    child.route(
+        Method::Get, "/users/{id}",
+        [](Request &, Response &res) -> capy::task<void> {
+            res.status(status::ok);
+            co_await res.send("user");
+        },
+        openapi::doc().operation_id("getUser").summary("get a user"));
+    Router merged;
+    merged.route(
+        Method::Get, "/ping",
+        [](Request &, Response &res) -> capy::task<void> {
+            res.status(status::ok);
+            co_await res.send("pong");
+        },
+        openapi::doc().operation_id("ping"));
+    merged.merge(std::move(child));
+
+    Router parent;
+    parent.route(
+        Method::Get, "/health",
+        [](Request &, Response &res) -> capy::task<void> {
+            res.status(status::ok);
+            co_await res.send("ok");
+        },
+        openapi::doc().operation_id("health"));
+    Router nested;
+    nested.route(
+        Method::Get, "/items/{itemId}",
+        [](Request &, Response &res) -> capy::task<void> {
+            res.status(status::ok);
+            co_await res.send("item");
+        },
+        openapi::doc().operation_id("getItem"));
+    parent.nest("/api", std::move(nested));
+
+    const std::string doc = parent.openapi().render_json();
+    CHECK(doc.find(R"("/health")") != std::string::npos);
+    CHECK(doc.find(R"("/api/items/{itemId}")") != std::string::npos);
+    CHECK(doc.find(R"("operationId":"getItem")") != std::string::npos);
+
+    const std::string merged_doc = merged.openapi().render_json();
+    CHECK(merged_doc.find(R"("/ping")") != std::string::npos);
+    CHECK(merged_doc.find(R"("/users/{id}")") != std::string::npos);
+    CHECK(merged_doc.find(R"("operationId":"getUser")") != std::string::npos);
+}
+
+TEST_CASE("openapi: Go catch-all and end anchor normalize to OAS paths", "[openapi][router]") {
+    Router router;
+    router.route(
+        Method::Get, "/files/{path...}",
+        [](Request &, Response &res) -> capy::task<void> {
+            res.status(status::ok);
+            co_await res.send("file");
+        },
+        openapi::doc().operation_id("getFile"));
+    router.route(
+        Method::Get, "/anchor/{$}",
+        [](Request &, Response &res) -> capy::task<void> {
+            res.status(status::ok);
+            co_await res.send("anchor");
+        },
+        openapi::doc().operation_id("anchorRoot"));
+
+    const std::string doc = router.openapi().render_json();
+    CHECK(doc.find(R"("/files/{path}")") != std::string::npos);
+    CHECK(doc.find(R"("/anchor/")") != std::string::npos);
+    CHECK(doc.find(R"("operationId":"getFile")") != std::string::npos);
+    CHECK(doc.find(R"("operationId":"anchorRoot")") != std::string::npos);
+}

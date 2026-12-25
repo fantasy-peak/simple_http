@@ -428,22 +428,33 @@ server.router()
            });
 ```
 
-- `{name}` matches one non-empty segment; a trailing `{*rest}` captures the
-  remainder. GET also serves HEAD. A known path with the wrong method
+- `{name}` matches one non-empty segment; a trailing `{*rest}` (or Go-style
+  `{name...}`) captures the remainder (possibly empty); `{$}` anchors the end.
+  A trailing slash in a pattern is an exact literal segment, not a subtree.
+  GET also serves HEAD. A known path with the wrong method
   (including `OPTIONS`) answers 405 with `Allow`; `OPTIONS *` addresses the
   whole server with a 200 response.
 - Routes live in a segment trie: literal segments beat `{param}` which beats
   `{*rest}`, independent of registration order. Malformed patterns and
   duplicate method+shape registrations throw `std::runtime_error` at startup,
-  and registration is frozen once `Server::start()` runs.
+  and registration is frozen once `Server::start()` runs. Unlike Go 1.22
+  ServeMux, unclean paths are normalized internally (`//a` -> `/a`) and `..`
+  traversal is rejected with 400 instead of a 301 redirect.
 - Route-level middleware: `route(method, pattern, {middleware...}, handler)`.
   `group(prefix, middleware, registrar)` nests a prefix; `use()` inside the
   registrar is scoped to that group. `nest(prefix, router)` and `merge(router)`
   compose subrouters, `any(pattern, handler)` registers every standard method,
-  and `add("PROPFIND", pattern, handler)` / `route("PROPFIND", ...)` accept
-  custom method tokens.
+  and `add("PROPFIND", pattern, handler)` / `route("PROPFIND", ...)` /
+  `route_regex("REPORT", ...)` accept custom method tokens.
+  `name("user", Method::Get, "/users/{id}")` names a registered route,
+  `url_for("user", {{"id", "7"}})` percent-encodes path parameters, and
+  `routes()` returns a `RouteInfo` list for introspection. A `RouteGuard`
+  (`route(method, pattern, guard, handler)` or `guard(method, pattern, guard)`)
+  skips the route when it returns false (falling through to fallback/404, not
+  405); a plain method mismatch still answers 405 + `Allow`.
 - `static_files` may be mounted at multiple prefixes; the longest matching
-  prefix wins.
+  prefix wins. Symlinks are never followed, including links that point inside
+  the root.
 - Handlers registered through `get` / `post` / `put` / `del` / `patch` / `add` /
   `route` / `any` may be coroutines returning `capy::task<void>`,
   `capy::task<HttpError>`, or `capy::task<JsonResult<T>>`; the adapter renders

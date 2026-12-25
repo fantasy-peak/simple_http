@@ -966,3 +966,166 @@ TEST_CASE("router: {*rest} captures the remaining path", "[router][wildcard]") {
     CHECK(dispatch(router, "/files/a/b/c")->last_body == "rest=a/b/c");
     CHECK(dispatch(router, "/files/")->last_body == "rest=");
 }
+
+TEST_CASE("router: Go-style {$} anchor and {name...} catch-all", "[router]") {
+    Router router;
+    router.get("/anchor/{$}", body_handler("anchor"));
+    router.get("/files/{path...}", [](Request &req, Response &res) -> capy::task<void> {
+        res.status(status::ok);
+        co_await res.send(std::string(req.path_param("path")));
+    });
+
+    CHECK(dispatch(router, "/anchor/")->last_body == "anchor");
+    CHECK(dispatch(router, "/anchor/x")->last_status == status::not_found);
+    CHECK(dispatch(router, "/files")->last_body.empty());
+    CHECK(dispatch(router, "/files/a/b.txt")->last_body == "a/b.txt");
+}
+
+TEST_CASE("router: trailing slash route is an exact literal, not a subtree", "[router]") {
+    Router router;
+    router.get("/dir/", body_handler("exact-slash"));
+
+    CHECK(dispatch(router, "/dir/")->last_body == "exact-slash");
+    CHECK(dispatch(router, "/dir/x")->last_status == status::not_found);
+    CHECK(dispatch(router, "/dir")->last_status == status::not_found);
+}
+
+TEST_CASE("router: unclean paths are normalized internally or rejected", "[router]") {
+    Router router;
+    router.get("/clean", body_handler("clean"));
+
+    CHECK(dispatch(router, "/clean")->last_body == "clean");
+    CHECK(dispatch(router, "//clean")->last_body == "clean");
+    CHECK(dispatch(router, "/a/../clean")->last_status == status::bad_request);
+}
+
+TEST_CASE("router: randomized patterns and paths stay safe", "[router][stress]") {
+    std::uint32_t state = 0x12345678u;
+    auto next = [&state]() {
+        state = state * 1664525u + 1013904223u;
+        return state >> 16;
+    };
+    static constexpr const char *segments[] = {"a", "b", "c", "{id}", "{other}", "{*rest}"};
+
+    Router router;
+    for (int i = 0; i < 200; ++i) {
+        std::string pattern;
+        const int count = 1 + static_cast<int>(next() % 4);
+        for (int j = 0; j < count; ++j) {
+            pattern.push_back('/');
+            pattern += segments[next() % 6];
+        }
+        try {
+            router.get(pattern, body_handler("hit"));
+        } catch (const std::runtime_error &) {
+            // Invalid or conflicting random patterns are rejected at startup.
+        }
+    }
+    for (int i = 0; i < 400; ++i) {
+        std::string path;
+        const int count = static_cast<int>(next() % 5);
+        for (int j = 0; j < count; ++j) {
+            path.push_back('/');
+            path += segments[next() % 3];
+        }
+        if (path.empty()) {
+            path = "/";
+        }
+        const auto sink = dispatch(router, path);
+        CHECK(sink->last_status >= 200);
+        CHECK(sink->last_status <= 599);
+    }
+}
+
+TEST_CASE("router: named routes, url_for and introspection", "[router][named]") {
+    Router router;
+    router.get("/users/{id}", body_handler("user"));
+    router.get("/files/{*rest}", body_handler("file"));
+    router.add("PROPFIND", "/dav/{id}", body_handler("dav"));
+    router.route_regex("REPORT", "/reports/.*", body_handler("report"));
+    router.route_regex(Method::Get, "/legacy/.*", body_handler("legacy"));
+
+    router.name("user", Method::Get, "/users/{id}");
+    router.name("file", Method::Get, "/files/{*rest}");
+    router.name("dav", "PROPFIND", "/dav/{id}");
+    CHECK_THROWS_AS(router.name("user", Method::Get, "/files/{*rest}"), std::runtime_error);
+    CHECK_THROWS_AS(router.name("missing", Method::Get, "/nope"), std::runtime_error);
+
+    auto [ec, user_url] = router.url_for("user", {{"id", "a b/c"}});
+    CHECK_FALSE(ec);
+    CHECK(user_url == "/users/a%20b%2Fc");
+
+    auto [file_ec, file_url] = router.url_for("file", {{"rest", "docs/a b.txt"}});
+    CHECK_FALSE(file_ec);
+    CHECK(file_url == "/files/docs/a%20b.txt");
+
+    auto [dav_ec, dav_url] = router.url_for("dav", {{"id", "7"}});
+    CHECK_FALSE(dav_ec);
+    CHECK(dav_url == "/dav/7");
+
+    auto [missing_ec, missing_url] = router.url_for("user", {});
+    CHECK(missing_ec == std::errc::invalid_argument);
+    CHECK(missing_url.empty());
+    auto [unknown_ec, unknown_url] = router.url_for("nope");
+    CHECK(unknown_ec == std::errc::invalid_argument);
+    CHECK(unknown_url.empty());
+
+    const auto infos = router.routes();
+    const auto has_route = [&](std::string_view pattern, std::string_view token, std::string_view name) {
+        return std::any_of(infos.begin(), infos.end(), [&](const Router::RouteInfo &info) {
+            return info.pattern == pattern && info.method_token == token && info.name == name;
+        });
+    };
+    CHECK(has_route("/users/{id}", "GET", "user"));
+    CHECK(has_route("/files/{*rest}", "GET", "file"));
+    CHECK(has_route("/dav/{id}", "PROPFIND", "dav"));
+    CHECK(has_route("/reports/.*", "REPORT", ""));
+    CHECK(has_route("/legacy/.*", "GET", ""));
+}
+
+TEST_CASE("router: custom method token works on regex routes", "[router][regex]") {
+    Router router;
+    router.route_regex("REPORT", "/reports/.*", body_handler("report"));
+    router.route_regex(Method::Post, "/reports/create", body_handler("create"));
+
+    auto custom_request = [](std::string path, std::string token) {
+        return std::make_shared<Request>(Method::Unknown, std::move(token), Version::Http11, std::move(path), Headers{},
+                                         Body(Body::Reader{}), "", true, false, nullptr, nullptr);
+    };
+    CHECK(dispatch(router, custom_request("/reports/1", "REPORT"))->last_body == "report");
+    CHECK(dispatch(router, "/reports/create", Method::Post)->last_body == "create");
+    const auto denied = dispatch(router, "/reports/1");
+    CHECK(denied->last_status == status::method_not_allowed);
+    CHECK(denied->header(field::allow) == "REPORT");
+}
+
+TEST_CASE("router: route guards skip guarded routes when false", "[router][guard]") {
+    Router router;
+    router.route(
+        Method::Post, "/items",
+        [](const Request &req) {
+            const auto ct = req.header("content-type");
+            return ct.has_value() && ct->starts_with("application/json");
+        },
+        body_handler("json"));
+    router.post("/attached", body_handler("attached"));
+    router.guard(Method::Post, "/attached", [](const Request &req) { return req.header("x-ok").has_value(); });
+    router.fallback(body_handler("fallback"));
+
+    CHECK(dispatch(router, make_request("/items", Method::Post, {{"content-type", "application/json"}}))->last_body ==
+          "json");
+    CHECK(dispatch(router, make_request("/items", Method::Post, {{"content-type", "text/plain"}}))->last_body ==
+          "fallback");
+    CHECK(dispatch(router, make_request("/items", Method::Get))->last_status == status::method_not_allowed);
+
+    CHECK(dispatch(router, make_request("/attached", Method::Post))->last_body == "fallback");
+    CHECK(dispatch(router, make_request("/attached", Method::Post, {{"x-ok", "1"}}))->last_body == "attached");
+
+    const auto infos = router.routes();
+    const auto guarded = std::find_if(infos.begin(), infos.end(), [](const Router::RouteInfo &info) {
+        return info.pattern == "/items" && info.method == Method::Post;
+    });
+    REQUIRE(guarded != infos.end());
+    CHECK(guarded->guarded);
+    CHECK_THROWS_AS(router.guard(Method::Get, "/nope", [](const Request &) { return true; }), std::runtime_error);
+}

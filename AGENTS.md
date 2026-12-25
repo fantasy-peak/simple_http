@@ -139,7 +139,7 @@ include/
     jwks.h  jwks_fetch.h
 test/
   support/ws_test_support.h         测试用 router.ws 兼容包装
-  unit/                             Catch2 单测（973 个 TEST_CASE，61,655 条断言）
+  unit/                             Catch2 单测（983 个 TEST_CASE，62,506 条断言）
   unit.retired/                     旧 Asio 单测（不编译，见 unit/RETIRED.md）
   e2e/                              运行级 e2e（h1/h2/ws/tls/client/h3/proxy_matrix/proxy_stream/…）
   manual/                           手工联网冒烟（真实站点客户端测试，不在 CI）
@@ -371,22 +371,31 @@ router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
   `std::runtime_error`）；重复的“方法+形状”注册同样抛错（Go 1.22 ServeMux 语义）。
 - 其他路由入口：`route_regex` / `static_files` / `fallback` / `host` / `group` / `use` /
   `nest(prefix, router)` / `merge(router)` / `any(pattern, handler)` / `add(method_token, ...)`。
-  `nest`/`merge` 把子路由器的路由、全局中间件、正则、静态挂载与 fallback 展平导入；
-  `nest` 的 fallback 只在其前缀下生效，导入后 handler 仍看到完整请求路径。
-  `any` 注册全部标准方法；`add`/`route` 接受自定义 HTTP method token（如 `PROPFIND`）。
+  `nest`/`merge` 把子路由器的路由、全局中间件、正则、静态挂载、OpenAPI 操作与
+  fallback 展平导入；`nest` 的 fallback 只在其前缀下生效，OpenAPI path 自动加前缀，
+  导入后 handler 仍看到完整请求路径。
+  `any` 注册全部标准方法；`add`/`route` 接受自定义 HTTP method token（如 `PROPFIND`），
+  `route_regex` 也支持自定义 method token。已注册路由可用 `name(name, method, pattern)` 命名，并通过
+  `url_for(name, params)` 生成经路径百分号编码的路径
+  （`{"*rest"}` 允许保留 `/`）；`routes()` 返回 `RouteInfo{pattern, method, method_token, name, guarded}`
+  自省列表。`RouteGuard = std::function<bool(const Request&)>` 可经
+  `route(method, pattern, guard, handler[, doc])` 或 `guard(method, pattern, guard)` 挂到路由：
+  guard 返回 false 时该路由视为未匹配（跳过 405 判定，回落 regex/静态/fallback/404）；
+  方法本身不匹配仍是 405 + `Allow`。
   反向代理是普通 `Handler`（通过 `HttpReverseProxy::handler()` 注册到 route/group/fallback）。
 - `get`/`post`/`put`/`del`/`patch`/`add`/`route`/`any` 接受自动包装的协程 handler：
   返回 `capy::task<void>` / `capy::task<HttpError>` / `capy::task<JsonResult<T>>`；
   同步 callable 被拒绝（`is_adapted_callable` 要求 `capy::task`）。
 - `use()` 按注册顺序嵌套；在 `group()` 的 registrar 内调用 `use()` 只作用于该分组后续
   注册的路由（gin `Group.Use` 语义）；`Next` 调用剩余链。
-- `{name}` 匹配非空段，末尾 `{*rest}` 捕获剩余路径；GET 隐含 HEAD；
+- `{name}` 匹配非空段，末尾 `{*rest}`（或 Go 风格 `{name...}`）捕获剩余路径（可为空），
+  `{$}` 为尾锚；模式末尾斜杠是精确字面量段（非子树）。GET 隐含 HEAD；
   方法不符（含 `OPTIONS`）返回 405 + `Allow`（与 net/http 一致，不自动
   应答 OPTIONS）；`OPTIONS *` 作用于整个服务器，在路由和中间件之前直接返回 200。
 - host 路由匹配按具体度优先（精确 host 优先于 `*.domain` 通配，长通配优先），
   不依赖注册顺序。静态文件 SPA 回退对尾斜杠目录请求有效；POSIX 上用逐段
-  `O_NOFOLLOW` 打开防止符号链接 TOCTOU；静态 miss 会清理 `matched_route` 并在
-  失败时恢复响应头/状态。
+  `O_NOFOLLOW` 打开防止符号链接 TOCTOU（指向 root 内部的符号链接同样拒绝）；静态
+  miss 会清理 `matched_route` 并在失败时恢复响应头/状态。
 - 内置中间件（`simple_http::middleware`）：`access_log`、`request_id`、
   `recovery`、`timeout`、`basic_auth`、`real_ip`、`clean_path`、
   `strip_prefix`、`redirect_slashes`、`secure_headers`、`cors`
@@ -1145,7 +1154,7 @@ test/run.sh unit '[h2]'
 
 | suite | tier | 内容 |
 |---|---|---|
-| `unit` | fast | Catch2 单测（973 个 `TEST_CASE`，61,655 条断言） |
+| `unit` | fast | Catch2 单测（983 个 `TEST_CASE`，62,506 条断言） |
 | `e2e` | standard | `test/e2e/run.sh` 跑全部 `test_e2e_*` 与 `test_smoke` |
 | `openapi` | standard | OAS 3.1 元模式 + 文档/路由契约 + Swagger UI |
 | `client-diff` | full | C++ client ↔ Go `net/http` client |
@@ -1224,7 +1233,7 @@ test/fuzz/run.sh --libfuzzer --time 60
   协程帧可能报 LSan 假阳性。手工验证：
   `xmake f -c -o build-asan-clang -m debug --toolchain=llvm --sdk=/usr/lib/llvm-24 --cxxflags="-fsanitize=address,undefined -g -O1" --ldflags="-fsanitize=address,undefined" -y`。
 - fuzz 目标：`fuzz_h1`、`fuzz_h2`、`fuzz_ws`、`fuzz_ws_deflate`、
-  `fuzz_multipart`（`fuzz_h1_body` 随旧 `Http1Engine` 退役）。
+  `fuzz_multipart`、`fuzz_router`（`fuzz_h1_body` 随旧 `Http1Engine` 退役）。
 - fuzz 目标必须确定性、无 I/O/网络。
 
 ### 7.5 CI
@@ -1393,6 +1402,12 @@ conformance/stress 仍需手工运行。单独的 `sanitizer` job 仅在
   超过 grace 的 handler 仍可能被 `context.stop()` 强制停止；worker 线程内同步调用会延后并
   返回 `operation_not_permitted`。不要在 worker 线程上销毁 `Server`。
 - 启动后修改路由/中间件不受支持：`Server::start()` 冻结路由，之后注册/修改抛 `std::runtime_error`。
+- 路径语义与 Go 1.22 ServeMux 的已知差异：尾斜杠模式是精确字面量（不按子树匹配，
+  不做 `/dir` → `/dir/` 重定向）；不干净路径内部归一化（`//a` → `/a`）而 Go 是 301，
+  `..` 遍历返回 400。`{*rest}`/`{name...}` 可匹配空余量。`route_regex` 仍使用
+  `std::regex`（非线性时间引擎）。
+- 静态文件 `openat`/`fstat` 路径解析仍同步运行在 event loop 线程上（仅减少系统调用），
+  慢盘/NFS 仍可能阻塞同一 worker 的连接；所有符号链接一律拒绝。
 - HTTP/1.x Hijack 为 handler 作用域：接管后的原始流不能越过 handler 返回后继续使用（h2/h3 不支持）。
 - CMake 仅在 CI 做 configure smoke（不构建/安装产物）；h3 需要显式 `SIMPLE_HTTP_ENABLE_HTTP3=ON`。
 - 超时默认值是本库的生产安全值，不是 Go 的默认值（Go 服务端默认全部为 0）。

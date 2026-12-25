@@ -232,20 +232,34 @@ class OpenApiSpec {
                        std::string request_schema, std::string response_schema, std::vector<Param> params = {},
                        std::vector<Response> extras = {}, std::string request_schema_name = {},
                        std::string response_schema_name = {}) {
-        // Catch-all route syntax `{*name}` maps to OAS template `{name}` so the
-        // path expression and the declared path parameter agree.
+        // Catch-all route syntax `{*name}` / `{name...}` maps to OAS template
+        // `{name}` so the path expression and the declared path parameter
+        // agree; the `{$}` end anchor has no parameter and is dropped.
         std::string normalized_path;
         normalized_path.reserve(path.size());
         for (std::size_t i = 0; i < path.size();) {
-            if (i + 1 < path.size() && path[i] == '{' && path[i + 1] == '*') {
-                normalized_path += '{';
-                i += 2;
-                while (i < path.size() && path[i] != '}') {
-                    normalized_path += path[i++];
+            if (path[i] == '{') {
+                const std::size_t close = path.find('}', i + 1);
+                if (close != std::string::npos) {
+                    const std::string_view inner = std::string_view{path}.substr(i + 1, close - i - 1);
+                    if (inner == "$") {
+                        i = close + 1;
+                        continue;
+                    }
+                    normalized_path += '{';
+                    if (!inner.empty() && inner.front() == '*') {
+                        normalized_path.append(inner.substr(1));
+                    } else if (inner.size() > 3 && inner.ends_with("...")) {
+                        normalized_path.append(inner.substr(0, inner.size() - 3));
+                    } else {
+                        normalized_path.append(inner);
+                    }
+                    normalized_path += '}';
+                    i = close + 1;
+                    continue;
                 }
-            } else {
-                normalized_path += path[i++];
             }
+            normalized_path += path[i++];
         }
         auto &ops = m_paths[std::move(normalized_path)];
         ops.push_back(Operation{methods, std::move(info), std::move(request_schema), std::move(response_schema),
@@ -271,6 +285,39 @@ class OpenApiSpec {
             }
         }
         return out;
+    }
+
+    // Merges another document's paths/operations into this one, optionally
+    // under a nest prefix. Schemas stay inline on their operations, so only
+    // security schemes need copying; existing schemes win on name collision.
+    OpenApiSpec &merge_from(const OpenApiSpec &other, std::string_view prefix = {}) {
+        auto prefixed = [&](const std::string &path) {
+            if (prefix.empty() || prefix == "/") {
+                return path;
+            }
+            std::string out(prefix);
+            while (out.size() > 1 && out.back() == '/') {
+                out.pop_back();
+            }
+            if (path.empty() || path == "/") {
+                return out;
+            }
+            if (path.front() == '/') {
+                out.append(path);
+            } else {
+                out.push_back('/');
+                out.append(path);
+            }
+            return out;
+        };
+        for (const auto &[path, ops] : other.m_paths) {
+            auto &dest = m_paths[prefixed(path)];
+            dest.insert(dest.end(), ops.begin(), ops.end());
+        }
+        for (const auto &[name, scheme] : other.m_security_schemes) {
+            m_security_schemes.try_emplace(name, scheme);
+        }
+        return *this;
     }
 
     // Renders the whole document as compact JSON (OAS 3.1.0). Object schemas
@@ -750,9 +797,19 @@ inline std::vector<Param> template_path_params(std::string_view path) {
             path.substr(pos, end == std::string_view::npos ? std::string_view::npos : end - pos);
         if (seg.size() >= 2 && seg.front() == '{' && seg.back() == '}') {
             std::string name{seg.substr(1, seg.size() - 2)};
-            // A catch-all is written {*rest}; its parameter name is "rest".
+            // `{$}` is an end anchor, not a parameter.
+            if (name == "$") {
+                if (end == std::string_view::npos) {
+                    break;
+                }
+                pos = end + 1;
+                continue;
+            }
+            // A catch-all is written {*rest} or {rest...}; the name is "rest".
             if (!name.empty() && name.front() == '*') {
                 name.erase(0, 1);
+            } else if (name.size() > 3 && name.ends_with("...")) {
+                name.erase(name.size() - 3);
             }
             out.push_back(Param{std::move(name), ParamIn::Path, true, {}, R"({"type":"string"})"});
         }

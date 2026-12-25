@@ -394,18 +394,28 @@ server.router()
            });
 ```
 
-- `{name}` 匹配一个非空段；末尾 `{*rest}` 捕获剩余路径。GET 同时服务 HEAD。
+- `{name}` 匹配一个非空段；末尾 `{*rest}`（或 Go 风格 `{name...}`）捕获剩余路径
+  （可为空）；`{$}` 作为路径尾锚。模式末尾斜杠是精确字面量段，不按子树匹配。
+  GET 同时服务 HEAD。
   已知路径但方法不符（包括 `OPTIONS`）返回 405 + `Allow`；`OPTIONS *`
   作用于整个服务器并返回 200。
 - 路由存储在段 trie 中：静态段优先于 `{param}`，`{param}` 优先于 `{*rest}`，
   与注册顺序无关。非法模式与重复的“方法+形状”注册会在启动期抛
-  `std::runtime_error`；`Server::start()` 后注册被冻结。
+  `std::runtime_error`；`Server::start()` 后注册被冻结。与 Go 1.22 ServeMux 不同，
+  不干净路径在内部归一化（`//a` -> `/a`），`..` 等遍历返回 400 而非 301 重定向。
 - 路由级中间件：`route(method, pattern, {middleware...}, handler)`。
   `group(prefix, middleware, registrar)` 嵌套前缀，registrar 内的 `use()`
-  作用域限于该分组。`nest(prefix, router)` / `merge(router)` 组合子路由器，
+  作用域限于该分组。`nest(prefix, router)` / `merge(router)` 组合子路由器（同时合并子路由器的
+  OpenAPI 操作，`nest` 自动加前缀），
   `any(pattern, handler)` 注册所有标准方法，`add("PROPFIND", pattern, handler)`
-  / `route("PROPFIND", ...)` 支持自定义方法 token。
-- `static_files` 可挂载多个前缀，匹配最长前缀。
+  / `route("PROPFIND", ...)` / `route_regex("REPORT", ...)` 支持自定义方法 token。
+  `name("user", Method::Get, "/users/{id}")` 命名已注册路由，
+  `url_for("user", {{"id", "7"}})` 生成路径并做百分号编码，`routes()` 返回
+  `RouteInfo` 列表用于自省。`RouteGuard`（`route(method, pattern, guard, handler)`
+  或 `guard(method, pattern, guard)`）返回 false 时该路由视为未匹配（回落 fallback/404，
+  不产生 405）；单纯方法不匹配仍是 405 + `Allow`。
+- `static_files` 可挂载多个前缀，匹配最长前缀；符号链接（包括指向 root 内部的）
+  一律不跟随。
 - 通过 `get` / `post` / `put` / `del` / `patch` / `add` / `route` / `any` 注册的
   handler 必须返回协程：`capy::task<void>`、`capy::task<HttpError>` 或
   `capy::task<JsonResult<T>>`，适配器自动渲染错误与 JSON；同步 callable 不被接受。

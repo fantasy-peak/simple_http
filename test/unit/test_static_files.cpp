@@ -661,3 +661,16 @@ TEST_CASE("static: nest moves a child static mount under the prefix", "[static]"
     CHECK(dispatch(router, "/api/files/hello.txt")->last_body == "nested");
     CHECK(dispatch(router, "/api/health")->last_body == "ok");
 }
+
+#ifndef _WIN32
+TEST_CASE("static: symlinks inside the root are refused too", "[static][security]") {
+    TempRoot root;
+    root.write("app.js", "app");
+    std::filesystem::create_symlink(root.path / "app.js", root.path / "link.js");
+
+    Router router;
+    router.static_files("/", root.path);
+    CHECK(dispatch(router, "/app.js")->last_body == "app");
+    CHECK(dispatch(router, "/link.js")->last_status != status::ok);
+}
+#endif

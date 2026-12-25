@@ -40,6 +40,7 @@
 #include "simple_http/core/observer.h"
 #include "simple_http/core/resolve.h"
 #include "simple_http/core/types.h"
+#include "simple_http/core/url_encoding.h"
 #include "simple_http/core/url_path.h"
 #include "simple_http/detail/observer_runtime.h"
 #include "simple_http/encoding/accept_encoding.h"
@@ -54,6 +55,7 @@
 namespace simple_http {
 
 using Handler = std::function<capy::task<void>(Request &, Response &)>;
+using RouteGuard = std::function<bool(const Request &)>;
 using Next = std::function<capy::task<void>()>;
 using Middleware = std::function<capy::task<void>(Request &, Response &, Next)>;
 
@@ -260,6 +262,137 @@ class Router {
         return any(std::move(pattern), detail::make_adapted_handler(std::forward<F>(handler)));
     }
 
+    // Introspection view of the registered routes (trie routes and regex
+    // routes; static mounts and host routers are separate).
+    struct RouteInfo {
+        std::string pattern;
+        Method method = Method::Unknown;
+        std::string method_token;
+        std::string name;
+        bool guarded = false;
+    };
+
+    [[nodiscard]] std::vector<RouteInfo> routes() const {
+        std::vector<RouteInfo> out;
+        out.reserve(m_routes.size() + m_regex.size());
+        for (const auto &route : m_routes) {
+            RouteInfo info;
+            info.pattern = route.pattern;
+            info.method = route.method;
+            info.method_token = route.method_token.empty() ? std::string(to_string(route.method)) : route.method_token;
+            info.name = route.name;
+            info.guarded = static_cast<bool>(route.guard);
+            out.push_back(std::move(info));
+        }
+        for (const auto &route : m_regex) {
+            for (const Method method : route.methods) {
+                RouteInfo info;
+                info.pattern = route.pattern;
+                info.method = method;
+                info.method_token = std::string(to_string(method));
+                out.push_back(std::move(info));
+            }
+            for (const auto &token : route.custom_methods) {
+                RouteInfo info;
+                info.pattern = route.pattern;
+                info.method = Method::Unknown;
+                info.method_token = token;
+                out.push_back(std::move(info));
+            }
+        }
+        return out;
+    }
+
+    // Names an already-registered route so url_for() can build its path.
+    Router &name(std::string_view route_name, Method method, std::string pattern) {
+        ensure_mutable();
+        if (route_name.empty()) {
+            throw std::runtime_error("simple_http: route name must not be empty");
+        }
+        auto [full, middleware] = scoped(std::move(pattern));
+        (void)middleware;
+        Pattern parsed;
+        std::string normalized;
+        parse_route_pattern(std::move(full), normalized, parsed);
+        for (const auto &route : m_routes) {
+            if (!route.name.empty() && route.name == route_name) {
+                throw std::runtime_error("simple_http: duplicate route name [" + std::string(route_name) + "]");
+            }
+        }
+        for (auto &route : m_routes) {
+            if (route.method == method && route.method_token.empty() && route.pattern == normalized) {
+                route.name = std::string(route_name);
+                return *this;
+            }
+        }
+        throw std::runtime_error("simple_http: route not registered [" + normalized + "]");
+    }
+
+    // Names a route registered with a custom method token.
+    Router &name(std::string_view route_name, std::string_view method_token, std::string pattern) {
+        const Method standard = method_from_string(method_token);
+        if (standard != Method::Unknown) {
+            return name(route_name, standard, std::move(pattern));
+        }
+        ensure_mutable();
+        if (route_name.empty()) {
+            throw std::runtime_error("simple_http: route name must not be empty");
+        }
+        validate_method_token(method_token);
+        auto [full, middleware] = scoped(std::move(pattern));
+        (void)middleware;
+        Pattern parsed;
+        std::string normalized;
+        parse_route_pattern(std::move(full), normalized, parsed);
+        for (const auto &route : m_routes) {
+            if (!route.name.empty() && route.name == route_name) {
+                throw std::runtime_error("simple_http: duplicate route name [" + std::string(route_name) + "]");
+            }
+        }
+        for (auto &route : m_routes) {
+            if (route.method_token == method_token && route.pattern == normalized) {
+                route.name = std::string(route_name);
+                return *this;
+            }
+        }
+        throw std::runtime_error("simple_http: route not registered [" + normalized + "]");
+    }
+
+    // Builds a path for a named route. Path parameters are percent-encoded;
+    // catch-all values keep '/' separators.
+    [[nodiscard]] Result<std::string>
+    url_for(std::string_view route_name, const std::vector<std::pair<std::string, std::string>> &params = {}) const {
+        const Route *found = nullptr;
+        for (const auto &route : m_routes) {
+            if (route.name == route_name) {
+                found = &route;
+                break;
+            }
+        }
+        if (found == nullptr) {
+            return Result<std::string>{make_error_code(std::errc::invalid_argument), std::string{}};
+        }
+        std::string out;
+        if (found->segments.empty()) {
+            out = "/";
+        } else {
+            for (const Segment &segment : found->segments) {
+                out.push_back('/');
+                if (segment.kind == SegmentKind::Literal) {
+                    out.append(segment.literal);
+                    continue;
+                }
+                const auto it = std::find_if(params.begin(), params.end(),
+                                             [&](const auto &entry) { return entry.first == segment.name; });
+                if (it == params.end()) {
+                    return Result<std::string>{make_error_code(std::errc::invalid_argument), std::string{}};
+                }
+                out.append(detail::percent_encode(it->second, segment.kind == SegmentKind::Wildcard, false));
+            }
+        }
+        return Result<std::string>{Error{}, std::move(out)};
+    }
+
     Router &add(Method method, std::string pattern, Handler handler) {
         ensure_mutable();
         auto [full, middleware] = scoped(std::move(pattern));
@@ -350,7 +483,7 @@ class Router {
 
     template <typename Doc = openapi::NoDoc>
     Router &route(const std::vector<Method> &methods, std::string pattern, Handler handler, Doc doc = {}) {
-        return route(methods, std::move(pattern), {}, std::move(handler), std::move(doc));
+        return route(methods, std::move(pattern), std::vector<Middleware>{}, std::move(handler), std::move(doc));
     }
 
     template <typename Doc = openapi::NoDoc>
@@ -381,7 +514,7 @@ class Router {
         requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
                  detail::is_adapted_callable<std::decay_t<F>>::value)
     Router &route(Method method, std::string pattern, F &&handler, Doc doc = {}) {
-        return route(std::vector<Method>{method}, std::move(pattern), {},
+        return route(std::vector<Method>{method}, std::move(pattern), std::vector<Middleware>{},
                      detail::make_adapted_handler(std::forward<F>(handler)), std::move(doc));
     }
 
@@ -397,7 +530,7 @@ class Router {
         requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
                  detail::is_adapted_callable<std::decay_t<F>>::value)
     Router &route(std::initializer_list<Method> methods, std::string pattern, F &&handler, Doc doc = {}) {
-        return route(std::vector<Method>(methods), std::move(pattern), {},
+        return route(std::vector<Method>(methods), std::move(pattern), std::vector<Middleware>{},
                      detail::make_adapted_handler(std::forward<F>(handler)), std::move(doc));
     }
 
@@ -414,8 +547,8 @@ class Router {
         requires(!std::is_convertible_v<std::decay_t<F>, Handler> &&
                  detail::is_adapted_callable<std::decay_t<F>>::value)
     Router &route(const std::vector<Method> &methods, std::string pattern, F &&handler, Doc doc = {}) {
-        return route(methods, std::move(pattern), {}, detail::make_adapted_handler(std::forward<F>(handler)),
-                     std::move(doc));
+        return route(methods, std::move(pattern), std::vector<Middleware>{},
+                     detail::make_adapted_handler(std::forward<F>(handler)), std::move(doc));
     }
 
     template <typename F, typename Doc = openapi::NoDoc>
@@ -451,6 +584,79 @@ class Router {
                      std::move(doc));
     }
 
+    // Guarded routes: the guard runs before the handler; a false result skips
+    // the route (falling through to regex/static/fallback/404).
+    template <typename Doc = openapi::NoDoc>
+    Router &route(Method method, std::string pattern, RouteGuard guard, Handler handler, Doc doc = {}) {
+        return route(std::vector<Method>{method}, std::move(pattern), std::move(guard), std::move(handler),
+                     std::move(doc));
+    }
+
+    template <typename Doc = openapi::NoDoc>
+    Router &route(std::initializer_list<Method> methods, std::string pattern, RouteGuard guard, Handler handler,
+                  Doc doc = {}) {
+        return route(std::vector<Method>(methods), std::move(pattern), std::move(guard), std::move(handler),
+                     std::move(doc));
+    }
+
+    template <typename Doc = openapi::NoDoc>
+    Router &route(const std::vector<Method> &methods, std::string pattern, RouteGuard guard, Handler handler,
+                  Doc doc = {}) {
+        ensure_mutable();
+        auto [full, inherited] = scoped(std::move(pattern));
+        if constexpr (!std::is_same_v<std::decay_t<Doc>, openapi::NoDoc>) {
+            if (!doc.path_params_match(full)) {
+                throw std::runtime_error("simple_http: route [" + full +
+                                         "]: template {name}s do not match the Params fields");
+            }
+        }
+        for (const Method method : methods) {
+            add_scoped_with_token(method, {}, full, handler, inherited, guard);
+        }
+        if constexpr (!std::is_same_v<std::decay_t<Doc>, openapi::NoDoc>) {
+            openapi::record_operation(*m_openapi, doc, methods, full);
+        }
+        return *this;
+    }
+
+    // Attaches a guard to an already-registered route.
+    Router &guard(Method method, std::string pattern, RouteGuard route_guard) {
+        ensure_mutable();
+        auto [full, middleware] = scoped(std::move(pattern));
+        (void)middleware;
+        Pattern parsed;
+        std::string normalized;
+        parse_route_pattern(std::move(full), normalized, parsed);
+        for (auto &route : m_routes) {
+            if (route.method == method && route.method_token.empty() && route.pattern == normalized) {
+                route.guard = std::move(route_guard);
+                return *this;
+            }
+        }
+        throw std::runtime_error("simple_http: route not registered [" + normalized + "]");
+    }
+
+    Router &guard(std::string_view method_token, std::string pattern, RouteGuard route_guard) {
+        const Method standard = method_from_string(method_token);
+        if (standard != Method::Unknown) {
+            return guard(standard, std::move(pattern), std::move(route_guard));
+        }
+        validate_method_token(method_token);
+        ensure_mutable();
+        auto [full, middleware] = scoped(std::move(pattern));
+        (void)middleware;
+        Pattern parsed;
+        std::string normalized;
+        parse_route_pattern(std::move(full), normalized, parsed);
+        for (auto &route : m_routes) {
+            if (route.method_token == method_token && route.pattern == normalized) {
+                route.guard = std::move(route_guard);
+                return *this;
+            }
+        }
+        throw std::runtime_error("simple_http: route not registered [" + normalized + "]");
+    }
+
     // A regular-expression path stage, evaluated after exact/template matching
     // and before the HTTP proxy/static stages. std::regex_match, so the
     // expression must describe the whole path ("/api/.*"). An invalid pattern
@@ -481,23 +687,23 @@ class Router {
 
     Router &route_regex(const std::vector<Method> &methods, std::string pattern, std::vector<Middleware> middleware,
                         Handler handler) {
-        ensure_mutable();
-        auto [full, inherited] = scoped(std::move(pattern));
-        inherited.insert(inherited.end(), std::make_move_iterator(middleware.begin()),
-                         std::make_move_iterator(middleware.end()));
+        return add_regex_route(methods, {}, std::move(pattern), std::move(middleware), std::move(handler));
+    }
 
-        RegexRoute route;
-        route.pattern = full;
-        route.methods.assign(methods.begin(), methods.end());
-        try {
-            route.regex = std::regex(full);
-        } catch (const std::regex_error &error) {
-            throw std::runtime_error("simple_http: invalid route regex [" + full + "]: " + error.what());
+    // Custom method token on a regex route (e.g. REPORT /reports/.*).
+    Router &route_regex(std::string_view method_token, std::string pattern, Handler handler) {
+        return route_regex(method_token, std::move(pattern), {}, std::move(handler));
+    }
+
+    Router &route_regex(std::string_view method_token, std::string pattern, std::vector<Middleware> middleware,
+                        Handler handler) {
+        const Method standard = method_from_string(method_token);
+        if (standard != Method::Unknown) {
+            return add_regex_route({standard}, {}, std::move(pattern), std::move(middleware), std::move(handler));
         }
-        route.handler = std::move(handler);
-        route.middleware = std::move(inherited);
-        m_regex.push_back(std::move(route));
-        return *this;
+        validate_method_token(method_token);
+        return add_regex_route({}, {std::string(method_token)}, std::move(pattern), std::move(middleware),
+                               std::move(handler));
     }
 
     // --- OpenAPI document ---
@@ -698,6 +904,8 @@ class Router {
         std::string pattern;
         Method method = Method::Unknown;
         std::string method_token; // non-empty for custom methods outside Method
+        std::string name;         // optional route name for url_for()
+        RouteGuard guard;         // optional pre-handler condition
         Handler handler;
         std::vector<Middleware> middleware;
     };
@@ -710,6 +918,7 @@ class Router {
     struct RegexRoute {
         std::string pattern;
         std::vector<Method> methods;
+        std::vector<std::string> custom_methods;
         std::regex regex;
         Handler handler;
         std::vector<Middleware> middleware;
@@ -803,19 +1012,34 @@ class Router {
                 if (inner.find('{') != std::string::npos || inner.find('}') != std::string::npos) {
                     throw invalid("invalid wildcard name");
                 }
-                if (inner.front() == '*') {
-                    const std::string name = inner.substr(1);
-                    if (name.empty() || name.find('*') != std::string::npos) {
+                // Go 1.22 `{$}` end anchor: matches only the path ending here.
+                if (inner == "$") {
+                    if (i + 1 != raw.size()) {
+                        throw invalid("{$} must be the final segment");
+                    }
+                    if (i == 0 && raw.size() == 1) {
+                        continue; // "/{$}" is the root path
+                    }
+                    segment.kind = SegmentKind::Literal;
+                    out.segments.push_back(std::move(segment));
+                    continue;
+                }
+                const bool go_catch_all = inner.size() > 3 && inner.compare(inner.size() - 3, 3, "...") == 0;
+                std::string catch_name;
+                if (inner.front() == '*' || go_catch_all) {
+                    catch_name = inner.front() == '*' ? inner.substr(1) : inner.substr(0, inner.size() - 3);
+                    if (catch_name.empty() || catch_name.find('*') != std::string::npos) {
                         throw invalid("invalid catch-all name");
                     }
                     if (i + 1 != raw.size()) {
                         throw invalid("a catch-all wildcard must be the final segment");
                     }
-                    if (std::find(out.param_names.begin(), out.param_names.end(), name) != out.param_names.end()) {
-                        throw invalid("duplicate parameter name {" + name + "}");
+                    if (std::find(out.param_names.begin(), out.param_names.end(), catch_name) !=
+                        out.param_names.end()) {
+                        throw invalid("duplicate parameter name {" + catch_name + "}");
                     }
                     segment.kind = SegmentKind::Wildcard;
-                    segment.name = name;
+                    segment.name = catch_name;
                 } else {
                     if (inner.find('*') != std::string::npos) {
                         throw invalid("invalid parameter name");
@@ -986,16 +1210,39 @@ class Router {
         m_routes.push_back(std::move(route));
     }
 
+    Router &add_regex_route(std::vector<Method> methods, std::vector<std::string> custom_methods, std::string pattern,
+                            std::vector<Middleware> middleware, Handler handler) {
+        ensure_mutable();
+        auto [full, inherited] = scoped(std::move(pattern));
+        inherited.insert(inherited.end(), std::make_move_iterator(middleware.begin()),
+                         std::make_move_iterator(middleware.end()));
+
+        RegexRoute route;
+        route.pattern = full;
+        route.methods = std::move(methods);
+        route.custom_methods = std::move(custom_methods);
+        try {
+            route.regex = std::regex(full);
+        } catch (const std::regex_error &error) {
+            throw std::runtime_error("simple_http: invalid route regex [" + full + "]: " + error.what());
+        }
+        route.handler = std::move(handler);
+        route.middleware = std::move(inherited);
+        m_regex.push_back(std::move(route));
+        return *this;
+    }
+
     Router &add_scoped(Method method, std::string pattern, Handler handler, std::vector<Middleware> middleware) {
         return add_scoped_with_token(method, {}, std::move(pattern), std::move(handler), std::move(middleware));
     }
 
     Router &add_scoped_with_token(Method method, std::string method_token, std::string pattern, Handler handler,
-                                  std::vector<Middleware> middleware) {
+                                  std::vector<Middleware> middleware, RouteGuard guard = {}) {
         ensure_mutable();
         Route route;
         route.method = method;
         route.method_token = std::move(method_token);
+        route.guard = std::move(guard);
         route.handler = std::move(handler);
         route.middleware = std::move(middleware);
         parse_route_pattern(std::move(pattern), route);
@@ -1082,6 +1329,39 @@ class Router {
         }
     }
 
+    struct ParamValues {
+        static constexpr std::size_t inline_capacity = 16;
+        std::array<std::string_view, inline_capacity> small{};
+        std::vector<std::string_view> large;
+        std::size_t count = 0;
+        bool overflowed = false;
+
+        void push_back(std::string_view value) {
+            if (!overflowed && count < inline_capacity) {
+                small[count++] = value;
+                return;
+            }
+            if (!overflowed) {
+                large.assign(small.begin(), small.begin() + static_cast<std::ptrdiff_t>(count));
+                overflowed = true;
+            }
+            large.push_back(value);
+            ++count;
+        }
+        void resize(std::size_t next) noexcept {
+            if (!overflowed) {
+                count = next;
+                return;
+            }
+            large.resize(next);
+            count = next;
+        }
+        [[nodiscard]] std::size_t size() const noexcept { return count; }
+        [[nodiscard]] std::string_view operator[](std::size_t index) const noexcept {
+            return overflowed ? large[index] : small[index];
+        }
+    };
+
     static std::string join_mount_prefix(std::string_view prefix, std::string_view child) {
         if (prefix.empty() || prefix == "/") {
             return child.empty() ? std::string{"/"} : std::string{child};
@@ -1133,6 +1413,17 @@ class Router {
                            [request](Method route) { return method_matches(route, request); });
     }
 
+    static bool regex_method_matches(const RegexRoute &route, Method method, std::string_view method_token) {
+        if (methods_match(route.methods, method)) {
+            return true;
+        }
+        if (method_token.empty()) {
+            return false;
+        }
+        return std::find(route.custom_methods.begin(), route.custom_methods.end(), method_token) !=
+               route.custom_methods.end();
+    }
+
     bool regex_matches_path(const RegexRoute &route, std::string_view path) const {
         if (route.mount_prefix.empty() || route.mount_prefix == "/") {
             return std::regex_match(path.begin(), path.end(), route.regex);
@@ -1152,8 +1443,7 @@ class Router {
     // Specificity is structural, so registration order does not change which
     // matching route wins. Values are collected in pattern order into `values`.
     bool match_trie(std::size_t node_index, const PathParts &parts, std::size_t part_index, std::string_view path,
-                    Method method, std::string_view method_token, const Route *&out,
-                    std::vector<std::string_view> &values) const {
+                    Method method, std::string_view method_token, const Route *&out, ParamValues &values) const {
         const TrieNode &node = *m_nodes[node_index];
         if (part_index == parts.size()) {
             if (const Route *route = route_at(node, method, method_token); route != nullptr) {
@@ -1203,7 +1493,7 @@ class Router {
         }
         PathParts parts;
         split(path, parts);
-        std::vector<std::string_view> values;
+        ParamValues values;
         const Route *route = nullptr;
         if (!match_trie(0, parts, 0, path, method, method_token, route, values) || route == nullptr) {
             return nullptr;
@@ -1220,14 +1510,14 @@ class Router {
         if (!m_nodes.empty()) {
             PathParts parts;
             split(path, parts);
-            std::vector<std::string_view> values;
+            ParamValues values;
             const Route *route = nullptr;
             if (match_trie(0, parts, 0, path, method, method_token, route, values)) {
                 return true;
             }
         }
         for (const auto &route : m_regex) {
-            if (methods_match(route.methods, method) && regex_matches_path(route, path)) {
+            if (regex_method_matches(route, method, method_token) && regex_matches_path(route, path)) {
                 return true;
             }
         }
@@ -1280,6 +1570,9 @@ class Router {
             if (regex_matches_path(route, path)) {
                 for (const Method method : route.methods) {
                     methods.push_back(method);
+                }
+                for (const auto &token : route.custom_methods) {
+                    custom_methods.push_back(token);
                 }
             }
         }
@@ -1468,6 +1761,9 @@ class Router {
             }
             m_hosts.push_back(std::move(host));
         }
+        if (other.m_openapi && other.m_openapi.get() != m_openapi.get()) {
+            m_openapi->merge_from(*other.m_openapi, prefixed ? std::string_view{scope_prefix} : std::string_view{});
+        }
     }
 
     const StaticMount *find_static_mount(std::string_view path) const {
@@ -1497,6 +1793,13 @@ class Router {
         }
 
         const Route *route = find_route(req.path(), req.method(), req.method_token(), req.path_params_mutable());
+        bool guard_rejected = false;
+        if (route != nullptr && route->guard && !route->guard(req)) {
+            route = nullptr;
+            guard_rejected = true;
+            req.clear_path_params();
+            req.set_matched_route({});
+        }
         if (route != nullptr) {
             req.set_matched_route(route->pattern);
             if (route->handler) {
@@ -1513,7 +1816,8 @@ class Router {
         // regex/static/fallback handlers must not see them.
         req.clear_path_params();
         for (const auto &regex_route : m_regex) {
-            if (methods_match(regex_route.methods, req.method()) && regex_matches_path(regex_route, req.path())) {
+            if (regex_method_matches(regex_route, req.method(), req.method_token()) &&
+                regex_matches_path(regex_route, req.path())) {
                 req.set_matched_route(regex_route.pattern);
                 if (regex_route.handler) {
                     co_await run_route_chain(regex_route.middleware, 0, req, res, regex_route.handler);
@@ -1521,8 +1825,14 @@ class Router {
                 co_return;
             }
         }
-        std::optional<std::vector<std::string>> allow = allowed(req.path());
-        const bool static_cover = static_covers(req.path());
+        std::optional<std::vector<std::string>> allow;
+        bool static_cover = false;
+        // A guard reject is a route miss, not a method mismatch: do not turn
+        // it into a 405 from the guarded pattern.
+        if (!guard_rejected) {
+            allow = allowed(req.path());
+            static_cover = static_covers(req.path());
+        }
         // An extended CONNECT is a tunnel setup, not a request for a mounted
         // resource; a route miss must stay 404 rather than inherit the static
         // mount's 405.

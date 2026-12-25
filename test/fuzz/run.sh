@@ -21,11 +21,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
-TARGETS=(fuzz_h1 fuzz_h2 fuzz_ws fuzz_ws_deflate fuzz_multipart)
-NAMES=(h1 h2 ws ws_deflate multipart)
+TARGETS=(fuzz_h1 fuzz_h2 fuzz_ws fuzz_ws_deflate fuzz_multipart fuzz_router)
+NAMES=(h1 h2 ws ws_deflate multipart router)
 ITERATIONS="${FUZZ_ITERATIONS:-20000}"
 TIME="${FUZZ_TIME:-30}"
-JOBS="${FUZZ_JOBS:-7}"
+JOBS="${FUZZ_JOBS:-8}"
 BUILD_DIR="${FUZZ_BUILD_DIR:-}"
 LIBFUZZER=0
 KEEP_BUILD=0
