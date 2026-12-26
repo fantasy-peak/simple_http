@@ -126,6 +126,7 @@ class Client {
     explicit Client(corosio::io_context &context, ClientConfig config = {})
         : m_context(context), m_config(std::move(config)), m_budget(std::make_shared<PoolBudget>()) {
         detail::ensure_openssl_initialized();
+        m_liveness->owner = this;
         m_stream_pool = std::make_shared<StreamPool>(context, m_config, m_budget, this);
     }
 
@@ -175,7 +176,12 @@ class Client {
         m_budget->idle_order = 0;
     }
 
-    ~Client() { shutdown(); }
+    ~Client() {
+        shutdown();
+        if (m_liveness) {
+            m_liveness->owner = nullptr;
+        }
+    }
 
     // Go Transport.CloseIdleConnections analogue: closes pooled idle HTTP/1.1
     // connections, idle streaming connections and idle HTTP/2 sessions without
@@ -195,6 +201,7 @@ class Client {
             auto &entry = it->second;
             if (entry && !entry->connecting && entry->session && entry->session->idle()) {
                 entry->session->close();
+                entry->budget.reset();
                 it = m_h2_sessions.erase(it);
             } else {
                 ++it;
@@ -279,6 +286,10 @@ class Client {
         if (observation) {
             observation->note_get_conn();
         }
+        auto [permit_ec, permit] = co_await acquire_budget_permit(connection_key(parsed), options.deadline);
+        if (permit_ec) {
+            co_return WebSocketResult{permit_ec, nullptr};
+        }
         ClientByteStream raw;
         if (const auto ec = co_await dial_stream(parsed, true, raw, observation)) {
             co_return WebSocketResult{ec, nullptr};
@@ -288,9 +299,13 @@ class Client {
             if (observation) {
                 observation->note_got_conn(false);
             }
-            co_return co_await detail::websocket_handshake(std::move(raw), parsed, std::move(options),
-                                                           std::move(headers), m_config.max_header_bytes,
-                                                           handshake_timeout, std::move(observation));
+            auto [ws_ec, ws] = co_await detail::websocket_handshake(std::move(raw), parsed, std::move(options),
+                                                                    std::move(headers), m_config.max_header_bytes,
+                                                                    handshake_timeout, std::move(observation));
+            if (!ws_ec && ws) {
+                ws->hold_resource(std::make_shared<BudgetPermit>(std::move(permit)));
+            }
+            co_return WebSocketResult{ws_ec, std::move(ws)};
         }
 
         if (const auto ec = ensure_tls_context(false)) {
@@ -306,9 +321,13 @@ class Client {
         if (observation) {
             observation->note_got_conn(false);
         }
-        co_return co_await detail::websocket_handshake(std::move(*tls), parsed, std::move(options), std::move(headers),
-                                                       m_config.max_header_bytes, handshake_timeout,
-                                                       std::move(observation));
+        auto [ws_ec, ws] =
+            co_await detail::websocket_handshake(std::move(*tls), parsed, std::move(options), std::move(headers),
+                                                 m_config.max_header_bytes, handshake_timeout, std::move(observation));
+        if (!ws_ec && ws) {
+            ws->hold_resource(std::make_shared<BudgetPermit>(std::move(permit)));
+        }
+        co_return WebSocketResult{ws_ec, std::move(ws)};
     }
 
     capy::task<Result<ClientResponse>> send(Method method, std::string url, Headers headers, std::string body,
@@ -484,7 +503,9 @@ class Client {
                     if (const auto budget_ec = apply_remaining()) {
                         co_return SseResult{budget_ec, nullptr};
                     }
-                    co_return co_await open_sse_h1(parsed, std::move(options), std::move(h1_stream), observation);
+                    const bool fallback_waiter = h1_stream == nullptr;
+                    co_return co_await open_sse_h1(parsed, std::move(options), std::move(h1_stream), observation,
+                                                   fallback_waiter);
                 }
                 if (observation) {
                     observation->note_got_conn(session_reused);
@@ -548,6 +569,10 @@ class Client {
             }
         }
         if (want_h2) {
+            auto [permit_ec, permit] = co_await acquire_budget_permit(connection_key(parsed), request_deadline);
+            if (permit_ec) {
+                co_return SseResult{permit_ec, nullptr};
+            }
             std::unique_ptr<ClientByteStream> h2_stream;
             bool alpn_h2 = false;
             Error connect_ec{};
@@ -575,9 +600,13 @@ class Client {
                 if (const auto budget_ec = apply_remaining()) {
                     co_return SseResult{budget_ec, nullptr};
                 }
-                co_return co_await detail::sse_handshake(std::move(*h2_stream), parsed, std::move(options),
-                                                         m_config.max_header_bytes, {}, {},
-                                                         effective_stream_head_timeout(m_config), nullptr, observation);
+                auto [ec, stream] = co_await detail::sse_handshake(
+                    std::move(*h2_stream), parsed, std::move(options), m_config.max_header_bytes, {}, {},
+                    effective_stream_head_timeout(m_config), nullptr, observation);
+                if (!ec && stream) {
+                    stream->hold_resource(std::make_shared<BudgetPermit>(std::move(permit)));
+                }
+                co_return SseResult{ec, std::move(stream)};
             }
             StreamOptions stream_options;
             stream_options.method = Method::Get;
@@ -628,8 +657,9 @@ class Client {
                     co_return SseResult{make_error_code(std::errc::protocol_error), nullptr};
                 }
             }
-            co_return SseResult{
-                Error{}, std::make_unique<SseStream>(std::move(transport), head.status, head.headers, observation)};
+            auto sse = std::make_unique<SseStream>(std::move(transport), head.status, head.headers, observation);
+            sse->hold_resource(std::make_shared<BudgetPermit>(std::move(permit)));
+            co_return SseResult{Error{}, std::move(sse)};
         }
 
         if (const auto budget_ec = apply_remaining()) {
@@ -774,7 +804,9 @@ class Client {
                     if (const auto budget_ec = apply_remaining()) {
                         co_return StreamResult{budget_ec, nullptr};
                     }
-                    co_return co_await open_stream_h1(parsed, std::move(options), std::move(h1_stream), observation);
+                    const bool fallback_waiter = h1_stream == nullptr;
+                    co_return co_await open_stream_h1(parsed, std::move(options), std::move(h1_stream), observation,
+                                                      fallback_waiter);
                 }
                 if (observation) {
                     observation->note_got_conn(session_reused);
@@ -791,12 +823,16 @@ class Client {
                     }
                     co_return StreamResult{ec, nullptr};
                 }
-                co_return StreamResult{Error{},
-                                       std::make_unique<ClientStream>(std::move(transport), method, auto_decompress,
-                                                                      max_body_bytes, max_header_bytes, observation)};
+                co_return StreamResult{Error{}, std::make_unique<ClientStream>(
+                                                    std::move(transport), method, auto_decompress, max_body_bytes,
+                                                    max_header_bytes, observation, options.body_idle_timeout)};
             }
         }
         if (want_h2) {
+            auto [permit_ec, permit] = co_await acquire_budget_permit(connection_key(parsed), request_deadline);
+            if (permit_ec) {
+                co_return StreamResult{permit_ec, nullptr};
+            }
             std::unique_ptr<ClientByteStream> h2_stream;
             bool alpn_h2 = false;
             Error connect_ec{};
@@ -828,9 +864,13 @@ class Client {
                     co_return StreamResult{budget_ec, nullptr};
                 }
                 // ALPN chose http/1.1: reuse the connection for the h1 stream.
-                co_return co_await detail::stream_handshake(std::move(*h2_stream), parsed, std::move(options), {}, {},
-                                                            effective_stream_head_timeout(m_config), nullptr,
-                                                            observation);
+                auto [ec, stream] =
+                    co_await detail::stream_handshake(std::move(*h2_stream), parsed, std::move(options), {}, {},
+                                                      effective_stream_head_timeout(m_config), nullptr, observation);
+                if (!ec && stream) {
+                    stream->hold_resource(std::make_shared<BudgetPermit>(std::move(permit)));
+                }
+                co_return StreamResult{ec, std::move(stream)};
             }
             const Method method = options.method;
             const bool auto_decompress = options.auto_decompress;
@@ -839,14 +879,17 @@ class Client {
             if (const auto budget_ec = apply_remaining()) {
                 co_return StreamResult{budget_ec, nullptr};
             }
+            const auto body_idle_timeout = options.body_idle_timeout;
             auto transport = std::make_shared<detail::H2StreamTransport>(
                 std::move(h2_stream), parsed, std::move(options), m_config, request_end_stream, observation);
             if (const auto ec = co_await transport->start(m_context)) {
                 co_return StreamResult{ec, nullptr};
             }
-            co_return StreamResult{Error{},
-                                   std::make_unique<ClientStream>(std::move(transport), method, auto_decompress,
-                                                                  max_body_bytes, max_header_bytes, observation)};
+            auto client_stream =
+                std::make_unique<ClientStream>(std::move(transport), method, auto_decompress, max_body_bytes,
+                                               max_header_bytes, observation, body_idle_timeout);
+            client_stream->hold_resource(std::make_shared<BudgetPermit>(std::move(permit)));
+            co_return StreamResult{Error{}, std::move(client_stream)};
         }
 
         if (!options.connect_protocol.empty()) {
@@ -1130,11 +1173,19 @@ class Client {
                 monitor.detached = true;
                 if (monitor.started && !monitor.finished) {
                     monitor.stop.request_stop();
-                    auto [wait_ec] = co_await monitor.done.wait();
+                    auto [wait_ec] = co_await corosio::timeout(monitor.done.wait(), std::chrono::milliseconds{100});
+                    if (wait_ec == capy::cond::timeout) {
+                        // Watcher did not stop; cancel its stream so its parked
+                        // read unwinds, then abandon this slot (never reuse a
+                        // stream with a read still attached).
+                        candidate.slot->stream.cancel();
+                        dec_conns(state);
+                        prune_empty(key, state);
+                        continue;
+                    }
                     if (wait_ec) {
                         // Cancellation: do not move the stream from under the
-                        // watcher's still-parked read. The watcher owns the slot
-                        // and will close it once its read unwinds.
+                        // watcher's still-parked read.
                         dec_conns(state);
                         prune_empty(key, state);
                         co_return Result<std::unique_ptr<ClientByteStream>>{wait_ec, nullptr};
@@ -1143,6 +1194,13 @@ class Client {
                 if (monitor.bad) {
                     dec_conns(state);
                     continue;
+                }
+                if (m_shutdown || (m_owner != nullptr && m_owner->m_shutdown)) {
+                    candidate.slot->stream.cancel();
+                    dec_conns(state);
+                    prune_empty(key, state);
+                    co_return Result<std::unique_ptr<ClientByteStream>>{make_error_code(std::errc::connection_reset),
+                                                                        nullptr};
                 }
                 co_return Result<std::unique_ptr<ClientByteStream>>{
                     Error{}, std::make_unique<ClientByteStream>(std::move(candidate.slot->stream))};
@@ -1290,15 +1348,19 @@ class Client {
                     }
                     // Park a read on each idle socket like Go's persistConn
                     // reader, so a peer FIN is noticed before the slot is
-                    // handed to the next request.
-                    auto self = shared_from_this();
-                    auto &monitor = held->monitor;
-                    monitor.started = true;
-                    try {
-                        capy::run_async(m_context.get_executor(),
-                                        monitor.stop.get_token())(watch_idle(std::move(self), state->key, held));
-                    } catch (...) {
-                        monitor.started = false;
+                    // handed to the next request. User-supplied erased streams
+                    // cannot be cancelled/stopped, so do not park a read on
+                    // them (pop_idle would block forever).
+                    if (held->stream.cancellable()) {
+                        auto self = shared_from_this();
+                        auto &monitor = held->monitor;
+                        monitor.started = true;
+                        try {
+                            capy::run_async(m_context.get_executor(),
+                                            monitor.stop.get_token())(watch_idle(std::move(self), state->key, held));
+                        } catch (...) {
+                            monitor.started = false;
+                        }
                     }
                 } else {
                     held.reset();
@@ -1495,6 +1557,63 @@ class Client {
         std::shared_ptr<detail::H1ClientConnection> handoff;
     };
 
+    struct Liveness {
+        Client *owner = nullptr;
+    };
+
+    // RAII per-origin connection permit shared by pooled and dedicated paths.
+    // Kept alive beyond Client destruction safely via Liveness.
+    struct BudgetPermit {
+        Client *owner = nullptr;
+        std::shared_ptr<Liveness> liveness;
+        std::shared_ptr<PoolBudget> budget;
+        std::shared_ptr<PoolState> state;
+        ConnectionKey key;
+        bool held = false;
+
+        BudgetPermit() = default;
+        BudgetPermit(const BudgetPermit &) = delete;
+        BudgetPermit &operator=(const BudgetPermit &) = delete;
+        BudgetPermit(BudgetPermit &&other) noexcept
+            : owner(other.owner), liveness(std::move(other.liveness)), budget(std::move(other.budget)),
+              state(std::move(other.state)), key(std::move(other.key)), held(std::exchange(other.held, false)) {}
+        BudgetPermit &operator=(BudgetPermit &&other) noexcept {
+            if (this != &other) {
+                release();
+                owner = other.owner;
+                liveness = std::move(other.liveness);
+                budget = std::move(other.budget);
+                state = std::move(other.state);
+                key = std::move(other.key);
+                held = std::exchange(other.held, false);
+            }
+            return *this;
+        }
+        ~BudgetPermit() { release(); }
+
+        void reset() noexcept { release(); }
+
+        void release() noexcept {
+            if (!held) {
+                return;
+            }
+            held = false;
+            Client *live_owner = liveness ? liveness->owner : owner;
+            if (live_owner != nullptr) {
+                live_owner->release_budget_permit(state, key, budget);
+            } else if (state && budget) {
+                if (state->conns > 0) {
+                    --state->conns;
+                }
+                if (auto it = budget->conns.find(key); it != budget->conns.end() && it->second > 0) {
+                    if (--it->second == 0) {
+                        budget->conns.erase(it);
+                    }
+                }
+            }
+        }
+    };
+
     struct PoolLease {
         std::shared_ptr<detail::H1ClientConnection> conn; // null: caller holds a slot to dial
         bool reused = false;
@@ -1522,7 +1641,8 @@ class Client {
     // ALPN/keep_alive fallbacks out of the HTTP/2 branches.
     capy::task<StreamResult> open_stream_h1(const detail::ParsedUrl &parsed, StreamOptions options,
                                             std::unique_ptr<ClientByteStream> initial = nullptr,
-                                            std::shared_ptr<detail::ClientObservation> observation = nullptr) {
+                                            std::shared_ptr<detail::ClientObservation> observation = nullptr,
+                                            bool prefer_existing = false) {
         const bool plain_proxy = http_proxy_plaintext(parsed);
         std::string target;
         std::string authorization;
@@ -1533,6 +1653,10 @@ class Client {
         const auto budget_deadline =
             options.deadline.has_value() ? options.deadline : detail::deadline_after(options.request_timeout);
         if (!m_config.keep_alive) {
+            auto [permit_ec, permit] = co_await acquire_budget_permit(connection_key(parsed), budget_deadline);
+            if (permit_ec) {
+                co_return StreamResult{permit_ec, nullptr};
+            }
             ClientByteStream raw;
             Error dial_ec{};
             if (budget_deadline) {
@@ -1566,9 +1690,13 @@ class Client {
                 if (observation) {
                     observation->note_got_conn(false);
                 }
-                co_return co_await detail::stream_handshake(std::move(raw), parsed, std::move(options), target,
-                                                            authorization, effective_stream_head_timeout(m_config),
-                                                            nullptr, observation);
+                auto [ec, client] =
+                    co_await detail::stream_handshake(std::move(raw), parsed, std::move(options), target, authorization,
+                                                      effective_stream_head_timeout(m_config), nullptr, observation);
+                if (!ec && client) {
+                    client->hold_resource(std::make_shared<BudgetPermit>(std::move(permit)));
+                }
+                co_return StreamResult{ec, std::move(client)};
             }
             if (const auto ec = ensure_tls_context(false)) {
                 co_return StreamResult{ec, nullptr};
@@ -1596,9 +1724,13 @@ class Client {
             if (observation) {
                 observation->note_got_conn(false);
             }
-            co_return co_await detail::stream_handshake(std::move(*tls), parsed, std::move(options), target,
-                                                        authorization, effective_stream_head_timeout(m_config), nullptr,
-                                                        observation);
+            auto [ec, client] =
+                co_await detail::stream_handshake(std::move(*tls), parsed, std::move(options), target, authorization,
+                                                  effective_stream_head_timeout(m_config), nullptr, observation);
+            if (!ec && client) {
+                client->hold_resource(std::make_shared<BudgetPermit>(std::move(permit)));
+            }
+            co_return StreamResult{ec, std::move(client)};
         }
 
         maybe_sweep();
@@ -1614,7 +1746,7 @@ class Client {
                 stream = std::move(pending);
                 m_stream_pool->claim_slot(key);
             } else {
-                auto outcome = co_await acquire_stream_lease(key, attempt > 0, budget_deadline);
+                auto outcome = co_await acquire_stream_lease(key, attempt > 0, budget_deadline, prefer_existing);
                 if (outcome.ec) {
                     co_return StreamResult{outcome.ec, nullptr};
                 }
@@ -1671,7 +1803,8 @@ class Client {
 
     capy::task<SseResult> open_sse_h1(const detail::ParsedUrl &parsed, SseOptions options,
                                       std::unique_ptr<ClientByteStream> initial = nullptr,
-                                      std::shared_ptr<detail::ClientObservation> observation = nullptr) {
+                                      std::shared_ptr<detail::ClientObservation> observation = nullptr,
+                                      bool prefer_existing = false) {
         const bool plain_proxy = http_proxy_plaintext(parsed);
         std::string target;
         std::string authorization;
@@ -1682,6 +1815,10 @@ class Client {
         const auto budget_deadline =
             options.deadline.has_value() ? options.deadline : detail::deadline_after(options.request_timeout);
         if (!m_config.keep_alive) {
+            auto [permit_ec, permit] = co_await acquire_budget_permit(connection_key(parsed), budget_deadline);
+            if (permit_ec) {
+                co_return SseResult{permit_ec, nullptr};
+            }
             ClientByteStream raw;
             Error dial_ec{};
             if (budget_deadline) {
@@ -1715,9 +1852,13 @@ class Client {
                 if (observation) {
                     observation->note_got_conn(false);
                 }
-                co_return co_await detail::sse_handshake(std::move(raw), parsed, std::move(options),
-                                                         m_config.max_header_bytes, target, authorization,
-                                                         effective_stream_head_timeout(m_config), nullptr, observation);
+                auto [ec, stream] = co_await detail::sse_handshake(
+                    std::move(raw), parsed, std::move(options), m_config.max_header_bytes, target, authorization,
+                    effective_stream_head_timeout(m_config), nullptr, observation);
+                if (!ec && stream) {
+                    stream->hold_resource(std::make_shared<BudgetPermit>(std::move(permit)));
+                }
+                co_return SseResult{ec, std::move(stream)};
             }
             if (const auto ec = ensure_tls_context(false)) {
                 co_return SseResult{ec, nullptr};
@@ -1745,9 +1886,13 @@ class Client {
             if (observation) {
                 observation->note_got_conn(false);
             }
-            co_return co_await detail::sse_handshake(std::move(*tls), parsed, std::move(options),
-                                                     m_config.max_header_bytes, target, authorization,
-                                                     effective_stream_head_timeout(m_config), nullptr, observation);
+            auto [ec, stream] = co_await detail::sse_handshake(
+                std::move(*tls), parsed, std::move(options), m_config.max_header_bytes, target, authorization,
+                effective_stream_head_timeout(m_config), nullptr, observation);
+            if (!ec && stream) {
+                stream->hold_resource(std::make_shared<BudgetPermit>(std::move(permit)));
+            }
+            co_return SseResult{ec, std::move(stream)};
         }
 
         maybe_sweep();
@@ -1763,7 +1908,7 @@ class Client {
                 stream = std::move(pending);
                 m_stream_pool->claim_slot(key);
             } else {
-                auto outcome = co_await acquire_stream_lease(key, attempt > 0, budget_deadline);
+                auto outcome = co_await acquire_stream_lease(key, attempt > 0, budget_deadline, prefer_existing);
                 if (outcome.ec) {
                     co_return SseResult{outcome.ec, nullptr};
                 }
@@ -2177,6 +2322,7 @@ class Client {
                 }
                 if (expired || !entry->session->usable()) {
                     entry->session.reset();
+                    entry->budget.reset();
                     it = m_h2_sessions.erase(it);
                 } else {
                     ++it;
@@ -2188,10 +2334,77 @@ class Client {
         }
     }
 
+    void release_budget_permit(const std::shared_ptr<PoolState> &state, const ConnectionKey &key,
+                               const std::shared_ptr<PoolBudget> &budget) noexcept {
+        if (!state) {
+            return;
+        }
+        if (state->conns > 0) {
+            --state->conns;
+        }
+        if (budget) {
+            if (auto it = budget->conns.find(key); it != budget->conns.end() && it->second > 0) {
+                if (--it->second == 0) {
+                    budget->conns.erase(it);
+                }
+            }
+        }
+        wake_pool_waiters(key);
+        if (const auto it = m_pool.find(key); it != m_pool.end() && it->second == state && state->conns == 0 &&
+                                              state->idle.empty() && state->waiters.empty()) {
+            m_pool.erase(it);
+        }
+    }
+
+    // Claims one live-connection slot for a dedicated (non-pooled) connection,
+    // parking while max_connections_per_host is saturated.
+    capy::task<Result<BudgetPermit>> acquire_budget_permit(const ConnectionKey &key, detail::Deadline deadline = {}) {
+        for (;;) {
+            if (m_shutdown) {
+                co_return Result<BudgetPermit>{make_error_code(std::errc::connection_reset), BudgetPermit{}};
+            }
+            if (deadline.has_value() && *deadline <= std::chrono::steady_clock::now()) {
+                co_return Result<BudgetPermit>{make_error_code(std::errc::timed_out), BudgetPermit{}};
+            }
+            std::shared_ptr<PoolState> state = state_for(key);
+            if (m_config.max_connections_per_host == 0 || state->conns < m_config.max_connections_per_host) {
+                inc_pool_conns(*state);
+                BudgetPermit permit;
+                permit.owner = this;
+                permit.liveness = m_liveness;
+                permit.budget = m_budget;
+                permit.state = state;
+                permit.key = key;
+                permit.held = true;
+                co_return Result<BudgetPermit>{Error{}, std::move(permit)};
+            }
+            capy::async_event event;
+            state->waiters.push_back(&event);
+            struct WaiterGuard {
+                std::deque<capy::async_event *> &waiters;
+                capy::async_event &event;
+                void remove() { waiters.erase(std::remove(waiters.begin(), waiters.end(), &event), waiters.end()); }
+                ~WaiterGuard() { remove(); }
+            } guard{state->waiters, event};
+            Error wait_ec{};
+            if (deadline.has_value()) {
+                auto [ec] = co_await corosio::timeout(event.wait(), *deadline);
+                wait_ec = ec == capy::cond::timeout ? make_error_code(std::errc::timed_out) : ec;
+            } else {
+                auto [ec] = co_await event.wait();
+                wait_ec = ec;
+            }
+            if (wait_ec) {
+                co_return Result<BudgetPermit>{wait_ec, BudgetPermit{}};
+            }
+        }
+    }
+
     // Takes a live connection, or claims a slot to dial, or parks FIFO until a
     // connection is returned or a slot is freed. `avoid_idle` forces a dial,
     // used after a pooled request failed.
-    capy::task<Result<PoolLease>> acquire(const ConnectionKey &key, bool avoid_idle = false) {
+    capy::task<Result<PoolLease>> acquire(const ConnectionKey &key, bool avoid_idle = false,
+                                          bool prefer_existing = false) {
         bool waited = false;
         for (;;) {
             if (m_shutdown) {
@@ -2214,6 +2427,9 @@ class Client {
                 if (auto conn = pop_idle(*state)) {
                     co_return Result<PoolLease>{Error{}, PoolLease{std::move(conn), true}};
                 }
+            }
+            if (!park_now && prefer_existing && state->conns > 0) {
+                park_now = true;
             }
             if (!park_now &&
                 (m_config.max_connections_per_host == 0 || budget_conns(key) < m_config.max_connections_per_host)) {
@@ -2242,6 +2458,10 @@ class Client {
                     auto conn = std::move(state->handoff);
                     if (conn && m_config.keep_alive && state->idle.size() < m_config.max_idle_connections_per_host &&
                         idle_conns_for(key) < m_config.max_idle_connections_per_host) {
+                        if (m_config.max_idle_connections != 0 &&
+                            m_budget->idle_total >= m_config.max_idle_connections) {
+                            evict_oldest_idle();
+                        }
                         state->idle.push_back(
                             IdleConnection{std::move(conn), std::chrono::steady_clock::now(), ++m_budget->idle_order});
                         note_idle_added(key);
@@ -2267,7 +2487,8 @@ class Client {
     // Acquires a raw HTTP/1.1 connection for a streaming request, or claims a
     // slot to dial a fresh one (`stream == nullptr`).
     capy::task<StreamAcquireOutcome> acquire_stream_lease(const ConnectionKey &key, bool avoid_idle = false,
-                                                          detail::Deadline deadline = detail::Deadline{}) {
+                                                          detail::Deadline deadline = detail::Deadline{},
+                                                          bool prefer_existing = false) {
         bool waited = false;
         for (;;) {
             if (deadline.has_value() && *deadline <= std::chrono::steady_clock::now()) {
@@ -2296,6 +2517,9 @@ class Client {
                 if (stream) {
                     co_return StreamAcquireOutcome{Error{}, std::move(stream), true};
                 }
+            }
+            if (!park_now && prefer_existing && state->conns > 0) {
+                park_now = true;
             }
             if (!park_now && (m_config.max_connections_per_host == 0 ||
                               m_stream_pool->conns_for(key) < m_config.max_connections_per_host)) {
@@ -2376,7 +2600,18 @@ class Client {
         if (observation) {
             observation->note_connect_start();
         }
-        auto [ec, raw] = co_await m_config.dial_context(std::string_view{"tcp"}, std::string_view{address});
+        Error ec{};
+        ClientByteStream raw;
+        try {
+            auto [hook_ec, hook_stream] =
+                co_await m_config.dial_context(std::string_view{"tcp"}, std::string_view{address});
+            ec = hook_ec;
+            raw = std::move(hook_stream);
+        } catch (const std::exception &) {
+            ec = make_error_code(std::errc::io_error);
+        } catch (...) {
+            ec = make_error_code(std::errc::io_error);
+        }
         if (observation) {
             observation->note_connect_done(ec);
         }
@@ -2467,26 +2702,38 @@ class Client {
             if (observation) {
                 observation->note_connect_start();
             }
-            corosio::tcp_socket socket(m_context);
-            auto [proxy_connect_ec] = co_await socket.connect(proxy_endpoints.front());
+            std::optional<corosio::tcp_socket> socket;
+            Error proxy_connect_ec{};
+            for (const auto &endpoint : proxy_endpoints) {
+                socket.emplace(m_context);
+                auto [connect_ec] = co_await socket->connect(endpoint);
+                if (!connect_ec) {
+                    proxy_connect_ec = Error{};
+                    break;
+                }
+                socket.reset();
+                proxy_connect_ec = connect_ec;
+                if (connect_ec == std::errc::operation_canceled || connect_ec == std::errc::timed_out) {
+                    break;
+                }
+            }
             if (observation) {
                 observation->note_connect_done(proxy_connect_ec);
             }
             if (proxy_connect_ec) {
                 co_return detail::proxy_failure(proxy_connect_ec);
             }
-            configure_socket(socket);
-            configure_keepalive(socket);
+            configure_socket(*socket);
+            configure_keepalive(*socket);
             if (!(http_proxy && !url.tls && !tunnel_plaintext)) {
-                const auto tunnel_ec =
-                    http_proxy
-                        ? co_await detail::http_connect_tunnel(socket, detail::authority_with_port(url), m_config.proxy)
-                        : co_await detail::socks5_tunnel(socket, url, m_config.proxy);
+                const auto tunnel_ec = http_proxy ? co_await detail::http_connect_tunnel(
+                                                        *socket, detail::authority_with_port(url), m_config.proxy)
+                                                  : co_await detail::socks5_tunnel(*socket, url, m_config.proxy);
                 if (tunnel_ec) {
                     co_return tunnel_ec;
                 }
             }
-            out = ClientByteStream(std::move(socket));
+            out = ClientByteStream(std::move(*socket));
             co_return Error{};
         }
         if (m_config.dial_context) {
@@ -2508,17 +2755,30 @@ class Client {
         if (observation) {
             observation->note_connect_start();
         }
-        corosio::tcp_socket socket(m_context);
-        auto [origin_connect_ec] = co_await socket.connect(endpoints.front());
+        std::optional<corosio::tcp_socket> socket;
+        Error origin_connect_ec{};
+        for (const auto &endpoint : endpoints) {
+            socket.emplace(m_context);
+            auto [connect_ec] = co_await socket->connect(endpoint);
+            if (!connect_ec) {
+                origin_connect_ec = Error{};
+                break;
+            }
+            socket.reset();
+            origin_connect_ec = connect_ec;
+            if (connect_ec == std::errc::operation_canceled || connect_ec == std::errc::timed_out) {
+                break;
+            }
+        }
         if (observation) {
             observation->note_connect_done(origin_connect_ec);
         }
         if (origin_connect_ec) {
             co_return origin_connect_ec;
         }
-        configure_socket(socket);
-        configure_keepalive(socket);
-        out = ClientByteStream(std::move(socket));
+        configure_socket(*socket);
+        configure_keepalive(*socket);
+        out = ClientByteStream(std::move(*socket));
         co_return Error{};
     }
 
@@ -2573,6 +2833,7 @@ class Client {
     // of each opening a connection, like hyper's `connecting` set.
     struct H2PoolEntry {
         std::shared_ptr<detail::H2ClientSession> session;
+        BudgetPermit budget;
         bool connecting = false;
         // The peer's ALPN chose http/1.1. Remember it so later requests go
         // straight to the h1 pool instead of re-probing h2 every time.
@@ -2634,15 +2895,40 @@ class Client {
                     entry->session->close();
                 }
                 entry->session.reset();
+                entry->budget.reset();
             }
             if (!entry->connecting) {
                 entry->connecting = true;
+                struct ConnectingGuard {
+                    std::shared_ptr<H2PoolEntry> entry;
+                    bool armed{true};
+                    ~ConnectingGuard() {
+                        if (armed) {
+                            entry->budget.reset();
+                            entry->connecting = false;
+                            wake_h2_waiters(*entry);
+                        }
+                    }
+                    void disarm() noexcept { armed = false; }
+                } connecting_guard{entry};
                 std::unique_ptr<ClientByteStream> stream;
                 bool negotiated_h2 = false;
                 Error ec{};
+                {
+                    auto [permit_ec, permit] = co_await acquire_budget_permit(key, budget);
+                    if (permit_ec) {
+                        connecting_guard.disarm();
+                        entry->connecting = false;
+                        wake_h2_waiters(*entry);
+                        co_return permit_ec;
+                    }
+                    entry->budget = std::move(permit);
+                }
                 if (budget.has_value()) {
                     const auto left = simple_http::detail::remaining_budget(*budget);
                     if (left.count() <= 0) {
+                        connecting_guard.disarm();
+                        entry->budget.reset();
                         entry->connecting = false;
                         wake_h2_waiters(*entry);
                         co_return make_error_code(std::errc::timed_out);
@@ -2654,6 +2940,8 @@ class Client {
                     ec = co_await connect_stream(url, true, stream, negotiated_h2, observation);
                 }
                 if (ec || !stream) {
+                    connecting_guard.disarm();
+                    entry->budget.reset();
                     entry->connecting = false;
                     wake_h2_waiters(*entry);
                     co_return ec ? ec : make_error_code(std::errc::connection_reset);
@@ -2661,15 +2949,21 @@ class Client {
                 // shutdown() during dial/TLS: do not start a session the pool no
                 // longer tracks; drop the connection and fail the request.
                 if (m_shutdown) {
+                    connecting_guard.disarm();
                     stream.reset();
+                    entry->budget.reset();
                     entry->connecting = false;
                     wake_h2_waiters(*entry);
                     co_return make_error_code(std::errc::connection_reset);
                 }
                 if (url.tls && !negotiated_h2) {
+                    connecting_guard.disarm();
                     entry->connecting = false;
                     entry->h1_only = true;
                     h1_stream = std::move(stream);
+                    // The ALPN h1 connection becomes a pooled HTTP/1.1
+                    // connection; the caller's pooled path counts its slot.
+                    entry->budget.reset();
                     wake_h2_waiters(*entry);
                     co_return Error{}; // out stays empty: ALPN chose h1
                 }
@@ -2677,6 +2971,7 @@ class Client {
                                                                          url.authority, url.scheme);
                 entry->session = session;
                 session->start();
+                connecting_guard.disarm();
                 entry->connecting = false;
                 wake_h2_waiters(*entry);
                 out = session;
@@ -2802,7 +3097,7 @@ class Client {
                 manual_cookie.append(value);
             });
         }
-        bool copy_manual_cookie = true;
+        const std::string initial_manual_cookie = manual_cookie;
         // net/http re-derives Referer from the URL of the request that produced
         // each redirect, unless the caller set one explicitly on the first
         // request; an automatically-set value must not be mistaken for that.
@@ -2817,6 +3112,11 @@ class Client {
         // net/http compares every redirect target with the *initial* request
         // URL (reqs[0]), not with the previous hop, before latching the strip.
         const detail::ParsedUrl initial_parsed = *parsed;
+        // Go's Client copies every hop from the initial request headers, so a
+        // sensitive header stripped for a cross-host hop must come back if a
+        // later hop returns to the initial host/subdomain.
+        const Headers initial_headers = headers;
+        bool previous_credentials_allowed = true;
         struct HopObservationGuard {
             std::shared_ptr<detail::ClientObservation> observation;
             std::shared_ptr<SendObservationSlot> slot;
@@ -2837,24 +3137,20 @@ class Client {
                 }
             }
         };
-        const auto hop_cookie_url = [](const detail::ParsedUrl &current, const Headers &hop_headers) {
-            std::string_view authority = current.authority;
-            if (hop_headers.count(field::host) == 1) {
-                if (const auto host = hop_headers.get(field::host);
-                    host.has_value() && !host->empty() && detail::valid_request_authority(*host)) {
-                    authority = *host;
-                }
-            }
+        // RFC 6265 §5.3: the cookie request-host comes from the request URI,
+        // never from a caller-supplied Host header (which may be forged).
+        const auto hop_cookie_url = [](const detail::ParsedUrl &current) {
             std::string out;
-            out.reserve(current.scheme.size() + 3 + authority.size() + current.path_query.size());
+            out.reserve(current.scheme.size() + 3 + current.authority.size() + current.path_query.size());
             out += current.scheme;
             out += "://";
-            out += authority;
+            out += current.authority;
             out += current.path_query;
             return out;
         };
         for (;;) {
-            const std::string cookie_url = hop_cookie_url(*parsed, headers);
+            const std::string cookie_url = hop_cookie_url(*parsed);
+            const bool copy_manual_cookie = copies_credentials_to(initial_parsed, *parsed);
             if (m_config.cookies) {
                 headers.erase(field::cookie);
                 std::string cookie = copy_manual_cookie ? manual_cookie : std::string{};
@@ -2933,8 +3229,10 @@ class Client {
                         const int max_redirects = options.max_redirects.value_or(m_config.max_redirects);
                         const bool cancellable = ec == capy::cond::canceled || ec == capy::cond::timeout ||
                                                  ec == std::errc::operation_canceled || ec == std::errc::timed_out;
-                        if (redirect_status && max_redirects > 0 && !cancellable &&
-                            attempt_response.headers.contains(field::location)) {
+                        const auto attempt_location = attempt_response.headers.get(field::location);
+                        const bool has_attempt_location =
+                            attempt_location.has_value() && !trim_ows(*attempt_location).empty();
+                        if (redirect_status && max_redirects > 0 && !cancellable && has_attempt_location) {
                             // A failed/truncated 3xx body must not prevent the
                             // redirect; Go drains and discards it best-effort.
                             response = std::move(attempt_response);
@@ -2973,7 +3271,8 @@ class Client {
                                          response.status == 307 || response.status == 308;
             const int max_redirects = options.max_redirects.value_or(m_config.max_redirects);
             const auto location = response.headers.get(field::location);
-            const bool follow_redirect = redirect_status && max_redirects > 0 && location.has_value();
+            const bool location_valid = location.has_value() && !trim_ows(*location).empty();
+            const bool follow_redirect = redirect_status && max_redirects > 0 && location_valid;
             if (!body_error) {
                 if (observation) {
                     if (observation->wants_body_events()) {
@@ -3009,7 +3308,7 @@ class Client {
             if (!redirect_status || max_redirects <= 0) {
                 co_return Result<ClientResponse>{body_error, std::move(response)};
             }
-            if (!location.has_value()) {
+            if (!location_valid) {
                 co_return Result<ClientResponse>{body_error, std::move(response)};
             }
             std::string next_url = detail::resolve_redirect_location(*parsed, *location);
@@ -3044,17 +3343,30 @@ class Client {
             if (!referer.empty()) {
                 headers.add(field::referer, std::move(referer));
             }
-            if (!copies_credentials_to(initial_parsed, *next_parsed)) {
+            {
                 // Go net/http drops these only when the target is not the
                 // initial host or a subdomain of it; a port or scheme change
-                // keeps them.
-                headers.erase(field::authorization);
-                headers.erase(field::cookie);
-                headers.erase(field::cookie2);
-                headers.erase(field::proxy_authorization);
-                headers.erase(field::proxy_authenticate);
-                headers.erase(field::www_authenticate);
-                copy_manual_cookie = false;
+                // keeps them. Re-derive from the initial snapshot on every hop
+                // so A -> B -> A restores Authorization and the manual Cookie.
+                const bool allow_credentials = copies_credentials_to(initial_parsed, *next_parsed);
+                static constexpr std::string_view kCredentialFields[] = {
+                    field::authorization,      field::cookie,           field::cookie2, field::proxy_authorization,
+                    field::proxy_authenticate, field::www_authenticate,
+                };
+                for (const auto name : kCredentialFields) {
+                    headers.erase(name);
+                }
+                if (allow_credentials) {
+                    for (const auto name : kCredentialFields) {
+                        for (const auto value : initial_headers.get_all(name)) {
+                            headers.add(std::string{name}, std::string{value});
+                        }
+                    }
+                    if (!previous_credentials_allowed) {
+                        manual_cookie = initial_manual_cookie;
+                    }
+                }
+                previous_credentials_allowed = allow_credentials;
             }
             // Go's redirectBehavior: 301/302/303 always drop the body and its
             // representation headers; a non-GET/HEAD method also becomes GET.
@@ -3073,6 +3385,68 @@ class Client {
             url = std::move(next_url);
             parsed = std::move(*next_parsed);
         }
+    }
+
+    capy::task<Result<ClientResponse>> send_pooled_h1(Method method, const detail::ParsedUrl &url, Headers headers,
+                                                      const std::string &body, RequestOptions options,
+                                                      std::shared_ptr<detail::ClientObservation> observation,
+                                                      bool prefer_existing = false) {
+        const ConnectionKey key = connection_key(url);
+        std::shared_ptr<detail::H1ClientConnection> conn;
+        bool reused = false;
+        bool force_fresh = false;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!conn) {
+                auto [lease_ec, lease] = co_await acquire(key, force_fresh, prefer_existing);
+                if (lease_ec) {
+                    co_return Result<ClientResponse>{lease_ec, {}};
+                }
+                conn = std::move(lease.conn);
+                reused = lease.reused;
+                if (!conn) {
+                    std::unique_ptr<ClientByteStream> stream;
+                    bool alpn_h2 = false;
+                    if (const auto connect_ec = co_await connect_stream(url, false, stream, alpn_h2, observation)) {
+                        release_slot(key);
+                        co_return Result<ClientResponse>{connect_ec, {}};
+                    }
+                    std::string target;
+                    std::string authorization;
+                    if (http_proxy_plaintext(url)) {
+                        target = absolute_request_prefix(url);
+                        authorization = proxy_authorization_value();
+                    }
+                    conn = std::make_shared<detail::H1ClientConnection>(m_context, std::move(stream), m_config,
+                                                                        url.authority, std::move(target),
+                                                                        std::move(authorization));
+                    conn->start();
+                }
+            }
+            if (observation) {
+                observation->note_got_conn(reused);
+            }
+            std::size_t written = 0;
+            auto [request_ec, response] =
+                co_await conn->send(method, url.path_query, headers, body, options, &written, observation);
+            if (request_ec && reused && attempt == 0 && detail::is_retryable_transport_error(request_ec) &&
+                (is_idempotent(method) || written == 0)) {
+                conn->close();
+                drop_idle_for(key);
+                release_slot(key);
+                conn.reset();
+                reused = false;
+                force_fresh = true;
+                continue;
+            }
+            const bool reusable = !request_ec && conn->usable();
+            release(key, std::move(conn), reusable);
+            if (observation) {
+                observation->note_put_idle_conn(
+                    reusable && m_config.keep_alive ? Error{} : make_error_code(std::errc::connection_reset));
+            }
+            co_return Result<ClientResponse>{request_ec, std::move(response)};
+        }
+        co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
     }
 
     capy::task<Result<ClientResponse>> send_once(const detail::ParsedUrl &url, Method method, Headers headers,
@@ -3188,6 +3562,10 @@ class Client {
         if (policy == HttpVersionPolicy::Http2Upgrade) {
             // The 101 response and the server's h2 preface share this byte
             // stream, so Upgrade never runs on a pooled connection.
+            auto [permit_ec, permit] = co_await acquire_budget_permit(connection_key(url), options.deadline);
+            if (permit_ec) {
+                co_return Result<ClientResponse>{permit_ec, {}};
+            }
             ClientByteStream raw;
             if (const auto connect_ec = co_await dial_stream(url, true, raw, observation)) {
                 co_return Result<ClientResponse>{connect_ec, {}};
@@ -3242,16 +3620,11 @@ class Client {
                         }
                         co_return Result<ClientResponse>{request_ec, std::move(response)};
                     }
-                    std::unique_ptr<ClientByteStream> stream;
-                    bool ignored = false;
-                    if (const auto connect_ec = co_await connect_stream(url, false, stream, ignored, observation)) {
-                        co_return Result<ClientResponse>{connect_ec, {}};
-                    }
-                    if (observation) {
-                        observation->note_got_conn(false);
-                    }
-                    co_return co_await detail::exchange(*stream, method, url, headers, body, m_config, options, nullptr,
-                                                        nullptr, {}, {}, observation);
+                    // A concurrent waiter woke after the first probe recorded
+                    // h1_only: use the same H1 pool and wait for the connection
+                    // established by the probe instead of dialing a fresh one.
+                    co_return co_await send_pooled_h1(method, url, std::move(headers), body, options, observation,
+                                                      /*prefer_existing=*/true);
                 }
                 if (observation) {
                     observation->note_got_conn(session_reused);
@@ -3274,69 +3647,16 @@ class Client {
         // exchange (keep_alive=false or an ALPN h1 fallback) uses a fresh
         // connection.
         const bool pooled = m_config.keep_alive && (!h2 || h2_h1_only);
-        const ConnectionKey key = pooled ? connection_key(url) : ConnectionKey{};
-
         if (pooled) {
-            std::shared_ptr<detail::H1ClientConnection> conn;
-            bool reused = false;
-            bool force_fresh = false;
-            for (int attempt = 0; attempt < 2; ++attempt) {
-                if (!conn) {
-                    auto [lease_ec, lease] = co_await acquire(key, force_fresh);
-                    if (lease_ec) {
-                        co_return Result<ClientResponse>{lease_ec, {}};
-                    }
-                    conn = std::move(lease.conn);
-                    reused = lease.reused;
-                    if (!conn) {
-                        std::unique_ptr<ClientByteStream> stream;
-                        bool alpn_h2 = false;
-                        if (const auto connect_ec =
-                                co_await connect_stream(url, h2 && !h2_h1_only, stream, alpn_h2, observation)) {
-                            release_slot(key);
-                            co_return Result<ClientResponse>{connect_ec, {}};
-                        }
-                        std::string target;
-                        std::string authorization;
-                        if (http_proxy_plaintext(url)) {
-                            target = absolute_request_prefix(url);
-                            authorization = proxy_authorization_value();
-                        }
-                        conn = std::make_shared<detail::H1ClientConnection>(m_context, std::move(stream), m_config,
-                                                                            url.authority, std::move(target),
-                                                                            std::move(authorization));
-                        conn->start();
-                    }
-                }
-                if (observation) {
-                    observation->note_got_conn(reused);
-                }
-                std::size_t written = 0;
-                auto [request_ec, response] =
-                    co_await conn->send(method, url.path_query, headers, body, options, &written, observation);
-                if (request_ec && reused && attempt == 0 && detail::is_retryable_transport_error(request_ec) &&
-                    (is_idempotent(method) || written == 0)) {
-                    conn->close();
-                    drop_idle_for(key);
-                    release_slot(key);
-                    conn.reset();
-                    reused = false;
-                    force_fresh = true;
-                    continue;
-                }
-                const bool reusable = !request_ec && conn->usable();
-                release(key, std::move(conn), reusable);
-                if (observation) {
-                    observation->note_put_idle_conn(
-                        reusable && m_config.keep_alive ? Error{} : make_error_code(std::errc::connection_reset));
-                }
-                co_return Result<ClientResponse>{request_ec, std::move(response)};
-            }
-            co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
+            co_return co_await send_pooled_h1(method, url, std::move(headers), body, options, observation);
         }
 
         // One-shot path: keep_alive=false, or an h2 exchange when the ALPN
         // fallback below prefers h1.
+        auto [permit_ec, permit] = co_await acquire_budget_permit(connection_key(url), options.deadline);
+        if (permit_ec) {
+            co_return Result<ClientResponse>{permit_ec, {}};
+        }
         std::unique_ptr<ClientByteStream> stream;
         bool alpn_h2 = false;
         if (const auto connect_ec = co_await connect_stream(url, h2, stream, alpn_h2, observation)) {
@@ -3370,6 +3690,7 @@ class Client {
     // PoolState is shared: a woken waiter keeps a reference while it resumes,
     // so erasing the map entry must not free the state it is still using.
     bool m_shutdown = false;
+    std::shared_ptr<Liveness> m_liveness{std::make_shared<Liveness>()};
     std::shared_ptr<PoolBudget> m_budget;
     std::unordered_map<ConnectionKey, std::shared_ptr<PoolState>, ConnectionKeyHash> m_pool;
     // In-flight requests hold their own shared_ptr; sweep/shutdown may erase the node.

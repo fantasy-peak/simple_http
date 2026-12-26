@@ -43,6 +43,7 @@
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/ip.h"
+#include "simple_http/core/openssl_init.h"
 #include "simple_http/core/resolve.h"
 #include "simple_http/core/span.h"
 #include "simple_http/core/types.h"
@@ -838,11 +839,23 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
                     batch[i].data = span<const std::uint8_t>{inflight[i].data.data(), inflight[i].data.size()};
                     batch[i].segment_size = inflight[i].segment_size;
                 }
-                auto [ec, sent] = co_await self->m_udp->send(batch, self->m_stop.get_token());
+                // Do not pass the stop token once shutdown has begun: a queued
+                // CONNECTION_CLOSE or tail datagram must still reach the peer.
+                auto [ec, sent] = self->m_stop.stop_requested()
+                                      ? co_await self->m_udp->send(batch)
+                                      : co_await self->m_udp->send(batch, self->m_stop.get_token());
                 if (ec) {
                     // UDP loss is QUIC's business; only teardown stops the loop.
                     if (ec == capy::cond::canceled) {
-                        co_return;
+                        // The stop token cancelled this in-flight batch after it
+                        // was popped; put it back and flush it without the token.
+                        for (std::size_t i = inflight.size(); i > 0; --i) {
+                            self->m_out.push_front(std::move(inflight[i - 1]));
+                        }
+                        if (!self->m_stop.stop_requested()) {
+                            co_return;
+                        }
+                        continue;
                     }
                     continue;
                 }
@@ -852,7 +865,7 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
                     self->m_out.push_front(std::move(inflight[i - 1]));
                 }
             }
-            if (self->m_stop.stop_requested()) {
+            if (self->m_stop.stop_requested() && self->m_out.empty()) {
                 co_return;
             }
             self->m_send_wake.clear();
@@ -1159,6 +1172,7 @@ inline int client_new_session_cb(SSL *ssl, SSL_SESSION *session) {
 }
 
 inline SSL_CTX *make_client_ssl_ctx(const H3ClientConfig &config) {
+    ::simple_http::detail::ensure_openssl_initialized();
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (ctx == nullptr) {
         return nullptr;
@@ -1212,6 +1226,10 @@ inline quic::QuicConnectionConfig make_h3_client_quic_config(const H3ClientConfi
 // One buffered HTTP/3 exchange to `host:port`.
 inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std::string host, std::uint16_t port,
                                                H3Request request, H3ClientConfig config) {
+    simple_http::detail::ensure_openssl_initialized();
+    const simple_http::detail::Deadline total_deadline = config.timeout.count() > 0
+                                                             ? simple_http::detail::deadline_after(config.timeout)
+                                                             : simple_http::detail::Deadline{};
     auto trace_fn = config.trace_phase;
     const auto trace = [trace_fn = std::move(trace_fn)](std::string_view phase, bool reused = false,
                                                         Error error = {}) noexcept {
@@ -1226,7 +1244,8 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
     trace("get_conn");
     trace("dns_start");
     const auto setup_budget = simple_http::detail::min_positive(config.connect_timeout, config.tls_handshake_timeout);
-    const simple_http::detail::Deadline setup_deadline = simple_http::detail::deadline_after(setup_budget);
+    const simple_http::detail::Deadline setup_deadline =
+        simple_http::detail::earliest(simple_http::detail::deadline_after(setup_budget), total_deadline);
     Result<std::vector<corosio::endpoint>> resolved{Error{}, {}};
     if (setup_deadline) {
         if (simple_http::detail::expired(setup_deadline)) {
@@ -1340,7 +1359,6 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
         };
     }
 
-    const auto timeout = config.timeout;
     auto engine = std::make_shared<detail::Exchange>(context, std::move(config), std::move(request));
     engine->set_setup_deadline(setup_deadline);
     engine->attach_udp(udp);
@@ -1357,8 +1375,16 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
     conn->set_protocol(engine);
     engine->begin();
 
-    const Result<H3Response> waited =
-        timeout.count() > 0 ? co_await corosio::timeout(engine->wait(), timeout) : co_await engine->wait();
+    Result<H3Response> waited{Error{}, H3Response{}};
+    if (total_deadline.has_value()) {
+        if (simple_http::detail::expired(total_deadline)) {
+            waited = Result<H3Response>{make_error_code(std::errc::timed_out), H3Response{}};
+        } else {
+            waited = co_await corosio::timeout(engine->wait(), *total_deadline);
+        }
+    } else {
+        waited = co_await engine->wait();
+    }
     auto [wait_ec, response] = std::move(waited);
     const Error engine_error = engine->error();
     if (session_cache) {

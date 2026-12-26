@@ -54,6 +54,8 @@ class ClientByteStream {
 
     [[nodiscard]] bool has_value() const noexcept { return m_storage.index() != 0; }
     [[nodiscard]] explicit operator bool() const noexcept { return has_value(); }
+    // Concrete sockets/TLS streams support cancel(); erased user streams may not.
+    [[nodiscard]] bool cancellable() const noexcept { return m_storage.index() == 1 || m_storage.index() == 2; }
     void reset() noexcept { m_storage = std::monostate{}; }
 
     [[nodiscard]] Socket *socket() noexcept { return std::get_if<1>(&m_storage); }

@@ -22,7 +22,13 @@ using ResolveFn =
 inline capy::task<capy::results<std::vector<corosio::endpoint>>>
 resolve_endpoints(corosio::io_context &context, ResolveFn resolve, std::string host, std::uint16_t port) {
     if (resolve) {
-        co_return co_await resolve(std::move(host), port);
+        try {
+            co_return co_await resolve(std::move(host), port);
+        } catch (const std::exception &) {
+            co_return capy::results<std::vector<corosio::endpoint>>{make_error_code(std::errc::io_error), {}};
+        } catch (...) {
+            co_return capy::results<std::vector<corosio::endpoint>>{make_error_code(std::errc::io_error), {}};
+        }
     }
     corosio::resolver resolver(context);
     co_return co_await resolver.resolve(host, std::to_string(port));

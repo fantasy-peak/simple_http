@@ -20,7 +20,9 @@
 #include <boost/capy/cond.hpp>
 #include <boost/capy/ex/async_event.hpp>
 #include <boost/capy/ex/async_mutex.hpp>
+#include <boost/capy/ex/run.hpp>
 #include <boost/capy/ex/run_async.hpp>
+#include <boost/capy/ex/this_coro.hpp>
 #include <boost/capy/io/any_stream.hpp>
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
@@ -95,6 +97,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             m_closed = true;
             m_stop.request_stop();
             m_control_ready.set();
+            m_control_space.set();
             // Wake every stream waiter (slot, flow-control, head, done).
             fail_all(reason);
             maybe_release_transport();
@@ -393,6 +396,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         bool headers_sent = false;
         bool reset_after_finish = false;
         bool request_ended = false;
+        std::stop_source abort_stop;
         bool reset_queued = false;
         std::shared_ptr<detail::ClientObservation> observation;
         std::function<capy::task<Error>(int, Headers)> on_informational;
@@ -445,6 +449,9 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         if (m_closed) {
             return make_error_code(std::errc::connection_reset);
         }
+        if (state != nullptr && state->reset_after_finish) {
+            return make_error_code(std::errc::connection_reset);
+        }
         if (state != nullptr && state->error) {
             return state->error;
         }
@@ -471,6 +478,12 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         std::uint32_t id;
         std::string payload;
     };
+
+    // Upper bound on queued control frames (ACKs, resets, window updates). A
+    // peer flooding PING/SETTINGS cannot grow this deque without bound: the
+    // read loop pauses once the high-water mark is reached until the writer
+    // drains it below that mark (TCP backpressure bounds the peer).
+    static constexpr std::size_t kMaxQueuedControlFrames = 64;
 
     void enqueue_control(h2::H2FrameType type, std::uint8_t flags, std::uint32_t id, std::string_view payload) {
         if (m_closed) {
@@ -501,10 +514,13 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             }
             ControlFrame frame = std::move(m_control_frames.front());
             m_control_frames.pop_front();
+            if (m_control_frames.size() < kMaxQueuedControlFrames) {
+                m_control_space.set();
+            }
             Error lock_ec;
             Error write_ec;
             {
-                auto [ec, guard] = co_await m_write.scoped_lock();
+                auto [ec, guard] = co_await acquire_write_lock(Deadline{}, nullptr);
                 lock_ec = ec;
                 if (!ec) {
                     write_ec = co_await write_frame_progress_error(*m_stream, frame.type, frame.flags, frame.id,
@@ -512,7 +528,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                 }
             }
             if (lock_ec) {
-                if (lock_ec == capy::cond::canceled) {
+                if (m_closed || lock_ec == make_error_code(std::errc::operation_canceled)) {
                     co_return;
                 }
                 continue;
@@ -529,7 +545,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         Error lock_ec;
         Error write_ec;
         {
-            auto [ec, guard] = co_await m_write.scoped_lock();
+            auto [ec, guard] = co_await acquire_write_lock(Deadline{}, nullptr);
             lock_ec = ec;
             if (!ec) {
                 write_ec =
@@ -613,6 +629,16 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                 fail_all(ec);
                 break;
             }
+            while (!m_closed && m_control_frames.size() >= kMaxQueuedControlFrames) {
+                m_control_space.clear();
+                if (m_closed || m_control_frames.size() < kMaxQueuedControlFrames) {
+                    break;
+                }
+                auto [space_ec] = co_await m_control_space.wait();
+                if (space_ec) {
+                    break;
+                }
+            }
         }
         // Wake every session-owned task (including control_writer parked on
         // m_control_ready) before the read loop returns.
@@ -679,6 +705,14 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
     capy::task<Error> dispatch(const h2::H2FrameHeader &frame, std::string_view payload) {
         const auto type = static_cast<h2::H2FrameType>(frame.type);
         m_last_frame_received = std::chrono::steady_clock::now();
+        if (!m_first_frame_checked) {
+            m_first_frame_checked = true;
+            // RFC 9113 §3.4: the server connection preface must begin with
+            // SETTINGS.
+            if (type != h2::H2FrameType::Settings) {
+                co_return make_error_code(std::errc::protocol_error);
+            }
+        }
         if (type == h2::H2FrameType::Ping && (frame.flags & h2::H2_FLAG_ACK) != 0) {
             if (payload == std::string_view(m_ping_payload)) {
                 m_ping_sent.reset();
@@ -747,6 +781,10 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         }
         const auto settings = h2::parse_settings(payload);
         if (!settings) {
+            co_return make_error_code(std::errc::protocol_error);
+        }
+        if (settings->enable_push.has_value() && *settings->enable_push != 0) {
+            // RFC 9113 §6.5.2: a server MUST NOT set ENABLE_PUSH to 1.
             co_return make_error_code(std::errc::protocol_error);
         }
         if (settings->initial_window_size) {
@@ -853,6 +891,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                 co_return make_error_code(std::errc::protocol_error);
             }
             m_header_in_progress = true;
+            m_continuation_frames = 0;
             m_pending_stream = frame.stream_id;
             m_pending_end_stream = (frame.flags & h2::H2_FLAG_END_STREAM) != 0;
             m_pending_block.assign(block);
@@ -862,6 +901,13 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         } else {
             if (!m_header_in_progress || m_pending_stream != frame.stream_id) {
                 co_return make_error_code(std::errc::protocol_error);
+            }
+            ++m_continuation_frames;
+            // CONTINUATION flood (including empty frames that add no bytes).
+            const std::size_t limit_bytes = m_config.max_header_bytes != 0 ? m_config.max_header_bytes : 64 * 1024;
+            const std::size_t max_continuations = std::max<std::size_t>(16, (limit_bytes + 16384 - 1) / 16384 + 8);
+            if (m_continuation_frames > max_continuations) {
+                co_return make_error_code(std::errc::resource_unavailable_try_again);
             }
             m_pending_block.append(block);
             if (m_config.max_header_bytes != 0 && m_pending_block.size() > m_config.max_header_bytes) {
@@ -905,7 +951,11 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             }
             co_return Error{};
         }
-        auto &state = *it->second;
+        // Keep the stream state alive across the informational callback: the
+        // callback may suspend while a sibling or the caller releases/erases
+        // this stream from m_streams.
+        std::shared_ptr<StreamState> state_holder = it->second;
+        auto &state = *state_holder;
         const auto reject = [&](Error ec, std::uint32_t code = h2::H2_PROTOCOL_ERROR) {
             fail_stream(state, ec, code);
             return Error{};
@@ -974,7 +1024,14 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                             info.add(field.name, field.value);
                         }
                     }
-                    if (const Error cb_ec = co_await state.on_informational(status, std::move(info))) {
+                    auto handler = state.on_informational;
+                    Error cb_ec{};
+                    try {
+                        cb_ec = co_await handler(status, std::move(info));
+                    } catch (...) {
+                        cb_ec = make_error_code(std::errc::io_error);
+                    }
+                    if (cb_ec) {
                         fail_stream(state, cb_ec, h2::H2_CANCEL);
                     }
                 }
@@ -1011,9 +1068,9 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             for (const auto &field : fields) {
                 if (field.name.empty() || field.name.front() == ':' || !is_http_token(field.name) ||
                     contains_invalid_field_value(field.value) || is_connection_specific_field(field.name) ||
-                    field.name == field::te || std::any_of(field.name.begin(), field.name.end(), [](unsigned char c) {
-                        return c >= 'A' && c <= 'Z';
-                    })) {
+                    field.name == field::te || is_forbidden_trailer_field(field.name) ||
+                    std::any_of(field.name.begin(), field.name.end(),
+                                [](unsigned char c) { return c >= 'A' && c <= 'Z'; })) {
                     co_return reject(make_error_code(std::errc::protocol_error));
                 }
                 if (state.streaming) {
@@ -1180,6 +1237,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                 // RESET after END_STREAM: stop a still-running upload but keep
                 // the already-complete response.
                 state.reset_after_finish = true;
+                state.abort_stop.request_stop();
                 state.window.set();
                 state.head_ready.set();
             } else {
@@ -1226,6 +1284,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         state.window.set();
         state.head_ready.set();
         state.body_ready.set();
+        state.abort_stop.request_stop();
     }
 
     void fail_all(Error ec) {
@@ -1251,6 +1310,51 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         return payload;
     }
 
+    // Acquires the shared write mutex under the operation's absolute deadline
+    // and observes session close / stream reset cancellation while waiting.
+    using WriteLockGuard = capy::async_mutex::lock_guard;
+    capy::task<capy::results<WriteLockGuard>> acquire_write_lock(Deadline absolute, const StreamState *state) {
+        const auto parent_stop = co_await capy::this_coro::stop_token;
+        std::stop_source combined;
+        std::stop_callback cb_parent(parent_stop, [&combined]() noexcept { combined.request_stop(); });
+        std::stop_callback cb_session(m_stop.get_token(), [&combined]() noexcept { combined.request_stop(); });
+        const std::stop_token state_token = state != nullptr ? state->abort_stop.get_token() : std::stop_token{};
+        std::stop_callback cb_state(state_token, [&combined]() noexcept { combined.request_stop(); });
+        const auto map_cancel = [this, state]() -> Error {
+            if (m_closed) {
+                return make_error_code(std::errc::connection_reset);
+            }
+            if (state != nullptr && state->reset_after_finish) {
+                return make_error_code(std::errc::connection_reset);
+            }
+            if (state != nullptr && state->error) {
+                return state->error;
+            }
+            return make_error_code(std::errc::operation_canceled);
+        };
+        auto lock_inner = [&]() -> capy::task<capy::results<WriteLockGuard>> {
+            if (absolute.has_value()) {
+                if (*absolute <= std::chrono::steady_clock::now()) {
+                    co_return capy::results<WriteLockGuard>{make_error_code(std::errc::timed_out), WriteLockGuard{}};
+                }
+                auto [ec, guard] = co_await corosio::timeout(m_write.scoped_lock(), *absolute);
+                if (ec == capy::cond::timeout) {
+                    co_return capy::results<WriteLockGuard>{make_error_code(std::errc::timed_out), WriteLockGuard{}};
+                }
+                if (ec) {
+                    co_return capy::results<WriteLockGuard>{map_cancel(), WriteLockGuard{}};
+                }
+                co_return capy::results<WriteLockGuard>{Error{}, std::move(guard)};
+            }
+            auto [ec, guard] = co_await m_write.scoped_lock();
+            if (ec) {
+                co_return capy::results<WriteLockGuard>{map_cancel(), WriteLockGuard{}};
+            }
+            co_return capy::results<WriteLockGuard>{Error{}, std::move(guard)};
+        };
+        co_return co_await capy::run(combined.get_token())(lock_inner());
+    }
+
     // A co_return does not run the destructors of frame locals; only leaving an
     // inner scope does. The lock guard therefore lives in a nested block, so it
     // unlocks before the coroutine suspends at co_return.
@@ -1274,7 +1378,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         bool timed_out = false;
         bool started = false;
         {
-            auto [ec, guard] = co_await m_write.scoped_lock();
+            auto [ec, guard] = co_await acquire_write_lock(absolute, state);
             lock_ec = ec;
             if (!ec) {
                 abort_ec = write_abort_error(state);
@@ -1350,7 +1454,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         bool written = false;
         bool timed_out = false;
         {
-            auto [ec, guard] = co_await m_write.scoped_lock();
+            auto [ec, guard] = co_await acquire_write_lock(Deadline{}, &state);
             lock_ec = ec;
             if (!ec) {
                 abort_ec = write_abort_error(&state);
@@ -1409,7 +1513,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         bool timed_out = false;
         bool started = false;
         {
-            auto [ec, guard] = co_await m_write.scoped_lock();
+            auto [ec, guard] = co_await acquire_write_lock(absolute, state);
             lock_ec = ec;
             if (!ec) {
                 abort_ec = write_abort_error(state);
@@ -1705,6 +1809,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
     capy::async_mutex m_write;
     std::deque<ControlFrame> m_control_frames;
     capy::async_event m_control_ready;
+    capy::async_event m_control_space;
     capy::async_event m_ready;
     capy::async_event m_slot_event;
 
@@ -1715,6 +1820,8 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
     std::uint32_t m_pending_stream = 0;
     bool m_header_in_progress = false;
     bool m_pending_end_stream = false;
+    std::size_t m_continuation_frames = 0;
+    bool m_first_frame_checked = false;
 
     std::uint32_t m_next_stream_id = 1;
     std::uint32_t m_active = 0;
@@ -1840,6 +1947,12 @@ class H2SessionStreamTransport final : public StreamingTransport,
                                                      data.size() > *m_request_content_length - m_request_written)) {
             co_return make_error_code(std::errc::invalid_argument);
         }
+        if (const auto post = post_write_error()) {
+            m_error = post;
+            note_request_write(post);
+            maybe_release();
+            co_return post;
+        }
         std::size_t offset = 0;
         while (offset < data.size()) {
             for (;;) {
@@ -1925,6 +2038,12 @@ class H2SessionStreamTransport final : public StreamingTransport,
         if (!m_state) {
             co_return make_error_code(std::errc::operation_not_permitted);
         }
+        if (const auto post = post_write_error()) {
+            m_error = post;
+            note_request_write(post);
+            maybe_release();
+            co_return post;
+        }
         if (m_state->request_ended) {
             co_return Error{};
         }
@@ -1988,6 +2107,12 @@ class H2SessionStreamTransport final : public StreamingTransport,
         }
         if (!m_state) {
             co_return make_error_code(std::errc::operation_not_permitted);
+        }
+        if (const auto post = post_write_error()) {
+            m_error = post;
+            note_request_write(post);
+            maybe_release();
+            co_return post;
         }
         if (m_state->request_ended) {
             co_return Error{};
@@ -2206,6 +2331,9 @@ class H2SessionStreamTransport final : public StreamingTransport,
 
     [[nodiscard]] Error post_write_error() const noexcept {
         if (m_closed) {
+            return make_error_code(std::errc::connection_reset);
+        }
+        if (m_state && m_state->reset_after_finish) {
             return make_error_code(std::errc::connection_reset);
         }
         if (m_state && m_state->error) {

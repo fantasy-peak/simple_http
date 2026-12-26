@@ -109,7 +109,16 @@ class ClientObservation {
     }
 
     void note_response_head(int status, Version version, const Headers &headers) {
-        if (!m_active || m_finished || m_head_noted) {
+        if (!m_active || m_finished) {
+            return;
+        }
+        if (m_head_noted) {
+            // A status retry within the same hop replaces the transient head;
+            // keep the callback single-shot but finish with the final status.
+            m_result.status = status;
+            m_result.version = version;
+            m_result.headers_received = true;
+            m_info.version = version;
             return;
         }
         note_got_first_response_byte();

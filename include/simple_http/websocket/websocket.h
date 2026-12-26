@@ -112,6 +112,10 @@ class WebSocket {
 
     ~WebSocket() { m_cancel_binding.clear(); }
 
+    // Keeps a shared lifetime guard (e.g. connection-budget permit) until
+    // after the WebSocket transport is destroyed.
+    void hold_resource(std::shared_ptr<void> resource) noexcept { m_resource_guard = std::move(resource); }
+
     WebSocket(const WebSocket &) = delete;
     WebSocket &operator=(const WebSocket &) = delete;
     WebSocket(WebSocket &&) = delete;
@@ -709,6 +713,7 @@ class WebSocket {
         m_closed = true;
     }
 
+    std::shared_ptr<void> m_resource_guard;
     capy::any_stream m_stream;
     WebSocketFrameParser m_parser;
     WebSocketOptions m_options;

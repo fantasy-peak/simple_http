@@ -1384,8 +1384,9 @@ inline void QuicConnection::handle_expiry_due() {
 
     const int rv = ngtcp2_conn_handle_expiry(m_conn, now());
     if (rv == NGTCP2_ERR_IDLE_CLOSE) {
-        // The idle timer fired: drop the connection without a terminal packet,
-        // which is what the peer will do too — both sides time out.
+        // The idle timer fired: RFC 9000 §10.1 says the connection is silently
+        // closed and discarded, without sending CONNECTION_CLOSE.
+        m_close_sent = true;
         close_now();
         return;
     }
@@ -1693,8 +1694,12 @@ inline int QuicConnection::cb_stream_close2(ngtcp2_conn *conn, std::uint32_t fla
     // Credit only streams the peer initiated: client streams are even,
     // server streams odd.
     const bool peer_initiated = self->m_client ? (stream_id & 0x1) != 0 : (stream_id & 0x1) == 0;
-    if (ngtcp2_is_bidi_stream(stream_id) != 0 && peer_initiated) {
-        ngtcp2_conn_extend_max_streams_bidi(conn, 1);
+    if (peer_initiated) {
+        if (ngtcp2_is_bidi_stream(stream_id) != 0) {
+            ngtcp2_conn_extend_max_streams_bidi(conn, 1);
+        } else {
+            ngtcp2_conn_extend_max_streams_uni(conn, 1);
+        }
     }
     if (auto proto = self->protocol()) {
         const bool has_rx = (flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET) != 0;

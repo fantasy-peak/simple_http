@@ -1238,6 +1238,13 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         if (frame.stream_id <= m_last_stream_id) {
             const auto it = m_streams.find(frame.stream_id);
             if (it == m_streams.end()) {
+                // RFC 9113 §5.1: frames arriving on a locally reset stream are
+                // ignored after the header block is decoded (to keep HPACK in
+                // sync). Killing the whole connection here would let a peer's
+                // trailing HEADERS after our RST abort sibling streams.
+                if (reset_already_sent(frame.stream_id)) {
+                    co_return co_await begin_trailer_block(frame, block);
+                }
                 // Go's processHeaders treats a closed stream id as a
                 // connection-level protocol error.
                 co_await send_goaway(H2_PROTOCOL_ERROR);
@@ -2253,6 +2260,10 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                                                  n};
         }
         capy::task<Error> finish() override { co_return co_await m_stream->finish(); }
+        // Cancellation/downstream abort must tear down the RFC 8441 tunnel and
+        // reset this stream so splice_websocket_tunnel does not linger until
+        // the idle timeout while the upstream stays open.
+        void close() noexcept override { m_stream->cancel(); }
 
       private:
         std::shared_ptr<WebSocketH2Stream> m_stream;

@@ -308,6 +308,16 @@ template <ByteStream Stream> class H2FrameReader {
             }
             co_return Result<std::size_t>{ec, n};
         }
+        if (m_idle_timeout.count() > 0) {
+            // Bounded wait while uploading/waiting for WINDOW_UPDATE or the
+            // first response frame before ResponseHeaderTimeout starts.
+            auto [ec, n] = co_await corosio::timeout(
+                m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size())), m_idle_timeout);
+            if (ec == capy::cond::timeout) {
+                co_return Result<std::size_t>{make_error_code(std::errc::timed_out), 0};
+            }
+            co_return Result<std::size_t>{ec, n};
+        }
         co_return co_await m_stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
     }
 
@@ -393,10 +403,18 @@ class H2ResponseReader {
                 m_error = make_error_code(std::errc::protocol_error);
                 return -1;
             }
+            ++m_continuation_frames;
+            const std::size_t limit_bytes = m_max_header_bytes != 0 ? m_max_header_bytes : 64 * 1024;
+            const std::size_t max_continuations = std::max<std::size_t>(16, (limit_bytes + 16384 - 1) / 16384 + 8);
+            if (m_continuation_frames > max_continuations) {
+                m_error = make_error_code(std::errc::resource_unavailable_try_again);
+                return -1;
+            }
         } else {
             if (frame.stream_id != 1) {
                 return 0;
             }
+            m_continuation_frames = 0;
             // END_STREAM belongs to the HEADERS frame; END_STREAM on a
             // CONTINUATION frame is undefined and MUST be ignored (RFC 9113
             // §6.2/§6.10).
@@ -468,9 +486,9 @@ class H2ResponseReader {
             for (const auto &field : fields) {
                 if (field.name.empty() || field.name.front() == ':' || !is_http_token(field.name) ||
                     contains_invalid_field_value(field.value) || is_connection_specific_field(field.name) ||
-                    field.name == field::te || std::any_of(field.name.begin(), field.name.end(), [](unsigned char c) {
-                        return c >= 'A' && c <= 'Z';
-                    })) {
+                    field.name == field::te || is_forbidden_trailer_field(field.name) ||
+                    std::any_of(field.name.begin(), field.name.end(),
+                                [](unsigned char c) { return c >= 'A' && c <= 'Z'; })) {
                     m_error = make_error_code(std::errc::protocol_error);
                     return -1;
                 }
@@ -623,6 +641,7 @@ class H2ResponseReader {
     bool m_response_headers{false};
     bool m_headers_done{false};
     bool m_complete{false};
+    std::size_t m_continuation_frames{0};
     Error m_error{};
 };
 
@@ -765,8 +784,10 @@ handle_h2_response_frame(Stream &stream, Reader &reader, H2ResponseReader &respo
 template <ByteStream Stream, class Reader>
 capy::task<Result<ClientResponse>> read_h2_stream1(Stream &stream, Reader &reader, std::size_t max_header_bytes,
                                                    std::size_t max_body_bytes, Method method = Method::Get,
-                                                   std::shared_ptr<ClientObservation> observation = nullptr) {
+                                                   std::shared_ptr<ClientObservation> observation = nullptr,
+                                                   std::chrono::milliseconds write_progress = {}) {
     H2ResponseReader response(max_header_bytes, max_body_bytes, method);
+    bool first_frame = true;
     for (;;) {
         auto [frame_ec, f] = co_await read_h2_frame(reader, response);
         if (frame_ec) {
@@ -775,19 +796,31 @@ capy::task<Result<ClientResponse>> read_h2_stream1(Stream &stream, Reader &reade
         if (observation) {
             observation->note_got_first_response_byte();
         }
-        switch (static_cast<h2::H2FrameType>(f.header.type)) {
+        const auto frame_type = static_cast<h2::H2FrameType>(f.header.type);
+        if (first_frame) {
+            first_frame = false;
+            if (frame_type != h2::H2FrameType::Settings || (f.header.flags & h2::H2_FLAG_ACK) != 0) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+            }
+        }
+        switch (frame_type) {
         case h2::H2FrameType::Settings:
             if ((f.header.flags & h2::H2_FLAG_ACK) == 0) {
-                if (const auto ec =
-                        co_await write_frame_error(stream, h2::H2FrameType::Settings, h2::H2_FLAG_ACK, 0, {})) {
+                const auto settings = h2::parse_settings_result(f.payload);
+                if (!settings.values || settings.error != h2::H2SettingsError::None ||
+                    (settings.values->enable_push.has_value() && *settings.values->enable_push != 0)) {
+                    co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+                }
+                if (const auto ec = co_await write_frame_progress_error(stream, h2::H2FrameType::Settings,
+                                                                        h2::H2_FLAG_ACK, 0, {}, write_progress)) {
                     co_return Result<ClientResponse>{ec, {}};
                 }
             }
             break;
         case h2::H2FrameType::Ping:
             if ((f.header.flags & h2::H2_FLAG_ACK) == 0) {
-                if (const auto ec =
-                        co_await write_frame_error(stream, h2::H2FrameType::Ping, h2::H2_FLAG_ACK, 0, f.payload)) {
+                if (const auto ec = co_await write_frame_progress_error(stream, h2::H2FrameType::Ping, h2::H2_FLAG_ACK,
+                                                                        0, f.payload, write_progress)) {
                     co_return Result<ClientResponse>{ec, {}};
                 }
             }
@@ -871,13 +904,14 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
                                                const std::string &body, const ClientConfig &config,
                                                const RequestOptions &options = {},
                                                std::shared_ptr<ClientObservation> observation = nullptr) {
-    if (const auto ec = co_await stream_write_all(stream, h2::kH2ClientPreface)) {
+    if (const auto ec = co_await write_all_progress_error(stream, h2::kH2ClientPreface, config.write_byte_timeout)) {
         if (observation) {
             observation->note_wrote_request(ec);
         }
         co_return Result<ClientResponse>{ec, {}};
     }
-    if (const auto ec = co_await write_frame_error(stream, h2::H2FrameType::Settings, 0, 0, h2_client_settings())) {
+    if (const auto ec = co_await write_frame_progress_error(stream, h2::H2FrameType::Settings, 0, 0,
+                                                            h2_client_settings(), config.write_byte_timeout)) {
         if (observation) {
             observation->note_wrote_request(ec);
         }
@@ -908,7 +942,8 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
     if (!body.empty()) {
         h2::hpack_append_literal(block, field::content_length, std::to_string(body.size()));
     }
-    if (const auto ec = co_await write_header_block_error(stream, block, 1, body.empty())) {
+    if (const auto ec =
+            co_await write_header_block_progress_error(stream, block, 1, body.empty(), config.write_byte_timeout)) {
         if (observation) {
             observation->note_wrote_request(ec);
         }
@@ -940,6 +975,7 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
     std::size_t offset = 0;
     bool body_sent = body.empty();
     bool head_timer_started = false;
+    bool first_frame = true;
     for (;;) {
         while (!body_sent) {
             const auto allowed = std::min({conn_window, stream_window, static_cast<std::int64_t>(peer_max_frame)});
@@ -992,15 +1028,25 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
         if (observation) {
             observation->note_got_first_response_byte();
         }
-        switch (static_cast<h2::H2FrameType>(f.header.type)) {
+        const auto frame_type = static_cast<h2::H2FrameType>(f.header.type);
+        if (first_frame) {
+            first_frame = false;
+            if (frame_type != h2::H2FrameType::Settings || (f.header.flags & h2::H2_FLAG_ACK) != 0) {
+                co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+            }
+        }
+        switch (frame_type) {
         case h2::H2FrameType::Settings:
             if ((f.header.flags & h2::H2_FLAG_ACK) == 0) {
-                if (const auto ec =
-                        co_await write_frame_error(stream, h2::H2FrameType::Settings, h2::H2_FLAG_ACK, 0, {})) {
+                if (const auto ec = co_await write_frame_progress_error(
+                        stream, h2::H2FrameType::Settings, h2::H2_FLAG_ACK, 0, {}, config.write_byte_timeout)) {
                     co_return Result<ClientResponse>{ec, {}};
                 }
                 const auto settings = h2::parse_settings(f.payload);
                 if (!settings) {
+                    co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
+                }
+                if (settings->enable_push.has_value() && *settings->enable_push != 0) {
                     co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
                 }
                 if (settings->initial_window_size) {
@@ -1025,8 +1071,8 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
             break;
         case h2::H2FrameType::Ping:
             if ((f.header.flags & h2::H2_FLAG_ACK) == 0) {
-                if (const auto ec =
-                        co_await write_frame_error(stream, h2::H2FrameType::Ping, h2::H2_FLAG_ACK, 0, f.payload)) {
+                if (const auto ec = co_await write_frame_progress_error(stream, h2::H2FrameType::Ping, h2::H2_FLAG_ACK,
+                                                                        0, f.payload, config.write_byte_timeout)) {
                     co_return Result<ClientResponse>{ec, {}};
                 }
             }
@@ -1141,7 +1187,7 @@ capy::task<Result<ClientResponse>> h2c_upgrade_exchange(Stream &stream, Method m
     request += "connection: Upgrade, HTTP2-Settings\r\nupgrade: h2c\r\nhttp2-settings: ";
     request += base64_url_encode(detail::h2_client_settings());
     request += "\r\n\r\n";
-    if (const auto ec = co_await stream_write_all(stream, request)) {
+    if (const auto ec = co_await write_all_progress_error(stream, request, config.write_byte_timeout)) {
         if (observation) {
             observation->note_wrote_request(ec);
         }
@@ -1151,7 +1197,7 @@ capy::task<Result<ClientResponse>> h2c_upgrade_exchange(Stream &stream, Method m
         observation->note_wrote_headers();
     }
     if (!body.empty()) {
-        if (const auto ec = co_await stream_write_all(stream, body)) {
+        if (const auto ec = co_await write_all_progress_error(stream, body, config.write_byte_timeout)) {
             if (observation) {
                 observation->note_wrote_request(ec);
             }
@@ -1191,15 +1237,16 @@ capy::task<Result<ClientResponse>> h2c_upgrade_exchange(Stream &stream, Method m
         co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
     }
 
-    if (const auto ec = co_await stream_write_all(stream, h2::kH2ClientPreface)) {
+    if (const auto ec = co_await write_all_progress_error(stream, h2::kH2ClientPreface, config.write_byte_timeout)) {
         co_return Result<ClientResponse>{ec, {}};
     }
-    if (const auto ec = co_await write_frame_error(stream, h2::H2FrameType::Settings, 0, 0, h2_client_settings())) {
+    if (const auto ec = co_await write_frame_progress_error(stream, h2::H2FrameType::Settings, 0, 0,
+                                                            h2_client_settings(), config.write_byte_timeout)) {
         co_return Result<ClientResponse>{ec, {}};
     }
     H2FrameReader<Stream> reader(stream, std::move(initial), head_budget, options.idle_timeout);
     co_return co_await read_h2_stream1(stream, reader, config.max_header_bytes, max_body_bytes, method,
-                                       std::move(observation));
+                                       std::move(observation), config.write_byte_timeout);
 }
 
 } // namespace simple_http::detail

@@ -138,6 +138,9 @@ struct QuicEndpointConfig {
     std::size_t global_max_connections{0}; // ServerConfig::max_connections
     std::shared_ptr<std::atomic<std::size_t>> active;
     std::shared_ptr<std::atomic<std::size_t>> global_active;
+    // When non-null and true, new Initial packets are dropped (Server::shutdown
+    // is draining); existing connections keep running.
+    const std::atomic<bool> *draining{nullptr};
     // Called after a slot is released. The server uses it to re-arm TCP
     // acceptors that paused at max_connections (the QUIC path decrements the
     // shared counter itself, so Core::connection_released() cannot be called).
@@ -162,14 +165,36 @@ struct QuicEndpointConfig {
 // thread than the one that registered the connection.
 template <typename ConnectionType> class SharedCidRegistry {
   public:
-    void add(const CidKey &key, const std::weak_ptr<ConnectionType> &conn, corosio::io_context &context) {
+    // Registers `conn` as the owner of `key`. An active connection may not be
+    // silently displaced by a peer-chosen CID; returns false on conflict.
+    bool add(const CidKey &key, const std::weak_ptr<ConnectionType> &conn, corosio::io_context &context) {
+        auto live = conn.lock();
+        if (!live) {
+            return false;
+        }
         std::lock_guard lock(m_mutex);
-        m_entries.insert_or_assign(key, Entry{conn, &context});
+        if (const auto it = m_entries.find(key); it != m_entries.end()) {
+            if (auto existing = it->second.conn.lock()) {
+                if (existing.get() != live.get()) {
+                    return false;
+                }
+            }
+        }
+        m_entries.insert_or_assign(key, Entry{conn, &context, live.get()});
+        return true;
     }
 
-    void remove(const CidKey &key) {
+    // Removes the entry only if it still belongs to `owner` (or is expired);
+    // a delayed cleanup for an old connection must not delete its replacement.
+    void remove(const CidKey &key, const ConnectionType *owner) {
         std::lock_guard lock(m_mutex);
-        m_entries.erase(key);
+        const auto it = m_entries.find(key);
+        if (it == m_entries.end()) {
+            return;
+        }
+        if (it->second.conn.expired() || (owner != nullptr && it->second.owner == owner)) {
+            m_entries.erase(it);
+        }
     }
 
     // Hands the datagram to the owning connection. False means no live
@@ -201,6 +226,7 @@ template <typename ConnectionType> class SharedCidRegistry {
     struct Entry {
         std::weak_ptr<ConnectionType> conn;
         corosio::io_context *context;
+        const ConnectionType *owner{nullptr};
     };
 
     static capy::task<void> deliver(std::shared_ptr<ConnectionType> conn, std::string data, Endpoint from) {
@@ -440,6 +466,10 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
             return;
         }
 
+        if (m_config.draining != nullptr && m_config.draining->load(std::memory_order_relaxed)) {
+            return; // server is draining: refuse new connections
+        }
+
         // hd is an Initial. Decide whether to validate the client's address.
         std::vector<std::uint8_t> token;
         ngtcp2_token_type token_type = NGTCP2_TOKEN_TYPE_UNKNOWN;
@@ -549,11 +579,16 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
             // this a client that migrates to a fresh connection ID becomes
             // unreachable — and its packets look exactly like those of a
             // connection that never existed.
+            const std::weak_ptr<Connection> weak_conn = conn;
             conn->set_cid_callbacks(
-                [self, weak = std::weak_ptr<Connection>(conn)](span<const std::uint8_t> cid, span<const std::uint8_t>) {
+                [self, weak = weak_conn](span<const std::uint8_t> cid, span<const std::uint8_t>) {
                     self->associate_cid(cid, weak);
                 },
-                [self](span<const std::uint8_t> cid) { self->dissociate_cid(cid); });
+                [self, weak = weak_conn](span<const std::uint8_t> cid) {
+                    if (auto live = weak.lock()) {
+                        self->dissociate_cid(cid, live.get());
+                    }
+                });
 
             if (!conn->init()) {
                 release_connection();
@@ -658,34 +693,51 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
     void associate_cid(span<const std::uint8_t> cid, const std::weak_ptr<Connection> &conn) {
         if (cid.empty())
             return;
+        auto live = conn.lock();
+        if (!live)
+            return;
         const CidKey key = cid_key(cid.data(), cid.size());
+        if (const auto existing = m_by_cid.find(key); existing != m_by_cid.end()) {
+            if (auto owner = existing->second.lock(); owner && owner.get() != live.get()) {
+                // Another live connection owns this CID. Do not steal its
+                // route entry for a peer-chosen (possibly colliding) ID.
+                return;
+            }
+        }
+        if (m_shared_cids && !m_shared_cids->add(key, conn, m_context)) {
+            return;
+        }
         m_by_cid[key] = conn;
-        if (m_shared_cids)
-            m_shared_cids->add(key, conn, m_context);
         // Remember which keys this connection owns. ngtcp2 retires an ID through
         // its `remove_connection_id` callback, but it does not call that on
         // teardown — `ngtcp2_conn_del` only frees memory. Without this list every
         // connection that ever existed leaves its connection IDs in the table
         // for the life of the endpoint (an entry is only dropped when a datagram
         // happens to arrive for it, which for a random 18-byte ID never happens).
-        if (auto live = conn.lock())
-            m_cids_by_conn[live.get()].push_back(key);
+        auto &keys = m_cids_by_conn[live.get()];
+        if (std::find(keys.begin(), keys.end(), key) == keys.end()) {
+            keys.push_back(key);
+        }
     }
 
-    void dissociate_cid(span<const std::uint8_t> cid) {
+    void dissociate_cid(span<const std::uint8_t> cid, const Connection *owner) {
         if (cid.empty())
             return;
         const CidKey key = cid_key(cid.data(), cid.size());
-        if (m_shared_cids)
-            m_shared_cids->remove(key);
+        if (m_shared_cids && owner != nullptr)
+            m_shared_cids->remove(key, owner);
         auto it = m_by_cid.find(key);
         if (it == m_by_cid.end())
             return;
+        auto live = it->second.lock();
+        if (live && owner != nullptr && live.get() != owner) {
+            return; // the route was reassigned to a different live connection
+        }
         // Also drop it from the owning connection's list. Otherwise a
         // long-lived connection that rotates IDs leaves one vector entry per
         // retired CID until teardown.
-        if (auto conn = it->second.lock()) {
-            if (auto owned = m_cids_by_conn.find(conn.get()); owned != m_cids_by_conn.end()) {
+        if (live) {
+            if (auto owned = m_cids_by_conn.find(live.get()); owned != m_cids_by_conn.end()) {
                 auto &keys = owned->second;
                 keys.erase(std::remove(keys.begin(), keys.end(), key), keys.end());
                 if (keys.empty())
@@ -701,9 +753,16 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
         if (it == m_cids_by_conn.end())
             return;
         for (const CidKey &key : it->second) {
-            m_by_cid.erase(key);
-            if (m_shared_cids)
-                m_shared_cids->remove(key);
+            const auto current = m_by_cid.find(key);
+            if (current != m_by_cid.end()) {
+                const auto live = current->second.lock();
+                if (!live || live.get() == conn) {
+                    m_by_cid.erase(current);
+                    if (m_shared_cids) {
+                        m_shared_cids->remove(key, conn);
+                    }
+                }
+            }
         }
         m_cids_by_conn.erase(it);
     }

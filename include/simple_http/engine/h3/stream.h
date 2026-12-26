@@ -102,6 +102,10 @@ struct H3Stream {
     // by the peer (advanced in on_acked).
     std::uint64_t out_write{0};
     std::uint64_t out_ack{0};
+    // All bytes handed to QUIC on this stream (HEADERS + DATA + trailers) and
+    // acknowledged by ngtcp2, used for the post-END_STREAM ACK progress bound.
+    std::uint64_t wire_written{0};
+    std::uint64_t wire_acked{0};
     bool out_eof{false};
     // A trailer section was submitted: the body's EOF must not carry
     // END_STREAM, and nghttp3 emits the trailers after the last DATA.

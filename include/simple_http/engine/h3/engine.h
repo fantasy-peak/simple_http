@@ -231,6 +231,10 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
             co_return make_error_code(std::errc::io_error);
         }
         stream.end_stream_sent = bodyless;
+        if (bodyless) {
+            stream.out_eof = true;
+            arm_ack_progress_timer(stream_id, stream);
+        }
         m_conn->flush();
         co_return Error{};
     }
@@ -379,8 +383,10 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
 
     void on_stream_data_written(std::int64_t stream_id, std::size_t datalen) noexcept override {
         // Zero is meaningful: it is how a FIN-only stream is advanced.
-        if (auto it = m_streams.find(stream_id); it != m_streams.end())
+        if (auto it = m_streams.find(stream_id); it != m_streams.end()) {
             it->second->out_space.set();
+            it->second->wire_written += datalen;
+        }
         if (h3() != nullptr)
             (void)nghttp3_conn_add_write_offset(m_h3, stream_id, datalen);
     }
@@ -462,6 +468,17 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
     }
 
     void on_acked_stream_data(std::int64_t stream_id, std::uint64_t datalen) noexcept override {
+        if (auto it = m_streams.find(stream_id); it != m_streams.end()) {
+            Stream &stream = *it->second;
+            stream.wire_acked += datalen;
+            if (stream.out_eof) {
+                if (stream.wire_written != 0 && stream.wire_acked >= stream.wire_written) {
+                    cancel_ack_progress_timer(stream);
+                } else {
+                    arm_ack_progress_timer(stream_id, stream);
+                }
+            }
+        }
         if (h3() != nullptr)
             (void)nghttp3_conn_add_ack_offset(m_h3, stream_id, datalen);
     }
@@ -821,7 +838,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         if (stream.out_bytes <= kOutLowWatermark)
             stream.out_space.set();
         if (stream.out_eof) {
-            if (stream.out_bytes == 0) {
+            if (stream.wire_written != 0 && stream.wire_acked >= stream.wire_written) {
                 cancel_ack_progress_timer(stream);
             } else {
                 // Every ACK is progress; restart the no-progress budget.
@@ -1218,7 +1235,10 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         if (!m_deadlines || m_limits.effective_write_byte_timeout().count() <= 0) {
             return;
         }
-        if (!stream.out_eof || stream.out_bytes == 0) {
+        if (!stream.out_eof) {
+            return;
+        }
+        if (stream.wire_written != 0 && stream.wire_acked >= stream.wire_written) {
             return;
         }
         cancel_ack_progress_timer(stream);
@@ -1248,11 +1268,15 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         }
         Stream &stream = *it->second;
         stream.ack_timer = 0;
-        if (stream.reset || !stream.out_eof || stream.out_bytes == 0) {
+        if (stream.reset || !stream.out_eof) {
+            return;
+        }
+        if (stream.wire_written != 0 && stream.wire_acked >= stream.wire_written) {
             return;
         }
         SIMPLE_HTTP_ERROR_LOG("h3: no ACK progress, closing connection (stream={}, unacked={})", stream_id,
-                              stream.out_bytes);
+                              stream.wire_written > stream.wire_acked ? stream.wire_written - stream.wire_acked
+                                                                      : stream.out_bytes);
         stream.write_timed_out = true;
         // A post-FIN stream reset cannot be expressed on the wire, and a peer
         // that is not acknowledging data has effectively lost the connection.
@@ -1261,12 +1285,18 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
 
     void on_stream_write_timeout(std::int64_t stream_id) {
         auto it = m_streams.find(stream_id);
-        // out_eof means the response already reached nghttp3; a write timeout
-        // must not reset a completed response or fail the handler's body read.
-        if (it == m_streams.end() || it->second->reset || it->second->end_stream_sent || it->second->out_eof) {
+        if (it == m_streams.end() || it->second->reset) {
             return;
         }
         it->second->write_timer = 0;
+        if (it->second->end_stream_sent || it->second->out_eof) {
+            // The response already reached nghttp3; it cannot be reset, but
+            // unacknowledged stream bytes remain bounded by the ACK timer.
+            if (it->second->wire_written == 0 || it->second->wire_acked < it->second->wire_written) {
+                arm_ack_progress_timer(stream_id, *it->second);
+            }
+            return;
+        }
         it->second->write_timed_out = true;
         reset_stream(stream_id, kH3InternalError, CancelReason::WriteTimeout);
     }

@@ -71,7 +71,11 @@ inline void append_arg_fallback(std::string &out, char value) { out.push_back(va
 inline void append_arg_fallback(std::string &out, bool value) { out.append(value ? "true" : "false"); }
 
 template <std::size_t N> void append_arg_fallback(std::string &out, const char (&value)[N]) {
-    out.append(value, N - 1);
+    std::size_t len = 0;
+    while (len < N && value[len] != '\0') {
+        ++len;
+    }
+    out.append(value, len);
 }
 
 template <typename T, typename = std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>>>

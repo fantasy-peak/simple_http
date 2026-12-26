@@ -358,7 +358,12 @@ TEST_CASE("client: auto-decompression is bounded by the body cap", "[review][cli
     response.body = wire;
     const Error ec = detail::decode_response_body(response, Method::Get, 64u << 10);
     CHECK(ec == std::errc::message_size);
-    CHECK(response.body.size() == wire.size());
+    // The decoded prefix replaces the raw body and the encoding headers are
+    // stripped even when the decoder stops at the configured cap.
+    CHECK(response.uncompressed);
+    CHECK(response.body.size() == (64u << 10));
+    CHECK(!response.headers.contains(field::content_encoding));
+    CHECK(!response.headers.contains(field::content_length));
 }
 
 TEST_CASE("router: a host sub-router runs its own middleware", "[review][router][host]") {

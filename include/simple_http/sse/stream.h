@@ -313,6 +313,10 @@ class SseStream {
         });
     }
 
+    // Keeps a shared lifetime guard (e.g. connection-budget permit) until the
+    // underlying stream is closed by destruction.
+    void hold_resource(std::shared_ptr<void> resource) noexcept { m_resource_guard = std::move(resource); }
+
     // Abort the stream, waking a parked read() and releasing the connection
     // without returning it to the pool. Idempotent.
     void cancel() noexcept { cancel_with_reason(CancelReason::CallerCanceled); }
@@ -485,6 +489,7 @@ class SseStream {
         m_observation->finish(ec, cancelled, false, eof, reason);
     }
 
+    std::shared_ptr<void> m_resource_guard;
     std::optional<ClientByteStream> m_stream;
     std::shared_ptr<detail::StreamingTransport> m_transport;
     std::shared_ptr<detail::H1StreamLease> m_lease;

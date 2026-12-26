@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
@@ -273,6 +274,13 @@ template <ByteStream Stream> class H1Timer {
         }
 
         void update(Slot &slot, Deadline deadline) {
+            if (slot.deadline == deadline) {
+                // The effective deadline did not move (for example the request
+                // still has the same per-progress write_byte_timeout). Do not
+                // advance the generation: a progress timeout that fired must
+                // not be mistaken for a deadline replacement and retried.
+                return;
+            }
             slot.deadline = deadline;
             ++slot.generation;
             slot.aborted = false;
@@ -857,12 +865,14 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
             if (!ec) {
                 co_return std::tuple<Error, std::size_t>{ec, written};
             }
+            if (ec == std::errc::operation_canceled && timer->write_generation() != generation && written == 0) {
+                // The effective write deadline moved while parked; retry under
+                // it only when no byte was written (retrying after a partial
+                // write would duplicate the prefix on the wire).
+                continue;
+            }
             if (expired(m_deadlines->write) || timer->write_aborted(generation)) {
                 co_return std::tuple<Error, std::size_t>{make_error_code(std::errc::timed_out), 0};
-            }
-            if (ec == std::errc::operation_canceled && timer->write_generation() != generation) {
-                // The write deadline moved while parked; retry under it.
-                continue;
             }
             co_return std::tuple<Error, std::size_t>{ec, written};
         }
@@ -1369,9 +1379,10 @@ inline Result<BodyMode> request_mode(const ParsedHead &head, const H1Limits &lim
 
 template <ByteStream Stream>
 capy::task<void> send_plain(Stream &stream, int status_code, std::string_view body, Deadline write_deadline = {},
-                            std::chrono::milliseconds write_byte_timeout = {}, bool head_request = false) {
+                            std::chrono::milliseconds write_byte_timeout = {}, bool head_request = false,
+                            Version version = Version::Http11) {
     H1DeadlineState<Stream> deadlines{Deadline{}, write_deadline};
-    H1Sink<Stream> sink(stream, Version::Http11, head_request, false, {}, {}, {}, &deadlines, write_byte_timeout);
+    H1Sink<Stream> sink(stream, version, head_request, false, {}, {}, {}, &deadlines, write_byte_timeout);
     Response response(sink, head_request);
     response.status(status_code).content_type("text/plain; charset=utf-8");
     co_await response.send(std::string(body));
@@ -1824,14 +1835,23 @@ template <ByteStream Stream> class H1UpgradeCapability final : public UpgradeCap
 };
 
 template <ByteStream Stream>
-capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::string peer, std::string initial = {},
-                         bool secure = false, std::optional<H2cUpgradeConfig> h2c = std::nullopt,
-                         corosio::io_context *context = nullptr,
-                         std::optional<std::chrono::steady_clock::time_point> first_request_epoch = std::nullopt,
-                         std::shared_ptr<ServerObserver> observer = nullptr) {
+capy::task<void>
+session(Stream stream_arg, Router &router, H1Limits limits, std::string peer, std::string initial_arg = {},
+        bool secure = false, std::optional<H2cUpgradeConfig> h2c = std::nullopt, corosio::io_context *context = nullptr,
+        std::optional<std::chrono::steady_clock::time_point> first_request_epoch = std::nullopt,
+        std::shared_ptr<ServerObserver> observer = nullptr, const std::atomic<bool> *draining = nullptr) {
     const std::stop_token session_stop = co_await capy::this_coro::stop_token;
-    std::string input = std::move(initial);
-    std::array<char, body_read_buffer_size> read_scratch{};
+    const auto no_new_request = [&]() noexcept {
+        return session_stop.stop_requested() || (draining != nullptr && draining->load(std::memory_order_relaxed));
+    };
+    // The stream, input buffer and scratch buffer are shared so a Body moved
+    // out of the handler remains valid even if the connection session exits.
+    auto stream_owner = std::make_shared<Stream>(std::move(stream_arg));
+    Stream &stream = *stream_owner;
+    auto input_owner = std::make_shared<std::string>(std::move(initial_arg));
+    std::string &input = *input_owner;
+    auto scratch_owner = std::make_shared<std::array<char, body_read_buffer_size>>();
+    auto &read_scratch = *scratch_owner;
     std::string response_head_buffer;
     bool lingering_close = false;
     bool upgraded_close = false;
@@ -1865,6 +1885,9 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             : limits.max_header_bytes + head_read_buffer_size;
     const std::size_t head_want = std::min(read_scratch.size(), head_read_buffer_size);
     for (;;) {
+        if (no_new_request()) {
+            break;
+        }
         lingering_close = false;
         H1Parser parser;
         std::chrono::steady_clock::time_point request_start{};
@@ -1978,7 +2001,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         if (hosts > 1 || (version == Version::Http11 && hosts == 0)) {
             co_await detail::send_plain(stream, status::bad_request, "bad host\n",
                                         detail::deadline_after(limits.effective_write_timeout()),
-                                        std::chrono::milliseconds{0}, head_request);
+                                        std::chrono::milliseconds{0}, head_request, version);
             lingering_close =
                 head.headers.contains(field::content_length) || head.headers.contains(field::transfer_encoding);
             break;
@@ -1986,7 +2009,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         if (const auto host = head.headers.get(field::host); host.has_value() && !detail::valid_host_bytes(*host)) {
             co_await detail::send_plain(stream, status::bad_request, "bad host\n",
                                         detail::deadline_after(limits.effective_write_timeout()),
-                                        std::chrono::milliseconds{0}, head_request);
+                                        std::chrono::milliseconds{0}, head_request, version);
             lingering_close =
                 head.headers.contains(field::content_length) || head.headers.contains(field::transfer_encoding);
             break;
@@ -1998,7 +2021,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             if (!detail::valid_host_bytes(head.authority)) {
                 co_await detail::send_plain(stream, status::bad_request, "bad host\n",
                                             detail::deadline_after(limits.effective_write_timeout()),
-                                            std::chrono::milliseconds{0}, head_request);
+                                            std::chrono::milliseconds{0}, head_request, version);
                 lingering_close =
                     head.headers.contains(field::content_length) || head.headers.contains(field::transfer_encoding);
                 break;
@@ -2015,7 +2038,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
                                                                    : status::bad_request;
             co_await detail::send_plain(stream, code, "bad request\n",
                                         detail::deadline_after(limits.effective_write_timeout()),
-                                        std::chrono::milliseconds{0}, head_request);
+                                        std::chrono::milliseconds{0}, head_request, version);
             bool expects_continue = false;
             if (version == Version::Http11) {
                 head.headers.for_each(field::expect, [&expects_continue](std::string_view value) {
@@ -2062,7 +2085,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             if (!upgrade_settings.has_value()) {
                 co_await detail::send_plain(stream, status::bad_request, "invalid http2-settings\n",
                                             detail::deadline_after(limits.effective_write_timeout()),
-                                            std::chrono::milliseconds{0}, head_request);
+                                            std::chrono::milliseconds{0}, head_request, version);
                 break;
             }
             h2::H2UpgradeRequest replay;
@@ -2099,7 +2122,7 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             if (invalid_te) {
                 co_await detail::send_plain(stream, status::bad_request, "invalid te\n",
                                             detail::deadline_after(limits.effective_write_timeout()),
-                                            std::chrono::milliseconds{0}, head_request);
+                                            std::chrono::milliseconds{0}, head_request, version);
                 lingering_close =
                     replay.headers.contains(field::content_length) || replay.headers.contains(field::transfer_encoding);
                 break;
@@ -2131,16 +2154,31 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
         // header phase consumes the same budget.
         const auto read_budget = limits.effective_read_timeout();
         const Deadline body_deadline = detail::deadline_from(request_start, read_budget);
-        H1DeadlineState<Stream> deadlines{body_deadline, Deadline{}, Deadline{}, deadline_timer};
-        H1BodyPump<Stream> pump(input, stream, mode, body_length, limits, trailers.get(), &deadlines,
-                                read_scratch.data(), read_scratch.size());
-        Request *active_request = nullptr;
+        auto deadlines_ptr = std::make_shared<H1DeadlineState<Stream>>(
+            H1DeadlineState<Stream>{body_deadline, Deadline{}, Deadline{}, deadline_timer});
+        auto pump_ptr =
+            std::make_shared<H1BodyPump<Stream>>(input, stream, mode, body_length, limits, trailers.get(),
+                                                 deadlines_ptr.get(), read_scratch.data(), read_scratch.size());
+        auto &deadlines = *deadlines_ptr;
+        auto &pump = *pump_ptr;
+        // Body may be moved into a task that outlives this handler-visible
+        // scope; the pump and its deadline slot must therefore live on the
+        // heap with the Body, and the request pointer must be guarded so a
+        // stale cancellation hint never dereferences a destroyed Request.
+        struct ActiveRequestSlot {
+            Request *ptr = nullptr;
+            bool alive = false;
+        };
+        auto active_slot = std::make_shared<ActiveRequestSlot>();
         Body body(
-            [&pump, &active_request]() -> capy::task<Result<ReadResult>> {
-                auto [ec, read_result] = co_await pump.read();
-                if (ec && active_request != nullptr && !active_request->transport_cancelled() &&
-                    is_peer_disconnect_error(ec)) {
-                    active_request->cancel(CancelReason::ClientDisconnected);
+            [pump_ptr, active_slot, stream_owner, input_owner, scratch_owner]() -> capy::task<Result<ReadResult>> {
+                (void)stream_owner;
+                (void)input_owner;
+                (void)scratch_owner;
+                auto [ec, read_result] = co_await pump_ptr->read();
+                if (ec && active_slot->alive && active_slot->ptr != nullptr &&
+                    !active_slot->ptr->transport_cancelled() && is_peer_disconnect_error(ec)) {
+                    active_slot->ptr->cancel(CancelReason::ClientDisconnected);
                 }
                 co_return Result<ReadResult>{ec, std::move(read_result)};
             },
@@ -2152,7 +2190,17 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             request.set_server_observer_override(observer);
         }
         request.set_websocket(websocket_candidate);
-        active_request = &request;
+        struct ActiveRequestGuard {
+            std::shared_ptr<ActiveRequestSlot> slot;
+            ~ActiveRequestGuard() {
+                slot->alive = false;
+                slot->ptr = nullptr;
+            }
+        };
+        Request *active_request = &request;
+        ActiveRequestGuard active_request_guard{active_slot};
+        active_slot->ptr = active_request;
+        active_slot->alive = true;
         pump.set_cancelled(request.transport_stop_token());
         // h1 has one operation in flight at a time, so cancelling the transport
         // aborts a parked body read or response write. The stop token is what
@@ -2232,6 +2280,11 @@ capy::task<void> session(Stream stream, Router &router, H1Limits limits, std::st
             });
         }
 
+        if (no_new_request()) {
+            request.clear_cancel_handler();
+            request.finish_handler_context();
+            break;
+        }
         bool threw = false;
         try {
             co_await router.dispatch(request, response);

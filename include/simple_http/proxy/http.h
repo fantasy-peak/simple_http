@@ -192,6 +192,32 @@ inline ClientConfig proxy_client_config(const proxy::ProxyConfig &cfg) {
     return cc;
 }
 
+inline capy::task<Result<std::unique_ptr<ClientStream>>>
+proxy_open_stream(proxy::ProxyTransport &transport, const std::string &url, const StreamOptions &options,
+                  const proxy::RetryPolicy &policy, bool idempotent) {
+    const int stale_retries = std::max(0, policy.max_attempts_on_stale_connection);
+    int stale_used = 0;
+    bool connect_retry_used = false;
+    for (;;) {
+        auto [ec, stream] = co_await transport.open_stream(url, options);
+        if (!ec) {
+            co_return Result<std::unique_ptr<ClientStream>>{Error{}, std::move(stream)};
+        }
+        const bool stale = ec == std::errc::connection_reset || ec == std::errc::broken_pipe ||
+                           ec == std::errc::connection_aborted || ec == std::errc::not_connected ||
+                           ec == capy::cond::eof;
+        if (stale && stale_used < stale_retries) {
+            ++stale_used;
+            continue;
+        }
+        if (!stale && idempotent && policy.retry_idempotent_on_connect_failure && !connect_retry_used) {
+            connect_retry_used = true;
+            continue;
+        }
+        co_return Result<std::unique_ptr<ClientStream>>{ec, nullptr};
+    }
+}
+
 inline capy::task<void> proxy_send_error(Request &req, Response &res, const proxy::ProxyConfig &cfg, int code,
                                          Error ec) {
     if (res.started() || res.finished()) {
@@ -522,11 +548,13 @@ class ProxyRuntime {
 };
 
 inline capy::task<void> splice_client_stream_tunnel(TunnelStream &front, ClientStream &backend,
-                                                    std::chrono::milliseconds idle) {
+                                                    std::chrono::milliseconds idle,
+                                                    std::size_t copy_buffer_bytes = 32 * 1024) {
     std::chrono::steady_clock::time_point last_activity = std::chrono::steady_clock::now();
     const auto touch = [&last_activity] { last_activity = std::chrono::steady_clock::now(); };
+    const std::size_t buffer_bytes = std::max<std::size_t>(1, copy_buffer_bytes);
     auto up = [&]() -> capy::task<capy::results<>> {
-        std::array<char, 32 * 1024> buffer{};
+        std::vector<char> buffer(buffer_bytes);
         for (;;) {
             auto [ec, n] = co_await front.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
             if (ec || n == 0) {
@@ -807,7 +835,8 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                 h2_options.user_context = req.user_context();
                 h2_options.cancel_token = req.cancel_token();
                 h2_options.deadline = req.deadline();
-                auto [open_ec, h2_stream] = co_await transport.open_stream(url, std::move(h2_options));
+                auto [open_ec, h2_stream] = co_await proxy_open_stream(transport, url, h2_options, cfg.retry,
+                                                                       /*idempotent=*/true);
                 if (open_ec) {
                     if (proxy_downstream_cancelled(req)) {
                         observe_result.error = open_ec;
@@ -838,7 +867,7 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                         co_return;
                     }
                     const int upstream_status = h2_stream->status();
-                    if (upstream_status == status::ok) {
+                    if (upstream_status >= 200 && upstream_status < 300) {
                         Headers response_headers = h2_stream->head().headers;
                         auto [accept_ec, front] =
                             co_await prepared->accept_tunnel(std::move(response_headers), TunnelOptions{});
@@ -848,7 +877,8 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                         }
                         wt.on_upgraded("websocket");
                         observe_result.status = res.status_code();
-                        co_await splice_client_stream_tunnel(*front, *h2_stream, cfg.upgrade_idle_timeout);
+                        co_await splice_client_stream_tunnel(*front, *h2_stream, cfg.upgrade_idle_timeout,
+                                                             cfg.copy_buffer_bytes);
                         (void)co_await front->finish();
                         (void)co_await h2_stream->finish();
                         co_return;
@@ -1197,7 +1227,9 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
     options.cancel_token = req.cancel_token();
     options.deadline = req.deadline();
 
-    auto [open_ec, upstream] = co_await transport.open_stream(url, std::move(options));
+    const bool idempotent_method =
+        is_idempotent(plan.method) || plan.method == Method::Head || plan.method == Method::Get;
+    auto [open_ec, upstream] = co_await proxy_open_stream(transport, url, options, cfg.retry, idempotent_method);
     if (open_ec) {
         SIMPLE_HTTP_ERROR_LOG("http reverse proxy {} -> {} failed: {}", req.path(), cfg.target.host, open_ec.message());
         observe_result.error = open_ec;
@@ -1224,15 +1256,25 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
         bool download_completed = false;
         bool upload_finished = false;
         bool expect_signal_sent = false;
-        bool response_busy = false;
         int downstream_status = 0;
+        capy::async_mutex response_mutex;
     } state;
 
     ClientStream &stream = *upstream;
     const bool head_request = plan.method == Method::Head || plan.method_token == "HEAD";
-    struct BoolGuard {
-        bool &flag;
-        ~BoolGuard() { flag = false; }
+    // Serialize every operation on the downstream Response/sink between the
+    // download loop and the periodic flush task.
+    auto with_response = [&state](auto &&operation) -> capy::task<Error> {
+        auto [lock_ec, guard] = co_await state.response_mutex.scoped_lock();
+        if (lock_ec) {
+            co_return lock_ec;
+        }
+        Error result{};
+        {
+            auto held = std::move(guard);
+            result = co_await operation();
+        }
+        co_return result;
     };
     auto notify_response_committed = [&](int status_code) {
         observe_result.status = status_code;
@@ -1309,6 +1351,10 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                         state.upload_failed = true;
                         co_return capy::results<>{};
                     }
+                    // The 100-continue wait (if any) is over once body bytes
+                    // were accepted; let the download task start reading the
+                    // final response head while the rest of the upload runs.
+                    signal_expect_resolved();
                     observe_result.request_bytes += chunk.data.size();
                     notify_request_committed();
                 }
@@ -1432,12 +1478,7 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
             }
 
             if (head_request) {
-                state.response_busy = true;
-                Error send_ec{};
-                {
-                    BoolGuard busy{state.response_busy};
-                    send_ec = co_await res.send_head_only(upstream_cl);
-                }
+                const Error send_ec = co_await with_response([&] { return res.send_head_only(upstream_cl); });
                 if (send_ec) {
                     state.download_error = send_ec;
                     state.download_failed = true;
@@ -1448,12 +1489,7 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                 co_return capy::results<>{};
             }
             if (code == status::no_content || code == status::not_modified) {
-                state.response_busy = true;
-                Error send_ec{};
-                {
-                    BoolGuard busy{state.response_busy};
-                    send_ec = co_await res.send(std::string{});
-                }
+                const Error send_ec = co_await with_response([&] { return res.send(std::string{}); });
                 if (send_ec) {
                     state.download_error = send_ec;
                     state.download_failed = true;
@@ -1479,14 +1515,10 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
             if (upstream_cl.has_value() && announced_trailers.empty() && !cfg.modify_response_chunk) {
                 downstream_cl = upstream_cl;
             }
-            {
-                state.response_busy = true;
-                BoolGuard busy{state.response_busy};
-                if (const Error begin_ec = co_await res.begin(downstream_cl)) {
-                    state.download_error = begin_ec;
-                    state.download_failed = true;
-                    co_return capy::results<>{};
-                }
+            if (const Error begin_ec = co_await with_response([&] { return res.begin(downstream_cl); })) {
+                state.download_error = begin_ec;
+                state.download_failed = true;
+                co_return capy::results<>{};
             }
             state.downstream_status = code;
             notify_response_committed(code);
@@ -1498,9 +1530,12 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                 if (rec) {
                     state.download_error = rec;
                     state.download_failed = true;
-                    if (res.started() && !res.finished()) {
-                        (void)co_await res.abort();
-                    }
+                    (void)co_await with_response([&]() -> capy::task<Error> {
+                        if (res.started() && !res.finished()) {
+                            co_return co_await res.abort();
+                        }
+                        co_return Error{};
+                    });
                     co_return capy::results<>{};
                 }
                 if (chunk.eof) {
@@ -1514,9 +1549,12 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                     state.response_too_large = true;
                     state.download_error = make_error_code(std::errc::message_size);
                     state.download_failed = true;
-                    if (res.started() && !res.finished()) {
-                        (void)co_await res.abort();
-                    }
+                    (void)co_await with_response([&]() -> capy::task<Error> {
+                        if (res.started() && !res.finished()) {
+                            co_return co_await res.abort();
+                        }
+                        co_return Error{};
+                    });
                     co_return capy::results<>{};
                 }
                 copied += chunk.data.size();
@@ -1526,20 +1564,18 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                     if (const Error transform_ec = cfg.modify_response_chunk(chunk.data, false, transformed, req)) {
                         state.download_error = transform_ec;
                         state.download_failed = true;
-                        if (res.started() && !res.finished()) {
-                            (void)co_await res.abort();
-                        }
+                        (void)co_await with_response([&]() -> capy::task<Error> {
+                            if (res.started() && !res.finished()) {
+                                co_return co_await res.abort();
+                            }
+                            co_return Error{};
+                        });
                         co_return capy::results<>{};
                     }
                     out_view = transformed;
                 }
                 if (!out_view.empty()) {
-                    state.response_busy = true;
-                    Error write_ec{};
-                    {
-                        BoolGuard busy{state.response_busy};
-                        write_ec = co_await res.write(out_view);
-                    }
+                    const Error write_ec = co_await with_response([&] { return res.write(out_view); });
                     if (write_ec) {
                         state.download_error = write_ec;
                         state.download_failed = true;
@@ -1549,12 +1585,7 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                 }
                 const bool streaming = !downstream_cl.has_value();
                 if (streaming || cfg.flush_interval.count() < 0) {
-                    state.response_busy = true;
-                    Error flush_ec{};
-                    {
-                        BoolGuard busy{state.response_busy};
-                        flush_ec = co_await res.flush();
-                    }
+                    const Error flush_ec = co_await with_response([&] { return res.flush(); });
                     if (flush_ec) {
                         state.download_error = flush_ec;
                         state.download_failed = true;
@@ -1567,16 +1598,16 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                 if (const Error transform_ec = cfg.modify_response_chunk({}, true, transformed, req)) {
                     state.download_error = transform_ec;
                     state.download_failed = true;
-                    (void)co_await res.abort();
+                    (void)co_await with_response([&]() -> capy::task<Error> {
+                        if (res.started() && !res.finished()) {
+                            co_return co_await res.abort();
+                        }
+                        co_return Error{};
+                    });
                     co_return capy::results<>{};
                 }
                 if (!transformed.empty()) {
-                    state.response_busy = true;
-                    Error write_ec{};
-                    {
-                        BoolGuard busy{state.response_busy};
-                        write_ec = co_await res.write(transformed);
-                    }
+                    const Error write_ec = co_await with_response([&] { return res.write(transformed); });
                     if (write_ec) {
                         state.download_error = write_ec;
                         state.download_failed = true;
@@ -1588,7 +1619,12 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
             if (downstream_cl.has_value() && copied != *downstream_cl) {
                 state.download_error = make_error_code(std::errc::protocol_error);
                 state.download_failed = true;
-                (void)co_await res.abort();
+                (void)co_await with_response([&]() -> capy::task<Error> {
+                    if (res.started() && !res.finished()) {
+                        co_return co_await res.abort();
+                    }
+                    co_return Error{};
+                });
                 co_return capy::results<>{};
             }
 
@@ -1609,7 +1645,12 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                             if (const Error hook_ec = cfg.modify_trailers(trailers_out, req)) {
                                 state.download_error = hook_ec;
                                 state.download_failed = true;
-                                (void)co_await res.abort();
+                                (void)co_await with_response([&]() -> capy::task<Error> {
+                                    if (res.started() && !res.finished()) {
+                                        co_return co_await res.abort();
+                                    }
+                                    co_return Error{};
+                                });
                                 co_return capy::results<>{};
                             }
                         }
@@ -1622,15 +1663,15 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                     res.replace_trailers(Headers{});
                 }
             }
-            state.response_busy = true;
-            Error finish_ec{};
-            {
-                BoolGuard busy{state.response_busy};
-                finish_ec = co_await res.finish();
-            }
+            const Error finish_ec = co_await with_response([&] { return res.finish(); });
             if (finish_ec) {
                 state.download_error = finish_ec;
                 state.download_failed = true;
+            }
+            if (!state.upload_finished) {
+                // The response completed while the request upload is still in
+                // flight; stop that upload so when_any() can unwind promptly.
+                stream.cancel();
             }
         } catch (const std::exception &) {
             state.download_error = make_error_code(std::errc::io_error);
@@ -1658,10 +1699,18 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                     if (state.download_completed) {
                         break;
                     }
-                    if (res.started() && !res.finished() && !state.response_busy) {
-                        state.response_busy = true;
-                        BoolGuard busy{state.response_busy};
-                        (void)co_await res.flush();
+                    const Error flush_ec = co_await with_response([&]() -> capy::task<Error> {
+                        if (!res.started() || res.finished()) {
+                            co_return Error{};
+                        }
+                        co_return co_await res.flush();
+                    });
+                    if (flush_ec) {
+                        if (!state.download_error) {
+                            state.download_error = flush_ec;
+                        }
+                        state.download_failed = true;
+                        break;
                     }
                 }
             } catch (...) {

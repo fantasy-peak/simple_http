@@ -357,6 +357,9 @@ class Session {
 
     [[nodiscard]] bool dirty() const noexcept { return m_dirty; }
     void clear_dirty() noexcept { m_dirty = false; }
+    // The cookie callback writes through the middleware's live Response and
+    // request state; it must not be invoked after that frame has returned.
+    void detach() noexcept { m_set_cookie = nullptr; }
     [[nodiscard]] const SessionData &data() const noexcept { return m_data; }
 
   private:
@@ -512,6 +515,14 @@ inline Middleware session(std::shared_ptr<SessionStore> store, SessionConfig con
         };
 
         auto current = std::make_shared<Session>(std::move(id), std::move(data), set_cookie);
+        struct CallbackDetach {
+            std::shared_ptr<Session> session;
+            ~CallbackDetach() {
+                if (session) {
+                    session->detach();
+                }
+            }
+        } callback_detach{current};
         req.set_request_state(current);
         if (fresh || config.rolling) {
             set_cookie(current->id());

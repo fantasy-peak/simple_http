@@ -16,11 +16,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -68,6 +70,7 @@
 #include <opentelemetry/sdk/trace/sampler.h>
 #include <opentelemetry/sdk/trace/samplers/always_off_factory.h>
 #include <opentelemetry/sdk/trace/samplers/always_on_factory.h>
+#include <opentelemetry/sdk/trace/samplers/parent_factory.h>
 #include <opentelemetry/sdk/trace/samplers/trace_id_ratio_factory.h>
 #include <opentelemetry/sdk/trace/simple_processor_factory.h>
 #include <opentelemetry/sdk/trace/span_data.h>
@@ -345,15 +348,18 @@ class AttributeBuilder {
 };
 
 void set_attribute(Span &span, const Attribute &attribute) noexcept {
-    const ot::nostd::string_view key(attribute.key.data(), attribute.key.size());
-    if (const auto *value = std::get_if<bool>(&attribute.value)) {
-        span.SetAttribute(key, *value);
-    } else if (const auto *value = std::get_if<std::int64_t>(&attribute.value)) {
-        span.SetAttribute(key, *value);
-    } else if (const auto *value = std::get_if<double>(&attribute.value)) {
-        span.SetAttribute(key, *value);
-    } else if (const auto *value = std::get_if<std::string>(&attribute.value)) {
-        span.SetAttribute(key, ot::nostd::string_view(value->data(), value->size()));
+    try {
+        const ot::nostd::string_view key(attribute.key.data(), attribute.key.size());
+        if (const auto *value = std::get_if<bool>(&attribute.value)) {
+            span.SetAttribute(key, *value);
+        } else if (const auto *value = std::get_if<std::int64_t>(&attribute.value)) {
+            span.SetAttribute(key, *value);
+        } else if (const auto *value = std::get_if<double>(&attribute.value)) {
+            span.SetAttribute(key, *value);
+        } else if (const auto *value = std::get_if<std::string>(&attribute.value)) {
+            span.SetAttribute(key, ot::nostd::string_view(value->data(), value->size()));
+        }
+    } catch (...) {
     }
 }
 
@@ -386,18 +392,24 @@ void record_histogram(Histogram<T> *histogram, T value, const AttributeBuilder &
     if (histogram == nullptr) {
         return;
     }
-    const KeyValueIterableView<LinkAttrs> view{attributes.entries_};
-    const Context context;
-    histogram->Record(value, view, context);
+    try {
+        const KeyValueIterableView<LinkAttrs> view{attributes.entries_};
+        const Context context;
+        histogram->Record(value, view, context);
+    } catch (...) {
+    }
 }
 
 void add_updown(UpDownCounter<std::int64_t> *counter, std::int64_t delta, const AttributeBuilder &attributes) noexcept {
     if (counter == nullptr) {
         return;
     }
-    const KeyValueIterableView<LinkAttrs> view{attributes.entries_};
-    const Context context;
-    counter->Add(delta, view, context);
+    try {
+        const KeyValueIterableView<LinkAttrs> view{attributes.entries_};
+        const Context context;
+        counter->Add(delta, view, context);
+    } catch (...) {
+    }
 }
 
 constexpr std::array<double, 14> kDurationBuckets{0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25,
@@ -462,10 +474,13 @@ class HeadersCarrier final : public TextMapCarrier {
         if (m_write == nullptr) {
             return;
         }
-        std::string name(key.data(), key.size());
-        const std::string_view name_view(name);
-        m_write->erase(name_view);
-        m_write->add(std::move(name), std::string(value.data(), value.size()));
+        try {
+            std::string name(key.data(), key.size());
+            const std::string_view name_view(name);
+            m_write->erase(name_view);
+            m_write->add(std::move(name), std::string(value.data(), value.size()));
+        } catch (...) {
+        }
     }
 
   private:
@@ -556,33 +571,45 @@ struct OTelRuntime::Impl {
     bool owns_provider = false;
     bool owns_meter_provider = false;
     bool owns_logger_provider = false;
-    bool shut_down = false;
+    std::atomic<bool> shut_down{false};
+    std::mutex lifecycle_mutex;
 
     void flush() noexcept {
-        if (auto *sdk = dynamic_cast<ot::sdk::trace::TracerProvider *>(provider.get())) {
-            (void)sdk->ForceFlush();
-        }
-        if (auto *sdk = dynamic_cast<ot::sdk::metrics::MeterProvider *>(meter_provider.get())) {
-            (void)sdk->ForceFlush();
-        }
-        if (auto *sdk = dynamic_cast<ot::sdk::logs::LoggerProvider *>(logger_provider.get())) {
-            (void)sdk->ForceFlush();
+        try {
+            std::lock_guard lock(lifecycle_mutex);
+            if (shut_down.load(std::memory_order_acquire)) {
+                return;
+            }
+            if (auto *sdk = dynamic_cast<ot::sdk::trace::TracerProvider *>(provider.get())) {
+                (void)sdk->ForceFlush();
+            }
+            if (auto *sdk = dynamic_cast<ot::sdk::metrics::MeterProvider *>(meter_provider.get())) {
+                (void)sdk->ForceFlush();
+            }
+            if (auto *sdk = dynamic_cast<ot::sdk::logs::LoggerProvider *>(logger_provider.get())) {
+                (void)sdk->ForceFlush();
+            }
+        } catch (...) {
         }
     }
 
     void shutdown() noexcept {
-        if (shut_down) {
-            return;
-        }
-        shut_down = true;
-        if (auto *sdk = dynamic_cast<ot::sdk::trace::TracerProvider *>(provider.get())) {
-            (void)sdk->Shutdown();
-        }
-        if (auto *sdk = dynamic_cast<ot::sdk::metrics::MeterProvider *>(meter_provider.get())) {
-            (void)sdk->Shutdown();
-        }
-        if (auto *sdk = dynamic_cast<ot::sdk::logs::LoggerProvider *>(logger_provider.get())) {
-            (void)sdk->Shutdown();
+        try {
+            std::lock_guard lock(lifecycle_mutex);
+            if (shut_down.exchange(true, std::memory_order_acq_rel)) {
+                return;
+            }
+            if (auto *sdk = dynamic_cast<ot::sdk::trace::TracerProvider *>(provider.get())) {
+                (void)sdk->Shutdown();
+            }
+            if (auto *sdk = dynamic_cast<ot::sdk::metrics::MeterProvider *>(meter_provider.get())) {
+                (void)sdk->Shutdown();
+            }
+            if (auto *sdk = dynamic_cast<ot::sdk::logs::LoggerProvider *>(logger_provider.get())) {
+                (void)sdk->Shutdown();
+            }
+        } catch (...) {
+            shut_down.store(true, std::memory_order_release);
         }
     }
 
@@ -634,13 +661,17 @@ ot::sdk::resource::Resource build_resource(const OTelOptions &options) {
 }
 
 std::unique_ptr<ot::sdk::trace::Sampler> build_sampler(double ratio) {
+    std::unique_ptr<ot::sdk::trace::Sampler> root;
     if (ratio >= 1.0) {
-        return ot::sdk::trace::AlwaysOnSamplerFactory::Create();
+        root = ot::sdk::trace::AlwaysOnSamplerFactory::Create();
+    } else if (ratio <= 0.0) {
+        root = ot::sdk::trace::AlwaysOffSamplerFactory::Create();
+    } else {
+        root = ot::sdk::trace::TraceIdRatioBasedSamplerFactory::Create(ratio);
     }
-    if (ratio <= 0.0) {
-        return ot::sdk::trace::AlwaysOffSamplerFactory::Create();
-    }
-    return ot::sdk::trace::TraceIdRatioBasedSamplerFactory::Create(ratio);
+    // OTel's default is ParentBased(AlwaysOn): respect a valid parent's
+    // sampling decision and use `ratio` only for root spans.
+    return ot::sdk::trace::ParentBasedSamplerFactory::Create(std::shared_ptr<ot::sdk::trace::Sampler>(std::move(root)));
 }
 
 std::unique_ptr<TextMapPropagator> build_propagator(const OTelOptions &options) {
@@ -806,10 +837,14 @@ class OtelServerObserver final : public ServerObserver {
     explicit OtelServerObserver(std::shared_ptr<OTelRuntime::Impl> impl) : m_impl(std::move(impl)) {}
 
     bool wants_body_events() const noexcept override {
-        return m_impl->options.message_events.read || m_impl->options.message_events.write;
+        return !m_impl->shut_down.load(std::memory_order_acquire) &&
+               (m_impl->options.message_events.read || m_impl->options.message_events.write);
     }
 
     bool on_server_start(ServerExchangeInfo &info) override {
+        if (m_impl->shut_down.load(std::memory_order_acquire)) {
+            return false;
+        }
         const auto &opts = m_impl->options;
         if (opts.server_filter) {
             try {
@@ -828,8 +863,13 @@ class OtelServerObserver final : public ServerObserver {
             bool committed = false;
             ~StartAbortGuard() {
                 if (!committed && state.span && !state.span_ended) {
-                    state.span->SetStatus(StatusCode::kError, "observer start failed");
-                    state.span->End();
+                    try {
+                        if (!state.impl->shut_down.load(std::memory_order_acquire)) {
+                            state.span->SetStatus(StatusCode::kError, "observer start failed");
+                            state.span->End();
+                        }
+                    } catch (...) {
+                    }
                     state.span_ended = true;
                     state.span = nullptr;
                 }
@@ -980,7 +1020,7 @@ class OtelServerObserver final : public ServerObserver {
 
     void on_server_finish(const ServerExchangeInfo &info, const ServerExchangeResult &result) override {
         auto state = std::static_pointer_cast<ServerOtelState>(info.observer_state);
-        if (!state || state->span_ended) {
+        if (!state || state->span_ended || m_impl->shut_down.load(std::memory_order_acquire)) {
             return;
         }
         state->span_ended = true;
@@ -1050,25 +1090,29 @@ class OtelServerObserver final : public ServerObserver {
 
     void on_request_body_read(const ServerExchangeInfo &info, std::size_t) override {
         auto state = std::static_pointer_cast<ServerOtelState>(info.observer_state);
-        if (state && state->span && !state->span_ended && state->impl->options.message_events.read) {
+        if (state && state->span && !state->span_ended && !state->impl->shut_down.load(std::memory_order_acquire) &&
+            state->impl->options.message_events.read) {
             state->span->AddEvent("read");
         }
     }
 
     void on_response_write(const ServerExchangeInfo &info, std::size_t) override {
         auto state = std::static_pointer_cast<ServerOtelState>(info.observer_state);
-        if (state && state->span && !state->span_ended && state->impl->options.message_events.write) {
+        if (state && state->span && !state->span_ended && !state->impl->shut_down.load(std::memory_order_acquire) &&
+            state->impl->options.message_events.write) {
             state->span->AddEvent("write");
         }
     }
 
   private:
     void record_server_metrics(const ServerExchangeInfo &info, const ServerExchangeResult &result,
-                               const ServerOtelState &state) noexcept {
+                               const ServerOtelState &state) {
         auto &impl = *state.impl;
+        if (impl.shut_down.load(std::memory_order_acquire)) {
+            return;
+        }
         const auto &opts = impl.options;
         MetricsAttributeBuilder attributes;
-        attributes.append(state.metric_custom);
         attributes.str("http.request.method", state.method_attribute);
         if (!info.scheme.empty()) {
             attributes.str("url.scheme", info.scheme);
@@ -1089,6 +1133,9 @@ class OtelServerObserver final : public ServerObserver {
         if (!state.route_pattern.empty()) {
             attributes.str("http.route", state.route_pattern);
         }
+        // User metric attributes are appended last so they override standard
+        // keys, matching the trace attribute order.
+        attributes.append(state.metric_custom);
         const double seconds = result.finished > info.started
                                    ? std::chrono::duration<double>(result.finished - info.started).count()
                                    : 0.0;
@@ -1104,11 +1151,14 @@ class OtelServerObserver final : public ServerObserver {
     std::shared_ptr<OTelRuntime::Impl> m_impl;
 };
 
-void release_active_requests(ClientOtelState &state) noexcept {
+void release_active_requests(ClientOtelState &state) {
     if (!state.active_counted) {
         return;
     }
     state.active_counted = false;
+    if (!state.impl || state.impl->shut_down.load(std::memory_order_acquire)) {
+        return;
+    }
     MetricsAttributeBuilder attributes;
     attributes.append(state.active_metric_attributes);
     add_updown(state.impl->client_active_requests.get(), -1, attributes);
@@ -1119,10 +1169,14 @@ class OtelClientObserver final : public ClientObserver {
     explicit OtelClientObserver(std::shared_ptr<OTelRuntime::Impl> impl) : m_impl(std::move(impl)) {}
 
     bool wants_body_events() const noexcept override {
-        return m_impl->options.message_events.read || m_impl->options.message_events.write;
+        return !m_impl->shut_down.load(std::memory_order_acquire) &&
+               (m_impl->options.message_events.read || m_impl->options.message_events.write);
     }
 
     bool on_exchange_start(ClientExchangeInfo &info) override {
+        if (m_impl->shut_down.load(std::memory_order_acquire)) {
+            return false;
+        }
         const auto &opts = m_impl->options;
         if (opts.client_filter) {
             try {
@@ -1141,12 +1195,15 @@ class OtelClientObserver final : public ClientObserver {
             bool committed = false;
             ~StartAbortGuard() {
                 if (!committed) {
-                    release_active_requests(state);
-                    if (state.span && !state.span_ended) {
-                        state.span->End();
-                        state.span_ended = true;
-                        state.span = nullptr;
+                    try {
+                        release_active_requests(state);
+                        if (state.span && !state.span_ended && !state.impl->shut_down.load(std::memory_order_acquire)) {
+                            state.span->End();
+                        }
+                    } catch (...) {
                     }
+                    state.span_ended = true;
+                    state.span = nullptr;
                 }
             }
         } abort_guard{*state};
@@ -1169,7 +1226,7 @@ class OtelClientObserver final : public ClientObserver {
         }
         invoke_user_attributes(opts.client_metric_attributes, info, state->metric_custom);
         if (opts.enable_client_active_requests && m_impl->client_active_requests) {
-            state->active_metric_attributes = state->metric_custom;
+            state->active_metric_attributes.clear();
             state->active_metric_attributes.push_back(Attribute{"http.request.method", state->metric_method_attribute});
             if (!state->metric_host.empty()) {
                 state->active_metric_attributes.push_back(Attribute{"server.address", state->metric_host});
@@ -1181,6 +1238,8 @@ class OtelClientObserver final : public ClientObserver {
             if (opts.record_url_scheme && !info.scheme.empty()) {
                 state->active_metric_attributes.push_back(Attribute{"url.scheme", std::string(info.scheme)});
             }
+            state->active_metric_attributes.insert(state->active_metric_attributes.end(), state->metric_custom.begin(),
+                                                   state->metric_custom.end());
             MetricsAttributeBuilder attributes;
             attributes.append(state->active_metric_attributes);
             add_updown(m_impl->client_active_requests.get(), 1, attributes);
@@ -1292,7 +1351,7 @@ class OtelClientObserver final : public ClientObserver {
 
     void on_response_head(const ClientExchangeInfo &info, int status, const Headers &) override {
         auto state = std::static_pointer_cast<ClientOtelState>(info.observer_state);
-        if (!state) {
+        if (!state || state->impl->shut_down.load(std::memory_order_acquire)) {
             return;
         }
         release_active_requests(*state);
@@ -1308,7 +1367,7 @@ class OtelClientObserver final : public ClientObserver {
 
     void on_exchange_finish(const ClientExchangeInfo &info, const ClientExchangeResult &result) override {
         auto state = std::static_pointer_cast<ClientOtelState>(info.observer_state);
-        if (!state || state->span_ended) {
+        if (!state || state->span_ended || m_impl->shut_down.load(std::memory_order_acquire)) {
             return;
         }
         state->span_ended = true;
@@ -1365,14 +1424,16 @@ class OtelClientObserver final : public ClientObserver {
 
     void on_request_body_write(const ClientExchangeInfo &info, std::size_t) override {
         auto state = std::static_pointer_cast<ClientOtelState>(info.observer_state);
-        if (state && state->span && !state->span_ended && state->impl->options.message_events.write) {
+        if (state && state->span && !state->span_ended && !state->impl->shut_down.load(std::memory_order_acquire) &&
+            state->impl->options.message_events.write) {
             state->span->AddEvent("write");
         }
     }
 
     void on_response_body_read(const ClientExchangeInfo &info, std::size_t) override {
         auto state = std::static_pointer_cast<ClientOtelState>(info.observer_state);
-        if (state && state->span && !state->span_ended && state->impl->options.message_events.read) {
+        if (state && state->span && !state->span_ended && !state->impl->shut_down.load(std::memory_order_acquire) &&
+            state->impl->options.message_events.read) {
             state->span->AddEvent("read");
         }
     }
@@ -1380,7 +1441,7 @@ class OtelClientObserver final : public ClientObserver {
   private:
     void trace_phase(const ClientExchangeInfo &info, std::string_view phase, bool reused = false,
                      Error error = {}) noexcept {
-        if (!m_impl->options.client_trace) {
+        if (!m_impl->options.client_trace || m_impl->shut_down.load(std::memory_order_acquire)) {
             return;
         }
         try {
@@ -1394,11 +1455,13 @@ class OtelClientObserver final : public ClientObserver {
     }
 
     void record_client_metrics(const ClientExchangeInfo &info, const ClientExchangeResult &result,
-                               const ClientOtelState &state) noexcept {
+                               const ClientOtelState &state) {
         auto &impl = *state.impl;
+        if (impl.shut_down.load(std::memory_order_acquire)) {
+            return;
+        }
         const auto &opts = impl.options;
         MetricsAttributeBuilder attributes;
-        attributes.append(state.metric_custom);
         attributes.str("http.request.method", state.metric_method_attribute);
         if (!state.metric_host.empty()) {
             attributes.str("server.address", state.metric_host);
@@ -1420,6 +1483,7 @@ class OtelClientObserver final : public ClientObserver {
         } else if (result.cancelled) {
             attributes.str("error.type", "canceled");
         }
+        attributes.append(state.metric_custom);
         const double seconds = result.finished > info.started
                                    ? std::chrono::duration<double>(result.finished - info.started).count()
                                    : 0.0;
@@ -1473,7 +1537,7 @@ class OtelLogSink final : public LogSink {
 
     void log(const LogRecord &record) override {
         try {
-            if (!m_impl || !m_impl->logger) {
+            if (!m_impl || !m_impl->logger || m_impl->shut_down.load(std::memory_order_acquire)) {
                 return;
             }
             auto log_record = m_impl->logger->CreateLogRecord();

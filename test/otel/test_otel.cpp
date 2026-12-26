@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1365,4 +1366,88 @@ TEST_CASE("otel: manual propagation headers survive when nothing is injected", "
     REQUIRE(observer->on_exchange_start(info));
     CHECK(headers.get("traceparent").value_or("") == manual_traceparent);
     CHECK(headers.get("baggage").value_or("") == "tenant=abc");
+}
+
+TEST_CASE("otel: custom metric attributes override standard metric keys", "[otel][metrics]") {
+    OTelOptions options;
+    const auto server_custom = [](const simple_http::ServerExchangeInfo &, std::vector<Attribute> &attrs) {
+        attrs.push_back(Attribute{"http.request.method", std::string{"CUSTOM"}});
+    };
+    const auto client_custom = [](const simple_http::ClientExchangeInfo &, std::vector<Attribute> &attrs) {
+        attrs.push_back(Attribute{"http.request.method", std::string{"CUSTOM"}});
+    };
+    options.server_metric_attributes = server_custom;
+    options.server_attributes = server_custom;
+    options.client_metric_attributes = client_custom;
+    options.client_attributes = client_custom;
+    TestHarness harness{options};
+
+    ServerConfig server_cfg;
+    server_cfg.observer = harness.runtime->server_observer();
+    server_cfg.listen = simple_http::corosio::endpoint{simple_http::corosio::ipv4_address::loopback(), 0};
+    server_cfg.shutdown_grace = 100ms;
+    Server server{server_cfg};
+    server.router().get("/attr", [](Request &, Response &res) -> Task {
+        res.status(200).content_type("text/plain");
+        co_await res.send("ok");
+    });
+    REQUIRE(server.start() == Error{});
+    const std::string url = "http://127.0.0.1:" + std::to_string(server.port()) + "/attr";
+
+    simple_http::corosio::io_context ioc{1};
+    ClientConfig client_cfg;
+    client_cfg.observer = harness.runtime->client_observer();
+    client_cfg.default_version = simple_http::HttpVersionPolicy::Http11;
+    run_client(ioc, [&]() -> Task {
+        Client client{ioc, client_cfg};
+        auto [ec, response] = co_await client.get(url).send();
+        CHECK(!ec);
+        CHECK(response.status == 200);
+        client.shutdown();
+        co_return;
+    });
+    server.stop();
+
+    const auto spans = harness.take_spans();
+    const auto *server_span = find_span(spans, ot::trace::SpanKind::kServer, "GET /attr");
+    REQUIRE(server_span != nullptr);
+    CHECK(string_attr(*server_span, "http.request.method") == "CUSTOM");
+    const auto metrics = harness.take_metrics();
+    const CollectedMetricPoint *server_duration = nullptr;
+    const CollectedMetricPoint *client_duration = nullptr;
+    for (const auto &point : metrics) {
+        if (point.metric == "http.server.request.duration") {
+            server_duration = &point;
+        } else if (point.metric == "http.client.request.duration") {
+            client_duration = &point;
+        }
+    }
+    REQUIRE(server_duration != nullptr);
+    REQUIRE(client_duration != nullptr);
+    CHECK(point_string_attr(server_duration->attributes, "http.request.method") == "CUSTOM");
+    CHECK(point_string_attr(client_duration->attributes, "http.request.method") == "CUSTOM");
+}
+
+TEST_CASE("otel: shutdown and flush are serialized and idempotent across threads", "[otel][lifecycle]") {
+    auto runtime = simple_http::otel::make_runtime();
+    std::thread first([&] { runtime->shutdown(); });
+    std::thread second([&] {
+        runtime->flush();
+        runtime->shutdown();
+    });
+    first.join();
+    second.join();
+    runtime->flush();
+    SUCCEED();
+}
+
+TEST_CASE("otel: callbacks after shutdown do not touch the closed provider", "[otel][lifecycle]") {
+    OTelOptions options;
+    options.enable_trace = true;
+    auto runtime = simple_http::otel::make_runtime(options);
+    auto observer = runtime->server_observer();
+    runtime->shutdown();
+    simple_http::ServerExchangeInfo info;
+    CHECK_FALSE(observer->on_server_start(info));
+    SUCCEED();
 }

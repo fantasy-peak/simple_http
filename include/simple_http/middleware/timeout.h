@@ -72,8 +72,22 @@ inline Middleware timeout(std::chrono::milliseconds budget) {
             auto timer_done = std::make_shared<capy::async_event>();
             std::stop_source timer_stop;
             std::stop_source chain_stop;
+            // Stop and release the detached timer if the enclosing coroutine is
+            // destroyed (for example when a server stops a worker context)
+            // before the normal cleanup path runs.
+            struct TimerCleanup {
+                std::shared_ptr<TimerState> state;
+                std::stop_source *stop;
+                ~TimerCleanup() {
+                    if (state) {
+                        state->finished = true;
+                    }
+                    if (stop != nullptr) {
+                        stop->request_stop();
+                    }
+                }
+            } timer_cleanup{timer_state, &timer_stop};
             const auto parent_stop = co_await capy::this_coro::stop_token;
-            const auto executor = co_await capy::this_coro::executor;
             auto timer_task = [child, timer_state, timer_done, chain_stop,
                                deadline = *effective]() mutable -> capy::task<> {
                 auto [ec] = co_await corosio::delay(deadline);
@@ -84,7 +98,15 @@ inline Middleware timeout(std::chrono::milliseconds budget) {
                 }
                 timer_done->set();
             };
-            capy::run_async(executor, timer_stop.get_token())(timer_task());
+            if (corosio::io_context *context = req.io_context(); context != nullptr) {
+                // A concrete executor copy stays valid for the lifetime of the
+                // request's io_context; the borrowed this_coro::executor ref
+                // must not outlive this coroutine frame.
+                capy::run_async(context->get_executor(), timer_stop.get_token())(timer_task());
+            } else {
+                const auto executor = co_await capy::this_coro::executor;
+                capy::run_async(executor, timer_stop.get_token())(timer_task());
+            }
             simple_http::detail::LinkedStopSource linked{parent_stop, chain_stop.get_token()};
             auto run_chain = [&]() -> capy::task<capy::results<>> {
                 co_return co_await capy::run(linked.get_token())(detail::chain_result(std::move(next)));
