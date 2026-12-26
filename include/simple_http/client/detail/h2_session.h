@@ -1269,6 +1269,17 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
 
     static void finish_state(StreamState &state, Error ec) {
         if (state.finished) {
+            // A clean END_STREAM may be followed by a local failure (deadline,
+            // write error). Record it so the transport can release the stream.
+            if (ec && !state.error) {
+                state.error = ec;
+                state.body_queue.clear();
+                state.done.set();
+                state.window.set();
+                state.head_ready.set();
+                state.body_ready.set();
+                state.abort_stop.request_stop();
+            }
             return;
         }
         state.finished = true;
@@ -1284,7 +1295,11 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         state.window.set();
         state.head_ready.set();
         state.body_ready.set();
-        state.abort_stop.request_stop();
+        // A 2xx early response keeps the upload alive (Go semantics); only an
+        // error or a non-2xx early response aborts a waiter on the write lock.
+        if (ec || (state.headers_done && state.response.status >= 300)) {
+            state.abort_stop.request_stop();
+        }
     }
 
     void fail_all(Error ec) {

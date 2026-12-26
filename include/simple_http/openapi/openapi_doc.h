@@ -291,6 +291,9 @@ class OpenApiSpec {
     // under a nest prefix. Schemas stay inline on their operations, so only
     // security schemes need copying; existing schemes win on name collision.
     OpenApiSpec &merge_from(const OpenApiSpec &other, std::string_view prefix = {}) {
+        if (&other == this) {
+            return *this;
+        }
         auto prefixed = [&](const std::string &path) {
             if (prefix.empty() || prefix == "/") {
                 return path;

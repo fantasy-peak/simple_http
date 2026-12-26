@@ -167,12 +167,20 @@ class MultipartStreamParser {
     }
 
     bool pump_headers(MultipartStreamCallbacks &cb) {
-        const auto head_end = m_buf.find("\r\n\r\n");
-        if (head_end == std::string::npos) {
-            if (m_buf.size() > kMaxPartHeaderBytes) {
-                m_phase = Phase::Error;
+        std::size_t head_end = 0;
+        std::size_t consume = 0;
+        if (m_buf.size() >= 2 && m_buf[0] == '\r' && m_buf[1] == '\n') {
+            // Empty header section: boundary CRLF followed by the blank line.
+            consume = 2;
+        } else {
+            head_end = m_buf.find("\r\n\r\n");
+            if (head_end == std::string::npos) {
+                if (m_buf.size() > kMaxPartHeaderBytes) {
+                    m_phase = Phase::Error;
+                }
+                return false;
             }
-            return false;
+            consume = head_end + 4;
         }
         if (head_end > kMaxPartHeaderBytes) {
             m_phase = Phase::Error;
@@ -181,7 +189,7 @@ class MultipartStreamParser {
         MultipartPart part;
         bool head_error = false;
         multipart_detail::parse_part_head(std::string_view{m_buf}.substr(0, head_end), part, &head_error);
-        m_buf.erase(0, head_end + 4);
+        m_buf.erase(0, consume);
         if (head_error || !multipart_detail::valid_param(part.name) || !multipart_detail::valid_param(part.filename) ||
             !multipart_detail::valid_param(part.content_type)) {
             m_phase = Phase::Error;

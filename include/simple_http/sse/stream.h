@@ -368,10 +368,17 @@ class SseStream {
                     finish_observation(overflow);
                     co_return Result<std::optional<SseEvent>>{overflow, std::nullopt};
                 }
+                auto events = m_parser.finish();
+                if (m_parser.overflowed()) {
+                    const Error overflow = make_error_code(std::errc::message_size);
+                    m_error = overflow;
+                    m_done = true;
+                    finish_observation(overflow);
+                    co_return Result<std::optional<SseEvent>>{overflow, std::nullopt};
+                }
                 m_done = true;
                 m_completed = true;
                 maybe_release_lease();
-                auto events = m_parser.finish();
                 for (auto &event : events) {
                     m_queue.push_back(std::move(event));
                 }

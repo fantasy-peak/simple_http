@@ -436,11 +436,16 @@ class Router {
         while (prefix.size() > 1 && prefix.back() == '/') {
             prefix.pop_back();
         }
+        while (prefix.size() > 1 && prefix[0] == '/' && prefix[1] == '/') {
+            prefix.erase(prefix.begin());
+        }
+        const std::size_t previous_scopes = m_scopes.size();
+        m_scopes.push_back(Scope{std::move(prefix), std::move(middleware)});
         struct ScopeGuard {
             std::vector<Scope> &scopes;
-            ~ScopeGuard() { scopes.pop_back(); }
-        } guard{m_scopes};
-        m_scopes.push_back(Scope{std::move(prefix), std::move(middleware)});
+            std::size_t previous;
+            ~ScopeGuard() { scopes.resize(previous); }
+        } guard{m_scopes, previous_scopes};
         registrar(*this);
         return *this;
     }
@@ -779,6 +784,9 @@ class Router {
     // route/regex matching and before the 404.
     Router &static_files(std::string prefix, std::filesystem::path root, std::size_t max_bytes = 64 * 1024 * 1024) {
         ensure_mutable();
+        if (!prefix.empty() && prefix.front() != '/') {
+            prefix.insert(prefix.begin(), '/');
+        }
         auto [full, middleware] = scoped(std::move(prefix));
         add_static_mount(std::move(full), std::move(root), max_bytes, std::move(middleware), {});
         return *this;
@@ -787,8 +795,11 @@ class Router {
     // Combines another router's routes into this one. The other router's
     // global middleware is prepended to each imported route, so its chain
     // still runs at the right nesting depth.
-    Router &merge(Router other) {
+    Router &merge(Router &&other) {
         ensure_mutable();
+        if (&other == this) {
+            throw std::runtime_error("simple_http: a router cannot merge or nest itself");
+        }
         auto [prefix, scope_middleware] = scoped({});
         import_router(std::move(prefix), std::move(scope_middleware), std::move(other), false);
         return *this;
@@ -796,8 +807,11 @@ class Router {
 
     // Mounts another router under `prefix`. Routes are combined under the
     // prefix; the other router's fallback only answers under that prefix.
-    Router &nest(std::string prefix, Router other) {
+    Router &nest(std::string prefix, Router &&other) {
         ensure_mutable();
+        if (&other == this) {
+            throw std::runtime_error("simple_http: a router cannot merge or nest itself");
+        }
         auto [full, scope_middleware] = scoped(std::move(prefix));
         import_router(std::move(full), std::move(scope_middleware), std::move(other), true);
         return *this;
@@ -1256,7 +1270,19 @@ class Router {
         std::string full;
         for (const auto &scope : m_scopes) {
             middleware.insert(middleware.end(), scope.middleware.begin(), scope.middleware.end());
-            full += scope.prefix;
+            if (scope.prefix.empty()) {
+                continue;
+            }
+            if (full.empty()) {
+                full = scope.prefix;
+            } else if (full.back() == '/' && scope.prefix.front() == '/') {
+                full.append(scope.prefix.substr(1));
+            } else if (full.back() != '/' && scope.prefix.front() != '/') {
+                full.push_back('/');
+                full += scope.prefix;
+            } else {
+                full += scope.prefix;
+            }
         }
         if (full.empty()) {
             full = std::move(path);
@@ -1268,7 +1294,9 @@ class Router {
                     full += path;
                 }
             } else {
-                full.push_back('/');
+                if (full.back() != '/') {
+                    full.push_back('/');
+                }
                 full += path;
             }
         }
@@ -1683,7 +1711,7 @@ class Router {
         };
     }
 
-    void import_router(std::string scope_prefix, std::vector<Middleware> scope_middleware, Router other,
+    void import_router(std::string scope_prefix, std::vector<Middleware> scope_middleware, Router &&other,
                        bool nest_mode) {
         if (&other == this) {
             throw std::runtime_error("simple_http: a router cannot merge or nest itself");
@@ -1699,6 +1727,12 @@ class Router {
         }
         if (scope_prefix.empty()) {
             scope_prefix = "/";
+        }
+        while (scope_prefix.size() > 1 && scope_prefix.back() == '/') {
+            scope_prefix.pop_back();
+        }
+        if (scope_prefix.front() != '/') {
+            scope_prefix.insert(scope_prefix.begin(), '/');
         }
         const bool prefixed = scope_prefix != "/";
         const auto compose = [&](std::vector<Middleware> route_middleware) {
@@ -1759,9 +1793,23 @@ class Router {
                     throw std::runtime_error("simple_http: conflicting host route [" + host.pattern + "]");
                 }
             }
+            if (host.router) {
+                std::vector<Middleware> combined;
+                combined.reserve(scope_middleware.size() + other.m_middleware.size() +
+                                 host.router->m_middleware.size());
+                combined.insert(combined.end(), scope_middleware.begin(), scope_middleware.end());
+                combined.insert(combined.end(), other.m_middleware.begin(), other.m_middleware.end());
+                combined.insert(combined.end(), std::make_move_iterator(host.router->m_middleware.begin()),
+                                std::make_move_iterator(host.router->m_middleware.end()));
+                host.router->m_middleware = std::move(combined);
+            }
             m_hosts.push_back(std::move(host));
         }
-        if (other.m_openapi && other.m_openapi.get() != m_openapi.get()) {
+        if (other.m_openapi && other.m_openapi.get() == m_openapi.get()) {
+            if (prefixed) {
+                throw std::runtime_error("simple_http: nest() with a shared OpenAPI spec cannot prefix paths");
+            }
+        } else if (other.m_openapi) {
             m_openapi->merge_from(*other.m_openapi, prefixed ? std::string_view{scope_prefix} : std::string_view{});
         }
     }

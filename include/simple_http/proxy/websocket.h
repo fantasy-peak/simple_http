@@ -144,6 +144,14 @@ inline capy::task<void> forward_websocket_request(Request &req, Response &res, W
         stop_state->set([raw = front.get()] { raw->close(); });
         stop_binding = std::make_shared<detail::StopTokenBinding>(downstream, *req.io_context(), stop_state);
     }
+    struct StopStateCleanup {
+        std::shared_ptr<detail::StopCancelState> state;
+        ~StopStateCleanup() {
+            if (state) {
+                state->clear();
+            }
+        }
+    } stop_state_cleanup{stop_state};
     co_await detail::splice_websocket_tunnel(*front, *tunnel.backend, {}, std::move(tunnel.initial),
                                              target.idle_timeout);
     if (stop_state) {

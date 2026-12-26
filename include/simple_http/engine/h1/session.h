@@ -349,7 +349,7 @@ template <ByteStream Stream> struct H1DeadlineState {
     Deadline read;
     Deadline write;
     Deadline write_byte_deadline;
-    H1Timer<Stream> *timer = nullptr;
+    std::shared_ptr<H1Timer<Stream>> timer;
     // Used only in the no-timer fallback so a past deadline cancels a parked
     // operation of the matching direction, not an unrelated transfer.
     bool read_parked = false;
@@ -823,7 +823,7 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
     }
 
     template <typename Buffers> capy::task<std::tuple<Error, std::size_t>> write_some(const Buffers &buffers) {
-        auto *timer = m_deadlines != nullptr ? m_deadlines->timer : nullptr;
+        auto timer = m_deadlines != nullptr ? m_deadlines->timer.get() : nullptr;
         if (timer == nullptr) {
             const Deadline deadline = write_deadline();
             if (!deadline.has_value()) {
@@ -1087,7 +1087,7 @@ template <ByteStream Stream> class H1BodyPump {
                 m_error = make_error_code(std::errc::timed_out);
                 co_return false;
             }
-            auto *timer = m_deadlines != nullptr ? m_deadlines->timer : nullptr;
+            auto timer = m_deadlines != nullptr ? m_deadlines->timer.get() : nullptr;
             std::error_code ec;
             std::size_t n = 0;
             if (timer == nullptr) {
@@ -1860,10 +1860,10 @@ session(Stream stream_arg, Router &router, H1Limits limits, std::string peer, st
     // supplied the worker context (the Server always does) and the stream can
     // be cancelled to abort a parked operation. Without it, deadlines are
     // baked into each read/write.
-    std::unique_ptr<H1Timer<Stream>> timer_owner;
+    std::shared_ptr<H1Timer<Stream>> timer_owner;
     if (context != nullptr) {
         if constexpr (requires { stream.cancel(); }) {
-            timer_owner = std::make_unique<H1Timer<Stream>>(*context, stream);
+            timer_owner = std::make_shared<H1Timer<Stream>>(*context, stream);
             timer_owner->start();
         }
     }
@@ -2155,7 +2155,7 @@ session(Stream stream_arg, Router &router, H1Limits limits, std::string peer, st
         const auto read_budget = limits.effective_read_timeout();
         const Deadline body_deadline = detail::deadline_from(request_start, read_budget);
         auto deadlines_ptr = std::make_shared<H1DeadlineState<Stream>>(
-            H1DeadlineState<Stream>{body_deadline, Deadline{}, Deadline{}, deadline_timer});
+            H1DeadlineState<Stream>{body_deadline, Deadline{}, Deadline{}, timer_owner});
         auto pump_ptr =
             std::make_shared<H1BodyPump<Stream>>(input, stream, mode, body_length, limits, trailers.get(),
                                                  deadlines_ptr.get(), read_scratch.data(), read_scratch.size());
@@ -2171,7 +2171,9 @@ session(Stream stream_arg, Router &router, H1Limits limits, std::string peer, st
         };
         auto active_slot = std::make_shared<ActiveRequestSlot>();
         Body body(
-            [pump_ptr, active_slot, stream_owner, input_owner, scratch_owner]() -> capy::task<Result<ReadResult>> {
+            [pump_ptr, active_slot, deadlines_ptr, stream_owner, input_owner,
+             scratch_owner]() -> capy::task<Result<ReadResult>> {
+                (void)deadlines_ptr;
                 (void)stream_owner;
                 (void)input_owner;
                 (void)scratch_owner;
@@ -2363,6 +2365,9 @@ session(Stream stream_arg, Router &router, H1Limits limits, std::string peer, st
             sink.close_after();
         }
         pump.compact();
+        // An escaped Body keeps deadlines_ptr alive; detach it from the
+        // connection timer before the next keep-alive request reuses it.
+        deadlines.timer.reset();
 
         if (!sink.keep_alive()) {
             break;

@@ -1312,6 +1312,9 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         if (it->second->out_aborted) {
             return make_error_code(std::errc::operation_canceled);
         }
+        if (it->second->end_stream_sent || it->second->out_eof) {
+            return Error{};
+        }
         if (expired(it->second->write_deadline)) {
             it->second->write_timed_out = true;
             reset_stream(stream_id, kH3InternalError, CancelReason::WriteTimeout);
@@ -1366,6 +1369,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         stream.reset = true;
         stream.cancel_reason = reason;
         stream.out_aborted = true;
+        drop_queued(stream_id);
         if (stream.active_request != nullptr && !stream.active_request->transport_cancelled()) {
             cancel_active_request(stream, reason);
         }

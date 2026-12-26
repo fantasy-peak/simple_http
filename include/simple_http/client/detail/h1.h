@@ -95,11 +95,12 @@ capy::task<Error> write_all_counted(Stream &stream, std::string_view bytes, std:
 // means EOF.
 template <ByteStream Stream>
 capy::task<Result<std::size_t>> read_some(Stream &stream, std::string &out, std::chrono::milliseconds idle_timeout = {},
-                                          std::error_code idle_ec = {}) {
+                                          std::error_code idle_ec = {}, std::size_t max_read = io_buffer_size) {
     std::array<char, io_buffer_size> buffer{};
+    const std::size_t want = std::min<std::size_t>(buffer.size(), max_read);
     if (idle_timeout.count() > 0) {
-        auto [ec, n] = co_await corosio::timeout(stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size())),
-                                                 idle_timeout);
+        auto [ec, n] =
+            co_await corosio::timeout(stream.read_some(capy::mutable_buffer(buffer.data(), want)), idle_timeout);
         if (ec == capy::cond::timeout) {
             co_return Result<std::size_t>{idle_ec ? idle_ec : make_error_code(std::errc::timed_out), 0};
         }
@@ -109,7 +110,7 @@ capy::task<Result<std::size_t>> read_some(Stream &stream, std::string &out, std:
         out.append(buffer.data(), n);
         co_return Result<std::size_t>{Error{}, n};
     }
-    auto [ec, n] = co_await stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+    auto [ec, n] = co_await stream.read_some(capy::mutable_buffer(buffer.data(), want));
     if (ec) {
         co_return Result<std::size_t>{ec, 0};
     }
@@ -127,25 +128,30 @@ read_body(Stream &stream, std::string initial, std::size_t content_length, bool 
           std::chrono::milliseconds idle_timeout = {}, std::size_t max_trailer_bytes = 0) {
     const auto idle_ec = make_client_error(ClientErrc::body_idle_timeout);
     std::string out = std::move(initial);
-    if (!chunked_body && max_bytes != 0 && out.size() > max_bytes) {
-        co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
-    }
     if (!chunked_body) {
+        if (out.size() > content_length) {
+            // Bytes past Content-Length belong to the next message or are
+            // malformed; never silently discard them and reuse the connection.
+            co_return Result<std::string>{make_error_code(std::errc::protocol_error), {}};
+        }
+        if (max_bytes != 0 && content_length > max_bytes) {
+            co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
+        }
         while (out.size() < content_length) {
             const std::size_t before = out.size();
-            auto [read_ec, n] = co_await read_some(stream, out, idle_timeout, idle_ec);
+            const std::size_t remaining = content_length - out.size();
+            auto [read_ec, n] = co_await read_some(stream, out, idle_timeout, idle_ec, remaining);
             if (read_ec) {
                 co_return Result<std::string>{map_body_eof(read_ec), {}};
             }
             if (n == 0 || out.size() == before) {
                 co_return Result<std::string>{make_error_code(std::errc::connection_reset), {}};
             }
-            if (max_bytes != 0 && out.size() > max_bytes) {
-                co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
-            }
         }
-        out.resize(content_length);
         co_return Result<std::string>{Error{}, std::move(out)};
+    }
+    if (max_bytes != 0 && out.size() > max_bytes) {
+        co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
     }
 
     std::string decoded;

@@ -670,6 +670,44 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         m_header_tmp.emplace_back(std::string{name}, std::string{value});
     }
 
+    bool on_trailers_begin(std::int64_t stream_id) noexcept override {
+        if (stream_id != m_stream_id) {
+            return true;
+        }
+        m_decoded_field_bytes = 0;
+        if (m_config.max_header_bytes != 0 && h3() != nullptr &&
+            nghttp3_conn_get_frame_payload_left2(h3(), stream_id) > m_config.max_header_bytes) {
+            m_close_code = NGHTTP3_H3_EXCESSIVE_LOAD;
+            return false;
+        }
+        return true;
+    }
+
+    void on_trailer(std::int64_t stream_id, std::int32_t /*token*/, std::string_view name,
+                    std::string_view value) noexcept override {
+        if (stream_id != m_stream_id || m_completed) {
+            return;
+        }
+        if (!field_within_budget(name, value)) {
+            return;
+        }
+        if (!h3_valid_response_field_name(name) || is_connection_specific_field(name) || name == field::te ||
+            contains_invalid_field_value(value)) {
+            fail(make_error_code(std::errc::protocol_error), NGHTTP3_H3_MESSAGE_ERROR);
+            return;
+        }
+    }
+
+    void on_trailers_end(std::int64_t stream_id, bool fin) noexcept override {
+        if (stream_id != m_stream_id || m_completed) {
+            return;
+        }
+        if (fin) {
+            m_end = true;
+            maybe_complete();
+        }
+    }
+
     void on_headers_end(std::int64_t stream_id, bool fin) noexcept override {
         if (stream_id != m_stream_id || m_completed) {
             return;

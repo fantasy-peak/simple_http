@@ -13,6 +13,7 @@
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/ex/this_coro.hpp>
 #include <boost/corosio/delay.hpp>
+#include <boost/corosio/io_context.hpp>
 
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/http_status.h"
@@ -26,6 +27,29 @@
 
 namespace simple_http {
 namespace middleware {
+namespace detail {
+
+struct TimeoutTimerState {
+    bool finished = false;
+    bool fired = false;
+};
+
+// Named coroutine: a lambda coroutine would keep a pointer to its closure in
+// the outer timeout frame, which can be destroyed before this detached timer
+// resumes.
+inline capy::task<> timeout_timer_task(CancelToken child, std::shared_ptr<TimeoutTimerState> state,
+                                       std::shared_ptr<capy::async_event> done, std::stop_source chain_stop,
+                                       std::chrono::steady_clock::time_point deadline) {
+    auto [ec] = co_await corosio::delay(deadline);
+    if (!ec && !state->finished) {
+        state->fired = true;
+        child.cancel(CancelReason::RequestTimeout);
+        chain_stop.request_stop();
+    }
+    done->set();
+}
+
+} // namespace detail
 
 // Bounds the downstream chain. On expiry an unanswered request becomes 504 and
 // a started one is closed. The inner chain receives a child CancelToken and an
@@ -64,11 +88,7 @@ inline Middleware timeout(std::chrono::milliseconds budget) {
             // token from inside the timer itself. Cancelling the token after
             // corosio::timeout returned would be too late: the handler has
             // already resumed once with the cancellation.
-            struct TimerState {
-                bool finished = false;
-                bool fired = false;
-            };
-            auto timer_state = std::make_shared<TimerState>();
+            auto timer_state = std::make_shared<detail::TimeoutTimerState>();
             auto timer_done = std::make_shared<capy::async_event>();
             std::stop_source timer_stop;
             std::stop_source chain_stop;
@@ -76,7 +96,7 @@ inline Middleware timeout(std::chrono::milliseconds budget) {
             // destroyed (for example when a server stops a worker context)
             // before the normal cleanup path runs.
             struct TimerCleanup {
-                std::shared_ptr<TimerState> state;
+                std::shared_ptr<detail::TimeoutTimerState> state;
                 std::stop_source *stop;
                 ~TimerCleanup() {
                     if (state) {
@@ -88,24 +108,22 @@ inline Middleware timeout(std::chrono::milliseconds budget) {
                 }
             } timer_cleanup{timer_state, &timer_stop};
             const auto parent_stop = co_await capy::this_coro::stop_token;
-            auto timer_task = [child, timer_state, timer_done, chain_stop,
-                               deadline = *effective]() mutable -> capy::task<> {
-                auto [ec] = co_await corosio::delay(deadline);
-                if (!ec && !timer_state->finished) {
-                    timer_state->fired = true;
-                    child.cancel(CancelReason::RequestTimeout);
-                    chain_stop.request_stop();
-                }
-                timer_done->set();
-            };
             if (corosio::io_context *context = req.io_context(); context != nullptr) {
                 // A concrete executor copy stays valid for the lifetime of the
                 // request's io_context; the borrowed this_coro::executor ref
                 // must not outlive this coroutine frame.
-                capy::run_async(context->get_executor(), timer_stop.get_token())(timer_task());
+                capy::run_async(context->get_executor(), timer_stop.get_token())(
+                    detail::timeout_timer_task(child, timer_state, timer_done, chain_stop, *effective));
             } else {
-                const auto executor = co_await capy::this_coro::executor;
-                capy::run_async(executor, timer_stop.get_token())(timer_task());
+                const auto borrowed = co_await capy::this_coro::executor;
+                if (auto *concrete = borrowed.template target<corosio::io_context::executor_type>()) {
+                    corosio::io_context::executor_type executor = *concrete;
+                    capy::run_async(executor, timer_stop.get_token())(
+                        detail::timeout_timer_task(child, timer_state, timer_done, chain_stop, *effective));
+                } else {
+                    capy::run_async(borrowed, timer_stop.get_token())(
+                        detail::timeout_timer_task(child, timer_state, timer_done, chain_stop, *effective));
+                }
             }
             simple_http::detail::LinkedStopSource linked{parent_stop, chain_stop.get_token()};
             auto run_chain = [&]() -> capy::task<capy::results<>> {

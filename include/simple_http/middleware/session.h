@@ -34,6 +34,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -286,8 +287,11 @@ inline std::optional<std::string> format_cookie(std::string_view name, std::stri
         field_value += http_date(1);
         field_value += "; Max-Age=0";
     } else if (max_age.count() > 0) {
+        constexpr std::int64_t kMaxUnix = std::numeric_limits<std::int64_t>::max();
+        const std::int64_t now = now_unix();
+        const std::int64_t expires = max_age.count() > kMaxUnix - now ? kMaxUnix : now + max_age.count();
         field_value += "; Expires=";
-        field_value += http_date(now_unix() + max_age.count());
+        field_value += http_date(expires);
         field_value += "; Max-Age=";
         field_value += std::to_string(max_age.count());
     }
@@ -495,7 +499,12 @@ inline Middleware session(std::shared_ptr<SessionStore> store, SessionConfig con
             id = random_token();
         }
         const bool loaded_existing = !fresh;
-        const std::int64_t expires = config.max_age.count() > 0 ? now_unix() + config.max_age.count() : 0;
+        constexpr std::int64_t kMaxUnix = std::numeric_limits<std::int64_t>::max();
+        const std::int64_t now = now_unix();
+        const std::int64_t expires =
+            config.max_age.count() > 0
+                ? (config.max_age.count() > kMaxUnix - now ? kMaxUnix : now + config.max_age.count())
+                : 0;
 
         std::string emitted_cookie;
         auto set_cookie = [&res, &config, &emitted_cookie](std::string_view value) {

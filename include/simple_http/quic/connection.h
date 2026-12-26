@@ -554,6 +554,7 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
         if (!m_pending_stream_data.empty()) {
             std::vector<PendingStreamData> pending = std::move(m_pending_stream_data);
             m_pending_stream_data.clear();
+            m_pending_stream_bytes = 0;
             for (const PendingStreamData &event : pending) {
                 protocol->on_stream_data(event.flags, event.stream_id,
                                          span<const std::uint8_t>{event.data.data(), event.data.size()});

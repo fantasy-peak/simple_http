@@ -710,7 +710,9 @@ class Client {
                 options.headers.add_lower(field::host, options.host_header);
             }
             maybe_sweep();
-            options.max_header_bytes = m_config.max_header_bytes;
+            if (options.max_header_bytes == StreamOptions{}.max_header_bytes) {
+                options.max_header_bytes = m_config.max_header_bytes;
+            }
             // Go's transport advertises gzip itself and decodes the streamed body;
             // an explicit Accept-Encoding belongs to the caller.
             if (m_config.auto_decompress && options.connect_protocol.empty() && options.method != Method::Head &&
@@ -725,7 +727,9 @@ class Client {
                 }
             }
 
-            options.expect_continue_timeout = m_config.expect_continue_timeout;
+            if (options.expect_continue_timeout == StreamOptions{}.expect_continue_timeout) {
+                options.expect_continue_timeout = m_config.expect_continue_timeout;
+            }
             observation = detail::ClientObservation::start(
                 m_config.observer, options.method, {}, parsed->scheme, parsed->authority, parsed->path_query,
                 m_config.proxy.kind != ProxyKind::None && !detail::proxy_bypassed(m_config, *parsed),

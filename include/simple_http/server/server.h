@@ -55,6 +55,8 @@
 #include "simple_http/quic/tls.h"
 #endif
 
+#include "simple_http/detail/context_hooks.h"
+
 namespace simple_http {
 
 struct TlsConfig {
@@ -434,19 +436,24 @@ class Server {
                     capy::run_async(worker->context.get_executor(), worker->stop.get_token())(accept_loop(
                         worker->context, *acceptor, listener, m_router, m_runtime, worker->stop.get_token()));
                 }
+                // Publish the worker before starting extensions: an extension
+                // acceptor binds this io_context, and cleanup_extensions() must
+                // run while that context is still alive if a later extension
+                // throws or fails.
+                m_workers.push_back(std::move(worker));
+                auto &current = *m_workers.back();
                 for (auto &extension : m_listener_extensions) {
-                    if (auto ec = extension->start_worker(*this, index, worker->context)) {
+                    if (auto ec = extension->start_worker(*this, index, current.context)) {
                         cleanup_workers();
                         return ec;
                     }
                 }
                 // Workers without a TCP acceptor still need a live context so
                 // extension-transferred connections can run there.
-                if (!m_listener_extensions.empty() && worker->acceptors.empty()) {
-                    capy::run_async(worker->context.get_executor(),
-                                    worker->stop.get_token())(worker_keep_alive(worker->keep_alive));
+                if (!m_listener_extensions.empty() && current.acceptors.empty()) {
+                    capy::run_async(current.context.get_executor(),
+                                    current.stop.get_token())(worker_keep_alive(current.keep_alive));
                 }
-                m_workers.push_back(std::move(worker));
             }
 
             for (auto &extension : m_listener_extensions) {
@@ -528,6 +535,9 @@ class Server {
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
         shutdown_quic();
 #endif
+        for (auto &worker : m_workers) {
+            detail::run_context_shutdown_hooks(&worker->context);
+        }
         stop_workers();
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
         cleanup_quic();
@@ -569,6 +579,9 @@ class Server {
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
         shutdown_quic();
 #endif
+        for (auto &worker : m_workers) {
+            detail::run_context_shutdown_hooks(&worker->context);
+        }
         stop_workers();
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
         cleanup_quic();

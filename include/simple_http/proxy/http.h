@@ -35,6 +35,7 @@
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/url_parse.h"
+#include "simple_http/detail/context_hooks.h"
 #include "simple_http/http/hijack.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
@@ -422,7 +423,7 @@ class ClientTransport final : public proxy::ProxyTransport {
     Client m_client;
 };
 
-class ProxyRuntime {
+class ProxyRuntime : public std::enable_shared_from_this<ProxyRuntime> {
   public:
     explicit ProxyRuntime(proxy::ProxyConfig config) : m_config(std::move(config)) {}
     ~ProxyRuntime() { shutdown_impl(/*post_to_contexts=*/false); }
@@ -441,6 +442,14 @@ class ProxyRuntime {
             if (!slot) {
                 slot = std::make_shared<ClientTransport>(context, cc);
             }
+        }
+        if (m_hooked.insert(&context).second) {
+            std::weak_ptr<ProxyRuntime> weak = weak_from_this();
+            detail::add_context_shutdown_hook(&context, [weak, context_ptr = &context]() {
+                if (auto self = weak.lock()) {
+                    self->shutdown_context(context_ptr);
+                }
+            });
         }
         return slot;
     }
@@ -486,6 +495,37 @@ class ProxyRuntime {
     void shutdown() noexcept { shutdown_impl(/*post_to_contexts=*/true); }
 
   private:
+    // Called by the Server before it stops/destroys a worker io_context. The
+    // cached transport is bound to that context, so it must be shut down while
+    // the context is still alive and then dropped from the cache.
+    void shutdown_context(corosio::io_context *context) noexcept {
+        if (context == nullptr) {
+            return;
+        }
+        std::shared_ptr<proxy::ProxyTransport> client;
+        {
+            std::lock_guard lock(m_mu);
+            const auto it = m_clients.find(context);
+            if (it != m_clients.end()) {
+                client = std::move(it->second);
+                m_clients.erase(it);
+            }
+            m_inflight.erase(context);
+            m_tunnels.erase(context);
+        }
+        if (!client) {
+            return;
+        }
+        if (context->get_executor().running_in_this_thread()) {
+            client->shutdown();
+            return;
+        }
+        auto wait = std::make_shared<ShutdownWait>();
+        capy::run_async(context->get_executor())(shutdown_transport_task(std::move(client), wait));
+        std::unique_lock wait_lock(wait->mutex);
+        (void)wait->cv.wait_for(wait_lock, std::chrono::seconds{5}, [&] { return wait->done; });
+    }
+
     struct ShutdownWait {
         std::mutex mutex;
         std::condition_variable cv;
@@ -534,6 +574,12 @@ class ProxyRuntime {
                 client->shutdown();
             }
         }
+        {
+            std::lock_guard lock(m_mu);
+            m_clients.clear();
+            m_inflight.clear();
+            m_tunnels.clear();
+        }
         // Do not destroy transports here: in-flight handlers may still hold a
         // shared_ptr obtained from transport_for(). They release it on return.
     }
@@ -544,6 +590,7 @@ class ProxyRuntime {
     std::unordered_map<corosio::io_context *, std::shared_ptr<proxy::ProxyTransport>> m_clients;
     std::unordered_map<corosio::io_context *, std::size_t> m_inflight;
     std::unordered_map<corosio::io_context *, std::size_t> m_tunnels;
+    std::set<corosio::io_context *> m_hooked;
     bool m_shutdown_done{false};
 };
 
@@ -1173,6 +1220,14 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
             stop_state->set([raw = front.get()] { raw->close(); });
             stop_binding = std::make_shared<detail::StopTokenBinding>(downstream, *req.io_context(), stop_state);
         }
+        struct StopStateCleanup {
+            std::shared_ptr<detail::StopCancelState> state;
+            ~StopStateCleanup() {
+                if (state) {
+                    state->clear();
+                }
+            }
+        } stop_state_cleanup{stop_state};
         co_await splice_websocket_tunnel(*front, *tunnel.backend, {}, std::move(tunnel.initial), wt.idle_timeout);
         if (stop_state) {
             stop_state->clear();
@@ -1706,6 +1761,13 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
                         co_return co_await res.flush();
                     });
                     if (flush_ec) {
+                        // when_any cancellation winning against a completed
+                        // download (or a canceled lock wait) is not a response
+                        // failure.
+                        if (state.download_completed || res.finished() || state.download_failed ||
+                            flush_ec == std::errc::operation_canceled || flush_ec == capy::cond::canceled) {
+                            break;
+                        }
                         if (!state.download_error) {
                             state.download_error = flush_ec;
                         }
@@ -1742,6 +1804,14 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
         observe_result.status = code;
         co_await proxy_send_error(req, res, cfg, code, state.upload_error);
         co_return;
+    }
+    if (state.upload_failed && !res.started() && state.download_failed && !state.download_completed &&
+        (state.download_error == std::errc::operation_canceled || state.download_error == capy::cond::canceled)) {
+        // The download side was only stopped by when_any after the upload
+        // failed; keep the real upload error/status instead of the sibling
+        // cancellation.
+        state.download_failed = false;
+        state.download_error.clear();
     }
     if (state.download_failed) {
         stream.cancel();
