@@ -477,6 +477,12 @@ class SseStream {
             // final chunk has passed through the SSE parser in read().
             m_done = true;
             if (ec) {
+                if (m_error == make_error_code(std::errc::operation_canceled)) {
+                    // cancel() already recorded the public error and canceled
+                    // the underlying stream; keep it instead of surfacing
+                    // capy::cond::canceled from the transport.
+                    co_return Result<BodyChunk>{m_error, {}};
+                }
                 m_error = ec;
                 finish_observation(ec);
             } else {

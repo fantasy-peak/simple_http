@@ -196,6 +196,12 @@ class WebSocket {
                 auto [ec, n] =
                     co_await read_some(capy::mutable_buffer(buffer.data(), buffer.size()), effective_deadline(timeout));
                 if (ec) {
+                    if (m_closed && m_pending_error.has_value()) {
+                        // cancel()/fail() already recorded the public error
+                        // and canceled the transport. Do not replace it with
+                        // the transport-level capy::cond::canceled.
+                        co_return Result<std::optional<WebSocketMessage>>{*m_pending_error, std::nullopt};
+                    }
                     if (ec != make_error_code(std::errc::timed_out)) {
                         m_pending_error = ec;
                         m_closed = true;

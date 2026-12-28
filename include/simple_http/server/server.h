@@ -528,8 +528,7 @@ class Server {
         // immediately when already drained so idle sessions release frames).
         // Each worker requests its own stop token on its executor.
         signal_worker_stops();
-        const auto connection_wait =
-            drained ? std::min(grace, std::chrono::milliseconds{500}) : std::chrono::milliseconds{0};
+        const auto connection_wait = std::min(grace, std::chrono::milliseconds{500});
         if (connection_wait.count() > 0) {
             wait_until([this] { return m_runtime.active_connections.load(std::memory_order_relaxed) == 0; },
                        std::chrono::steady_clock::now() + connection_wait);
@@ -585,6 +584,11 @@ class Server {
         for (auto &worker : m_workers) {
             detail::run_context_shutdown_hooks(&worker->context);
         }
+        // Give cancelled sessions a bounded window to unwind before the worker
+        // contexts are stopped; otherwise idle H2/H1 coroutine frames would be
+        // abandoned by context.stop() and leak their owned resources.
+        wait_until([this] { return m_runtime.active_connections.load(std::memory_order_relaxed) == 0; },
+                   std::chrono::steady_clock::now() + std::chrono::milliseconds{100});
         stop_workers();
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
         cleanup_quic();
