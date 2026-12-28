@@ -97,6 +97,12 @@ template <typename T, std::size_t Extent> class span_impl {
     constexpr span_impl(const std::array<U, N> &array) noexcept
         : m_data(array.data()), m_size(Extent == dynamic_extent ? N : Extent) {}
 
+    // A temporary array would leave the span dangling; reject it like a
+    // borrowed_range constraint would.
+    template <typename U, std::size_t N, std::enable_if_t<std::is_convertible_v<const U *, T *>, int> = 0,
+              std::enable_if_t<Extent == dynamic_extent || Extent == N, int> = 0>
+    constexpr span_impl(const std::array<U, N> &&) = delete;
+
     template <
         typename C, std::size_t E = Extent,
         std::enable_if_t<E == dynamic_extent && is_contiguous_container<C>::value &&
@@ -111,7 +117,7 @@ template <typename T, std::size_t Extent> class span_impl {
     constexpr span_impl(const span_impl<U, N> &other) noexcept : m_data(other.data()), m_size(other.size()) {}
 
     [[nodiscard]] constexpr iterator begin() const noexcept { return m_data; }
-    [[nodiscard]] constexpr iterator end() const noexcept { return m_data + m_size; }
+    [[nodiscard]] constexpr iterator end() const noexcept { return m_data != nullptr ? m_data + m_size : m_data; }
     [[nodiscard]] constexpr iterator cbegin() const noexcept { return begin(); }
     [[nodiscard]] constexpr iterator cend() const noexcept { return end(); }
     [[nodiscard]] constexpr reverse_iterator rbegin() const noexcept { return reverse_iterator(end()); }

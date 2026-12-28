@@ -105,7 +105,7 @@ inline Middleware request_decompression(RequestDecompressionConfig config = {},
                     auto payload = std::make_shared<std::string>(std::move(decoded));
                     auto consumed = std::make_shared<bool>(false);
                     auto trailers = std::make_shared<Headers>(req.body().trailers());
-                    req.body() = Body(
+                    req.body().replace_reader(
                         [payload, consumed]() -> capy::task<Result<ReadResult>> {
                             if (*consumed) {
                                 co_return Result<ReadResult>{Error{}, ReadResult::end()};
@@ -113,7 +113,7 @@ inline Middleware request_decompression(RequestDecompressionConfig config = {},
                             *consumed = true;
                             co_return Result<ReadResult>{Error{}, ReadResult::chunk(std::move(*payload))};
                         },
-                        trailers);
+                        std::move(trailers));
                 }
             } else {
                 fail_status = status::unsupported_media_type;

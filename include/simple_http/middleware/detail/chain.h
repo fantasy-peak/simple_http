@@ -22,6 +22,9 @@ namespace detail {
 // tells "the deadline won" from "the chain completed".
 inline capy::task<capy::results<>> chain_result(Next next) {
     const auto token = co_await capy::this_coro::stop_token;
+    if (token.stop_requested()) {
+        co_return capy::results<>{make_error_code(capy::error::canceled)};
+    }
     co_await next();
     if (token.stop_requested()) {
         co_return capy::results<>{make_error_code(capy::error::canceled)};

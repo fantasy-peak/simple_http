@@ -44,6 +44,7 @@
 #include "simple_http/core/url_parse.h"
 #include "simple_http/detail/deadline.h"
 #include "simple_http/detail/stream_util.h"
+#include "simple_http/engine/h1/chunked_line.h"
 #include "simple_http/engine/h1/parser.h"
 #include "simple_http/proto/headers.h"
 
@@ -94,11 +95,12 @@ capy::task<Error> write_all_counted(Stream &stream, std::string_view bytes, std:
 // means EOF.
 template <ByteStream Stream>
 capy::task<Result<std::size_t>> read_some(Stream &stream, std::string &out, std::chrono::milliseconds idle_timeout = {},
-                                          std::error_code idle_ec = {}) {
+                                          std::error_code idle_ec = {}, std::size_t max_read = io_buffer_size) {
     std::array<char, io_buffer_size> buffer{};
+    const std::size_t want = std::min<std::size_t>(buffer.size(), max_read);
     if (idle_timeout.count() > 0) {
-        auto [ec, n] = co_await corosio::timeout(stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size())),
-                                                 idle_timeout);
+        auto [ec, n] =
+            co_await corosio::timeout(stream.read_some(capy::mutable_buffer(buffer.data(), want)), idle_timeout);
         if (ec == capy::cond::timeout) {
             co_return Result<std::size_t>{idle_ec ? idle_ec : make_error_code(std::errc::timed_out), 0};
         }
@@ -108,12 +110,16 @@ capy::task<Result<std::size_t>> read_some(Stream &stream, std::string &out, std:
         out.append(buffer.data(), n);
         co_return Result<std::size_t>{Error{}, n};
     }
-    auto [ec, n] = co_await stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
+    auto [ec, n] = co_await stream.read_some(capy::mutable_buffer(buffer.data(), want));
     if (ec) {
         co_return Result<std::size_t>{ec, 0};
     }
     out.append(buffer.data(), n);
     co_return Result<std::size_t>{Error{}, n};
+}
+
+inline Error map_body_eof(Error ec) noexcept {
+    return ec == capy::cond::eof ? make_error_code(std::errc::connection_reset) : ec;
 }
 
 template <ByteStream Stream>
@@ -122,25 +128,30 @@ read_body(Stream &stream, std::string initial, std::size_t content_length, bool 
           std::chrono::milliseconds idle_timeout = {}, std::size_t max_trailer_bytes = 0) {
     const auto idle_ec = make_client_error(ClientErrc::body_idle_timeout);
     std::string out = std::move(initial);
-    if (!chunked_body && max_bytes != 0 && out.size() > max_bytes) {
-        co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
-    }
     if (!chunked_body) {
+        if (out.size() > content_length) {
+            // Bytes past Content-Length belong to the next message or are
+            // malformed; never silently discard them and reuse the connection.
+            co_return Result<std::string>{make_error_code(std::errc::protocol_error), {}};
+        }
+        if (max_bytes != 0 && content_length > max_bytes) {
+            co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
+        }
         while (out.size() < content_length) {
             const std::size_t before = out.size();
-            auto [read_ec, n] = co_await read_some(stream, out, idle_timeout, idle_ec);
+            const std::size_t remaining = content_length - out.size();
+            auto [read_ec, n] = co_await read_some(stream, out, idle_timeout, idle_ec, remaining);
             if (read_ec) {
-                co_return Result<std::string>{read_ec, {}};
+                co_return Result<std::string>{map_body_eof(read_ec), {}};
             }
             if (n == 0 || out.size() == before) {
                 co_return Result<std::string>{make_error_code(std::errc::connection_reset), {}};
             }
-            if (max_bytes != 0 && out.size() > max_bytes) {
-                co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
-            }
         }
-        out.resize(content_length);
         co_return Result<std::string>{Error{}, std::move(out)};
+    }
+    if (max_bytes != 0 && out.size() > max_bytes) {
+        co_return Result<std::string>{make_error_code(std::errc::message_size), {}};
     }
 
     std::string decoded;
@@ -150,12 +161,12 @@ read_body(Stream &stream, std::string initial, std::size_t content_length, bool 
         while (line_end == std::string::npos) {
             auto [read_ec, n] = co_await read_some(stream, out, idle_timeout, idle_ec);
             if (read_ec) {
-                co_return Result<std::string>{read_ec, {}};
+                co_return Result<std::string>{map_body_eof(read_ec), {}};
             }
             if (n == 0) {
                 co_return Result<std::string>{make_error_code(std::errc::connection_reset), {}};
             }
-            if (out.size() - pos > max_chunk_line_bytes) {
+            if (chunk_line_over_limit(std::string_view{out}.substr(pos), max_chunk_line_bytes)) {
                 co_return Result<std::string>{make_error_code(std::errc::protocol_error), {}};
             }
             line_end = out.find("\r\n", pos);
@@ -164,14 +175,11 @@ read_body(Stream &stream, std::string initial, std::size_t content_length, bool 
             co_return Result<std::string>{make_error_code(std::errc::protocol_error), {}};
         }
         const std::string_view line = std::string_view{out}.substr(pos, line_end - pos);
-        const std::size_t semi = line.find(';');
-        const std::string_view size_text = trim_ows(line.substr(0, semi));
-        std::size_t size = 0;
-        const auto parsed = parse_hex_size(size_text);
-        if (!parsed.has_value()) {
+        std::uint64_t chunk_size = 0;
+        if (!parse_chunk_size_line(line, chunk_size)) {
             co_return Result<std::string>{make_error_code(std::errc::protocol_error), {}};
         }
-        size = *parsed;
+        const std::size_t size = static_cast<std::size_t>(chunk_size);
         pos = line_end + 2;
         // Bound the decoded body before touching the wire again. This also makes
         // the `pos + size + 2` below overflow-free: a declared size near
@@ -190,13 +198,14 @@ read_body(Stream &stream, std::string initial, std::size_t content_length, bool 
                 while (trailer_end == std::string::npos) {
                     auto [read_ec, n] = co_await read_some(stream, out, idle_timeout, idle_ec);
                     if (read_ec) {
-                        co_return Result<std::string>{read_ec, {}};
+                        co_return Result<std::string>{map_body_eof(read_ec), {}};
                     }
                     if (n == 0) {
                         co_return Result<std::string>{make_error_code(std::errc::connection_reset), {}};
                     }
                     trailer_end = out.find("\r\n", pos);
-                    if (trailer_end == std::string::npos && out.size() - pos > max_chunk_line_bytes) {
+                    if (trailer_end == std::string::npos &&
+                        chunk_line_over_limit(std::string_view{out}.substr(pos), max_chunk_line_bytes)) {
                         co_return Result<std::string>{make_error_code(std::errc::protocol_error), {}};
                     }
                 }
@@ -232,7 +241,7 @@ read_body(Stream &stream, std::string initial, std::size_t content_length, bool 
         while (out.size() < frame_end) {
             auto [read_ec, n] = co_await read_some(stream, out, idle_timeout, idle_ec);
             if (read_ec) {
-                co_return Result<std::string>{read_ec, {}};
+                co_return Result<std::string>{map_body_eof(read_ec), {}};
             }
             if (n == 0) {
                 co_return Result<std::string>{make_error_code(std::errc::connection_reset), {}};
@@ -468,6 +477,11 @@ capy::task<Result<ClientResponse>> read_h1_response(Stream &stream, Method metho
     const std::size_t max_body_bytes = effective_max_body_bytes(config, options);
 
     const auto &head = parser.head();
+    if (observation) {
+        // The response head is known now; report it before reading the body so
+        // a body timeout still records status/headers_received/first-byte.
+        observation->note_response_head(head.status, head.version, head.headers);
+    }
     const bool connection_close = header_has_token(head.headers, field::connection, "close");
     const bool connection_keep_alive = header_has_token(head.headers, field::connection, "keep-alive");
     const bool response_keep_alive = head.version == Version::Http11 ? !connection_close : connection_keep_alive;
@@ -575,6 +589,12 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
         if (!m_closed) {
             m_closed = true;
             m_stop.request_stop();
+            if (m_stream) {
+                // Cancel a parked read/write on a cancellable transport; an
+                // erased user stream ignores cancel() and relies on its own
+                // completion.
+                m_stream->cancel();
+            }
             // Wake a request parked on this connection so its frame unwinds.
             fail_job(make_error_code(std::errc::connection_reset));
         }
@@ -737,8 +757,9 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
             }
             job->response_started.set();
             bool reusable = false;
-            auto [response_ec, response] = co_await read_h1_response(*m_stream, job->method, m_config, job->options,
-                                                                     std::move(initial), &reusable, job->head_deadline);
+            auto [response_ec, response] =
+                co_await read_h1_response(*m_stream, job->method, m_config, job->options, std::move(initial), &reusable,
+                                          job->head_deadline, job->observation);
             job->response = std::move(response);
             m_awaiting_response = false;
             m_last_used = std::chrono::steady_clock::now();

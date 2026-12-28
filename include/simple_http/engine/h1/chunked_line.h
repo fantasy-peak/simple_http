@@ -13,6 +13,16 @@
 
 namespace simple_http::detail {
 
+// A line that has not yet seen its CRLF may keep one trailing '\r' as the
+// first half of the terminator; it is not line content for the size bound.
+inline bool chunk_line_over_limit(std::string_view pending, std::size_t max_line_bytes) noexcept {
+    if (pending.empty()) {
+        return false;
+    }
+    const std::size_t content = pending.back() == '\r' ? pending.size() - 1 : pending.size();
+    return content > max_line_bytes;
+}
+
 inline bool parse_chunk_size_line(std::string_view line, std::uint64_t &size) noexcept {
     // Chunk lines are strictly CRLF-terminated, and no control byte may appear
     // inside them (including a bare CR/LF that survived the line split).

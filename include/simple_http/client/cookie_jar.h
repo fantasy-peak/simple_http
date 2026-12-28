@@ -84,11 +84,14 @@ class CookieJar {
     // Records every Set-Cookie in `headers`, scoped by `url`. Expired cookies
     // (Max-Age in the past / a past Expires) are dropped from the jar.
     void store(std::string_view url, const Headers &headers) {
-        std::lock_guard<std::mutex> lock(m_mutex);
         const detail::CookieUrl parsed = detail::cookie_url(url);
         if (parsed.host.empty()) {
             return; // no host to scope a cookie to
         }
+        // Parse and validate user-supplied public-suffix predicates outside the
+        // lock: the callback is allowed to re-enter the jar or throw.
+        std::vector<Cookie> candidates;
+        const bool secure_channel = parsed.secure || loopback_domain(parsed.host);
         for (const auto &[name, value] : headers) {
             if (name != field::set_cookie) {
                 continue;
@@ -114,17 +117,19 @@ class CookieJar {
                 (!domain_matches(cookie->domain, parsed.host) || !domain_is_acceptable(cookie->domain))) {
                 continue;
             }
+            candidates.push_back(std::move(*cookie));
+        }
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const Cookie &incoming : candidates) {
             // Same (name, domain, path) replaces the previous cookie. An
             // expired cookie is the deletion form: remove the old one and do
             // not store the tombstone.
-            const Cookie &incoming = *cookie;
             const auto same_key = [&](const Cookie &existing) {
                 return existing.name == incoming.name && iequals_ci(existing.domain, incoming.domain) &&
                        existing.path == incoming.path;
             };
             // RFC 6265bis §5.7: a cookie received over a non-secure channel
             // must not overwrite or delete an existing Secure cookie.
-            const bool secure_channel = parsed.secure || loopback_domain(parsed.host);
             if (!secure_channel && std::any_of(m_cookies.begin(), m_cookies.end(), [&](const Cookie &existing) {
                     return existing.secure && same_key(existing);
                 })) {
@@ -151,8 +156,9 @@ class CookieJar {
             }
             m_cookies.erase(std::remove_if(m_cookies.begin(), m_cookies.end(), same_key), m_cookies.end());
             if (store_ok) {
-                cookie->creation = creation;
-                m_cookies.push_back(std::move(*cookie));
+                Cookie stored = incoming;
+                stored.creation = creation;
+                m_cookies.push_back(std::move(stored));
             }
         }
         drop_expired_locked();
@@ -291,7 +297,14 @@ class CookieJar {
             return false;
         if (looks_like_ip(domain))
             return false;
-        return !m_public_suffix || !m_public_suffix(domain);
+        if (!m_public_suffix) {
+            return true;
+        }
+        try {
+            return !m_public_suffix(domain);
+        } catch (...) {
+            return false;
+        }
     }
 
     // Go's ParseSetCookie drops a Domain attribute whose name does not parse

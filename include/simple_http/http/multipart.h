@@ -340,12 +340,19 @@ inline std::optional<std::vector<MultipartPart>> parse_multipart(std::string_vie
         }
         pos += 2;
 
-        const std::size_t head_end = body.find("\r\n\r\n", pos);
-        if (head_end == std::string_view::npos) {
-            return std::nullopt;
+        std::string_view head;
+        if (body.substr(pos, 2) == "\r\n") {
+            // RFC 2046 allows a part with no header fields: the boundary line's
+            // CRLF is followed immediately by the blank line's CRLF.
+            pos += 2;
+        } else {
+            const std::size_t head_end = body.find("\r\n\r\n", pos);
+            if (head_end == std::string_view::npos) {
+                return std::nullopt;
+            }
+            head = body.substr(pos, head_end - pos);
+            pos = head_end + 4;
         }
-        const std::string_view head = body.substr(pos, head_end - pos);
-        pos = head_end + 4;
 
         // The break prefix is shared with the closing delimiter. RFC 2046
         // §5.1.1: only a delimiter followed by CRLF or "--" is framing.

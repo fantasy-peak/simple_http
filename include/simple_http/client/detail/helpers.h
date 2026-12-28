@@ -109,16 +109,19 @@ inline Error decode_response_body(ClientResponse &response, Method method, std::
         out += tail.data;
         bounded.limit_exceeded = tail.limit_exceeded;
     }
+    // Keep the representation consistent even on a truncated/corrupt stream:
+    // the body is the decoded prefix and the wire encoding fields no longer
+    // describe it.
+    response.body = std::move(out);
+    response.uncompressed = true;
+    response.headers.erase(field::content_encoding);
+    response.headers.erase(field::content_length);
     if (bounded.limit_exceeded) {
         return make_error_code(std::errc::message_size);
     }
     if (decoder->failed()) {
         return make_error_code(std::errc::protocol_error);
     }
-    response.body = std::move(out);
-    response.uncompressed = true;
-    response.headers.erase(field::content_encoding);
-    response.headers.erase(field::content_length);
     return {};
 }
 

@@ -5,15 +5,15 @@
 -- stop-token propagation). Sources are cached by xmake under ~/.xmake and are
 -- therefore persistent across reboots.
 --
--- 2026.12.15 (4129887) is the latest capy develop snapshot, paired with
--- corosio 2026.12.16 (8f27735).
+-- 2026.12.21 (3add27b) is the latest capy develop snapshot, paired with
+-- corosio 2026.12.22 (cb24451).
 package("capy")
     set_homepage("https://github.com/cppalliance/capy")
     set_description("Coroutine I/O foundation (Boost.Capy)")
     set_license("BSL-1.0")
 
     add_urls("https://github.com/cppalliance/capy.git")
-    add_versions("2026.12.15", "41298876bbe8f520ede7f9f7170ff239a92d8b72")
+    add_versions("2026.12.21", "3add27b11667097506c2fcdccf983136282a8bc2")
 
     add_deps("cmake")
 

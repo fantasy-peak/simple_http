@@ -72,6 +72,8 @@ inline int normalize_json_result_status(int value, int fallback) noexcept {
 // type-mismatched body is invalid_argument, leaving the caller to answer 400.
 // `max_bytes == 0` means "no extra limit" (the engine's framing limits apply).
 template <typename T> capy::task<Result<T>> async_read_json_body(Request &request, std::size_t max_bytes = 0) {
+    static_assert(!detail::has_non_owning_view_fields<T>(),
+                  "async_read_json_body<T>: non-owning view fields (string_view/span) would dangle; use std::string");
     auto [ec, raw] = co_await request.body().read_all(max_bytes);
     if (ec) {
         co_return Result<T>{ec, T{}};

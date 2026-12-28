@@ -674,6 +674,8 @@ struct StrictBodyOpts : glz::opts {
 // Reads and validates the body against the declared Req type. Returns nullopt
 // and fills `err` on failure; the handler chooses the error response shape.
 template <typename TReq> capy::task<std::optional<TReq>> async_read_body(Request &req, BodyReadError &err) {
+    static_assert(!simple_http::detail::has_non_owning_view_fields<TReq>(),
+                  "async_read_body<T>: non-owning view fields (string_view/span) would dangle; use std::string");
     auto [ec, raw] = co_await req.body().read_all();
     if (ec) {
         err = {ec == std::errc::message_size ? 413 : 400, "request body unreadable"};

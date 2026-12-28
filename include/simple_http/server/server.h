@@ -13,6 +13,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <semaphore>
 #include <stdexcept>
@@ -54,6 +55,8 @@
 #include "simple_http/quic/endpoint.h"
 #include "simple_http/quic/tls.h"
 #endif
+
+#include "simple_http/detail/context_hooks.h"
 
 namespace simple_http {
 
@@ -150,7 +153,7 @@ struct ListenerRuntime {
 // hand the already-read bytes to HTTP/1.1.
 template <ByteStream Stream, class Config>
 capy::task<> plain_session(Stream stream, Router &router, const Config &config, std::string peer,
-                           corosio::io_context &context) {
+                           corosio::io_context &context, const std::atomic<bool> *draining = nullptr) {
     Result<std::string> head;
     const auto sniff_start = std::chrono::steady_clock::now();
     // The preface sniff is the first request's header phase, not a keep-alive
@@ -169,7 +172,8 @@ capy::task<> plain_session(Stream stream, Router &router, const Config &config, 
                              false, std::nullopt, config.observer);
     } else {
         co_await h1::session(std::move(stream), router, config.h1_limits, std::move(peer), std::move(initial), false,
-                             h1::H2cUpgradeConfig{config.h2_limits, &context}, &context, sniff_start, config.observer);
+                             h1::H2cUpgradeConfig{config.h2_limits, &context}, &context, sniff_start, config.observer,
+                             draining);
     }
 }
 
@@ -183,7 +187,8 @@ inline std::chrono::milliseconds effective_handshake_timeout(const TlsConfig &tl
 
 template <ByteStream Stream, class Config>
 inline capy::task<> tls_session(Stream socket, const corosio::tls_context &context, Router &router,
-                                const Config &config, std::string peer, corosio::io_context &io_context) {
+                                const Config &config, std::string peer, corosio::io_context &io_context,
+                                const std::atomic<bool> *draining = nullptr) {
     corosio::openssl_stream tls(std::move(socket), context);
     const auto handshake_timeout = effective_handshake_timeout(*config.tls, config.h1_limits);
     Error ec{};
@@ -203,42 +208,44 @@ inline capy::task<> tls_session(Stream socket, const corosio::tls_context &conte
                              std::nullopt, config.observer);
     } else if (alpn.empty() || alpn == "http/1.1") {
         co_await h1::session(std::move(tls), router, config.h1_limits, std::move(peer), {}, true, std::nullopt,
-                             &io_context, std::nullopt, config.observer);
+                             &io_context, std::nullopt, config.observer, draining);
     }
 }
 
 template <ByteStream Stream, class Config>
 capy::task<> dispatch_plain_session(Stream peer, Router &router, const Config &config, std::string peer_text,
-                                    corosio::io_context &context) {
+                                    corosio::io_context &context, const std::atomic<bool> *draining = nullptr) {
     switch (config.plaintext) {
     case PlaintextProtocols::Http2:
         co_await h2::session(std::move(peer), router, config.h2_limits, std::move(peer_text), context, {}, false,
                              std::nullopt, config.observer);
         break;
     case PlaintextProtocols::Both:
-        co_await plain_session(std::move(peer), router, config, std::move(peer_text), context);
+        co_await plain_session(std::move(peer), router, config, std::move(peer_text), context, draining);
         break;
     case PlaintextProtocols::Http1WithH2cUpgrade:
         co_await h1::session(std::move(peer), router, config.h1_limits, std::move(peer_text), {}, false,
-                             h1::H2cUpgradeConfig{config.h2_limits, &context}, &context, std::nullopt, config.observer);
+                             h1::H2cUpgradeConfig{config.h2_limits, &context}, &context, std::nullopt, config.observer,
+                             draining);
         break;
     case PlaintextProtocols::Http1:
     default:
         co_await h1::session(std::move(peer), router, config.h1_limits, std::move(peer_text), {}, false, std::nullopt,
-                             &context, std::nullopt, config.observer);
+                             &context, std::nullopt, config.observer, draining);
         break;
     }
 }
 
 // Route an accepted connection to the listener's configured protocol stack.
 inline capy::task<> dispatch_session(corosio::tcp_socket peer, Router &router, const ListenerRuntime &listener,
-                                     std::string peer_text, corosio::io_context &context) {
+                                     std::string peer_text, corosio::io_context &context,
+                                     const std::atomic<bool> *draining = nullptr) {
     const auto &config = listener.config;
     if (listener.tls != nullptr) {
-        co_await tls_session(std::move(peer), *listener.tls, router, config, std::move(peer_text), context);
+        co_await tls_session(std::move(peer), *listener.tls, router, config, std::move(peer_text), context, draining);
         co_return;
     }
-    co_await dispatch_plain_session(std::move(peer), router, config, std::move(peer_text), context);
+    co_await dispatch_plain_session(std::move(peer), router, config, std::move(peer_text), context, draining);
 }
 
 inline capy::task<> counted_session(capy::task<> session, ServerRuntime &runtime,
@@ -306,9 +313,9 @@ inline capy::task<> accept_loop(corosio::io_context &context, corosio::tcp_accep
         }
         auto peer_text = h1::detail::peer_string(peer);
         runtime.active_connections.fetch_add(1, std::memory_order_relaxed);
-        capy::run_async(executor, token)(
-            counted_session(dispatch_session(std::move(peer), router, listener, std::move(peer_text), context), runtime,
-                            *listener.active));
+        capy::run_async(executor, token)(counted_session(
+            dispatch_session(std::move(peer), router, listener, std::move(peer_text), context, &runtime.draining),
+            runtime, *listener.active));
     }
 }
 
@@ -379,6 +386,7 @@ class Server {
     Server &listen_unix(std::string path, UnixListenerConfig config);
 
     [[nodiscard]] Error start() {
+        const std::lock_guard<std::mutex> lifecycle_lock(m_lifecycle_mutex);
         if (m_started) {
             return make_error_code(std::errc::invalid_argument);
         }
@@ -430,19 +438,24 @@ class Server {
                     capy::run_async(worker->context.get_executor(), worker->stop.get_token())(accept_loop(
                         worker->context, *acceptor, listener, m_router, m_runtime, worker->stop.get_token()));
                 }
+                // Publish the worker before starting extensions: an extension
+                // acceptor binds this io_context, and cleanup_extensions() must
+                // run while that context is still alive if a later extension
+                // throws or fails.
+                m_workers.push_back(std::move(worker));
+                auto &current = *m_workers.back();
                 for (auto &extension : m_listener_extensions) {
-                    if (auto ec = extension->start_worker(*this, index, worker->context)) {
+                    if (auto ec = extension->start_worker(*this, index, current.context)) {
                         cleanup_workers();
                         return ec;
                     }
                 }
                 // Workers without a TCP acceptor still need a live context so
                 // extension-transferred connections can run there.
-                if (!m_listener_extensions.empty() && worker->acceptors.empty()) {
-                    capy::run_async(worker->context.get_executor(),
-                                    worker->stop.get_token())(worker_keep_alive(worker->keep_alive));
+                if (!m_listener_extensions.empty() && current.acceptors.empty()) {
+                    capy::run_async(current.context.get_executor(),
+                                    current.stop.get_token())(worker_keep_alive(current.keep_alive));
                 }
-                m_workers.push_back(std::move(worker));
             }
 
             for (auto &extension : m_listener_extensions) {
@@ -458,18 +471,27 @@ class Server {
             m_router.freeze_state();
             m_router.freeze();
             for (auto &worker : m_workers) {
-                worker->thread = std::thread([context = &worker->context] { context->run(); });
+                worker->thread = std::thread([this, context = &worker->context] {
+                    t_current_worker_server = this;
+                    context->run();
+                    t_current_worker_server = nullptr;
+                });
             }
-            m_started = true;
+            // Publish only after all worker threads exist; lifecycle control
+            // calls are serialized by m_lifecycle_mutex.
+            m_started.store(true, std::memory_order_release);
         } catch (const std::system_error &error) {
+            m_started.store(false, std::memory_order_release);
             cleanup_workers();
             m_router.thaw();
             return error.code();
         } catch (const std::exception &) {
+            m_started.store(false, std::memory_order_release);
             cleanup_workers();
             m_router.thaw();
             return make_error_code(std::errc::io_error);
         } catch (...) {
+            m_started.store(false, std::memory_order_release);
             cleanup_workers();
             m_router.thaw();
             return make_error_code(std::errc::io_error);
@@ -484,15 +506,19 @@ class Server {
     // without stopping the worker contexts: the current handler still needs
     // to finish and other workers may have in-flight requests.
     Error shutdown(std::chrono::milliseconds grace) noexcept {
-        if (!m_started) {
-            return Error{};
-        }
         if (on_worker_thread()) {
             SIMPLE_HTTP_ERROR_LOG("Server::shutdown() from a worker thread; call from a non-worker thread");
             return make_error_code(std::errc::operation_not_permitted);
         }
-        m_started = false;
-        m_runtime.draining.store(true, std::memory_order_relaxed);
+        const std::lock_guard<std::mutex> lifecycle_lock(m_lifecycle_mutex);
+        if (!m_started.load(std::memory_order_acquire)) {
+            return Error{};
+        }
+        if (!m_started.exchange(false, std::memory_order_acq_rel)) {
+            return Error{};
+        }
+        m_runtime.draining.store(true, std::memory_order_release);
+        stop_accepting();
         const auto start = std::chrono::steady_clock::now();
         const auto deadline =
             detail::deadline_from(start, std::max(grace, std::chrono::milliseconds{0})).value_or(start);
@@ -511,6 +537,9 @@ class Server {
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
         shutdown_quic();
 #endif
+        for (auto &worker : m_workers) {
+            detail::run_context_shutdown_hooks(&worker->context);
+        }
         stop_workers();
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
         cleanup_quic();
@@ -532,15 +561,19 @@ class Server {
     // immediately without waiting for handlers. Like shutdown(), calls from a
     // handler worker return without stopping the contexts.
     void close() noexcept {
-        if (!m_started) {
-            return;
-        }
         if (on_worker_thread()) {
             SIMPLE_HTTP_ERROR_LOG("Server::close() from a worker thread; call from a non-worker thread");
             return;
         }
-        m_started = false;
-        m_runtime.draining.store(true, std::memory_order_relaxed);
+        const std::lock_guard<std::mutex> lifecycle_lock(m_lifecycle_mutex);
+        if (!m_started.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (!m_started.exchange(false, std::memory_order_acq_rel)) {
+            return;
+        }
+        m_runtime.draining.store(true, std::memory_order_release);
+        stop_accepting();
         // Stop the worker tokens first so QUIC connection-close callbacks map
         // active handlers to ServerShutdown, then wind connections down while
         // the worker contexts are still running; stopping the contexts first
@@ -549,6 +582,9 @@ class Server {
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
         shutdown_quic();
 #endif
+        for (auto &worker : m_workers) {
+            detail::run_context_shutdown_hooks(&worker->context);
+        }
         stop_workers();
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
         cleanup_quic();
@@ -754,15 +790,7 @@ class Server {
   private:
     friend class detail::UnixListenerExtension;
 
-    [[nodiscard]] bool on_worker_thread() const noexcept {
-        const auto self = std::this_thread::get_id();
-        for (const auto &worker : m_workers) {
-            if (worker->thread.get_id() == self) {
-                return true;
-            }
-        }
-        return false;
-    }
+    [[nodiscard]] bool on_worker_thread() const noexcept { return t_current_worker_server == this; }
 
     // Hint only: one thread runs each context. 2 keeps the scheduler's
     // cross-thread dispatch path enabled so stop() can cancel idle sessions
@@ -847,6 +875,34 @@ class Server {
     static capy::task<> request_worker_stop_task(std::stop_source *source) {
         source->request_stop();
         co_return;
+    }
+
+    static capy::task<> close_worker_acceptors_task(Worker *worker) {
+        for (auto &acceptor : worker->acceptors) {
+            if (acceptor.has_value()) {
+                acceptor->close();
+            }
+        }
+        co_return;
+    }
+
+    // Close TCP acceptors on their owning executors as soon as shutdown starts,
+    // so the kernel no longer accepts new connections during the grace period.
+    void stop_accepting() noexcept {
+        for (auto &worker : m_workers) {
+            if (!worker || worker->context.stopped() || !worker->thread.joinable()) {
+                continue;
+            }
+            if (worker->context.get_executor().running_in_this_thread()) {
+                for (auto &acceptor : worker->acceptors) {
+                    if (acceptor.has_value()) {
+                        acceptor->close();
+                    }
+                }
+                continue;
+            }
+            capy::run_async(worker->context.get_executor())(close_worker_acceptors_task(worker.get()));
+        }
     }
 
     // Ask every worker to request its own stop token from its executor so
@@ -1031,6 +1087,7 @@ class Server {
                                                                              [](std::atomic<std::size_t> *) {});
             endpoint_config.active = m_quic.active;
             endpoint_config.global_active = m_quic.global_active;
+            endpoint_config.draining = &m_runtime.draining;
             endpoint_config.max_connections = m_config.quic.endpoint.max_connections;
             endpoint_config.global_max_connections = m_config.max_connections;
             m_quic.cids = std::make_shared<quic::SharedCidRegistry<quic::QuicConnection>>();
@@ -1119,7 +1176,9 @@ class Server {
     QuicState m_quic;
 #endif
     std::vector<std::unique_ptr<Worker>> m_workers;
-    bool m_started = false;
+    mutable std::mutex m_lifecycle_mutex;
+    std::atomic<bool> m_started{false};
+    inline static thread_local const Server *t_current_worker_server = nullptr;
 };
 
 } // namespace simple_http

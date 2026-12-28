@@ -379,8 +379,9 @@ TEST_CASE("client: the one-shot h2 client disables server push", "[review][clien
     const auto url = detail::parse_url("http://example.com/");
     REQUIRE(url.has_value());
     ScriptedStream stream;
-    stream.in = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Headers),
-                         h2::H2_FLAG_END_HEADERS | h2::H2_FLAG_END_STREAM, 1, h2_status_block(200));
+    stream.in = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+    stream.in += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Headers),
+                          h2::H2_FLAG_END_HEADERS | h2::H2_FLAG_END_STREAM, 1, h2_status_block(200));
     ClientConfig config;
     auto [ec, response] = run_result(detail::h2_exchange(stream, Method::Get, *url, Headers{}, std::string{}, config));
     CHECK(ec == Error{});
@@ -412,8 +413,9 @@ TEST_CASE("client: the one-shot h2 client stops uploading after an early respons
     const auto url = detail::parse_url("http://example.com/");
     REQUIRE(url.has_value());
     ScriptedStream stream;
-    stream.in = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Headers),
-                         h2::H2_FLAG_END_HEADERS | h2::H2_FLAG_END_STREAM, 1, h2_status_block(413));
+    stream.in = h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {});
+    stream.in += h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Headers),
+                          h2::H2_FLAG_END_HEADERS | h2::H2_FLAG_END_STREAM, 1, h2_status_block(413));
     ClientConfig config;
     const std::string body(100000, 'x');
     auto [ec, response] = run_result(detail::h2_exchange(stream, Method::Post, *url, Headers{}, body, config));

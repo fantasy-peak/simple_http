@@ -14,6 +14,7 @@
 // format quic-go uses, needs no second parser for the values, and keeps the
 // snapshot independent of nghttp3's internal struct layout.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -42,7 +43,9 @@ struct Settings {
 
 inline Settings make_settings(const H3Limits &limits) {
     Settings settings;
-    settings.max_field_section_size = limits.max_header_bytes == 0 ? kMaxFieldSectionSize : limits.max_header_bytes;
+    settings.max_field_section_size = limits.max_header_bytes == 0
+                                          ? kMaxFieldSectionSize
+                                          : std::min<std::uint64_t>(limits.max_header_bytes, kMaxFieldSectionSize);
     settings.qpack_max_dtable_capacity = kQpackMaxTableCapacity;
     settings.qpack_blocked_streams = kQpackBlockedStreams;
     return settings;

@@ -100,6 +100,10 @@ class EtagSink final : public ResponseSink {
             co_return co_await ResponseSink::send_head_and_body(status_code, std::move(headers), content_length,
                                                                 bodyless, trailers, std::move(body));
         }
+        if (body.size() != *content_length) {
+            m_inner.close_after();
+            co_return make_error_code(std::errc::message_size);
+        }
         std::string value = "\"" + std::to_string(body.size()) + "-" + std::to_string(crc32_ieee(body)) + "\"";
         if (m_config.weak) {
             value.insert(0, "W/");
@@ -165,8 +169,13 @@ class EtagSink final : public ResponseSink {
             co_return co_await m_inner.finish_body({}, {});
         }
 
+        if (m_length.has_value() && m_body.size() != *m_length) {
+            m_body.clear();
+            m_inner.close_after();
+            co_return make_error_code(std::errc::message_size);
+        }
         m_headers.add_lower(std::string{field::etag}, value);
-        if (auto ec = co_await m_inner.send_head(m_status, std::move(m_headers), m_body.size(), false, m_trailers)) {
+        if (auto ec = co_await m_inner.send_head(m_status, std::move(m_headers), m_length, false, m_trailers)) {
             co_return ec;
         }
         if (!m_body.empty()) {

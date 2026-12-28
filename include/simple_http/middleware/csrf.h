@@ -115,6 +115,20 @@ namespace detail {
     }
     const auto parsed = parse_url(*referer);
     if (!parsed) {
+        // A network-path reference ("//host/path") carries an authority even
+        // without a scheme; it must still match the request host.
+        if (referer->starts_with("//")) {
+            const std::string_view rest = referer->substr(2);
+            const std::size_t end = rest.find_first_of("/?#");
+            const std::string_view authority = rest.substr(0, end);
+            if (authority.empty() || (authority.find('@') != std::string_view::npos)) {
+                return std::string_view{"referer invalid"};
+            }
+            if (!iequals_ci(authority, request_host) && !is_trusted_origin(authority, trusted)) {
+                return std::string_view{"referer invalid"};
+            }
+            return std::nullopt;
+        }
         // A relative reference has no host to compare (Go's url.Parse leaves
         // Scheme/Host empty); only a malformed absolute URL is invalid.
         if (referer->find("://") == std::string_view::npos) {

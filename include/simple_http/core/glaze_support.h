@@ -20,6 +20,12 @@
 #endif
 
 #if SIMPLE_HTTP_HAS_GLAZE
+#include <cstddef>
+#include <span>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+
 #include <glaze/glaze.hpp>
 
 namespace simple_http::detail {
@@ -33,6 +39,25 @@ struct StrictJsonOpts : glz::opts {
     // guaranteed NUL-terminated; never let glaze read past the view.
     constexpr StrictJsonOpts() : glz::opts{.null_terminated = false} {}
 };
+
+template <class T> struct is_non_owning_view : std::false_type {};
+template <> struct is_non_owning_view<std::string_view> : std::true_type {};
+template <class T, std::size_t N> struct is_non_owning_view<std::span<T, N>> : std::true_type {};
+template <> struct is_non_owning_view<glz::raw_json_view> : std::true_type {};
+template <> struct is_non_owning_view<glz::text_view> : std::true_type {};
+
+// True when a reflected type has a field that borrows from the parse buffer.
+// Returning such a value from a helper whose buffer is local would leave a
+// dangling view, so the JSON/parameter helpers reject it at compile time.
+template <class T> constexpr bool has_non_owning_view_fields() {
+    if constexpr (!requires { glz::reflect<T>::size; }) {
+        return false;
+    } else {
+        return []<std::size_t... I>(std::index_sequence<I...>) {
+            return (is_non_owning_view<std::remove_cvref_t<typename glz::reflect<T>::template type<I>>>::value || ...);
+        }(std::make_index_sequence<glz::reflect<T>::size>{});
+    }
+}
 
 } // namespace simple_http::detail
 #endif

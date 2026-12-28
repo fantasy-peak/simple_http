@@ -127,6 +127,8 @@ namespace params_detail {
 // fields, the getter supplies the values. Any missing or unparsable field marks
 // the parse incomplete (nullopt upstream).
 template <typename T, typename Getter> bool params_from(T &out, const Getter &get) {
+    static_assert(!simple_http::detail::has_non_owning_view_fields<T>(),
+                  "params<T>: non-owning view fields (string_view/span) would dangle; use std::string");
     bool complete = true;
     std::size_t i = 0;
     glz::for_each_field(out, [&](auto &field) {

@@ -213,9 +213,11 @@ class ClientStream {
     // StreamOptions it negotiated.
     ClientStream(std::shared_ptr<detail::StreamingTransport> transport, Method method, bool auto_decompress = false,
                  std::size_t max_body_bytes = 0, std::size_t max_header_bytes = 64 * 1024,
-                 std::shared_ptr<detail::ClientObservation> observation = nullptr)
+                 std::shared_ptr<detail::ClientObservation> observation = nullptr,
+                 std::chrono::milliseconds body_idle_timeout = {})
         : m_transport(std::move(transport)), m_observation(std::move(observation)), m_method(method),
-          m_auto_decompress(auto_decompress), m_max_body_bytes(max_body_bytes), m_max_header_bytes(max_header_bytes) {}
+          m_auto_decompress(auto_decompress), m_max_body_bytes(max_body_bytes), m_max_header_bytes(max_header_bytes),
+          m_body_idle_timeout(body_idle_timeout) {}
 
     ~ClientStream() {
         m_cancel_binding.clear();
@@ -236,6 +238,10 @@ class ClientStream {
 
     // Informational (1xx) heads are forwarded here while waiting for the
     // final response head. The handler runs on the stream's executor.
+    // Keeps a shared lifetime guard (for example a connection-budget permit)
+    // until after the underlying stream has been closed on destruction.
+    void hold_resource(std::shared_ptr<void> resource) noexcept { m_resource_guard = std::move(resource); }
+
     void set_informational_handler(std::function<capy::task<Error>(int, Headers)> handler) {
         if (m_transport) {
             m_transport->set_informational_handler(std::move(handler));
@@ -284,7 +290,7 @@ class ClientStream {
         if (m_request_error) {
             co_return m_request_error;
         }
-        if (m_request_finished) {
+        if (m_request_refused || m_request_finished) {
             co_return make_error_code(std::errc::operation_not_permitted);
         }
         if (data.empty()) {
@@ -356,6 +362,9 @@ class ClientStream {
         if (m_request_error) {
             co_return m_request_error;
         }
+        if (m_request_refused) {
+            co_return make_error_code(std::errc::operation_not_permitted);
+        }
         if (m_request_finished) {
             co_return Error{};
         }
@@ -425,6 +434,9 @@ class ClientStream {
         }
         if (m_request_error) {
             co_return m_request_error;
+        }
+        if (m_request_refused) {
+            co_return make_error_code(std::errc::operation_not_permitted);
         }
         if (m_request_finished) {
             co_return Error{};
@@ -571,6 +583,16 @@ class ClientStream {
         m_body.configure(mode, length, std::move(m_raw));
         m_raw.clear();
         m_head_read = true;
+        const bool request_body_on_wire =
+            m_request_complete || !m_request_has_body || (!m_request_chunked && m_request_remaining == 0);
+        if (!request_body_on_wire) {
+            // A final response arrived before the request body was finished
+            // (early rejection, or the peer answered instead of 100). The
+            // request body can no longer be written and the connection is
+            // not reusable even if the caller later finishes the stream.
+            m_request_finished = true;
+            m_request_refused = true;
+        }
         return configure_decoder(no_body);
     }
 
@@ -730,6 +752,9 @@ class ClientStream {
             if (m_cancelled) {
                 ec = make_error_code(std::errc::operation_canceled);
             }
+            m_failed = true;
+            m_done = true;
+            m_terminal_error = ec;
             finish_observation(ec);
             co_return Result<ReadResult>{ec, {}};
         }
@@ -879,7 +904,8 @@ class ClientStream {
         // A final response read while waiting for 100-continue sets
         // m_request_finished to stop body writes, but the chunked request was
         // never terminated on the wire, so the connection is not reusable.
-        return !m_failed && m_request_complete && m_done && m_self_delimited && m_response_keep_alive;
+        return !m_failed && !m_request_refused && m_request_complete && m_done && m_self_delimited &&
+               m_response_keep_alive;
     }
 
     void maybe_release_lease() noexcept {
@@ -978,6 +1004,7 @@ class ClientStream {
         co_return co_await m_body.read(*this, max_stream_chunk_line_bytes, max_stream_trailer_bytes, &m_trailers);
     }
 
+    std::shared_ptr<void> m_resource_guard;
     std::optional<ClientByteStream> m_stream;
     std::shared_ptr<detail::StreamingTransport> m_transport;
     std::shared_ptr<detail::H1StreamLease> m_lease;
@@ -990,6 +1017,7 @@ class ClientStream {
     std::size_t m_request_remaining = 0;
     bool m_request_finished = false;
     bool m_request_complete = false;
+    bool m_request_refused = false;
     Error m_request_error{};
     bool m_head_read = false;
     bool m_done = false;

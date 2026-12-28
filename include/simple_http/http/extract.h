@@ -158,6 +158,8 @@ template <typename T> struct Extractor<Json<T>> {
     using value_type = T;
 
     static capy::task<ExtractionResult<T>> run(Request &req) {
+        static_assert(!detail::has_non_owning_view_fields<T>(),
+                      "Json<T>: non-owning view fields (string_view/span) would dangle; use std::string");
         auto [ec, raw] = co_await req.body().read_all();
         if (ec) {
             co_return ExtractionResult<T>{

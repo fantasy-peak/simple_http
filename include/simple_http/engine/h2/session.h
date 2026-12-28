@@ -353,6 +353,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         if (stream == nullptr) {
             co_return make_error_code(std::errc::operation_canceled);
         }
+        if (stream->local_end || stream->head_sent) {
+            co_return make_error_code(std::errc::operation_not_permitted);
+        }
         if (!informational) {
             stream->head_sent = true;
         }
@@ -1238,6 +1241,13 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         if (frame.stream_id <= m_last_stream_id) {
             const auto it = m_streams.find(frame.stream_id);
             if (it == m_streams.end()) {
+                // RFC 9113 §5.1: frames arriving on a locally reset stream are
+                // ignored after the header block is decoded (to keep HPACK in
+                // sync). Killing the whole connection here would let a peer's
+                // trailing HEADERS after our RST abort sibling streams.
+                if (reset_already_sent(frame.stream_id)) {
+                    co_return co_await begin_trailer_block(frame, block);
+                }
                 // Go's processHeaders treats a closed stream id as a
                 // connection-level protocol error.
                 co_await send_goaway(H2_PROTOCOL_ERROR);
@@ -1690,11 +1700,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                     (void)co_await reset_stream(frame.stream_id, H2_FLOW_CONTROL_ERROR);
                     co_return;
                 }
+                // Trailing DATA is discarded, but still consumes the stream's
+                // receive window; do not grant new stream credit (returning
+                // connection credit keeps sibling streams moving).
+                tomb->second -= flow;
                 return_connection_credit(frame.length);
-                if (frame.length != 0) {
-                    append_frame(frame.stream_id, H2FrameType::WindowUpdate, 0,
-                                 encode_u32(static_cast<std::uint32_t>(frame.length)));
-                }
                 if (end_stream) {
                     remove_ws_tombstone(frame.stream_id);
                 }
@@ -1932,6 +1942,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         }
         cancel_stream_deadlines(it->second);
         it->second->write_deadline = deadline;
+        if (it->second->reset || it->second->local_end) {
+            return Error{};
+        }
         if (expired(deadline)) {
             it->second->write_timed_out = true;
             reset_stream_now(id, H2_INTERNAL_ERROR, CancelReason::WriteTimeout);
@@ -2038,7 +2051,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         request.set_cancel_handler([self, id = stream->id] { self->cancel_stream(id); });
         H2Sink<Stream> sink(this->shared_from_this(), stream, stream->head_request, request.transport_stop_token(),
                             m_limits.alt_svc);
-        H2UpgradeCapability upgrade_capability(*this, stream, m_limits);
+        H2UpgradeCapability upgrade_capability(self, stream, m_limits);
         sink.set_upgrade_capability(&upgrade_capability);
         Response response(sink, stream->head_request);
         ::simple_http::detail::ServerObservationFinishGuard observation_guard{request, response};
@@ -2151,8 +2164,8 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     // become outbound DATA frames.
     class WebSocketH2Stream {
       public:
-        WebSocketH2Stream(H2Connection &connection, std::uint32_t id, std::shared_ptr<ByteQueue> queue)
-            : m_connection(connection), m_id(id), m_queue(std::move(queue)) {}
+        WebSocketH2Stream(std::weak_ptr<H2Connection> connection, std::uint32_t id, std::shared_ptr<ByteQueue> queue)
+            : m_connection(std::move(connection)), m_id(id), m_queue(std::move(queue)) {}
 
         template <class Buffers> capy::task<capy::results<std::size_t>> read_some(Buffers buffers) {
             capy::mutable_buffer dst{};
@@ -2188,6 +2201,10 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 
         template <class Buffers> capy::task<capy::results<std::size_t>> write_some(Buffers buffers) {
             std::size_t total = 0;
+            const auto connection = m_connection.lock();
+            if (!connection) {
+                co_return capy::results<std::size_t>{make_error_code(std::errc::operation_canceled), 0};
+            }
             auto it = capy::buffer_sequence_begin(buffers);
             const auto end = capy::buffer_sequence_end(buffers);
             for (; it != end; ++it) {
@@ -2196,7 +2213,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                     continue;
                 }
                 const std::string_view data(static_cast<const char *>(buffer.data()), buffer.size());
-                if (const auto ec = co_await m_connection.send_response_data(m_id, data, false)) {
+                if (const auto ec = co_await connection->send_response_data(m_id, data, false)) {
                     co_return capy::results<std::size_t>{ec, total};
                 }
                 total += buffer.size();
@@ -2204,11 +2221,21 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             co_return capy::results<std::size_t>{Error{}, total};
         }
 
-        capy::task<Error> finish() { co_return co_await m_connection.finish_ws_stream(m_id); }
-        void cancel() noexcept { m_connection.cancel_stream(m_id); }
+        capy::task<Error> finish() {
+            const auto connection = m_connection.lock();
+            if (!connection) {
+                co_return make_error_code(std::errc::not_connected);
+            }
+            co_return co_await connection->finish_ws_stream(m_id);
+        }
+        void cancel() noexcept {
+            if (const auto connection = m_connection.lock()) {
+                connection->cancel_stream(m_id);
+            }
+        }
 
       private:
-        H2Connection &m_connection;
+        std::weak_ptr<H2Connection> m_connection;
         std::uint32_t m_id;
         std::shared_ptr<ByteQueue> m_queue;
         std::string m_pending;
@@ -2253,29 +2280,45 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                                                  n};
         }
         capy::task<Error> finish() override { co_return co_await m_stream->finish(); }
+        // Cancellation/downstream abort must tear down the RFC 8441 tunnel and
+        // reset this stream so splice_websocket_tunnel does not linger until
+        // the idle timeout while the upstream stays open.
+        void close() noexcept override { m_stream->cancel(); }
 
       private:
         std::shared_ptr<WebSocketH2Stream> m_stream;
         std::chrono::milliseconds m_idle;
     };
 
+    struct H2UpgradeAccess {
+        Response *response = nullptr;
+    };
+
     class H2PreparedUpgrade final : public PreparedUpgrade {
       public:
-        H2PreparedUpgrade(H2Connection &connection, std::uint32_t id, std::shared_ptr<ByteQueue> queue,
-                          Response &response, const H2Limits &limits, std::string protocol,
+        H2PreparedUpgrade(std::weak_ptr<H2Connection> connection, std::uint32_t id, std::shared_ptr<ByteQueue> queue,
+                          std::weak_ptr<H2UpgradeAccess> access, const H2Limits &limits, std::string protocol,
                           WebSocketDeflateConfig deflate)
-            : m_connection(connection), m_id(id), m_queue(std::move(queue)), m_response(response), m_limits(limits),
-              m_protocol(std::move(protocol)), m_deflate(deflate) {}
+            : m_connection(std::move(connection)), m_id(id), m_queue(std::move(queue)), m_access(std::move(access)),
+              m_limits(limits), m_protocol(std::move(protocol)), m_deflate(deflate) {}
 
         capy::task<Result<std::unique_ptr<WebSocket>>> accept() override {
-            if (m_done) {
-                co_return Result<std::unique_ptr<WebSocket>>{make_error_code(WebSocketErrc::already_started), nullptr};
+            auto access = m_access.lock();
+            Response *response = access ? access->response : nullptr;
+            if (m_done || response == nullptr || response->started() || response->finished()) {
+                const Error ec = response == nullptr ? make_error_code(std::errc::operation_not_permitted)
+                                                     : make_error_code(WebSocketErrc::already_started);
+                co_return Result<std::unique_ptr<WebSocket>>{ec, nullptr};
+            }
+            const auto connection = m_connection.lock();
+            if (!connection) {
+                co_return Result<std::unique_ptr<WebSocket>>{make_error_code(std::errc::not_connected), nullptr};
             }
             m_done = true;
-            m_response.status(status::ok);
-            m_response.mark_upgraded();
-            const Deadline handshake_deadline = apply_handshake_deadline();
-            if (const auto ec = co_await m_connection.send_response_head(m_id, status_block(nullptr), false)) {
+            response->status(status::ok);
+            response->mark_upgraded();
+            const Deadline handshake_deadline = apply_handshake_deadline(*connection);
+            if (const auto ec = co_await connection->send_response_head(m_id, status_block(nullptr), false)) {
                 co_return Result<std::unique_ptr<WebSocket>>{ec, nullptr};
             }
             // The head is only queued; bound the wait until the writer actually
@@ -2283,14 +2326,14 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             // handshake for write_byte_timeout). Wait for this head's bytes,
             // not the whole connection queue.
             if (const auto ec =
-                    co_await m_connection.wait_out_drained(handshake_deadline, m_connection.out_queued(), m_id)) {
-                m_connection.abort_upgrade_stream(m_id);
+                    co_await connection->wait_out_drained(handshake_deadline, connection->out_queued(), m_id)) {
+                connection->abort_upgrade_stream(m_id);
                 co_return Result<std::unique_ptr<WebSocket>>{ec, nullptr};
             }
-            clear_handshake_deadline();
+            clear_handshake_deadline(*connection);
             // The frame stream owns its own read/write deadlines; the HTTP
             // request-level read deadline must not fire during the frame phase.
-            (void)m_connection.set_stream_read_deadline(m_id, std::nullopt);
+            (void)connection->set_stream_read_deadline(m_id, std::nullopt);
             auto stream = std::make_shared<WebSocketH2Stream>(m_connection, m_id, m_queue);
             WebSocketOptions options;
             options.max_message_bytes = m_limits.websocket_max_message_bytes;
@@ -2306,25 +2349,31 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 
         capy::task<Result<std::unique_ptr<TunnelStream>>> accept_tunnel(Headers response_headers,
                                                                         TunnelOptions options) override {
-            if (m_done) {
-                co_return Result<std::unique_ptr<TunnelStream>>{make_error_code(WebSocketErrc::already_started),
-                                                                nullptr};
+            auto access = m_access.lock();
+            Response *response = access ? access->response : nullptr;
+            if (m_done || response == nullptr || response->started() || response->finished()) {
+                const Error ec = response == nullptr ? make_error_code(std::errc::operation_not_permitted)
+                                                     : make_error_code(WebSocketErrc::already_started);
+                co_return Result<std::unique_ptr<TunnelStream>>{ec, nullptr};
+            }
+            const auto connection = m_connection.lock();
+            if (!connection) {
+                co_return Result<std::unique_ptr<TunnelStream>>{make_error_code(std::errc::not_connected), nullptr};
             }
             m_done = true;
-            m_response.status(status::ok);
-            m_response.mark_upgraded();
-            const Deadline handshake_deadline = apply_handshake_deadline();
-            if (const auto ec =
-                    co_await m_connection.send_response_head(m_id, status_block(&response_headers), false)) {
+            response->status(status::ok);
+            response->mark_upgraded();
+            const Deadline handshake_deadline = apply_handshake_deadline(*connection);
+            if (const auto ec = co_await connection->send_response_head(m_id, status_block(&response_headers), false)) {
                 co_return Result<std::unique_ptr<TunnelStream>>{ec, nullptr};
             }
             if (const auto ec =
-                    co_await m_connection.wait_out_drained(handshake_deadline, m_connection.out_queued(), m_id)) {
-                m_connection.abort_upgrade_stream(m_id);
+                    co_await connection->wait_out_drained(handshake_deadline, connection->out_queued(), m_id)) {
+                connection->abort_upgrade_stream(m_id);
                 co_return Result<std::unique_ptr<TunnelStream>>{ec, nullptr};
             }
-            clear_handshake_deadline();
-            (void)m_connection.set_stream_read_deadline(m_id, std::nullopt);
+            clear_handshake_deadline(*connection);
+            (void)connection->set_stream_read_deadline(m_id, std::nullopt);
             co_return Result<std::unique_ptr<TunnelStream>>{
                 Error{}, std::make_unique<H2TunnelStream>(
                              std::make_shared<WebSocketH2Stream>(m_connection, m_id, m_queue), options.idle_timeout)};
@@ -2335,16 +2384,16 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         // fresh absolute write deadline for the upgrade response only when
         // HandshakeTimeout > 0. The per-stream HTTP write deadline never
         // carries across the switch.
-        Deadline apply_handshake_deadline() {
+        Deadline apply_handshake_deadline(H2Connection &connection) {
             const auto handshake = m_limits.websocket_handshake_timeout;
             const Deadline deadline = handshake.count() > 0 ? deadline_after(handshake) : Deadline{};
-            (void)m_connection.set_stream_write_deadline(m_id, deadline);
+            (void)connection.set_stream_write_deadline(m_id, deadline);
             return deadline;
         }
 
-        void clear_handshake_deadline() {
+        void clear_handshake_deadline(H2Connection &connection) {
             // HTTP deadlines do not carry across the protocol switch.
-            (void)m_connection.set_stream_write_deadline(m_id, std::nullopt);
+            (void)connection.set_stream_write_deadline(m_id, std::nullopt);
         }
 
         std::string status_block(const Headers *extra) const {
@@ -2379,10 +2428,10 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             return block;
         }
 
-        H2Connection &m_connection;
+        std::weak_ptr<H2Connection> m_connection;
         std::uint32_t m_id;
         std::shared_ptr<ByteQueue> m_queue;
-        Response &m_response;
+        std::weak_ptr<H2UpgradeAccess> m_access;
         const H2Limits &m_limits;
         std::string m_protocol;
         WebSocketDeflateConfig m_deflate;
@@ -2391,8 +2440,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
 
     class H2UpgradeCapability final : public UpgradeCapability {
       public:
-        H2UpgradeCapability(H2Connection &connection, std::shared_ptr<H2Stream> stream, const H2Limits &limits) noexcept
-            : m_connection(connection), m_stream(std::move(stream)), m_limits(limits) {}
+        H2UpgradeCapability(std::weak_ptr<H2Connection> connection, std::shared_ptr<H2Stream> stream,
+                            const H2Limits &limits) noexcept
+            : m_connection(std::move(connection)), m_stream(std::move(stream)), m_limits(limits) {}
 
         capy::task<Result<std::unique_ptr<PreparedUpgrade>>> prepare(const Request &req, Response &res,
                                                                      const WebSocketUpgradeOptions &options) override {
@@ -2408,14 +2458,17 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             WebSocketDeflateConfig deflate = std::move(negotiation.deflate);
             std::string protocol = std::move(negotiation.protocol);
 
+            m_upgrade_access->response = &res;
             co_return Result<std::unique_ptr<PreparedUpgrade>>{
-                Error{}, std::make_unique<H2PreparedUpgrade>(m_connection, m_stream->id, m_stream->body, res, m_limits,
+                Error{}, std::make_unique<H2PreparedUpgrade>(m_connection, m_stream->id, m_stream->body,
+                                                             std::weak_ptr<H2UpgradeAccess>{m_upgrade_access}, m_limits,
                                                              std::move(protocol), deflate)};
         }
 
       private:
-        H2Connection<Stream> &m_connection;
+        std::weak_ptr<H2Connection> m_connection;
         std::shared_ptr<H2Stream> m_stream;
+        std::shared_ptr<H2UpgradeAccess> m_upgrade_access{std::make_shared<H2UpgradeAccess>()};
         const H2Limits &m_limits;
     };
 
@@ -2474,6 +2527,9 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         const std::uint32_t id = stream->id;
         cancel_stream_deadlines(stream);
         if (!m_closing && stream->websocket && stream->local_end && !stream->remote_end && !stream->reset) {
+            // The stream stays half-closed(local) for the peer; advertise any
+            // consumed-but-unflushed receive credit before dropping the entry.
+            flush_stream_credit(id);
             add_ws_tombstone(id, stream->recv_window);
         }
         m_streams.erase(id);

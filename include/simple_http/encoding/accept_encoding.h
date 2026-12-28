@@ -136,8 +136,8 @@ inline AcceptEncoding parse_accept_encoding(const std::vector<std::string_view> 
 inline double identity_q(const AcceptEncoding &ae) noexcept {
     if (ae.identity >= 0.0)
         return ae.identity;
-    if (ae.wildcard == 0.0)
-        return 0.0;
+    if (ae.wildcard >= 0.0)
+        return ae.wildcard;
     return 1.0;
 }
 

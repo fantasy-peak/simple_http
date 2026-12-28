@@ -227,9 +227,10 @@ class GzipEncoder final : public ContentEncoder {
         // windowBits 15 + 16 selects the gzip container (RFC 1952) over a raw
         // deflate stream, which is what `Content-Encoding: gzip` promises.
         m_ok = ::deflateInit2(&m_zs, level, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) == Z_OK;
+        m_initialized = m_ok;
     }
     ~GzipEncoder() override {
-        if (m_ok) {
+        if (m_initialized) {
             ::deflateEnd(&m_zs);
         }
     }
@@ -257,6 +258,7 @@ class GzipEncoder final : public ContentEncoder {
   private:
     z_stream m_zs{};
     bool m_ok{false};
+    bool m_initialized{false};
 };
 
 class BrotliEncoderImpl final : public ContentEncoder {

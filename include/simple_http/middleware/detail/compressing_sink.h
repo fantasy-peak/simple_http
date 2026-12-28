@@ -171,6 +171,10 @@ class CompressingSink final : public ResponseSink {
         }
 
         const std::size_t length = *content_length;
+        if (body.size() != length) {
+            m_inner.close_after();
+            co_return make_error_code(std::errc::message_size);
+        }
         const bool streamed = m_config.max_buffer_bytes != 0 && length > m_config.max_buffer_bytes;
         if (!eligible(status, headers) || (streamed ? (!m_config.compress_streamed && !m_require_encoding)
                                                     : (length < m_config.min_bytes && !m_require_encoding))) {
@@ -188,7 +192,8 @@ class CompressingSink final : public ResponseSink {
                     co_return co_await m_inner.send_head_and_body(status, std::move(headers), std::nullopt, true,
                                                                   trailers, std::move(packed));
                 }
-                co_return co_await m_inner.send_head_and_body(status, std::move(headers), packed.size(), true, trailers,
+                const std::size_t packed_size = packed.size();
+                co_return co_await m_inner.send_head_and_body(status, std::move(headers), packed_size, true, trailers,
                                                               std::move(packed));
             }
         }
@@ -217,9 +222,20 @@ class CompressingSink final : public ResponseSink {
             }
             co_return co_await m_inner.write_body(out);
         }
-        case Mode::Buffering:
+        case Mode::Buffering: {
+            const std::size_t limit = m_content_length.has_value() && (m_config.max_buffer_bytes == 0 ||
+                                                                       *m_content_length <= m_config.max_buffer_bytes)
+                                          ? *m_content_length
+                                          : m_config.max_buffer_bytes;
+            if ((m_content_length.has_value() &&
+                 (m_buffer.size() > *m_content_length || data.size() > *m_content_length - m_buffer.size())) ||
+                (limit != 0 && (m_buffer.size() > limit || data.size() > limit - m_buffer.size()))) {
+                m_inner.close_after();
+                co_return make_error_code(std::errc::message_size);
+            }
             m_buffer.append(data);
             co_return Error{};
+        }
         }
         co_return Error{};
     }
@@ -367,7 +383,25 @@ class CompressingSink final : public ResponseSink {
     }
 
     capy::task<Error> finish_buffered(std::string_view last, Headers trailers) {
+        {
+            const std::size_t limit = m_content_length.has_value() && (m_config.max_buffer_bytes == 0 ||
+                                                                       *m_content_length <= m_config.max_buffer_bytes)
+                                          ? *m_content_length
+                                          : m_config.max_buffer_bytes;
+            if ((m_content_length.has_value() &&
+                 (m_buffer.size() > *m_content_length || last.size() > *m_content_length - m_buffer.size())) ||
+                (limit != 0 && (m_buffer.size() > limit || last.size() > limit - m_buffer.size()))) {
+                m_buffer.clear();
+                m_inner.close_after();
+                co_return make_error_code(std::errc::message_size);
+            }
+        }
         m_buffer.append(last);
+        if (m_content_length.has_value() && m_buffer.size() != *m_content_length) {
+            m_buffer.clear();
+            m_inner.close_after();
+            co_return make_error_code(std::errc::message_size);
+        }
         if (m_buffer.size() >= m_config.min_bytes || m_require_encoding) {
             if (auto encoder = make_encoder(m_encoding, m_config)) {
                 std::string packed = encoder->write(m_buffer);

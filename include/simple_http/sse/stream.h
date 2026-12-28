@@ -313,6 +313,10 @@ class SseStream {
         });
     }
 
+    // Keeps a shared lifetime guard (e.g. connection-budget permit) until the
+    // underlying stream is closed by destruction.
+    void hold_resource(std::shared_ptr<void> resource) noexcept { m_resource_guard = std::move(resource); }
+
     // Abort the stream, waking a parked read() and releasing the connection
     // without returning it to the pool. Idempotent.
     void cancel() noexcept { cancel_with_reason(CancelReason::CallerCanceled); }
@@ -330,7 +334,11 @@ class SseStream {
 
     // nullopt means the stream ended.
     [[nodiscard]] capy::task<Result<std::optional<SseEvent>>> read() {
+        const Error cancelled_error = make_error_code(std::errc::operation_canceled);
         for (;;) {
+            if (m_done && m_error == cancelled_error) {
+                co_return Result<std::optional<SseEvent>>{m_error, std::nullopt};
+            }
             if (!m_queue.empty()) {
                 SseEvent event = std::move(m_queue.front());
                 m_queue.pop_front();
@@ -343,12 +351,18 @@ class SseStream {
             if (ec) {
                 co_return Result<std::optional<SseEvent>>{ec, std::nullopt};
             }
+            if (m_done && m_error == cancelled_error) {
+                // cancel() raced a read that was already completing; the queued
+                // chunk must not turn into events after cancellation.
+                co_return Result<std::optional<SseEvent>>{m_error, std::nullopt};
+            }
             if (!chunk.data.empty()) {
                 auto events = m_parser.feed(chunk.data);
                 if (m_parser.overflowed()) {
                     const Error overflow = make_error_code(std::errc::message_size);
                     m_error = overflow;
                     m_done = true;
+                    m_completed = false;
                     finish_observation(overflow);
                     co_return Result<std::optional<SseEvent>>{overflow, std::nullopt};
                 }
@@ -361,13 +375,22 @@ class SseStream {
                     const Error overflow = make_error_code(std::errc::message_size);
                     m_error = overflow;
                     m_done = true;
+                    m_completed = false;
+                    finish_observation(overflow);
+                    co_return Result<std::optional<SseEvent>>{overflow, std::nullopt};
+                }
+                auto events = m_parser.finish();
+                if (m_parser.overflowed()) {
+                    const Error overflow = make_error_code(std::errc::message_size);
+                    m_error = overflow;
+                    m_done = true;
+                    m_completed = false;
                     finish_observation(overflow);
                     co_return Result<std::optional<SseEvent>>{overflow, std::nullopt};
                 }
                 m_done = true;
                 m_completed = true;
                 maybe_release_lease();
-                auto events = m_parser.finish();
                 for (auto &event : events) {
                     m_queue.push_back(std::move(event));
                 }
@@ -460,7 +483,6 @@ class SseStream {
                 if (!chunk.data.empty()) {
                     note_response_bytes(chunk.data.size());
                 }
-                m_completed = true;
             }
         } else if (!chunk.data.empty()) {
             note_response_bytes(chunk.data.size());
@@ -485,6 +507,7 @@ class SseStream {
         m_observation->finish(ec, cancelled, false, eof, reason);
     }
 
+    std::shared_ptr<void> m_resource_guard;
     std::optional<ClientByteStream> m_stream;
     std::shared_ptr<detail::StreamingTransport> m_transport;
     std::shared_ptr<detail::H1StreamLease> m_lease;

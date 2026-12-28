@@ -79,7 +79,8 @@ class H1BodyReader {
         std::array<char, kIoBufferBytes> buffer{};
         auto [ec, n] = co_await source.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
         if (ec) {
-            m_io_error = ec;
+            // A clean FIN mid-frame is truncation, not a successful end.
+            m_io_error = ec == capy::cond::eof ? make_error_code(std::errc::connection_reset) : ec;
             co_return false;
         }
         if (n == 0) {
@@ -104,6 +105,9 @@ class H1BodyReader {
         std::array<char, kIoBufferBytes> buffer{};
         auto [ec, n] = co_await source.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
         if (ec) {
+            if (ec == capy::cond::eof) {
+                ec = make_error_code(std::errc::connection_reset);
+            }
             co_return Result<Chunk>{ec, {}};
         }
         if (n == 0) {
@@ -127,6 +131,9 @@ class H1BodyReader {
         std::array<char, kIoBufferBytes> buffer{};
         auto [ec, n] = co_await source.read_some(capy::mutable_buffer(buffer.data(), buffer.size()));
         if (ec) {
+            if (ec == capy::cond::eof) {
+                co_return Result<Chunk>{Error{}, Chunk{{}, true}};
+            }
             co_return Result<Chunk>{ec, {}};
         }
         if (n == 0) {
@@ -146,7 +153,7 @@ class H1BodyReader {
                         co_return Result<Chunk>{io_error(), {}};
                     }
                     line_end = m_raw.find("\r\n");
-                    if (line_end == std::string::npos && m_raw.size() > max_line_bytes) {
+                    if (line_end == std::string::npos && chunk_line_over_limit(m_raw, max_line_bytes)) {
                         co_return Result<Chunk>{make_error_code(std::errc::protocol_error), {}};
                     }
                 }
@@ -199,7 +206,7 @@ class H1BodyReader {
                         co_return Result<Chunk>{io_error(), {}};
                     }
                     line_end = m_raw.find("\r\n");
-                    if (line_end == std::string::npos && m_raw.size() > max_line_bytes) {
+                    if (line_end == std::string::npos && chunk_line_over_limit(m_raw, max_line_bytes)) {
                         co_return Result<Chunk>{make_error_code(std::errc::protocol_error), {}};
                     }
                 }

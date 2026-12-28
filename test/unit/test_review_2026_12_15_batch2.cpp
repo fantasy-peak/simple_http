@@ -400,6 +400,7 @@ TEST_CASE("batch2: h2 stream control writes honor write_byte_timeout", "[review]
                 co_return;
             }
             gate->store(false);
+            feed->append(h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Settings), 0, 0, {}));
             feed->append(h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Headers),
                                   static_cast<std::uint8_t>(h2::H2_FLAG_END_HEADERS), 1, h2_status_block(200)));
             feed->append(h2_frame(static_cast<std::uint8_t>(h2::H2FrameType::Data), 0, 1, "hello"));

@@ -654,9 +654,12 @@ capy::task<Observation> body_request(corosio::io_context &ioc, std::string url, 
         obs.error = classify(open_ec ? open_ec : std::make_error_code(std::errc::connection_reset));
         co_return obs;
     }
+    bool expect_rejected = false;
     if (!payload.empty()) {
         if (auto ec = co_await stream->write(payload)) {
-            if (!http::is_client_error(ec, http::ClientErrc::expectation_failed)) {
+            if (http::is_client_error(ec, http::ClientErrc::expectation_failed)) {
+                expect_rejected = true;
+            } else {
                 obs.error = classify(ec);
                 co_return obs;
             }
@@ -668,7 +671,8 @@ capy::task<Observation> body_request(corosio::io_context &ioc, std::string url, 
         (void)co_await stream->finish_trailers(std::move(fields));
     } else {
         auto ec = co_await stream->finish();
-        if (ec && !http::is_client_error(ec, http::ClientErrc::expectation_failed)) {
+        const bool refused_after_expect = expect_rejected && ec == std::errc::operation_not_permitted;
+        if (ec && !http::is_client_error(ec, http::ClientErrc::expectation_failed) && !refused_after_expect) {
             obs.error = classify(ec);
             co_return obs;
         }

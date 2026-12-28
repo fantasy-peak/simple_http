@@ -247,13 +247,24 @@ inline std::shared_ptr<ServerObservationState> start_server_observation(std::sha
     if (info.local_span) {
         req.set_request_state(info.local_span);
     }
-    state->active = true;
+    // Prepare the decorator before mutating req/res; install the sink last so
+    // an allocation failure cannot leave Response pointing at a freed sink.
     state->original_sink = &res.sink();
     state->sink = std::make_shared<ObservingResponseSink>(res.sink(), *state);
+    try {
+        auto keep = state;
+        req.body().set_read_callback([keep](Error ec, std::size_t n) {
+            if (keep->active && !keep->finished) {
+                keep->note_request_bytes(ec, n);
+            }
+        });
+        req.set_request_state(state);
+    } catch (...) {
+        req.body().set_read_callback({});
+        throw;
+    }
+    state->active = true;
     res.set_sink(*state->sink);
-    auto keep = state;
-    req.body().set_read_callback([keep](Error ec, std::size_t n) { keep->note_request_bytes(ec, n); });
-    req.set_request_state(state);
     return state;
 }
 
@@ -263,6 +274,7 @@ inline void finish_server_observation(Request &req, Response &res) {
         return;
     }
     state->finished = true;
+    state->active = false;
     state->result.started = res.started();
     state->result.status = res.started() ? res.status_code() : 0;
     state->result.upgraded = res.upgraded();
@@ -279,6 +291,7 @@ inline void finish_server_observation(Request &req, Response &res) {
         } catch (...) {
         }
     }
+    state->info.request_headers = nullptr;
     if (state->original_sink != nullptr && &res.sink() == state->sink.get()) {
         res.set_sink(*state->original_sink);
     }

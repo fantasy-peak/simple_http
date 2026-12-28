@@ -56,6 +56,15 @@ class Body {
     // ServerObserver is active.
     void set_read_callback(std::function<void(Error, std::size_t)> callback) { m_on_read = std::move(callback); }
 
+    // Internal: replace the provider (e.g. after request decompression) while
+    // preserving the observer callback and invalid/cancel state.
+    void replace_reader(Reader reader, std::shared_ptr<Headers> trailers = {}) {
+        m_reader = std::move(reader);
+        if (trailers) {
+            m_trailers = std::move(trailers);
+        }
+    }
+
     // After a protocol takeover (Hijack) the request body is no longer
     // readable: further reads fail with the supplied error instead of racing
     // the raw stream. Go's net/http documents the same restriction.
