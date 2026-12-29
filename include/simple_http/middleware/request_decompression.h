@@ -12,9 +12,9 @@
 #include "simple_http/encoding/compression.h"
 #include "simple_http/encoding/content_encoding.h"
 #include "simple_http/http/body.h"
+#include "simple_http/http/handler_types.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
-#include "simple_http/http/router.h"
 #include "simple_http/middleware/detail/path.h"
 
 namespace simple_http {

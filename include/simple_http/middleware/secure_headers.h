@@ -4,9 +4,9 @@
 #include <string>
 
 #include "simple_http/core/http_field.h"
+#include "simple_http/http/handler_types.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
-#include "simple_http/http/router.h"
 
 namespace simple_http {
 namespace middleware {

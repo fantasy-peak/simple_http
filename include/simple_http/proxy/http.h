@@ -34,13 +34,14 @@
 #include "simple_http/client/client.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_status.h"
+#include "simple_http/core/logging.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/url_parse.h"
 #include "simple_http/detail/context_hooks.h"
+#include "simple_http/http/handler_types.h"
 #include "simple_http/http/hijack.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
-#include "simple_http/http/router.h"
 #include "simple_http/proxy/config.h"
 #include "simple_http/proxy/websocket.h"
 
@@ -131,7 +132,7 @@ inline std::optional<std::string> proxy_upgrade_protocol(const Request &req) {
     if (req.version() != Version::Http11 && req.version() != Version::Http1) {
         return std::nullopt;
     }
-    if (!header_has_token(req.headers(), field::connection, "upgrade")) {
+    if (!header_has_token(req.headers(), field::connection, field::upgrade)) {
         return std::nullopt;
     }
     const auto value = req.header(field::upgrade);

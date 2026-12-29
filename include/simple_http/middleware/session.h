@@ -54,10 +54,11 @@
 #include "simple_http/core/base64.h"
 #include "simple_http/core/http_date.h"
 #include "simple_http/core/http_field.h"
+#include "simple_http/core/logging.h"
 #include "simple_http/core/types.h"
+#include "simple_http/http/handler_types.h" // Middleware, Next
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
-#include "simple_http/http/router.h" // Middleware, Next
 
 namespace simple_http {
 

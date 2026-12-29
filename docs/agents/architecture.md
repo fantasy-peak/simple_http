@@ -43,6 +43,12 @@ test/
   `client/config.h` 不拉引擎/编码/SSE/WebSocket；H1/H2 协议 detail 不拉 SSE/WebSocket，
   只有 `client/detail/helpers.h` 和公共门面聚合 SSE/WebSocket/编码辅助。公共头不再保留旧
   顶层路径兼容转发；新代码按领域目录 include。
+- `http/handler_types.h` 只提供 `Handler` / `Middleware` / `Next` / `RouteGuard` 别名；
+  `http/handler.h` 在其上补 handler 结果适配器；`http/header_util.h` 放共享的 header 组合辅助。
+  `http/json.h`、`http/extract.h`、`proxy/http.h` / `websocket.h` 与 `middleware/*` 通过
+  这些轻量头获取 Handler / Middleware 等词汇，不包含完整的 `http/router.h`，避免重复解析
+  Router 的 trie / regex / OpenAPI 实现。
+  `core/observer.h` 包含 `proto/headers.h`，回调中可直接访问 `Headers`。
 - 中间件在 `middleware/` 下按依赖簇独立成头。`middleware/middleware.h` 聚合全部非 glaze
   中间件；glaze 门控的 JWT 单独放在 `middleware/jwt.h`，所以 `no_glaze.h` 包含
   `middleware/middleware.h` 也不会拉入 glaze。`server/server.h` 只为 `Server::cors()` 依赖

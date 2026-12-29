@@ -31,9 +31,9 @@
 #include "simple_http/core/mime.h"
 #include "simple_http/http/body.h"
 #include "simple_http/http/error_body.h"
+#include "simple_http/http/handler.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
-#include "simple_http/http/router.h"
 
 namespace simple_http {
 

@@ -39,11 +39,11 @@
 #include "simple_http/core/glaze_support.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/http/error_body.h"
+#include "simple_http/http/handler.h" // Handler
 #include "simple_http/http/json.h"
 #include "simple_http/http/params.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
-#include "simple_http/http/router.h" // Handler
 #include "simple_http/http/validation.h"
 
 namespace simple_http {

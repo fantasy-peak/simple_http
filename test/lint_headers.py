@@ -7,6 +7,8 @@ Static checks (always run):
   * layer boundaries (core/proto/encoding/quic stay foundational, public
     model headers do not pull server/client/proxy/engine, client detail
     headers stay lightweight);
+  * lightweight handler consumers (http/json.h, http/extract.h, proxy/*,
+    middleware/*) do not pull http/router.h directly or transitively;
   * proto.h stays free of encoding/compression and WebSocket headers.
 
 With --syntax, also compile every header separately with -fsyntax-only using
@@ -139,6 +141,17 @@ def check_boundaries(graph: dict[str, list[str]]) -> list[str]:
         for dep in sorted(closure(header, graph)):
             if any(dep.startswith(prefix) for prefix in forbidden_prefixes):
                 errors.append(f"{header}: transitive dependency on {dep}")
+
+    # Lightweight handler consumers must not pull the full Router (regex,
+    # OpenAPI document model, filesystem) back in through the include graph.
+    for rel in sorted(graph):
+        is_lightweight_consumer = (
+            rel in {"http/json.h", "http/extract.h"}
+            or rel.startswith("proxy/")
+            or rel.startswith("middleware/")
+        )
+        if is_lightweight_consumer and "http/router.h" in closure(rel, graph):
+            errors.append(f"{rel}: lightweight header must not include http/router.h")
 
     # QUIC/H3 public headers must not carry OS socket headers or Linux-only
     # branches; those belong in quic/detail/udp_*.h and udp_address.h.

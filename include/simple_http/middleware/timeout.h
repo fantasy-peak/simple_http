@@ -20,9 +20,9 @@
 #include "simple_http/core/logging.h"
 #include "simple_http/detail/deadline.h"
 #include "simple_http/detail/linked_stop.h"
+#include "simple_http/http/handler_types.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
-#include "simple_http/http/router.h"
 #include "simple_http/middleware/detail/chain.h"
 
 namespace simple_http {

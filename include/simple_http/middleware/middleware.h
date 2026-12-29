@@ -19,6 +19,7 @@
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/http/conditional.h"
+#include "simple_http/http/header_util.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
 #include "simple_http/middleware/access_log.h"

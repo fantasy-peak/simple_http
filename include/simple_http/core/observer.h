@@ -18,6 +18,7 @@
 #include "simple_http/core/cancel.h"
 #include "simple_http/core/http_method.h"
 #include "simple_http/core/http_version.h"
+#include "simple_http/core/types.h"
 #include "simple_http/proto/headers.h"
 
 namespace simple_http {

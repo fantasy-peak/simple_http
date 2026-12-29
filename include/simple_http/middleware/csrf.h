@@ -39,9 +39,10 @@
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/types.h"     // constant_time_equal
 #include "simple_http/core/url_parse.h" // parse_url
+#include "simple_http/core/url_path.h"
+#include "simple_http/http/handler_types.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
-#include "simple_http/http/router.h"
 #include "simple_http/middleware/session.h" // random_token / detail::format_cookie
 
 namespace simple_http {
