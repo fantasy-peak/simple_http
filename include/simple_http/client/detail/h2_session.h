@@ -98,6 +98,8 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             m_stop.request_stop();
             m_control_ready.set();
             m_control_space.set();
+            // Wake a pending extended-CONNECT wait for peer SETTINGS too.
+            m_peer_settings.set();
             // Wake every stream waiter (slot, flow-control, head, done).
             fail_all(reason);
             maybe_release_transport();
@@ -138,7 +140,6 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         if (m_next_stream_id == 0 || m_next_stream_id > 0x7fffffffu - 2) {
             co_return Result<ClientResponse>{make_error_code(std::errc::connection_reset), {}};
         }
-        ++m_active;
         m_last_used = std::chrono::steady_clock::now();
         auto state = std::make_shared<StreamState>();
         state->id = m_next_stream_id;
@@ -148,6 +149,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         state->max_body = options.max_body_bytes != 0 ? options.max_body_bytes : m_config.max_body_bytes;
         state->observation = observation;
         m_streams[state->id] = state;
+        ++m_active;
         struct Cleanup {
             H2ClientSession *session;
             std::uint32_t id;
@@ -417,8 +419,15 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
     // Runs one session-owned loop and accounts for its exit so a closed
     // session can drop the underlying stream once every loop has stopped.
     static capy::task<void> tracked_task(std::shared_ptr<H2ClientSession> self, capy::task<void> work) {
-        co_await std::move(work);
-        self->loop_exited();
+        struct ExitGuard {
+            H2ClientSession *session;
+            ~ExitGuard() { session->loop_exited(); }
+        } guard{self.get()};
+        try {
+            co_await std::move(work);
+        } catch (...) {
+            self->close(make_error_code(std::errc::io_error));
+        }
     }
 
     void loop_exited() noexcept {
@@ -436,6 +445,14 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         }
         maybe_release_transport();
     }
+
+    struct IoInflightGuard {
+        H2ClientSession *session;
+        explicit IoInflightGuard(H2ClientSession *self) noexcept : session(self) { session->note_io_started(); }
+        IoInflightGuard(const IoInflightGuard &) = delete;
+        IoInflightGuard &operator=(const IoInflightGuard &) = delete;
+        ~IoInflightGuard() { session->note_io_finished(); }
+    };
 
     // close() only flips flags and stops the session loops; the socket is
     // released once no loop or external write can still touch it.
@@ -1306,7 +1323,8 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         for (auto &entry : m_streams) {
             finish_state(*entry.second, ec);
         }
-        m_slot_event.set(); // no stream may remain to wake a parked slot waiter
+        m_slot_event.set();    // no stream may remain to wake a parked slot waiter
+        m_peer_settings.set(); // extended CONNECT waits observe the failed session too
     }
 
     void finish_stream(std::uint32_t id) {
@@ -1378,9 +1396,11 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
     // never handed out again.
     capy::task<Error> send_control(h2::H2FrameType type, std::uint8_t flags, std::uint32_t id, std::string_view payload,
                                    Deadline absolute = {}, const StreamState *state = nullptr) {
-        note_io_started();
-        const auto ec = co_await send_control_impl(type, flags, id, payload, absolute, state);
-        note_io_finished();
+        Error ec{};
+        {
+            IoInflightGuard inflight{this};
+            ec = co_await send_control_impl(type, flags, id, payload, absolute, state);
+        }
         co_return ec;
     }
 
@@ -1447,9 +1467,11 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
     // Upload DATA under the request's idle budget, like the one-shot path.
     capy::task<Result<bool>> send_data(std::uint32_t id, bool end_stream, std::string_view payload,
                                        std::chrono::milliseconds idle_timeout, const StreamState &state) {
-        note_io_started();
-        const auto result = co_await send_data_impl(id, end_stream, payload, idle_timeout, state);
-        note_io_finished();
+        Result<bool> result{Error{}, false};
+        {
+            IoInflightGuard inflight{this};
+            result = co_await send_data_impl(id, end_stream, payload, idle_timeout, state);
+        }
         co_return result;
     }
 
@@ -1513,9 +1535,11 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
 
     capy::task<Error> send_header_block(std::uint32_t id, std::string_view block, bool end_stream,
                                         Deadline absolute = {}, const StreamState *state = nullptr) {
-        note_io_started();
-        const auto ec = co_await send_header_block_impl(id, block, end_stream, absolute, state);
-        note_io_finished();
+        Error ec{};
+        {
+            IoInflightGuard inflight{this};
+            ec = co_await send_header_block_impl(id, block, end_stream, absolute, state);
+        }
         co_return ec;
     }
 
@@ -1612,6 +1636,9 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
                     }
                 }
             }
+            if (m_closed) {
+                co_return Result<std::shared_ptr<StreamState>>{make_error_code(std::errc::connection_reset), {}};
+            }
             if (!m_peer_settings_received || !peer_enable_connect_protocol()) {
                 co_return Result<std::shared_ptr<StreamState>>{make_error_code(std::errc::operation_not_supported), {}};
             }
@@ -1702,19 +1729,38 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         m_streams[state->id] = state;
         ++m_active;
         m_last_used = std::chrono::steady_clock::now();
+        // A suspended stream-opening task can be destroyed (dropped task,
+        // abandoned chain, exception). Clean the stream slot even then.
+        struct Cleanup {
+            H2ClientSession *session;
+            std::shared_ptr<StreamState> state;
+            Error error{make_error_code(std::errc::operation_canceled)};
+            bool active = true;
+            ~Cleanup() { finish(); }
+            void finish() noexcept {
+                if (!active) {
+                    return;
+                }
+                active = false;
+                session->finish_state(*state, error);
+                session->release_stream_state(*state);
+            }
+        } cleanup{this, state};
         if (const auto ec = co_await send_header_block(state->id, block, end_stream, open_deadline, state.get())) {
-            finish_state(*state, ec);
-            release_stream_state(*state);
+            cleanup.error = ec;
+            cleanup.finish();
             co_return Result<std::shared_ptr<StreamState>>{ec, {}};
         }
         if (state->error) {
             // A reset/GOAWAY/close raced the HEADERS write.
             const auto ec = state->error;
-            release_stream_state(*state);
+            cleanup.error = ec;
+            cleanup.finish();
             co_return Result<std::shared_ptr<StreamState>>{ec, {}};
         }
         state->headers_sent = true;
         state->request_ended = end_stream;
+        cleanup.active = false;
         if (observation) {
             observation->note_wrote_headers();
             if (end_stream) {
@@ -2010,6 +2056,9 @@ class H2SessionStreamTransport final : public StreamingTransport,
                 }
                 auto [ec] = co_await m_state->window.wait();
                 if (ec) {
+                    fail_state(ec);
+                    note_request_write(ec);
+                    maybe_release();
                     co_return ec;
                 }
             }
@@ -2241,6 +2290,8 @@ class H2SessionStreamTransport final : public StreamingTransport,
                     co_return err;
                 }
                 if (ec) {
+                    fail_state(ec);
+                    maybe_release();
                     co_return ec;
                 }
             } else {
@@ -2250,6 +2301,8 @@ class H2SessionStreamTransport final : public StreamingTransport,
                 }
                 auto [ec] = co_await m_state->head_ready.wait();
                 if (ec) {
+                    fail_state(ec);
+                    maybe_release();
                     co_return ec;
                 }
             }
@@ -2291,6 +2344,8 @@ class H2SessionStreamTransport final : public StreamingTransport,
             }
             auto [ec] = co_await m_state->body_ready.wait();
             if (ec) {
+                fail_state(ec);
+                maybe_release();
                 co_return Result<ReadResult>{ec, {}};
             }
         }

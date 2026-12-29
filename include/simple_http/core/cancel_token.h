@@ -93,8 +93,11 @@ class CancelToken {
 
     // Idempotent; first cause wins. Must be called on the owning executor.
     void cancel(CancelReason reason = CancelReason::CallerCanceled) const noexcept {
-        if (m_state) {
-            m_state->cancel_direct(reason);
+        // Hold a local reference: a stop callback may release the last external
+        // CancelToken while cancel_direct() is still executing.
+        auto state = m_state;
+        if (state) {
+            state->cancel_direct(reason);
         }
     }
 

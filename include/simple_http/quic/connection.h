@@ -605,6 +605,16 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
     // never cleared — it means "closed", permanently.
     capy::task<> await_closed() { (void)co_await m_closed_event.wait(); }
 
+    // Wait until the background run loop (if started) has left its frame.
+    capy::task<> await_stopped() {
+        if (m_run_loop_started) {
+            (void)co_await m_run_loop_done.wait();
+        }
+        co_return;
+    }
+
+    [[nodiscard]] bool run_loop_stopped() const noexcept { return !m_run_loop_started || m_run_loop_done.is_set(); }
+
     // Open a unidirectional stream. Returns nullopt when the peer's limit is
     // reached — which for the three HTTP/3 critical streams is fatal, not a
     // retry.
@@ -681,6 +691,23 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
     static ngtcp2_ssize cb_write_pkt(ngtcp2_conn *, ngtcp2_path *path, ngtcp2_pkt_info *pi, std::uint8_t *dest,
                                      std::size_t destlen, ngtcp2_tstamp ts, void *user_data) noexcept;
 
+    // ngtcp2 forbids calling write_connection_close (and most API) from inside
+    // any ngtcp2 callback, not only read_pkt callbacks. Every top-level ngtcp2
+    // call that may invoke one of our callbacks runs under this scope; a close
+    // requested reentrantly is built once the outer call has returned.
+    struct Ngtcp2Scope {
+        QuicConnection *self;
+        explicit Ngtcp2Scope(QuicConnection *owner) noexcept : self(owner) { ++self->m_ngtcp2_depth; }
+        Ngtcp2Scope(const Ngtcp2Scope &) = delete;
+        Ngtcp2Scope &operator=(const Ngtcp2Scope &) = delete;
+        ~Ngtcp2Scope() {
+            if (--self->m_ngtcp2_depth == 0 && self->m_close_deferred && !self->m_in_read_pkt) {
+                self->m_close_deferred = false;
+                self->finish_close();
+            }
+        }
+    };
+
     // The endpoint needs to hear about CIDs ngtcp2 hands out mid-connection, so
     // that datagrams addressed to a new CID still find this connection.
     using CidCallback = std::function<void(span<const std::uint8_t>, span<const std::uint8_t>)>;
@@ -726,6 +753,7 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
     // wake event is set or ngtcp2's deadline passes. Holds the connection
     // alive for its whole life.
     static capy::task<> run_loop(std::shared_ptr<QuicConnection> self);
+    static capy::task<> tracked_run_loop(std::shared_ptr<QuicConnection> self);
 
     void arm_timer();
 
@@ -787,6 +815,7 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
     bool m_in_read_pkt{false};
     bool m_in_0rtt_packet{false};
     bool m_close_deferred{false};
+    std::uint32_t m_ngtcp2_depth{0};
     ngtcp2_ccerr m_last_error{};
     std::string m_close_reason;
     ngtcp2_cid m_scid{};
@@ -841,6 +870,8 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
     // callback starts it exactly once. A second run would install a second
     // loop over the same ngtcp2 connection.
     bool m_running{false};
+    bool m_run_loop_started{false};
+    capy::async_event m_run_loop_done;
     bool m_init_failed{false};
     bool m_close_sent{false};
     // Whether `m_last_error` carries a reason. ngtcp2's `ngtcp2_ccerr` has no
@@ -1186,8 +1217,10 @@ inline void QuicConnection::run() {
     m_running = true;
     // The first flight (ServerHello and friends) is queued by the handshake,
     // which the crypto helper already drove when the client's Initial was read.
-    if (!flush_writes())
+    if (!flush_writes()) {
+        m_run_loop_done.set();
         return;
+    }
     // The timer is observed by setting the wake event; the run loop
     // re-derives its work from state.
     m_timer.set_expiry_handler([weak = std::weak_ptr<QuicConnection>(this->shared_from_this())] {
@@ -1196,7 +1229,27 @@ inline void QuicConnection::run() {
         }
     });
     auto self = this->shared_from_this();
-    capy::run_async(m_context.get_executor())(run_loop(std::move(self)));
+    m_run_loop_started = true;
+    capy::run_async(m_context.get_executor())(tracked_run_loop(std::move(self)));
+}
+
+inline capy::task<> QuicConnection::tracked_run_loop(std::shared_ptr<QuicConnection> self) {
+    struct Guard {
+        QuicConnection *connection;
+        void fire() noexcept {
+            if (connection != nullptr) {
+                connection->m_run_loop_done.set();
+                connection = nullptr;
+            }
+        }
+        ~Guard() { fire(); }
+    } guard{self.get()};
+    try {
+        co_await run_loop(self);
+    } catch (...) {
+    }
+    guard.fire();
+    co_return;
 }
 
 inline capy::task<> QuicConnection::run_loop(std::shared_ptr<QuicConnection> self) {
@@ -1270,8 +1323,12 @@ inline std::optional<std::int64_t> QuicConnection::open_uni_stream() {
     if (m_closed || m_conn == nullptr)
         return std::nullopt;
     std::int64_t stream_id = -1;
-    const int rv = ngtcp2_conn_open_uni_stream(m_conn, &stream_id, nullptr);
-    if (rv != 0)
+    int rv = 0;
+    {
+        Ngtcp2Scope scope{this};
+        rv = ngtcp2_conn_open_uni_stream(m_conn, &stream_id, nullptr);
+    }
+    if (rv != 0 || m_closed)
         return std::nullopt;
     return stream_id;
 }
@@ -1280,8 +1337,12 @@ inline std::optional<std::int64_t> QuicConnection::open_bidi_stream() {
     if (m_closed || m_conn == nullptr)
         return std::nullopt;
     std::int64_t stream_id = -1;
-    const int rv = ngtcp2_conn_open_bidi_stream(m_conn, &stream_id, nullptr);
-    if (rv != 0)
+    int rv = 0;
+    {
+        Ngtcp2Scope scope{this};
+        rv = ngtcp2_conn_open_bidi_stream(m_conn, &stream_id, nullptr);
+    }
+    if (rv != 0 || m_closed)
         return std::nullopt;
     return stream_id;
 }
@@ -1292,21 +1353,32 @@ inline void QuicConnection::extend_stream_offset(std::int64_t stream_id, std::ui
     // ngtcp2 queues a MAX_STREAM_DATA (and MAX_DATA) frame rather than sending
     // one immediately, so this cannot fail for want of window and cannot
     // re-enter the write path.
-    (void)ngtcp2_conn_extend_max_stream_offset(m_conn, stream_id, count);
+    {
+        Ngtcp2Scope scope{this};
+        (void)ngtcp2_conn_extend_max_stream_offset(m_conn, stream_id, count);
+    }
     poke();
 }
 
 inline void QuicConnection::extend_connection_offset(std::uint64_t count) noexcept {
     if (m_closed || m_conn == nullptr || count == 0)
         return;
-    ngtcp2_conn_extend_max_offset(m_conn, count);
+    {
+        Ngtcp2Scope scope{this};
+        ngtcp2_conn_extend_max_offset(m_conn, count);
+    }
     poke();
 }
 
 inline void QuicConnection::shutdown_stream_read(std::int64_t stream_id, std::uint64_t app_error_code) noexcept {
     if (m_closed || m_conn == nullptr)
         return;
-    if (ngtcp2_conn_shutdown_stream_read(m_conn, 0, stream_id, app_error_code) != 0) {
+    int rv = 0;
+    {
+        Ngtcp2Scope scope{this};
+        rv = ngtcp2_conn_shutdown_stream_read(m_conn, 0, stream_id, app_error_code);
+    }
+    if (rv != 0) {
         // The stream is usually already gone — the peer reset it, or the
         // connection is closing. Nothing left to do either way.
         return;
@@ -1317,7 +1389,12 @@ inline void QuicConnection::shutdown_stream_read(std::int64_t stream_id, std::ui
 inline void QuicConnection::reset_stream(std::int64_t stream_id, std::uint64_t app_error_code) noexcept {
     if (m_closed || m_conn == nullptr)
         return;
-    if (ngtcp2_conn_shutdown_stream(m_conn, 0, stream_id, app_error_code) != 0)
+    int rv = 0;
+    {
+        Ngtcp2Scope scope{this};
+        rv = ngtcp2_conn_shutdown_stream(m_conn, 0, stream_id, app_error_code);
+    }
+    if (rv != 0)
         return;
     poke();
 }
@@ -1325,7 +1402,12 @@ inline void QuicConnection::reset_stream(std::int64_t stream_id, std::uint64_t a
 inline void QuicConnection::shutdown_stream_write(std::int64_t stream_id, std::uint64_t app_error_code) noexcept {
     if (m_closed || m_conn == nullptr)
         return;
-    if (ngtcp2_conn_shutdown_stream_write(m_conn, 0, stream_id, app_error_code) != 0)
+    int rv = 0;
+    {
+        Ngtcp2Scope scope{this};
+        rv = ngtcp2_conn_shutdown_stream_write(m_conn, 0, stream_id, app_error_code);
+    }
+    if (rv != 0)
         return;
     poke();
 }
@@ -1383,7 +1465,14 @@ inline void QuicConnection::handle_expiry_due() {
     if (expiry == kNoExpiry || now() < expiry)
         return;
 
-    const int rv = ngtcp2_conn_handle_expiry(m_conn, now());
+    int rv = 0;
+    {
+        Ngtcp2Scope scope{this};
+        rv = ngtcp2_conn_handle_expiry(m_conn, now());
+    }
+    if (m_closed) {
+        return;
+    }
     if (rv == NGTCP2_ERR_IDLE_CLOSE) {
         // The idle timer fired: RFC 9000 §10.1 says the connection is silently
         // closed and discarded, without sending CONNECTION_CLOSE.
@@ -1411,6 +1500,9 @@ inline ngtcp2_ssize QuicConnection::write_pkt(ngtcp2_path *path, ngtcp2_pkt_info
     // until writev_stream returns 0, a positive length, or another error.
     bool write_more{false};
     for (;;) {
+        if (m_closed) {
+            return 0;
+        }
         std::int64_t stream_id = -1;
         int fin = 0;
         std::size_t veccnt = 0;
@@ -1456,8 +1548,18 @@ inline ngtcp2_ssize QuicConnection::write_pkt(ngtcp2_path *path, ngtcp2_pkt_info
         }
 
         ngtcp2_ssize datalen = -1;
-        const ngtcp2_ssize nwrite = ngtcp2_conn_writev_stream(m_conn, path, pi, dest, destlen, &datalen, flags,
-                                                              stream_id, m_vec_scratch.data(), veccnt, ts);
+        ngtcp2_ssize nwrite = 0;
+        {
+            // The outer aggregate call already holds a scope; this nested one
+            // also protects a direct write_pkt call and keeps close deferred
+            // until writev_stream returns.
+            Ngtcp2Scope scope{this};
+            nwrite = ngtcp2_conn_writev_stream(m_conn, path, pi, dest, destlen, &datalen, flags, stream_id,
+                                               m_vec_scratch.data(), veccnt, ts);
+        }
+        if (m_closed) {
+            return 0;
+        }
         if (nwrite < 0) {
             switch (nwrite) {
             case NGTCP2_ERR_STREAM_DATA_BLOCKED:
@@ -1528,8 +1630,15 @@ inline bool QuicConnection::flush_writes() {
         std::size_t gso_size = 0;
         const ngtcp2_tstamp ts = now();
 
-        const ngtcp2_ssize n = ngtcp2_conn_write_aggregate_pkt2(m_conn, &ps.path, &pi, buf, needed, &gso_size,
-                                                                &QuicConnection::cb_write_pkt, packets_per_flush, ts);
+        ngtcp2_ssize n = 0;
+        {
+            Ngtcp2Scope scope{this};
+            n = ngtcp2_conn_write_aggregate_pkt2(m_conn, &ps.path, &pi, buf, needed, &gso_size,
+                                                 &QuicConnection::cb_write_pkt, packets_per_flush, ts);
+        }
+        if (m_closed) {
+            return false;
+        }
         if (n < 0) {
             // NGTCP2_ERR_CALLBACK_FAILURE means one of our callbacks already set
             // `m_last_error`; anything else — a TLS alert included — is
@@ -1577,7 +1686,7 @@ inline void QuicConnection::close_now() {
     // ordered with everything else: `on_datagram` finishes it as soon as the
     // parse is off the stack. Nothing observes the difference — `m_closed` is
     // set either way, which is what stops the read loop and the engine.
-    if (m_in_read_pkt) {
+    if (m_in_read_pkt || m_ngtcp2_depth > 0) {
         m_close_deferred = true;
         return;
     }

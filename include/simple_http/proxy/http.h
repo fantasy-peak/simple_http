@@ -471,6 +471,11 @@ class ProxyRuntime : public std::enable_shared_from_this<ProxyRuntime> {
                     self->shutdown_context(context_ptr);
                 }
             });
+            detail::add_context_release_hook(&context, [weak, context_ptr = &context]() {
+                if (auto self = weak.lock()) {
+                    self->release_context_pointer(context_ptr);
+                }
+            });
         }
         return slot;
     }
@@ -519,6 +524,14 @@ class ProxyRuntime : public std::enable_shared_from_this<ProxyRuntime> {
     // Called by the Server before it stops/destroys a worker io_context. The
     // cached transport is bound to that context, so it must be shut down while
     // the context is still alive and then dropped from the cache.
+    void release_context_pointer(corosio::io_context *context) noexcept {
+        if (context == nullptr) {
+            return;
+        }
+        std::lock_guard lock(m_mu);
+        m_hooked.erase(context);
+    }
+
     void shutdown_context(corosio::io_context *context) noexcept {
         if (context == nullptr) {
             return;
@@ -600,6 +613,7 @@ class ProxyRuntime : public std::enable_shared_from_this<ProxyRuntime> {
             m_clients.clear();
             m_inflight.clear();
             m_tunnels.clear();
+            m_hooked.clear();
         }
         // Do not destroy transports here: in-flight handlers may still hold a
         // shared_ptr obtained from transport_for(). They release it on return.
@@ -1857,7 +1871,7 @@ inline capy::task<void> proxy_forward_exchange(Request &req, Response &res, cons
         co_await proxy_send_error(req, res, cfg, code, state.upload_error);
         co_return;
     }
-    if (state.upload_failed && !res.started() && state.download_failed && !state.download_completed &&
+    if (state.upload_failed && !res.started() && state.download_failed &&
         (state.download_error == std::errc::operation_canceled || state.download_error == capy::cond::canceled)) {
         // The download side was only stopped by when_any after the upload
         // failed; keep the real upload error/status instead of the sibling

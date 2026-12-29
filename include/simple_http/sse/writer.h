@@ -96,13 +96,23 @@ inline capy::task<Error> async_sse_begin(Response &response, int status = 200) {
     co_return co_await response.begin();
 }
 
+namespace detail {
+// Owns the rendered frame in the coroutine frame; the render call happens
+// eagerly in the caller before the task is returned, so temporary string_views
+// passed to async_sse_event/async_sse_comment cannot dangle if the task is
+// stored and awaited later.
+inline capy::task<Error> async_sse_write(Response &response, std::string frame) {
+    co_return co_await response.write(frame);
+}
+} // namespace detail
+
 inline capy::task<Error> async_sse_event(Response &response, std::string_view data, std::string_view event = {},
                                          std::string_view id = {}) {
-    co_return co_await response.write(detail::render_sse_event(data, event, id));
+    return detail::async_sse_write(response, detail::render_sse_event(data, event, id));
 }
 
 inline capy::task<Error> async_sse_comment(Response &response, std::string_view text) {
-    co_return co_await response.write(detail::render_sse_comment(text));
+    return detail::async_sse_write(response, detail::render_sse_comment(text));
 }
 
 inline capy::task<Error> async_sse_finish(Response &response) { co_return co_await response.finish(); }

@@ -332,20 +332,20 @@ class Session {
 
     void set(std::string key, std::string value) {
         m_data.values[std::move(key)] = std::move(value);
-        m_dirty = true;
+        mark_dirty();
     }
 
     void erase(std::string_view key) {
         if (const auto it = m_data.values.find(key); it != m_data.values.end()) {
             m_data.values.erase(it);
-            m_dirty = true;
+            mark_dirty();
         }
     }
 
     void clear() {
         if (!m_data.values.empty()) {
             m_data.values.clear();
-            m_dirty = true;
+            mark_dirty();
         }
     }
 
@@ -353,13 +353,14 @@ class Session {
     // cookie immediately. Must be called before the response head is sent.
     void regenerate_id() {
         m_id = random_token();
-        m_dirty = true;
+        mark_dirty();
         if (m_set_cookie) {
             m_set_cookie(m_id);
         }
     }
 
     [[nodiscard]] bool dirty() const noexcept { return m_dirty; }
+    [[nodiscard]] std::uint64_t dirty_version() const noexcept { return m_dirty_version; }
     void clear_dirty() noexcept { m_dirty = false; }
     // The cookie callback writes through the middleware's live Response and
     // request state; it must not be invoked after that frame has returned.
@@ -367,9 +368,15 @@ class Session {
     [[nodiscard]] const SessionData &data() const noexcept { return m_data; }
 
   private:
+    void mark_dirty() noexcept {
+        m_dirty = true;
+        ++m_dirty_version;
+    }
+
     std::string m_id;
     SessionData m_data;
     bool m_dirty{false};
+    std::uint64_t m_dirty_version{0};
     std::function<void(std::string_view)> m_set_cookie;
 };
 
@@ -390,6 +397,7 @@ class SessionCommit {
         if (!m_session->dirty()) {
             co_return;
         }
+        const std::uint64_t version = m_session->dirty_version();
         const std::string current{m_session->id()};
         SessionData out = m_session->data();
         out.expires_unix = m_expires;
@@ -403,7 +411,11 @@ class SessionCommit {
             }
         }
         m_persisted_id = current;
-        m_session->clear_dirty();
+        // A save may suspend; concurrent background mutation increments the
+        // version. Keep the session dirty so the newer state is persisted too.
+        if (m_session->dirty_version() == version) {
+            m_session->clear_dirty();
+        }
         m_committed = true;
         co_return;
     }

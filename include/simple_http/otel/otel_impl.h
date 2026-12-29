@@ -19,6 +19,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -573,6 +574,12 @@ struct OTelRuntime::Impl {
     bool owns_logger_provider = false;
     std::atomic<bool> shut_down{false};
     std::mutex lifecycle_mutex;
+    // Observer/log callbacks take a short shared activity lease. shutdown()
+    // waits for in-flight leases before calling provider Shutdown(), closing
+    // the TOCTOU between the shut_down check and the SDK call.
+    std::mutex callback_mutex;
+    std::condition_variable callback_cv;
+    std::uint32_t callback_inflight{0};
 
     void flush() noexcept {
         try {
@@ -599,6 +606,10 @@ struct OTelRuntime::Impl {
             if (shut_down.exchange(true, std::memory_order_acq_rel)) {
                 return;
             }
+            {
+                std::unique_lock callback_lock(callback_mutex);
+                callback_cv.wait(callback_lock, [this] { return callback_inflight == 0; });
+            }
             if (auto *sdk = dynamic_cast<ot::sdk::trace::TracerProvider *>(provider.get())) {
                 (void)sdk->Shutdown();
             }
@@ -618,6 +629,31 @@ struct OTelRuntime::Impl {
             shutdown();
         }
     }
+};
+
+class OtelCallbackGuard {
+  public:
+    explicit OtelCallbackGuard(OTelRuntime::Impl &impl) noexcept {
+        std::lock_guard lock(impl.callback_mutex);
+        if (!impl.shut_down.load(std::memory_order_acquire)) {
+            ++impl.callback_inflight;
+            m_impl = &impl;
+        }
+    }
+    OtelCallbackGuard(const OtelCallbackGuard &) = delete;
+    OtelCallbackGuard &operator=(const OtelCallbackGuard &) = delete;
+    ~OtelCallbackGuard() {
+        if (m_impl != nullptr) {
+            std::lock_guard lock(m_impl->callback_mutex);
+            if (--m_impl->callback_inflight == 0) {
+                m_impl->callback_cv.notify_all();
+            }
+        }
+    }
+    [[nodiscard]] explicit operator bool() const noexcept { return m_impl != nullptr; }
+
+  private:
+    OTelRuntime::Impl *m_impl = nullptr;
 };
 
 namespace {
@@ -842,7 +878,8 @@ class OtelServerObserver final : public ServerObserver {
     }
 
     bool on_server_start(ServerExchangeInfo &info) override {
-        if (m_impl->shut_down.load(std::memory_order_acquire)) {
+        OtelCallbackGuard callback_guard{*m_impl};
+        if (!callback_guard) {
             return false;
         }
         const auto &opts = m_impl->options;
@@ -1019,6 +1056,10 @@ class OtelServerObserver final : public ServerObserver {
     }
 
     void on_server_finish(const ServerExchangeInfo &info, const ServerExchangeResult &result) override {
+        OtelCallbackGuard callback_guard{*m_impl};
+        if (!callback_guard) {
+            return;
+        }
         auto state = std::static_pointer_cast<ServerOtelState>(info.observer_state);
         if (!state || state->span_ended || m_impl->shut_down.load(std::memory_order_acquire)) {
             return;
@@ -1089,6 +1130,10 @@ class OtelServerObserver final : public ServerObserver {
     }
 
     void on_request_body_read(const ServerExchangeInfo &info, std::size_t) override {
+        OtelCallbackGuard callback_guard{*m_impl};
+        if (!callback_guard) {
+            return;
+        }
         auto state = std::static_pointer_cast<ServerOtelState>(info.observer_state);
         if (state && state->span && !state->span_ended && !state->impl->shut_down.load(std::memory_order_acquire) &&
             state->impl->options.message_events.read) {
@@ -1097,6 +1142,10 @@ class OtelServerObserver final : public ServerObserver {
     }
 
     void on_response_write(const ServerExchangeInfo &info, std::size_t) override {
+        OtelCallbackGuard callback_guard{*m_impl};
+        if (!callback_guard) {
+            return;
+        }
         auto state = std::static_pointer_cast<ServerOtelState>(info.observer_state);
         if (state && state->span && !state->span_ended && !state->impl->shut_down.load(std::memory_order_acquire) &&
             state->impl->options.message_events.write) {
@@ -1174,7 +1223,8 @@ class OtelClientObserver final : public ClientObserver {
     }
 
     bool on_exchange_start(ClientExchangeInfo &info) override {
-        if (m_impl->shut_down.load(std::memory_order_acquire)) {
+        OtelCallbackGuard callback_guard{*m_impl};
+        if (!callback_guard) {
             return false;
         }
         const auto &opts = m_impl->options;
@@ -1350,6 +1400,10 @@ class OtelClientObserver final : public ClientObserver {
     }
 
     void on_response_head(const ClientExchangeInfo &info, int status, const Headers &) override {
+        OtelCallbackGuard callback_guard{*m_impl};
+        if (!callback_guard) {
+            return;
+        }
         auto state = std::static_pointer_cast<ClientOtelState>(info.observer_state);
         if (!state || state->impl->shut_down.load(std::memory_order_acquire)) {
             return;
@@ -1366,6 +1420,10 @@ class OtelClientObserver final : public ClientObserver {
     }
 
     void on_exchange_finish(const ClientExchangeInfo &info, const ClientExchangeResult &result) override {
+        OtelCallbackGuard callback_guard{*m_impl};
+        if (!callback_guard) {
+            return;
+        }
         auto state = std::static_pointer_cast<ClientOtelState>(info.observer_state);
         if (!state || state->span_ended || m_impl->shut_down.load(std::memory_order_acquire)) {
             return;
@@ -1423,6 +1481,10 @@ class OtelClientObserver final : public ClientObserver {
     }
 
     void on_request_body_write(const ClientExchangeInfo &info, std::size_t) override {
+        OtelCallbackGuard callback_guard{*m_impl};
+        if (!callback_guard) {
+            return;
+        }
         auto state = std::static_pointer_cast<ClientOtelState>(info.observer_state);
         if (state && state->span && !state->span_ended && !state->impl->shut_down.load(std::memory_order_acquire) &&
             state->impl->options.message_events.write) {
@@ -1431,6 +1493,10 @@ class OtelClientObserver final : public ClientObserver {
     }
 
     void on_response_body_read(const ClientExchangeInfo &info, std::size_t) override {
+        OtelCallbackGuard callback_guard{*m_impl};
+        if (!callback_guard) {
+            return;
+        }
         auto state = std::static_pointer_cast<ClientOtelState>(info.observer_state);
         if (state && state->span && !state->span_ended && !state->impl->shut_down.load(std::memory_order_acquire) &&
             state->impl->options.message_events.read) {
@@ -1441,7 +1507,8 @@ class OtelClientObserver final : public ClientObserver {
   private:
     void trace_phase(const ClientExchangeInfo &info, std::string_view phase, bool reused = false,
                      Error error = {}) noexcept {
-        if (!m_impl->options.client_trace || m_impl->shut_down.load(std::memory_order_acquire)) {
+        OtelCallbackGuard callback_guard{*m_impl};
+        if (!callback_guard || !m_impl->options.client_trace) {
             return;
         }
         try {
@@ -1537,7 +1604,11 @@ class OtelLogSink final : public LogSink {
 
     void log(const LogRecord &record) override {
         try {
-            if (!m_impl || !m_impl->logger || m_impl->shut_down.load(std::memory_order_acquire)) {
+            if (!m_impl) {
+                return;
+            }
+            OtelCallbackGuard callback_guard{*m_impl};
+            if (!callback_guard || !m_impl->logger) {
                 return;
             }
             auto log_record = m_impl->logger->CreateLogRecord();

@@ -2055,6 +2055,16 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         sink.set_upgrade_capability(&upgrade_capability);
         Response response(sink, stream->head_request);
         ::simple_http::detail::ServerObservationFinishGuard observation_guard{request, response};
+        struct ActiveRequestGuard {
+            H2Stream *stream;
+            Request *request;
+            void clear() noexcept {
+                if (stream != nullptr && stream->active_request == request) {
+                    stream->active_request = nullptr;
+                }
+            }
+            ~ActiveRequestGuard() { clear(); }
+        } active_request_guard{stream.get(), &request};
 
         stream->active_request = &request;
         bool threw = false;
@@ -2063,7 +2073,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         } catch (...) {
             threw = true;
         }
-        stream->active_request = nullptr;
+        active_request_guard.clear();
         // Apply a cancel whose transport action is still queued, so the stream
         // is reset even when the request body had already ended.
         if (request.transport_cancelled() && !stream->reset) {
@@ -2473,7 +2483,10 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
     };
 
     static capy::task<void> run_stream(std::shared_ptr<H2Connection> self, std::shared_ptr<H2Stream> stream) {
-        co_await self->dispatch_stream(stream);
+        try {
+            co_await self->dispatch_stream(stream);
+        } catch (...) {
+        }
         co_await self->finish_stream(stream);
     }
 

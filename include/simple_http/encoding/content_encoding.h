@@ -276,19 +276,19 @@ class BrotliEncoderImpl final : public ContentEncoder {
     }
 
     std::string write(std::string_view data) override {
-        if (!m_st || data.empty()) {
+        if (!m_st || !m_ok || data.empty()) {
             return {};
         }
         return brotli_run(m_st, m_ok, data, BROTLI_OPERATION_PROCESS);
     }
     std::string finish() override {
-        if (!m_st) {
+        if (!m_st || !m_ok) {
             return {};
         }
         return brotli_run(m_st, m_ok, {}, BROTLI_OPERATION_FINISH);
     }
     std::string flush() override {
-        if (!m_st) {
+        if (!m_st || !m_ok) {
             return {};
         }
         return brotli_run(m_st, m_ok, {}, BROTLI_OPERATION_FLUSH);

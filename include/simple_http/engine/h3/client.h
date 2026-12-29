@@ -259,10 +259,13 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
 
     void begin() {
         auto self = shared_from_this();
-        capy::run_async(m_context.get_executor(), m_stop.get_token())(receive_loop(self));
+        m_loops_running = 2;
+        auto receive_work = tracked_loop(self, receive_loop(self));
+        capy::run_async(m_context.get_executor(), m_stop.get_token())(std::move(receive_work));
         // Not tied to m_stop: shutdown needs this loop to flush a queued
         // CONNECTION_CLOSE before exiting.
-        capy::run_async(m_context.get_executor())(send_loop(std::move(self)));
+        auto send_work = tracked_loop(self, send_loop(self));
+        capy::run_async(m_context.get_executor())(std::move(send_work));
         m_conn->run();
     }
 
@@ -363,6 +366,16 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         }
         m_stop.request_stop();
         m_send_wake.set();
+    }
+
+    capy::task<capy::results<>> wait_stopped() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{100};
+        const auto parent_stop = co_await capy::this_coro::stop_token;
+        while (!parent_stop.stop_requested() && (m_loops_running != 0 || (m_conn && !m_conn->run_loop_stopped())) &&
+               std::chrono::steady_clock::now() < deadline) {
+            (void)co_await corosio::delay(std::chrono::milliseconds{1});
+        }
+        co_return capy::results<>{};
     }
 
     // --- quic::Protocol: write side ---
@@ -836,12 +849,37 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     }
 
   private:
+    void loop_exited() noexcept {
+        if (m_loops_running > 0 && --m_loops_running == 0) {
+            m_loops_stopped.set();
+        }
+    }
+
+    static capy::task<> tracked_loop(std::shared_ptr<Exchange> self, capy::task<> work) {
+        struct Guard {
+            Exchange *exchange;
+            void fire() noexcept {
+                if (exchange != nullptr) {
+                    exchange->loop_exited();
+                    exchange = nullptr;
+                }
+            }
+            ~Guard() { fire(); }
+        } guard{self.get()};
+        try {
+            co_await std::move(work);
+        } catch (...) {
+        }
+        guard.fire();
+        co_return;
+    }
+
     static capy::task<> receive_loop(std::shared_ptr<Exchange> self) {
         for (;;) {
             if (self->m_stop.stop_requested()) {
                 break;
             }
-            auto [ec, received] = co_await self->m_udp->receive();
+            auto [ec, received] = co_await self->m_udp->receive(self->m_stop.get_token());
             if (ec) {
                 if (self->m_stop.stop_requested() || ec == capy::cond::canceled) {
                     break;
@@ -877,11 +915,25 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
                     batch[i].data = span<const std::uint8_t>{inflight[i].data.data(), inflight[i].data.size()};
                     batch[i].segment_size = inflight[i].segment_size;
                 }
-                // Do not pass the stop token once shutdown has begun: a queued
-                // CONNECTION_CLOSE or tail datagram must still reach the peer.
-                auto [ec, sent] = self->m_stop.stop_requested()
-                                      ? co_await self->m_udp->send(batch)
-                                      : co_await self->m_udp->send(batch, self->m_stop.get_token());
+                // Once shutdown has begun, make one non-blocking best-effort
+                // flush. A full UDP send buffer must not park the close loop
+                // forever; tail packets are allowed to be dropped on close.
+                Error ec{};
+                std::size_t sent = 0;
+                if (self->m_stop.stop_requested()) {
+                    auto [try_ec, try_sent] = self->m_udp->try_send(batch);
+                    if (!try_ec) {
+                        sent = try_sent;
+                    } else {
+                        // On WouldBlock/error, consume the batch on shutdown:
+                        // the queued close/tail datagrams are best effort.
+                        sent = batch.size();
+                    }
+                } else {
+                    auto [send_ec, send_sent] = co_await self->m_udp->send(batch, self->m_stop.get_token());
+                    ec = send_ec;
+                    sent = send_sent;
+                }
                 if (ec) {
                     // UDP loss is QUIC's business; only teardown stops the loop.
                     if (ec == capy::cond::canceled) {
@@ -1161,6 +1213,8 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     capy::async_event m_done_event;
     capy::async_event m_progress_event;
     std::stop_source m_stop;
+    std::uint32_t m_loops_running{0};
+    capy::async_event m_loops_stopped;
     nghttp3_conn *m_h3{nullptr};
     bool m_h3_dead{false};
     bool m_trace_wrote_request{false};
@@ -1431,6 +1485,10 @@ inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std
         (void)co_await corosio::delay(std::chrono::milliseconds(0));
     }
     engine->shutdown();
+    // Let the receive/send loops and the QUIC run loop observe the close and
+    // release their socket/engine references before the caller tears down the
+    // context. Bounded so a broken transport cannot hang exchange() forever.
+    (void)co_await engine->wait_stopped();
     if (wait_ec == capy::cond::timeout) {
         const auto ec = make_error_code(std::errc::timed_out);
         if (!engine->handshake_complete()) {

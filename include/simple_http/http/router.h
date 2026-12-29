@@ -2032,14 +2032,14 @@ class Router {
             }
             co_return served;
         }
-        bool served = false;
+        auto served = std::make_shared<bool>(false);
         const std::string path{key};
-        Handler handler = [this, &served, &path, trailing_slash, mount](Request &inner_req,
-                                                                        Response &inner_res) -> capy::task<void> {
-            served = co_await serve_static_inner(inner_req, inner_res, *mount, path, trailing_slash);
+        Handler handler = [this, served, path, trailing_slash, mount](Request &inner_req,
+                                                                      Response &inner_res) -> capy::task<void> {
+            *served = co_await serve_static_inner(inner_req, inner_res, *mount, path, trailing_slash);
         };
         co_await run_route_chain(mount->middleware, 0, req, res, handler);
-        const bool result = served || res.started();
+        const bool result = *served || res.started();
         if (!result) {
             req.set_matched_route({});
         }
@@ -2460,25 +2460,58 @@ class Router {
         CounterGuard &operator=(const CounterGuard &) = delete;
     };
 
-    // The Next lambdas capture one pointer to a stack context so they fit in
-    // std::function's small buffer and do not allocate per request.
+    // The Next closures hold a shared context with an alive flag. A middleware
+    // that illegally defers Next until after the chain frame has unwound gets a
+    // no-op instead of dereferencing the destroyed stack frame.
+    struct RouteChainContext {
+        const std::vector<Middleware> *middleware;
+        const Handler *handler;
+        Request *req;
+        Response *res;
+        std::size_t index;
+        bool alive = true;
+    };
+    struct GlobalChainContext {
+        Router *router;
+        Request *req;
+        Response *res;
+        std::size_t index;
+        bool alive = true;
+    };
+
+    static capy::task<void> invoke_route_chain_next(std::shared_ptr<RouteChainContext> context) {
+        if (!context || !context->alive) {
+            co_return;
+        }
+        co_await run_route_chain(*context->middleware, context->index, *context->req, *context->res, *context->handler);
+    }
+
+    static capy::task<void> invoke_global_chain_next(std::shared_ptr<GlobalChainContext> context) {
+        if (!context || !context->alive) {
+            co_return;
+        }
+        co_await context->router->run_chain(context->index, *context->req, *context->res);
+    }
+
+    template <typename Context> struct ChainContextGuard {
+        std::shared_ptr<Context> context;
+        ~ChainContextGuard() {
+            if (context) {
+                context->alive = false;
+            }
+        }
+    };
+
     static capy::task<void> run_route_chain(const std::vector<Middleware> &middleware, std::size_t index, Request &req,
                                             Response &res, const Handler &handler) {
         if (index >= middleware.size()) {
             co_await handler(req, res);
             co_return;
         }
-        struct ChainContext {
-            const std::vector<Middleware> *middleware;
-            const Handler *handler;
-            Request *req;
-            Response *res;
-            std::size_t index;
-        };
-        ChainContext context{&middleware, &handler, &req, &res, index + 1};
-        Next next = [&context]() -> capy::task<void> {
-            co_await run_route_chain(*context.middleware, context.index, *context.req, *context.res, *context.handler);
-        };
+        auto context =
+            std::make_shared<RouteChainContext>(RouteChainContext{&middleware, &handler, &req, &res, index + 1, true});
+        ChainContextGuard<RouteChainContext> guard{context};
+        Next next = [context]() -> capy::task<void> { return invoke_route_chain_next(context); };
         co_await middleware[index](req, res, std::move(next));
     }
 
@@ -2487,16 +2520,9 @@ class Router {
             co_await dispatch_route(req, res);
             co_return;
         }
-        struct ChainContext {
-            Router *router;
-            Request *req;
-            Response *res;
-            std::size_t index;
-        };
-        ChainContext context{this, &req, &res, index + 1};
-        Next next = [&context]() -> capy::task<void> {
-            co_await context.router->run_chain(context.index, *context.req, *context.res);
-        };
+        auto context = std::make_shared<GlobalChainContext>(GlobalChainContext{this, &req, &res, index + 1, true});
+        ChainContextGuard<GlobalChainContext> guard{context};
+        Next next = [context]() -> capy::task<void> { return invoke_global_chain_next(context); };
         co_await m_middleware[index](req, res, std::move(next));
     }
 

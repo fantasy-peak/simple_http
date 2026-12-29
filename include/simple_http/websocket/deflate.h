@@ -298,9 +298,10 @@ class WebSocketDeflater {
         std::memset(&m_strm, 0, sizeof(m_strm));
         m_ok = ::deflateInit2(&m_strm, level <= 0 ? Z_DEFAULT_COMPRESSION : level, Z_DEFLATED, -window_bits, 8,
                               Z_DEFAULT_STRATEGY) == Z_OK;
+        m_initialized = m_ok;
     }
     ~WebSocketDeflater() {
-        if (m_ok) {
+        if (m_initialized) {
             ::deflateEnd(&m_strm);
         }
     }
@@ -361,6 +362,7 @@ class WebSocketDeflater {
   private:
     z_stream m_strm{};
     bool m_ok = false;
+    bool m_initialized = false;
 };
 
 enum class WebSocketInflateStatus { Ok, Overflow, Error };
@@ -372,9 +374,10 @@ class WebSocketInflater {
     explicit WebSocketInflater(int window_bits) {
         std::memset(&m_strm, 0, sizeof(m_strm));
         m_ok = ::inflateInit2(&m_strm, -window_bits) == Z_OK;
+        m_initialized = m_ok;
     }
     ~WebSocketInflater() {
-        if (m_ok) {
+        if (m_initialized) {
             ::inflateEnd(&m_strm);
         }
     }
@@ -475,6 +478,7 @@ class WebSocketInflater {
 
     z_stream m_strm{};
     bool m_ok = false;
+    bool m_initialized = false;
     bool m_stream_ended = false;
 };
 

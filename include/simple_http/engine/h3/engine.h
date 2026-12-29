@@ -1657,6 +1657,16 @@ inline capy::task<> H3Engine::run_handler(std::shared_ptr<H3Engine> self, std::i
     H3Sink sink(self, stream_id, stream->is_head, request.transport_stop_token());
     Response response(sink, stream->is_head);
     ::simple_http::detail::ServerObservationFinishGuard observation_guard{request, response};
+    struct ActiveRequestGuard {
+        Stream *stream;
+        Request *request;
+        void clear() noexcept {
+            if (stream != nullptr && stream->active_request == request) {
+                stream->active_request = nullptr;
+            }
+        }
+        ~ActiveRequestGuard() { clear(); }
+    } active_request_guard{stream.get(), &request};
     stream->active_request = &request;
 
     bool threw = false;
@@ -1679,7 +1689,7 @@ inline capy::task<> H3Engine::run_handler(std::shared_ptr<H3Engine> self, std::i
             // A handler exception is not a peer reset and the handler has
             // already unwound; detach it before the local reset so the
             // observer result is not misclassified as cancelled.
-            stream->active_request = nullptr;
+            active_request_guard.clear();
             self->reset_stream(stream_id, kH3InternalError);
         }
     }
@@ -1689,7 +1699,7 @@ inline capy::task<> H3Engine::run_handler(std::shared_ptr<H3Engine> self, std::i
         self->cancel_stream(stream_id);
     }
     request.clear_cancel_handler();
-    stream->active_request = nullptr;
+    active_request_guard.clear();
     // Handler scope ended: background work observing the public token is
     // canceled; the observer result ignores HandlerDone as a normal abort.
     request.finish_handler_context();

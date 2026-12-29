@@ -551,6 +551,7 @@ class Server {
             }
         }
         cleanup_extensions();
+        release_worker_contexts();
         m_workers.clear();
         m_listeners.clear();
         return drained ? Error{} : make_error_code(std::errc::timed_out);
@@ -601,6 +602,7 @@ class Server {
             }
         }
         cleanup_extensions();
+        release_worker_contexts();
         m_workers.clear();
         m_listeners.clear();
     }
@@ -949,12 +951,21 @@ class Server {
         }
     }
 
+    // Called after workers stopped and before m_workers.clear() destroys the
+    // io_contexts; components that cached raw context pointers drop them now.
+    void release_worker_contexts() noexcept {
+        for (auto &worker : m_workers) {
+            detail::run_context_release_hooks(&worker->context);
+        }
+    }
+
     void cleanup_workers() noexcept {
         stop_workers();
 #if defined(SIMPLE_HTTP_ENABLE_HTTP3)
         cleanup_quic();
 #endif
         cleanup_extensions();
+        release_worker_contexts();
         m_workers.clear();
     }
 

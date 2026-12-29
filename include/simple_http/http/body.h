@@ -33,8 +33,27 @@ class Body {
     Body(Reader reader, std::shared_ptr<Headers> trailers)
         : m_reader(std::move(reader)), m_trailers(std::move(trailers)) {}
 
-    Body(Body &&) noexcept = default;
-    Body &operator=(Body &&) noexcept = default;
+    Body(Body &&other) noexcept
+        : m_reader(std::move(other.m_reader)), m_trailers(std::move(other.m_trailers)),
+          m_on_read(std::move(other.m_on_read)), m_invalid(other.m_invalid), m_cancelled(other.m_cancelled),
+          m_moved_out(other.m_moved_out), m_invalid_error(other.m_invalid_error) {
+        other.m_reader = {};
+        other.m_moved_out = true;
+    }
+    Body &operator=(Body &&other) noexcept {
+        if (this != &other) {
+            m_reader = std::move(other.m_reader);
+            m_trailers = std::move(other.m_trailers);
+            m_on_read = std::move(other.m_on_read);
+            m_invalid = other.m_invalid;
+            m_cancelled = other.m_cancelled;
+            m_invalid_error = other.m_invalid_error;
+            m_moved_out = m_moved_out || other.m_moved_out;
+            other.m_reader = {};
+            other.m_moved_out = true;
+        }
+        return *this;
+    }
     Body(const Body &) = delete;
     Body &operator=(const Body &) = delete;
 
@@ -123,6 +142,10 @@ class Body {
     }
 
     [[nodiscard]] bool valid() const noexcept { return static_cast<bool>(m_reader); }
+    // True once this Body object's provider has been moved out, and stays
+    // true if a replacement provider is installed afterwards: the connection
+    // must still treat the original body pump as detached.
+    [[nodiscard]] bool moved_out() const noexcept { return m_moved_out; }
 
   private:
     Reader m_reader;
@@ -130,6 +153,7 @@ class Body {
     std::function<void(Error, std::size_t)> m_on_read;
     bool m_invalid = false;
     bool m_cancelled = false;
+    bool m_moved_out = false;
     Error m_invalid_error;
 };
 

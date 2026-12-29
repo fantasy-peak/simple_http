@@ -149,6 +149,15 @@ class QuicUdp {
         }
     }
 
+    // As above, with the readability wait interruptible by `token`.
+    capy::task<Result<span<const ReceivedDatagram>>> receive(std::stop_token token) {
+        if (token.stop_requested()) {
+            co_return Result<span<const ReceivedDatagram>>{make_error_code(std::errc::operation_canceled),
+                                                           span<const ReceivedDatagram>{}};
+        }
+        co_return co_await capy::run(token)(receive());
+    }
+
   private:
     capy::task<Result<std::size_t>> send_impl(span<const UdpDatagram> items) {
         for (;;) {

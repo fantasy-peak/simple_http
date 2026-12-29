@@ -5,6 +5,7 @@
 
 #include <concepts>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -253,9 +254,13 @@ class Response {
     [[nodiscard]] bool upgraded() const noexcept { return m_upgraded; }
     [[nodiscard]] const Headers &headers() const noexcept { return m_headers; }
 
+    // Internal: share the "response head has started" state with protocol code
+    // that may outlive the Response object on an escaped Body read.
+    void set_started_flag(std::shared_ptr<bool> flag) noexcept { m_started_flag = std::move(flag); }
+
     // Protocol switched; later HTTP writes are rejected.
     void mark_upgraded() noexcept {
-        m_started = true;
+        note_started();
         m_finished = true;
         m_upgraded = true;
     }
@@ -284,7 +289,7 @@ class Response {
     capy::task<Error> send(std::string body) {
         if (m_started || m_bad_status || (m_status >= 100 && m_status < 200))
             co_return make_error_code(std::errc::invalid_argument);
-        m_started = true;
+        note_started();
         const bool bodyless = m_head_request || m_status == 204 || m_status == 304;
         // Go's Response.Write sniffs the first 512 bytes when Content-Type was
         // not supplied and no Content-Encoding/Transfer-Encoding fixes the
@@ -323,7 +328,7 @@ class Response {
         if (m_started || m_bad_status || !m_head_request || (m_status >= 100 && m_status < 200)) {
             co_return make_error_code(std::errc::invalid_argument);
         }
-        m_started = true;
+        note_started();
         if (m_status == 204 || (m_status >= 100 && m_status < 200)) {
             content_length.reset();
         }
@@ -341,7 +346,7 @@ class Response {
             co_return make_error_code(std::errc::invalid_argument);
         if (m_status == 204 || m_status == 304 || (m_status >= 100 && m_status < 200))
             co_return make_error_code(std::errc::invalid_argument);
-        m_started = true;
+        note_started();
         const bool bodyless = m_head_request;
         if (auto ec = co_await sink().send_head(m_status, std::move(m_headers), content_length, bodyless,
                                                 bodyless ? Headers{} : m_trailers))
@@ -404,6 +409,13 @@ class Response {
     }
 
   private:
+    void note_started() noexcept {
+        m_started = true;
+        if (m_started_flag) {
+            *m_started_flag = true;
+        }
+    }
+
     ResponseSink &m_sink;
     ResponseSink *m_sink_override{nullptr};
     bool m_head_request;
@@ -412,6 +424,7 @@ class Response {
     Headers m_trailers;
     bool m_started = false;
     bool m_finished = false;
+    std::shared_ptr<bool> m_started_flag;
     bool m_upgraded = false;
     bool m_bad_status = false;
     bool m_aborted = false;

@@ -448,10 +448,11 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
             co_return m_pre_drain_outcome;
         }
         m_pre_drained = true;
-        if (m_request != nullptr && !m_request->body().valid()) {
+        if (m_request != nullptr && (m_request->body().moved_out() || !m_request->body().valid())) {
             // The handler moved the Body out (it may be read by another task).
             // The connection owns the only input/pump and must not be reused or
-            // drained concurrently.
+            // drained concurrently. The sticky moved_out flag keeps this true
+            // even if a replacement Body was installed afterwards.
             m_keep_alive = false;
             m_pre_drain_outcome = H1PreDrainOutcome::Close;
             co_return m_pre_drain_outcome;
@@ -946,6 +947,7 @@ template <ByteStream Stream> class H1BodyPump {
     // Sent lazily on the first body read (Go's expectContinueReader). The
     // callback must not emit 100 after a final response has started.
     void set_continue_handler(std::function<capy::task<Error>()> handler) { m_continue_handler = std::move(handler); }
+    void clear_continue_handler() noexcept { m_continue_handler = {}; }
     void disable_continue() noexcept { m_continue_allowed = false; }
 
     // Whether a response head can promise keep-alive right now. Go's rule
@@ -1543,6 +1545,31 @@ capy::task<void> finish_stream(Stream &stream, CloseMode mode, std::chrono::mill
 
 } // namespace detail
 
+// Lazy 100-continue writer. Takes all state it touches by value/shared
+// ownership so a continuation started by an escaped Body stays valid even
+// after the handler scope and the pump's std::function handler are destroyed.
+template <ByteStream Stream>
+capy::task<Error> send_continue_response(Stream &stream, H1DeadlineState<Stream> &deadlines,
+                                         std::shared_ptr<bool> response_started) {
+    if (response_started && *response_started) {
+        co_return Error{};
+    }
+    constexpr std::string_view continue_head = "HTTP/1.1 100 Continue\r\n\r\n";
+    // net/http writes 100-continue under the request's absolute WriteTimeout;
+    // there is no per-byte budget on HTTP/1.
+    const Deadline deadline = deadlines.write;
+    if (!deadline.has_value()) {
+        co_return co_await detail::write_all_raw(stream, continue_head);
+    }
+    if (expired(deadline)) {
+        co_return make_error_code(std::errc::timed_out);
+    }
+    auto [ec, written] = co_await corosio::timeout(
+        capy::write(stream, capy::const_buffer(continue_head.data(), continue_head.size())), *deadline);
+    (void)written;
+    co_return ec == capy::cond::timeout ? make_error_code(std::errc::timed_out) : ec;
+}
+
 // Byte stream over the upgraded h1 connection, replaying bytes the head reader
 // already consumed before the handler subscribed.
 template <ByteStream Stream> class H1TunnelStream final : public TunnelStream {
@@ -1683,6 +1710,27 @@ template <ByteStream Stream> class SharedH1Stream {
 
 struct H1UpgradeAccess {
     Response *response = nullptr;
+    bool handler_open = true;
+    std::size_t in_flight = 0;
+    capy::async_event idle;
+
+    // Keeps the upgrade access and its Response alive while a hijack/accept
+    // operation is suspended. The session waits for all in-flight operations
+    // after the handler returns before destroying the Response.
+    struct Use {
+        std::shared_ptr<H1UpgradeAccess> access;
+        explicit Use(std::shared_ptr<H1UpgradeAccess> a) noexcept : access(std::move(a)) {
+            ++access->in_flight;
+            access->idle.clear();
+        }
+        Use(const Use &) = delete;
+        Use &operator=(const Use &) = delete;
+        ~Use() {
+            if (access && --access->in_flight == 0) {
+                access->idle.set();
+            }
+        }
+    };
 };
 
 template <ByteStream Stream> class H1PreparedUpgrade final : public PreparedUpgrade {
@@ -1696,12 +1744,13 @@ template <ByteStream Stream> class H1PreparedUpgrade final : public PreparedUpgr
 
     capy::task<Result<std::unique_ptr<WebSocket>>> accept() override {
         auto access = m_access.lock();
-        Response *response = access ? access->response : nullptr;
+        Response *response = access && access->handler_open ? access->response : nullptr;
         if (m_done || response == nullptr || response->started()) {
             const Error ec = response == nullptr ? make_error_code(std::errc::operation_not_permitted)
                                                  : make_error_code(WebSocketErrc::already_started);
             co_return Result<std::unique_ptr<WebSocket>>{ec, nullptr};
         }
+        H1UpgradeAccess::Use use{access};
         m_done = true;
         const std::string head = response_head(nullptr);
         if (auto ec = co_await detail::write_all_raw_deadline(m_stream, head, upgrade_deadline())) {
@@ -1728,12 +1777,13 @@ template <ByteStream Stream> class H1PreparedUpgrade final : public PreparedUpgr
     capy::task<Result<std::unique_ptr<TunnelStream>>> accept_tunnel(Headers response_headers,
                                                                     TunnelOptions options) override {
         auto access = m_access.lock();
-        Response *response = access ? access->response : nullptr;
+        Response *response = access && access->handler_open ? access->response : nullptr;
         if (m_done || response == nullptr || response->started()) {
             const Error ec = response == nullptr ? make_error_code(std::errc::operation_not_permitted)
                                                  : make_error_code(WebSocketErrc::already_started);
             co_return Result<std::unique_ptr<TunnelStream>>{ec, nullptr};
         }
+        H1UpgradeAccess::Use use{access};
         m_done = true;
         const std::string head = response_head(&response_headers);
         if (auto ec = co_await detail::write_all_raw_deadline(m_stream, head, upgrade_deadline())) {
@@ -1822,6 +1872,11 @@ template <ByteStream Stream> class H1UpgradeCapability final : public UpgradeCap
             co_return Result<std::unique_ptr<TunnelStream>>{make_error_code(std::errc::operation_not_supported),
                                                             nullptr};
         }
+        if (!m_upgrade_access->handler_open) {
+            co_return Result<std::unique_ptr<TunnelStream>>{make_error_code(std::errc::operation_not_permitted),
+                                                            nullptr};
+        }
+        H1UpgradeAccess::Use use{m_upgrade_access};
         if (res.upgraded()) {
             co_return Result<std::unique_ptr<TunnelStream>>{make_error_code(std::errc::operation_not_permitted),
                                                             nullptr};
@@ -1839,6 +1894,21 @@ template <ByteStream Stream> class H1UpgradeCapability final : public UpgradeCap
         co_return Result<std::unique_ptr<TunnelStream>>{
             Error{}, std::make_unique<H1TunnelStream<Stream>>(m_stream_owner, std::move(*m_input),
                                                               std::chrono::milliseconds{0})};
+    }
+
+    // Handler scope ends when Router::dispatch returns. New upgrade operations
+    // are rejected, while any already-started accept/hijack keeps the Response
+    // alive until it finishes (wait_operations).
+    void close_handler_scope() noexcept { m_upgrade_access->handler_open = false; }
+
+    capy::task<void> wait_operations() const {
+        while (m_upgrade_access->in_flight != 0) {
+            m_upgrade_access->idle.clear();
+            if (m_upgrade_access->in_flight == 0) {
+                break;
+            }
+            (void)co_await m_upgrade_access->idle.wait();
+        }
     }
 
     capy::task<Result<std::unique_ptr<PreparedUpgrade>>> prepare(const Request &req, Response &res,
@@ -2315,27 +2385,15 @@ session(Stream stream_arg, Router &router, H1Limits limits, std::string peer, st
         H1UpgradeCapability<Stream> upgrade_capability(stream, stream_owner, input_owner, limits,
                                                        [&pump] { pump.compact(); });
         sink.set_upgrade_capability(&upgrade_capability);
+        auto response_started = std::make_shared<bool>(false);
         Response response(sink, head_request);
+        response.set_started_flag(response_started);
         ::simple_http::detail::ServerObservationFinishGuard observation_guard{request, response};
         if (expect_continue) {
-            pump.set_continue_handler([&stream, &response, &deadlines]() -> capy::task<Error> {
-                if (response.started()) {
-                    co_return Error{};
-                }
-                constexpr std::string_view continue_head = "HTTP/1.1 100 Continue\r\n\r\n";
-                // net/http writes 100-continue under the request's absolute
-                // WriteTimeout; there is no per-byte budget on HTTP/1.
-                const Deadline deadline = deadlines.write;
-                if (!deadline.has_value()) {
-                    co_return co_await detail::write_all_raw(stream, continue_head);
-                }
-                if (detail::expired(deadline)) {
-                    co_return make_error_code(std::errc::timed_out);
-                }
-                auto [ec, written] = co_await corosio::timeout(
-                    capy::write(stream, capy::const_buffer(continue_head.data(), continue_head.size())), *deadline);
-                (void)written;
-                co_return ec == capy::cond::timeout ? make_error_code(std::errc::timed_out) : ec;
+            // Non-coroutine wrapper: the task owns copies/shared references to
+            // everything it needs, not references into this handler frame.
+            pump.set_continue_handler([stream_owner, deadlines_ptr, response_started]() -> capy::task<Error> {
+                return send_continue_response<Stream>(*stream_owner, *deadlines_ptr, response_started);
             });
         }
 
@@ -2353,8 +2411,15 @@ session(Stream stream_arg, Router &router, H1Limits limits, std::string peer, st
             threw = true;
         }
         request.clear_cancel_handler();
-        const bool body_detached = mode != BodyMode::none && !request.body().valid() && !pump.done();
-        if (!body_detached) {
+        upgrade_capability.close_handler_scope();
+        co_await upgrade_capability.wait_operations();
+        const bool body_detached =
+            mode != BodyMode::none && (request.body().moved_out() || !request.body().valid()) && !pump.done();
+        if (body_detached) {
+            // The escaped Body may still call read(); it must never invoke the
+            // handler-scope continue callback whose Response is about to die.
+            pump.clear_continue_handler();
+        } else {
             pump.disable_continue();
         }
         if (response.upgraded()) {

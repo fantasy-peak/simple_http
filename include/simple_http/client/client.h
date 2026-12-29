@@ -1165,6 +1165,10 @@ class Client {
         capy::task<Result<std::unique_ptr<ClientByteStream>>> pop_idle(const ConnectionKey &key,
                                                                        StreamPoolState &state) {
             while (!state.idle.empty()) {
+                if (m_shutdown || (m_owner != nullptr && m_owner->m_shutdown)) {
+                    co_return Result<std::unique_ptr<ClientByteStream>>{make_error_code(std::errc::connection_reset),
+                                                                        nullptr};
+                }
                 IdleStreamConnection candidate = std::move(state.idle.back());
                 state.idle.pop_back();
                 note_idle_removed(key);
@@ -2517,6 +2521,16 @@ class Client {
                 auto [pop_ec, stream] = co_await m_stream_pool->pop_idle(key, *state);
                 if (pop_ec) {
                     co_return StreamAcquireOutcome{pop_ec, nullptr, false};
+                }
+                // shutdown() can run while pop_idle is suspended waiting for an
+                // idle watcher. Re-check after it returns so shutdown never
+                // starts a fresh dial or leaks a conns count.
+                if (m_shutdown || !m_stream_pool || m_stream_pool->shutdown_requested()) {
+                    if (stream) {
+                        stream.reset();
+                        m_stream_pool->dec_conns(*state);
+                    }
+                    co_return StreamAcquireOutcome{make_error_code(std::errc::connection_reset), nullptr, false};
                 }
                 if (stream) {
                     co_return StreamAcquireOutcome{Error{}, std::move(stream), true};

@@ -189,7 +189,10 @@ class DeadlineQueue : public std::enable_shared_from_this<DeadlineQueue> {
 
             Entry due = self->pop_top();
             if (due.fire) {
-                due.fire();
+                try {
+                    due.fire();
+                } catch (...) {
+                }
             }
         }
     }

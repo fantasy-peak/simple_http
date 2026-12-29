@@ -6,6 +6,7 @@
 
 #include "simple_http/client/client.h"
 #include "simple_http/core/url_parse.h"
+#include <boost/capy/ex/run.hpp>
 #include <boost/corosio/io_context.hpp>
 
 #include <chrono>
@@ -50,13 +51,25 @@ inline capy::task<Result<std::string>> async_fetch_jwks_json(Client &client, std
     co_return Result<std::string>{Error{}, std::move(response.body)};
 }
 
-// Convenience overload that owns the client for the duration of the fetch.
-inline capy::task<Result<std::string>> async_fetch_jwks_json(corosio::io_context &context, ClientConfig config,
-                                                             std::string url,
-                                                             std::size_t max_bytes = std::size_t{1} << 20) {
+namespace detail {
+
+inline capy::task<Result<std::string>> fetch_jwks_with_owned_client(corosio::io_context &context, ClientConfig config,
+                                                                    std::string url, std::size_t max_bytes) {
     Client client(context, std::move(config));
     auto [ec, body] = co_await async_fetch_jwks_json(client, std::move(url), max_bytes);
     co_return Result<std::string>{ec, std::move(body)};
+}
+
+} // namespace detail
+
+// Convenience overload that owns the client for the duration of the fetch.
+// The whole client lifetime runs on the target io_context's executor, even when
+// the caller awaits it from a different executor.
+inline capy::task<Result<std::string>> async_fetch_jwks_json(corosio::io_context &context, ClientConfig config,
+                                                             std::string url,
+                                                             std::size_t max_bytes = std::size_t{1} << 20) {
+    co_return co_await capy::run(context.get_executor())(
+        detail::fetch_jwks_with_owned_client(context, std::move(config), std::move(url), max_bytes));
 }
 
 } // namespace simple_http
