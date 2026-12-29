@@ -96,8 +96,7 @@ end
 
 -- Unit ----------------------------------------------------------------------
 -- The Catch2 entry point lives in test/support so a glob over test/unit can
--- never pick up a second main(). The old Asio cases are in test/unit.retired
--- and are not built.
+-- never pick up a second main().
 target("test_unit")
     set_kind("binary")
     set_default(false)

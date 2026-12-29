@@ -15,7 +15,7 @@
 // bounded by the engine's limits instead.
 //
 // It depends only on the standard library, OpenSSL (SHA1 for the handshake) and
-// simple_http core base64 — no Beast, no Asio.
+// simple_http core base64.
 
 #include "simple_http/core/openssl_init.h"
 

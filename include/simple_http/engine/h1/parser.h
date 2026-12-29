@@ -6,8 +6,7 @@
 // header line on the first ':' with leading-whitespace folding and a lowercased
 // field name. The parsers stay minimal and framework-free — they fill a small
 // struct and leave body framing (and the query string) to the caller. They
-// depend only on the standard library and simple_http core types (no Asio, no
-// Beast).
+// depend only on the standard library and simple_http core types.
 //
 // Two parsers share the line/field scanning below:
 //   * H1Parser         — the request head (method / target / version), used by

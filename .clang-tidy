@@ -39,8 +39,7 @@ WarningsAsErrors: ''
 HeaderFilterRegex: 'include/simple_http/.*'
 FormatStyle: file
 CheckOptions:
-  # Coroutines and asio handlers are deliberately not nodiscard-clean: a
-  # `co_spawn(..., asio::detached)` whose result is ignored is the normal shape,
-  # and the library returns [[nodiscard]] awaitables where it matters.
+  # Detached coroutine tasks deliberately ignore their result; the library
+  # marks [[nodiscard]] where it matters.
   - key: cppcoreguidelines-special-member-functions.AllowSoleDefaultDtor
     value: true

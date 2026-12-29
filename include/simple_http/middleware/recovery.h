@@ -17,7 +17,7 @@ namespace middleware {
 // ---------------------------------------------------------------------------
 
 // Catches an exception thrown by the rest of the chain and answers 500 (or
-// closes a started response), matching the Asio tree's recovery().
+// closes a started response).
 inline Middleware recovery() {
     return [](Request &, Response &res, Next next) -> capy::task<void> {
         bool threw = false;

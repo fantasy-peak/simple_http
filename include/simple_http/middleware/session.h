@@ -93,7 +93,7 @@ struct SessionData {
 //
 // `load` reports "no such session" as a successful result holding nullopt;
 // a non-zero error means the store itself failed. The middleware starts a
-// fresh session in either case, matching the Asio implementation.
+// fresh session in either case.
 class SessionStore {
   public:
     using LoadResult = Result<std::optional<SessionData>>;

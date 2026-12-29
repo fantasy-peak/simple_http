@@ -731,7 +731,8 @@ test/run.sh unit '[h2]'
 
 ## 文档
 
-- [AGENTS.md](AGENTS.md)：架构、构建/测试细节、API 速查与不变量。
+- [AGENTS.md](AGENTS.md)：协作者工作手册——并发模型 A、硬约束、构建/测试入口。
+- [docs/agents/](docs/agents/)：架构、API 速查、协议要点与构建/测试细节，按需查阅。
 - [test/README.md](test/README.md)：测试套件、差分框架与外部工具。
 
 ## 许可

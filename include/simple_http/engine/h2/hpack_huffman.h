@@ -5,7 +5,7 @@
 //
 // The static encode/decode tables are the RFC 7541 Appendix B tables (as
 // shipped by nghttp2/Nginx) and the algorithm is byte-for-byte the RFC's. Pure
-// standard-library code: no Asio, no OpenSSL, no framework coupling.
+// standard-library code: no OpenSSL, no framework coupling.
 
 #include <cstddef>
 #include <cstdint>

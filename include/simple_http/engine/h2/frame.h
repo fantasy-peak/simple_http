@@ -4,7 +4,7 @@
 // framework-free. The frame-type / flag / settings / error enumerations and the
 // big-endian header layout follow RFC 7540 §6; they are expressed as plain
 // constants plus a small parse/serialize pair over std::string_view, with no
-// Asio coupling.
+// framework coupling.
 
 #include <cstddef>
 #include <cstdint>

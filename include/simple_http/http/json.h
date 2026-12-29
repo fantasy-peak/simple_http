@@ -13,9 +13,8 @@
 //     }
 //     co_await simple_http::async_write_json(res, *pet, simple_http::status::created);
 //
-// This is the coroutine counterpart of the Asio tree's proto/json.h. Everything
-// here is gated on SIMPLE_HTTP_HAS_GLAZE (core/glaze_support.h); a build without
-// glaze does not see these helpers.
+// Everything here is gated on SIMPLE_HTTP_HAS_GLAZE (core/glaze_support.h);
+// a build without glaze does not see these helpers.
 
 #include "simple_http/core/glaze_support.h"
 

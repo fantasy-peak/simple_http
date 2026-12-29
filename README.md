@@ -791,8 +791,10 @@ Version `0.7.0`, pre-1.0: the API may still change. Known limitations include:
 
 ## Documentation
 
-- [AGENTS.md](AGENTS.md) — architecture, build/test details, API quick
-  reference and invariants for contributors.
+- [AGENTS.md](AGENTS.md) — contributor manual: concurrency model A, hard
+  constraints, build/test entry points.
+- [docs/agents/](docs/agents/) — architecture, API quick reference, protocol
+  notes, and build/test details, loaded on demand.
 - [test/README.md](test/README.md) — test suites, differential harness and
   external tools.
 

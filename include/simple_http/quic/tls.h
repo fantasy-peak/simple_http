@@ -1,7 +1,7 @@
 #pragma once
 
-// The SSL_CTX a QUIC listener needs, without Asio: raw SSL_CTX in an RAII
-// wrapper, plus the ALPN and early-data policy HTTP/3 requires.
+// The SSL_CTX a QUIC listener needs: raw SSL_CTX in an RAII wrapper, plus the
+// ALPN and early-data policy HTTP/3 requires.
 
 #include "simple_http/core/openssl_init.h"
 

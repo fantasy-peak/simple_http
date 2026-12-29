@@ -66,6 +66,9 @@ jobs:
       - name: Check formatting
         run: ./format.sh --check
 
+      - name: Lint agent documentation
+        run: python3 test/lint_agents_docs.py
+
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: latest

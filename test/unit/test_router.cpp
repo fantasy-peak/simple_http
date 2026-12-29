@@ -1,9 +1,5 @@
 // router: exact/template/regex precedence, method semantics, middleware
 // chains, groups, host routes, {*rest}, and the proxy/static stages.
-//
-// Ported from test/unit/test_router.cpp (Asio tree) plus the host/wildcard
-// cases from test/unit/test_framework.cpp. Cases whose API was removed are
-// listed in the migration report instead of being weakened.
 
 #include <catch2/catch_test_macros.hpp>
 

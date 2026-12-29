@@ -134,7 +134,7 @@ struct JwtClaims {
     std::int64_t issued_at_unix{0};
 };
 
-// Backwards-compatible name from the Asio tree.
+// Short alias for JwtClaims.
 using Principal = JwtClaims;
 
 inline const JwtClaims *claims(const Request &req) {

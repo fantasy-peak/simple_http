@@ -5,8 +5,7 @@
 // group; both probes read the same case files and the runner compares their
 // JSONL observations.
 //
-// Groups are separate binaries built from this file (DIFF_GROUP_* defines), the
-// same scheme the Asio driver uses.
+// Groups are separate binaries built from this file (DIFF_GROUP_* defines).
 //
 //   DIFF_GROUP_BASIC   methods / query / headers / auth / HEAD / versions
 //   DIFF_GROUP_BODY    multipart / file upload / Expect / trailers / SSE / limits
@@ -118,7 +117,7 @@ using diff_client::TestCase;
 constexpr std::string_view kBoundary = "DIFFBOUNDARY";
 
 // ---------------------------------------------------------------------------
-// observation / JSON output (same shape as the Asio driver)
+// observation / JSON output
 // ---------------------------------------------------------------------------
 
 struct Observation {

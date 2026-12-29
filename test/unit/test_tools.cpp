@@ -1,9 +1,7 @@
 // tools: URL encoding, real_ip CIDR trust, and the structured access log.
 //
-// Ported from test/unit/test_tools.cpp. The two conditional-request cases are
-// already migrated in test_middleware_extras_next.cpp (same assertions plus the
-// weak-comparison case); the "completion is submitted, not inline" case tested
-// the Asio token model and has no coroutine counterpart.
+// The two conditional-request cases live in test_middleware_extras_next.cpp
+// (same assertions plus the weak-comparison case).
 
 #include <catch2/catch_test_macros.hpp>
 

@@ -381,7 +381,7 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
     });
 
     // Per-path middleware: the coroutine Router has one global chain, and each
-    // route keeps the scope the Asio tree attached to it.
+    // route keeps its own middleware scope.
     auto sessions = make_session_store();
     auto session_mw = http::middleware::session(
         sessions, http::SessionConfig{.cookie_name = "sid", .same_site = "Lax", .secure = false, .http_only = true});

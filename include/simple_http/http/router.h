@@ -759,8 +759,7 @@ class Router {
 
     // Host-scoped routes (vhosting): `pattern` is a host, optionally with a
     // port or a leading "*." subdomain wildcard. A request whose Host matches a
-    // host route is dispatched only inside that router, matching the Asio
-    // tree's precedence.
+    // host route is dispatched only inside that router.
     void host(std::string pattern, std::function<void(Router &)> registrar) {
         ensure_mutable();
         auto sub = std::make_shared<Router>(m_openapi, m_app_state);

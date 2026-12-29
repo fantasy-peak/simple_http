@@ -18,8 +18,8 @@
 //     };
 //
 // The helpers below are convenience predicates, not a schema language. The
-// result keeps the Asio tree's shape (`.errors`, `has_value()`, `operator bool`,
-// `error()`), deliberately not std::expected.
+// result provides `.errors`, `has_value()`, `operator bool`, `error()`,
+// deliberately not std::expected.
 
 #include <cstddef>
 #include <initializer_list>

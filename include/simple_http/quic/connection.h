@@ -304,7 +304,7 @@ struct QuicClientOptions {
     std::function<void(std::shared_ptr<SSL_SESSION>, std::vector<std::uint8_t>)> on_session_ticket;
 };
 
-// A one-shot coroutine timer, the corosio replacement for asio::steady_timer.
+// A one-shot coroutine timer built on corosio::delay.
 //
 // arming it starts a detached `corosio::delay(deadline)` task carrying the
 // caller's stop token; cancelling it requests that stop, so the wait resumes
@@ -733,8 +733,8 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection>, publ
     Timer m_timer;
     // Coalescing send-side wake latch. Poked by on_datagram(), by ngtcp2
     // callbacks and by the timer handler; the loop clears it immediately
-    // before parking. This replaces the Asio concurrent_channel: an event is a
-    // broadcast latch, and the loop is its only consumer.
+    // before parking: the event is a broadcast latch, and the loop is its only
+    // consumer.
     capy::async_event m_wake;
     // Latched once when the connection finishes, and never cleared: a close
     // that happens before anyone waits is still observed by every later
@@ -1188,8 +1188,8 @@ inline void QuicConnection::run() {
     // which the crypto helper already drove when the client's Initial was read.
     if (!flush_writes())
         return;
-    // The timer is observed by setting the wake event, exactly like the old
-    // asio timer handler did; the run loop re-derives its work from state.
+    // The timer is observed by setting the wake event; the run loop
+    // re-derives its work from state.
     m_timer.set_expiry_handler([weak = std::weak_ptr<QuicConnection>(this->shared_from_this())] {
         if (auto self = weak.lock()) {
             self->m_wake.set();

@@ -1,8 +1,8 @@
 -- Boost.Corosio: coroutine-only reactor (epoll/kqueue/IOCP/io_uring).
 --
--- Replaces Asio as the I/O execution layer. The pinned develop commit already
--- includes the capy io/ headers and reports Boost::capy correctly; the only
--- remaining patch is the standalone CMake find_package for capy.
+-- The pinned develop commit already includes the capy io/ headers and reports
+-- Boost::capy correctly; the only remaining patch is the standalone CMake
+-- find_package for capy.
 package("corosio")
     set_homepage("https://github.com/cppalliance/corosio")
     set_description("Coroutine-only I/O library (Boost.Corosio)")
