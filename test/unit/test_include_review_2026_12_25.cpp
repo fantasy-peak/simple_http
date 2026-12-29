@@ -89,9 +89,15 @@ TEST_CASE("compression flush reaches the inner etag sink", "[middleware][compres
     auto run_task_body_88 = [&]() -> capy::task<> {
         auto terminal = [&]() -> capy::task<> {
             res.status(200).content_type("text/plain");
-            REQUIRE(!co_await res.begin());
-            REQUIRE(!co_await res.write("hello world"));
-            REQUIRE(!co_await res.flush());
+            // GCC 13 may evaluate expressions inside Catch2's builtin_constant_p
+            // probe, so a co_await passed directly as the assertion expression can
+            // run twice. Keep each awaited call in a local first.
+            const auto begin_ec = co_await res.begin();
+            REQUIRE(!begin_ec);
+            const auto write_ec = co_await res.write("hello world");
+            REQUIRE(!write_ec);
+            const auto flush_ec = co_await res.flush();
+            REQUIRE(!flush_ec);
             bytes_before_finish = !sink->chunks.empty();
             co_await res.finish();
         };
