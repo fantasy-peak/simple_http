@@ -43,6 +43,9 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+# 与 conformance 共用端口 7788-7792 的进程锁，防止并发测试各自拉起夹具并靠
+# SO_REUSEPORT 把同一个 QUIC 连接劈到不同进程。
+LOCK_FILE="${ROOT}/.cache/ports-7788-7792.lock"
 # 允许调用方用环境变量覆盖被测服务器二进制（兼容原 SERVER_BIN=... 用法）。
 SERVER_BIN_ENV="${SERVER_BIN:-}"
 
@@ -485,6 +488,17 @@ for arg in "$@"; do
     esac
 done
 [[ ${#TARGETS[@]} -eq 0 ]] && TARGETS=(cpp rust)   # 默认 both
+
+mkdir -p "${ROOT}/.cache"
+if command -v flock >/dev/null 2>&1; then
+    exec 8>"$LOCK_FILE"
+    if ! flock -n 8; then
+        bad "另一个 conformance/stress 运行正在使用端口 7788-7792（锁：${LOCK_FILE}）"
+        exit 1
+    fi
+    # 本进程已持锁；内部调用的 conformance/run.sh 不再重复加锁。
+    export SIMPLE_HTTP_PORTS_LOCK_HELD=1
+fi
 
 kill_all_test_servers || exit 1
 

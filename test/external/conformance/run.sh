@@ -27,6 +27,7 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 CACHE="${ROOT}/.cache/conformance"
+LOCK_FILE="${ROOT}/.cache/ports-7788-7792.lock"
 SERVER_BIN="${SERVER_BIN:-${ROOT}/build/linux/x86_64/release/fixture_conformance_server}"
 
 H2SPEC_URL="https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_amd64.tar.gz"
@@ -136,7 +137,37 @@ require_docker_image() {
 
 # --- 服务器 --------------------------------------------------------------
 
+# SO_REUSEPORT 让残留 / 并发的 fixture 进程也能绑上 7788-7792。它们会按 4 元组
+# 把同一个 QUIC 连接的包哈希到不同进程：出票进程与会话恢复进程的 SSL_CTX 不同，
+# 0-RTT 票据解不开，服务器丢弃 0-RTT 后客户端把注入的 CRYPTO 帧按 1-RTT 重传，
+# h3spec TLS 8.3 会收到 unexpected_message 而不是 PROTOCOL_VIOLATION。启动前必须
+# 清掉残留夹具并确认端口没有别的占用者。
+cleanup_leftover_servers() {
+    local pat='[f]ixture_conformance_server'
+    local pids
+    pids="$(ps ax -o pid,cmd | grep -E "$pat" | grep -v grep | awk '{print $1}')"
+    if [[ -n "$pids" ]]; then
+        say "  发现遗留 conformance 夹具进程，先终止：$(echo "$pids" | tr '\n' ' ')"
+        kill $pids 2>/dev/null
+        sleep 1
+        local again
+        for again in $(ps ax -o pid,cmd | grep -E "$pat" | grep -v grep | awk '{print $1}'); do
+            kill -9 "$again" 2>/dev/null
+        done
+    fi
+    local busy=""
+    if command -v ss >/dev/null 2>&1; then
+        busy="$(ss -uln -tln 2>/dev/null | grep -E ':(7788|7790|7791|7792)([[:space:]]|$)' || true)"
+    fi
+    if [[ -n "$busy" ]]; then
+        bad "端口 7788/7790/7791/7792 已被占用，无法启动 conformance 夹具："
+        printf '%s\n' "$busy" | sed 's/^/      /'
+        return 1
+    fi
+}
+
 start_server() {
+    cleanup_leftover_servers || return 1
     if [[ ! -x "$SERVER_BIN" ]]; then
         head_ "构建 server"
         ( cd "$ROOT" && xmake build fixture_conformance_server ) || { bad "xmake build fixture_conformance_server 失败"; return 1; }
@@ -252,8 +283,10 @@ run_h3spec() {
     # 再判定，避免把环境抖动当回归；两次都低于基线仍然是失败。
     for attempt in 1 2; do
         out="$("$H3SPEC_BIN" -n 127.0.0.1 "$PORT_H3" 2>&1)"
+        # hspec 在恰好 1 个失败时输出 "1 failure"，其余是 "N failures"；只匹配复数
+        # 会把最需要报告的那次失败当成解析失败吞掉。
         read -r total failed <<<"$(printf '%s\n' "$out" \
-            | sed -n 's/^\([0-9]\+\) examples, \([0-9]\+\) failures$/\1 \2/p' | tail -1)"
+            | sed -n 's/^\([0-9]\+\) examples\?, \([0-9]\+\) failures\?$/\1 \2/p' | tail -1)"
         if [[ -z "${total:-}" ]]; then
             bad "没解析出用例统计，见下"
             printf '%s\n' "$out" | tail -n 20 | sed 's/^/      /'
@@ -361,7 +394,21 @@ for arg in "$@"; do
     esac
 done
 
-mkdir -p "$CACHE"
+mkdir -p "$CACHE" "${ROOT}/.cache"
+
+# 与 stress 共用端口 7788-7792；两个测试进程同时启动会各自拉起夹具，SO_REUSEPORT
+# 把连接劈到不同进程。锁让并发运行在入口处失败而不是悄悄污染结果。
+if [[ "${SIMPLE_HTTP_PORTS_LOCK_HELD:-0}" != "1" ]]; then
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$LOCK_FILE"
+        if ! flock -n 9; then
+            bad "另一个 conformance/stress 运行正在使用端口 7788-7792（锁：${LOCK_FILE}）"
+            exit 1
+        fi
+    else
+        warn "缺 flock，无法阻止并发的 conformance/stress 共享 7788-7792"
+    fi
+fi
 
 head_ "环境自检"
 ENV_OK=1
