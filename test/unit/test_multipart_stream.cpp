@@ -323,10 +323,11 @@ TEST_CASE("multipart_stream: read_multipart_stream pulls a Body to EOF", "[multi
     Collected out;
     auto cb = out.callbacks();
     Error ec;
-    run_task([&]() -> Task {
+    auto run_task_body_326 = [&]() -> Task {
         ec = co_await read_multipart_stream(body, "X", std::move(cb));
         co_return;
-    }());
+    };
+    run_task(run_task_body_326());
     CHECK_FALSE(ec);
     REQUIRE(out.parts.size() == 2);
     CHECK(out.parts[0].data == "hello");
@@ -337,10 +338,11 @@ TEST_CASE("multipart_stream: read_multipart_stream pulls a Body to EOF", "[multi
     Collected partial;
     auto partial_cb = partial.callbacks();
     Error truncated_ec;
-    run_task([&]() -> Task {
+    auto run_task_body_340 = [&]() -> Task {
         truncated_ec = co_await read_multipart_stream(truncated, "X", std::move(partial_cb));
         co_return;
-    }());
+    };
+    run_task(run_task_body_340());
     CHECK(truncated_ec == make_error_code(std::errc::invalid_argument));
 }
 
@@ -351,13 +353,14 @@ TEST_CASE("proto/multipart: a request body is split into parts", "[multipart]") 
                             body_from("--xyz\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\nv\r\n--xyz--\r\n"));
 
     std::string raw;
-    run_task([&]() -> Task {
+    auto run_task_body_354 = [&]() -> Task {
         auto [ec, data] = co_await req->body().read_all();
         if (!ec) {
             raw = std::move(data);
         }
         co_return;
-    }());
+    };
+    run_task(run_task_body_354());
     const auto boundary = multipart_boundary(req->header("content-type").value_or(""));
     REQUIRE(boundary.has_value());
     auto parts = parse_multipart(raw, *boundary);
@@ -370,13 +373,14 @@ TEST_CASE("proto/multipart: a request body is split into parts", "[multipart]") 
 TEST_CASE("proto/multipart: a urlencoded request body parses as form fields", "[multipart]") {
     auto req = make_request("/form", Method::Post, {}, body_from("a=1&b=two+words"));
     std::string raw;
-    run_task([&]() -> Task {
+    auto run_task_body_373 = [&]() -> Task {
         auto [ec, data] = co_await req->body().read_all();
         if (!ec) {
             raw = std::move(data);
         }
         co_return;
-    }());
+    };
+    run_task(run_task_body_373());
     const auto form = QueryParams::parse(raw);
     CHECK(form.get("a") == "1");
     CHECK(form.get("b") == "two words");

@@ -70,7 +70,7 @@ TEST_CASE("compressing_sink: a one-shot body carries the compressed length", "[c
 
     const std::string body = big_text();
     Error ec;
-    run_task([&]() -> Task {
+    auto run_task_body_73 = [&]() -> Task {
         if (ec = co_await sink.send_head(status::ok, text_headers(), body.size(), false, Headers{})) {
             co_return;
         }
@@ -79,7 +79,8 @@ TEST_CASE("compressing_sink: a one-shot body carries the compressed length", "[c
         }
         ec = co_await sink.finish_body({}, Headers{});
         co_return;
-    }());
+    };
+    run_task(run_task_body_73());
 
     CHECK_FALSE(ec);
     CHECK(inner.begun);
@@ -97,7 +98,7 @@ TEST_CASE("compressing_sink: an incompressible body passes through untouched", "
 
     const std::string body = incompressible(8192);
     Error ec;
-    run_task([&]() -> Task {
+    auto run_task_body_100 = [&]() -> Task {
         if (ec = co_await sink.send_head(status::ok, text_headers(), body.size(), false, Headers{})) {
             co_return;
         }
@@ -106,7 +107,8 @@ TEST_CASE("compressing_sink: an incompressible body passes through untouched", "
         }
         ec = co_await sink.finish_body({}, Headers{});
         co_return;
-    }());
+    };
+    run_task(run_task_body_100());
 
     CHECK_FALSE(ec);
     // The win is checked before any header is touched, so this is a clean
@@ -122,7 +124,7 @@ TEST_CASE("compressing_sink: ineligible responses are not compressed", "[compres
         CompressingSink sink(inner, policy(), "gzip");
         const std::string body = big_text();
         Error ec;
-        run_task([&]() -> Task {
+        auto run_task_body_125 = [&]() -> Task {
             if (ec = co_await sink.send_head(status::partial_content, text_headers(), body.size(), false, Headers{})) {
                 co_return;
             }
@@ -131,7 +133,8 @@ TEST_CASE("compressing_sink: ineligible responses are not compressed", "[compres
             }
             ec = co_await sink.finish_body({}, Headers{});
             co_return;
-        }());
+        };
+        run_task(run_task_body_125());
         CHECK_FALSE(ec);
         CHECK_FALSE(inner.has_header(field::content_encoding));
         CHECK(inner.last_body == body);
@@ -143,7 +146,7 @@ TEST_CASE("compressing_sink: ineligible responses are not compressed", "[compres
         headers.add(std::string{field::content_range}, "bytes 0-99/1000");
         const std::string body = big_text();
         Error ec;
-        run_task([&]() -> Task {
+        auto run_task_body_146 = [&]() -> Task {
             if (ec = co_await sink.send_head(status::ok, std::move(headers), body.size(), false, Headers{})) {
                 co_return;
             }
@@ -152,7 +155,8 @@ TEST_CASE("compressing_sink: ineligible responses are not compressed", "[compres
             }
             ec = co_await sink.finish_body({}, Headers{});
             co_return;
-        }());
+        };
+        run_task(run_task_body_146());
         CHECK_FALSE(ec);
         CHECK_FALSE(inner.has_header(field::content_encoding));
         CHECK(inner.last_body == body);
@@ -162,7 +166,7 @@ TEST_CASE("compressing_sink: ineligible responses are not compressed", "[compres
         CompressingSink sink(inner, policy(), "gzip");
         const std::string body = big_text();
         Error ec;
-        run_task([&]() -> Task {
+        auto run_task_body_165 = [&]() -> Task {
             if (ec = co_await sink.send_head(status::ok, Headers{}, body.size(), false, Headers{})) {
                 co_return;
             }
@@ -171,7 +175,8 @@ TEST_CASE("compressing_sink: ineligible responses are not compressed", "[compres
             }
             ec = co_await sink.finish_body({}, Headers{});
             co_return;
-        }());
+        };
+        run_task(run_task_body_165());
         CHECK_FALSE(ec);
         CHECK_FALSE(inner.has_header(field::content_encoding));
         CHECK(inner.last_body == body);
@@ -187,7 +192,7 @@ TEST_CASE("compressing_sink: Vary is merged and a strong ETag is weakened", "[co
     headers.add("etag", "\"v1\"");
     const std::string body = big_text();
     Error ec;
-    run_task([&]() -> Task {
+    auto run_task_body_190 = [&]() -> Task {
         if (ec = co_await sink.send_head(status::ok, std::move(headers), body.size(), false, Headers{})) {
             co_return;
         }
@@ -196,7 +201,8 @@ TEST_CASE("compressing_sink: Vary is merged and a strong ETag is weakened", "[co
         }
         ec = co_await sink.finish_body({}, Headers{});
         co_return;
-    }());
+    };
+    run_task(run_task_body_190());
 
     CHECK_FALSE(ec);
     CHECK(inner.header(field::content_encoding) == "gzip");
@@ -211,28 +217,31 @@ TEST_CASE("compressing_sink: a buffering codec emits no empty chunk", "[compress
     CompressingSink sink(inner, policy(), "gzip");
 
     Error ec;
-    run_task([&]() -> Task {
+    auto run_task_body_214 = [&]() -> Task {
         if (ec = co_await sink.send_head(status::ok, text_headers(), std::nullopt, false, Headers{})) {
             co_return;
         }
         co_return;
-    }());
+    };
+    run_task(run_task_body_214());
     REQUIRE_FALSE(ec);
 
     // One byte at a time: the codec produces nothing for most calls, and an
     // empty chunk would make HTTP/1.x emit its chunked terminator early.
     const std::string body = big_text();
     for (const char c : body) {
-        run_task([&]() -> Task {
+        auto run_task_body_226 = [&]() -> Task {
             ec = co_await sink.write_body(std::string(1, c));
             co_return;
-        }());
+        };
+        run_task(run_task_body_226());
         REQUIRE_FALSE(ec);
     }
-    run_task([&]() -> Task {
+    auto run_task_body_232 = [&]() -> Task {
         ec = co_await sink.finish_body({}, Headers{});
         co_return;
-    }());
+    };
+    run_task(run_task_body_232());
     REQUIRE_FALSE(ec);
 
     CHECK(inner.finished);
@@ -248,13 +257,14 @@ TEST_CASE("compressing_sink: bodyless responses pass straight through", "[compre
     CompressingSink sink(inner, policy(), "gzip");
 
     Error ec;
-    run_task([&]() -> Task {
+    auto run_task_body_251 = [&]() -> Task {
         if (ec = co_await sink.send_head(status::no_content, text_headers(), std::nullopt, true, Headers{})) {
             co_return;
         }
         ec = co_await sink.finish_body({}, Headers{});
         co_return;
-    }());
+    };
+    run_task(run_task_body_251());
 
     CHECK_FALSE(ec);
     CHECK(inner.sent_bodyless);

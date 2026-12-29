@@ -45,7 +45,7 @@ TEST_CASE("sse helpers: async_sse_* write the stream", "[sse]") {
     CaptureSink sink;
     Response res(sink, false);
     Error ec;
-    run_task([&]() -> Task {
+    auto run_task_body_48 = [&]() -> Task {
         if (ec = co_await async_sse_begin(res)) {
             co_return;
         }
@@ -60,7 +60,8 @@ TEST_CASE("sse helpers: async_sse_* write the stream", "[sse]") {
         }
         ec = co_await async_sse_finish(res);
         co_return;
-    }());
+    };
+    run_task(run_task_body_48());
 
     CHECK_FALSE(ec);
     CHECK(sink.begun);
@@ -79,10 +80,11 @@ TEST_CASE("sse helpers: an invalid status never sends a head", "[sse]") {
     Response res(sink, false);
     res.status(99);
     Error ec;
-    run_task([&]() -> Task {
+    auto run_task_body_82 = [&]() -> Task {
         ec = co_await async_sse_begin(res);
         co_return;
-    }());
+    };
+    run_task(run_task_body_82());
     CHECK(ec == make_error_code(std::errc::invalid_argument));
     CHECK_FALSE(sink.begun);
     CHECK(sink.chunks.empty());

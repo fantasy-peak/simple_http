@@ -78,10 +78,11 @@ std::string read_file(const std::string &path) {
 Error send_file(Response &res, const std::string &path, std::string content_type = {},
                 std::optional<ByteRange> range = {}) {
     Error result;
-    run_task([&]() -> Task {
+    auto run_task_body_81 = [&]() -> Task {
         result = co_await async_send_file(res, path, std::move(content_type), range);
         co_return;
-    }());
+    };
+    run_task(run_task_body_81());
     return result;
 }
 
@@ -92,12 +93,13 @@ struct UploadResult {
 
 UploadResult upload(Request &req, const std::string &path, std::size_t max_bytes = 0) {
     UploadResult result;
-    run_task([&]() -> Task {
+    auto run_task_body_95 = [&]() -> Task {
         auto [ec, written] = co_await async_read_body_to_file(req, path, max_bytes);
         result.error = ec;
         result.written = written;
         co_return;
-    }());
+    };
+    run_task(run_task_body_95());
     return result;
 }
 

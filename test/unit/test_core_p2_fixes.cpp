@@ -373,7 +373,7 @@ TEST_CASE("p2 file response: existing representation headers are replaced", "[p2
 TEST_CASE("p2 client: invalid scheme/method token rejected and custom method serialized", "[p2][client]") {
     bool ws_rejected = false;
     bool token_rejected = false;
-    run_task([&]() -> Task {
+    auto run_task_body_376 = [&]() -> Task {
         corosio::io_context ioc{1};
         Client client{ioc};
         {
@@ -389,7 +389,8 @@ TEST_CASE("p2 client: invalid scheme/method token rejected and custom method ser
             (void)response;
             token_rejected = ec == std::errc::invalid_argument;
         }
-    }());
+    };
+    run_task(run_task_body_376());
     CHECK(ws_rejected);
     CHECK(token_rejected);
 

@@ -119,10 +119,11 @@ TEST_CASE("QueryParams::parse is linear on many '&' segments", "[params][p1]") {
 TEST_CASE("resolve_endpoints owns its ResolveFn across lazy start", "[resolve][p1]") {
     corosio::io_context ioc{1};
     bool ok = false;
-    run_task([&]() -> Task {
+    auto run_task_body_122 = [&]() -> Task {
         auto task = make_resolve_task(ioc);
         auto [ec, endpoints] = co_await std::move(task);
         ok = !ec && endpoints.empty();
-    }());
+    };
+    run_task(run_task_body_122());
     CHECK(ok);
 }

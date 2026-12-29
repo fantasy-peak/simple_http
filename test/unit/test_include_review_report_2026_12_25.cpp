@@ -111,28 +111,30 @@ TEST_CASE("P1-06: HEAD compressed Content-Length matches GET", "[review][middlew
     auto get_sink = std::make_shared<coro_test::CaptureSink>();
     auto get_req = make_req(Method::Get);
     Response get_res(*get_sink, false);
-    coro_test::run_task([&]() -> capy::task<> {
+    auto run_task_body_114 = [&]() -> capy::task<> {
         auto terminal = [&]() -> capy::task<> {
             get_res.status(200).content_type("text/plain");
             co_await get_res.send(std::string(4096, 'a'));
         };
         Next next = [&]() -> capy::task<> { co_await terminal(); };
         co_await middleware::compression(cfg)(*get_req, get_res, std::move(next));
-    }());
+    };
+    coro_test::run_task(run_task_body_114());
     REQUIRE(get_sink->begun);
 
     auto head_sink = std::make_shared<coro_test::CaptureSink>();
     head_sink->head = true;
     auto head_req = make_req(Method::Head);
     Response head_res(*head_sink, true);
-    coro_test::run_task([&]() -> capy::task<> {
+    auto run_task_body_128 = [&]() -> capy::task<> {
         auto terminal = [&]() -> capy::task<> {
             head_res.status(200).content_type("text/plain");
             co_await head_res.send(std::string(4096, 'a'));
         };
         Next next = [&]() -> capy::task<> { co_await terminal(); };
         co_await middleware::compression(cfg)(*head_req, head_res, std::move(next));
-    }());
+    };
+    coro_test::run_task(run_task_body_128());
     REQUIRE(head_sink->content_length.has_value());
     CHECK(*head_sink->content_length != 0);
     CHECK(*head_sink->content_length == get_sink->last_body.size());
@@ -152,7 +154,7 @@ TEST_CASE("P2-01/P2-02: compression decorator enforces declared length and buffe
         Error begin_ec{};
         Error write_ec{};
         Error result{};
-        coro_test::run_task([&]() -> capy::task<> {
+        auto run_task_body_155 = [&]() -> capy::task<> {
             auto terminal = [&]() -> capy::task<> {
                 res.status(200).content_type("text/plain");
                 begin_ec = co_await res.begin(2048);
@@ -167,7 +169,8 @@ TEST_CASE("P2-01/P2-02: compression decorator enforces declared length and buffe
             };
             Next next = [&]() -> capy::task<> { co_await terminal(); };
             co_await middleware::compression(cfg)(*req, res, std::move(next));
-        }());
+        };
+        coro_test::run_task(run_task_body_155());
         CHECK(!begin_ec);
         CHECK(!write_ec);
         CHECK(result == std::errc::message_size);
@@ -180,7 +183,7 @@ TEST_CASE("P2-01/P2-02: compression decorator enforces declared length and buffe
         Response res(*sink, false);
         Error begin_ec{};
         Error write_ec{};
-        coro_test::run_task([&]() -> capy::task<> {
+        auto run_task_body_183 = [&]() -> capy::task<> {
             auto terminal = [&]() -> capy::task<> {
                 res.status(200).content_type("text/plain");
                 begin_ec = co_await res.begin(1024);
@@ -190,7 +193,8 @@ TEST_CASE("P2-01/P2-02: compression decorator enforces declared length and buffe
             };
             Next next = [&]() -> capy::task<> { co_await terminal(); };
             co_await middleware::compression(cfg)(*req, res, std::move(next));
-        }());
+        };
+        coro_test::run_task(run_task_body_183());
         CHECK(!begin_ec);
         CHECK(write_ec == std::errc::message_size);
         CHECK(sink->closed);
@@ -203,7 +207,7 @@ TEST_CASE("P2-01/P2-02: compression decorator enforces declared length and buffe
         Error begin_ec{};
         Error write_ec{};
         Error result{};
-        coro_test::run_task([&]() -> capy::task<> {
+        auto run_task_body_206 = [&]() -> capy::task<> {
             auto terminal = [&]() -> capy::task<> {
                 res.status(200).content_type("text/plain");
                 begin_ec = co_await res.begin(2048);
@@ -218,7 +222,8 @@ TEST_CASE("P2-01/P2-02: compression decorator enforces declared length and buffe
             };
             Next next = [&]() -> capy::task<> { co_await terminal(); };
             co_await middleware::etag()(*req, res, std::move(next));
-        }());
+        };
+        coro_test::run_task(run_task_body_206());
         CHECK(!begin_ec);
         CHECK(!write_ec);
         CHECK(result == std::errc::message_size);
@@ -265,7 +270,7 @@ TEST_CASE("P1-08: H1 body reader treats FIN as clean EOF or truncation by framin
             std::string body;
             bool eof{false};
         } outcome;
-        coro_test::run_task([&]() -> capy::task<> {
+        auto run_task_body_268 = [&]() -> capy::task<> {
             for (;;) {
                 auto [ec, chunk] = co_await reader.read(src, max_line);
                 if (ec) {
@@ -278,7 +283,8 @@ TEST_CASE("P1-08: H1 body reader treats FIN as clean EOF or truncation by framin
                     break;
                 }
             }
-        }());
+        };
+        coro_test::run_task(run_task_body_268());
         return outcome;
     };
 
@@ -305,11 +311,12 @@ TEST_CASE("P1-10: one-shot chunked reader rejects malformed chunk extensions", "
     auto run = [](std::string wire) -> Error {
         StepSource src({{Error{}, wire}, {make_error_code(capy::error::eof), {}}});
         Error result{};
-        coro_test::run_task([&]() -> capy::task<> {
+        auto run_task_body_308 = [&]() -> capy::task<> {
             auto [ec, body] = co_await detail::read_body(src, {}, 0, /*chunked_body=*/true, 0);
             (void)body;
             result = ec;
-        }());
+        };
+        coro_test::run_task(run_task_body_308());
         return result;
     };
     CHECK(run("5;x\rY\r\nhello\r\n0\r\n\r\n") == std::errc::protocol_error);
@@ -324,7 +331,7 @@ TEST_CASE("P2-09: chunk line limit allows the maximum line when CRLF is split", 
         detail::H1BodyReader reader;
         reader.configure(detail::H1BodyReader::Mode::chunked, 0);
         Error result{};
-        coro_test::run_task([&]() -> capy::task<> {
+        auto run_task_body_327 = [&]() -> capy::task<> {
             for (;;) {
                 auto [ec, chunk] = co_await reader.read(src, max_line);
                 if (ec) {
@@ -335,7 +342,8 @@ TEST_CASE("P2-09: chunk line limit allows the maximum line when CRLF is split", 
                     break;
                 }
             }
-        }());
+        };
+        coro_test::run_task(run_task_body_327());
         return result;
     };
     CHECK(run_limit(5) == Error{});

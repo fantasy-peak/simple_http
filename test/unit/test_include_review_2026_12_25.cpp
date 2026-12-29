@@ -68,14 +68,15 @@ TEST_CASE("timeout middleware cleans its timer when the chain throws", "[middlew
     auto sink = std::make_shared<CaptureSink>();
     Response res(*sink, false);
     const auto start = std::chrono::steady_clock::now();
-    run_task([&]() -> capy::task<> {
+    auto run_task_body_71 = [&]() -> capy::task<> {
         Next thrower = []() -> capy::task<> { throw std::runtime_error("boom"); };
         try {
             co_await middleware::timeout(std::chrono::seconds{30})(*req, res, std::move(thrower));
         } catch (const std::runtime_error &) {
         }
         co_return;
-    }());
+    };
+    run_task(run_task_body_71());
     const auto elapsed = std::chrono::steady_clock::now() - start;
     CHECK(elapsed < std::chrono::seconds{1});
 }
@@ -85,7 +86,7 @@ TEST_CASE("compression flush reaches the inner etag sink", "[middleware][compres
     auto req = make_request("/s", Method::Get, {{"accept-encoding", "gzip"}});
     Response res(*sink, false);
     bool bytes_before_finish = false;
-    run_task([&]() -> capy::task<> {
+    auto run_task_body_88 = [&]() -> capy::task<> {
         auto terminal = [&]() -> capy::task<> {
             res.status(200).content_type("text/plain");
             REQUIRE(!co_await res.begin());
@@ -100,7 +101,8 @@ TEST_CASE("compression flush reaches the inner etag sink", "[middleware][compres
             co_await middleware::compression(cfg)(*req, res, terminal);
         };
         co_await middleware::etag()(*req, res, after_etag);
-    }());
+    };
+    run_task(run_task_body_88());
     CHECK(bytes_before_finish);
 }
 
