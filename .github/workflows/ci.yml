@@ -69,6 +69,12 @@ jobs:
       - name: Lint agent documentation
         run: python3 test/lint_agents_docs.py
 
+      - name: Lint HTTP field literals
+        run: python3 test/lint_field_literals.py
+
+      - name: Lint headers
+        run: python3 test/lint_headers.py
+
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: latest

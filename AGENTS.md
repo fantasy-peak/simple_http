@@ -47,19 +47,6 @@
 - 文档门禁：`python3 test/lint_agents_docs.py` 检查 AGENTS.md 长度与文档链接。
   不要把易腐统计数字（测试计数、核对日期）写进文档。
 
-### 易误判点（不存在的 API）
-
-- 没有 `HttpClient` 类、`Client::async_*` 或 token API；客户端入口是
-  `client.get(url).send()` / `client.post(...)` / `client.open_stream(...)` /
-  `client.open_sse(...)` / `client.open_websocket(...)`。
-- 没有 `router.ws` / `Server::ws_route` / `WsHandler`：WebSocket 是普通路由 +
-  `WebSocketUpgrade`（`websocket/upgrade.h`）；没有 HTTP/2 / HTTP/3 server push。
-- `Response` 没有 `redirect()`；`middleware::conditionals` 不是中间件（用
-  `maybe_not_modified(...)`）；`WebSocket` 没有 `enable_write_compression` /
-  `set_compression_level`（压缩由 `WebSocketOptions::deflate` 与握手协商决定）。
-- HTTP/3 服务端没有 WebSocket、不向 handler 暴露请求 trailers、无 `Expect: 100-continue`；
-  客户端 h3 没有代理、请求 trailers、1xx。
-
 ## 1. 工程形态
 
 | 项 | 当前值 |
@@ -68,7 +55,7 @@
 | 形态 | 纯头文件；`include/` 下没有 `.cpp` |
 | 入口头 | `#include <simple_http.h>` |
 | 最低标准 | C++23 |
-| 异步模型 | 原生协程：`capy::task<T>`，没有 completion token |
+| 异步模型 | 原生协程：`capy::task<T>` |
 | I/O | Boost.Corosio reactor（`corosio::io_context` / `tcp_socket` / `openssl_stream`） |
 | 错误模型 | `std::error_code`（`simple_http::Error`）；`Result<T...> = capy::results<T...>` |
 | 依赖 | Boost.Corosio + Boost.Capy、OpenSSL、zlib、brotli；glaze（JSON/OpenAPI/JWT）；HTTP/3 需 ngtcp2 + nghttp3 |
