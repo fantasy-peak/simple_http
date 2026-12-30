@@ -16,6 +16,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -304,12 +307,224 @@ func basicAuthHandler(w http.ResponseWriter, r *http.Request) {
 	writeText(w, http.StatusOK, "ok")
 }
 
+func verifyBasicPassword(configured, supplied string) bool {
+	if strings.HasPrefix(configured, "{SHA256}") {
+		raw, err := base64.StdEncoding.DecodeString(configured[len("{SHA256}"):])
+		if err != nil || len(raw) != 32 {
+			return false
+		}
+		sum := sha256.Sum256([]byte(supplied))
+		return subtle.ConstantTimeCompare(raw, sum[:]) == 1
+	}
+	if strings.HasPrefix(configured, "{SHA512}") {
+		raw, err := base64.StdEncoding.DecodeString(configured[len("{SHA512}"):])
+		if err != nil || len(raw) != 64 {
+			return false
+		}
+		sum := sha512.Sum512([]byte(supplied))
+		return subtle.ConstantTimeCompare(raw, sum[:]) == 1
+	}
+	return subtle.ConstantTimeCompare([]byte(configured), []byte(supplied)) == 1
+}
+
+func basicConfigHandler(users map[string]string, realm string, proxy bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var user, pass string
+		var ok bool
+		if proxy {
+			header := r.Header.Get("Proxy-Authorization")
+			if len(header) > 6 && strings.EqualFold(header[:6], "Basic ") {
+				if decoded, err := base64.StdEncoding.DecodeString(header[6:]); err == nil {
+					if colon := bytes.IndexByte(decoded, ':'); colon >= 0 {
+						user, pass, ok = string(decoded[:colon]), string(decoded[colon+1:]), true
+					}
+				}
+			}
+		} else {
+			user, pass, ok = r.BasicAuth()
+		}
+		matched := ""
+		if ok {
+			for name, secret := range users {
+				if subtle.ConstantTimeCompare([]byte(name), []byte(user)) == 1 && verifyBasicPassword(secret, pass) {
+					matched = name
+				}
+			}
+		}
+		if matched == "" {
+			w.Header().Set("Cache-Control", "no-store")
+			if proxy {
+				w.Header().Set("Proxy-Authenticate", `Basic realm="`+realm+`"`)
+				writeText(w, http.StatusProxyAuthRequired, "unauthorized")
+			} else {
+				w.Header().Set("WWW-Authenticate", `Basic realm="`+realm+`"`)
+				writeText(w, http.StatusUnauthorized, "unauthorized")
+			}
+			return
+		}
+		writeText(w, http.StatusOK, matched)
+	}
+}
+
+type diffKeyLookup struct {
+	source string
+	name   string
+	prefix string
+}
+
+func keyAuthHandler(lookups []diffKeyLookup, keys []string, optional bool, bearer bool,
+	success func(w http.ResponseWriter, r *http.Request, key, source, name string)) http.HandlerFunc {
+	baseChallenge := `ApiKey realm="Restricted"`
+	if bearer {
+		baseChallenge = `Bearer realm="Restricted"`
+	}
+	invalidChallenge := baseChallenge
+	if bearer {
+		invalidChallenge += `, error="invalid_token"`
+	}
+	reject := func(w http.ResponseWriter, message, challenge string) {
+		w.Header().Set("WWW-Authenticate", challenge)
+		writeError(w, http.StatusUnauthorized, "unauthorized", message, nil)
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		for _, lookup := range lookups {
+			key := ""
+			source := lookup.source
+			found := false
+			malformed := false
+			switch lookup.source {
+			case "header":
+				if values := r.Header.Values(lookup.name); len(values) > 0 && values[0] != "" {
+					value := values[0]
+					if lookup.prefix != "" {
+						if len(value) <= len(lookup.prefix) || !strings.EqualFold(value[:len(lookup.prefix)], lookup.prefix) {
+							malformed = true
+						} else {
+							key = value[len(lookup.prefix):]
+							found = true
+						}
+					} else {
+						key = value
+						found = true
+					}
+				}
+			case "query":
+				query := r.URL.Query()
+				if values, ok := query[lookup.name]; ok && len(values) > 0 {
+					key = values[0]
+					found = true
+				}
+			case "cookie":
+				if cookie, err := r.Cookie(lookup.name); err == nil {
+					key = cookie.Value
+					found = true
+				}
+			}
+			if malformed {
+				reject(w, "invalid api key", invalidChallenge)
+				return
+			}
+			if !found {
+				continue
+			}
+			if key == "" {
+				reject(w, "invalid api key", invalidChallenge)
+				return
+			}
+			valid := false
+			for _, candidate := range keys {
+				if subtle.ConstantTimeCompare([]byte(candidate), []byte(key)) == 1 {
+					valid = true
+				}
+			}
+			if !valid {
+				reject(w, "invalid api key", invalidChallenge)
+				return
+			}
+			success(w, r, key, source, lookup.name)
+			return
+		}
+		if optional {
+			success(w, r, "", "", "")
+			return
+		}
+		reject(w, "missing api key", baseChallenge)
+	}
+}
+
+type diffJwtLookup struct {
+	source string
+	name   string
+}
+
+func jwtLookupHandler(lookups []diffJwtLookup, methods []string, keyFunc jwt.Keyfunc,
+	success func(w http.ResponseWriter, r *http.Request, token *jwt.Token)) http.HandlerFunc {
+	reject := func(w http.ResponseWriter, message, challenge string) {
+		w.Header().Set("WWW-Authenticate", challenge)
+		writeError(w, http.StatusUnauthorized, "unauthorized", message, nil)
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		tokenString := ""
+		found := false
+		malformed := false
+		for _, lookup := range lookups {
+			switch lookup.source {
+			case "header":
+				value := r.Header.Get(lookup.name)
+				if value == "" {
+					continue
+				}
+				prefix := "Bearer "
+				if len(value) <= len(prefix) || !strings.EqualFold(value[:len(prefix)], prefix) {
+					malformed = true
+					break
+				}
+				tokenString = value[len(prefix):]
+				found = true
+			case "query":
+				query := r.URL.Query()
+				if values, ok := query[lookup.name]; ok && len(values) > 0 {
+					tokenString = values[0]
+					found = true
+				}
+			case "cookie":
+				if cookie, err := r.Cookie(lookup.name); err == nil {
+					tokenString = cookie.Value
+					found = true
+				}
+			}
+			if malformed {
+				reject(w, "invalid authorization scheme", "Bearer")
+				return
+			}
+			if found {
+				break
+			}
+		}
+		if !found {
+			reject(w, "missing bearer token", "Bearer")
+			return
+		}
+		token, err := jwt.Parse(tokenString, keyFunc, jwt.WithValidMethods(methods),
+			jwt.WithIssuer("iss"), jwt.WithAudience("aud"))
+		if err != nil || !token.Valid {
+			reject(w, "invalid bearer token", `Bearer error="invalid_token"`)
+			return
+		}
+		success(w, r, token)
+	}
+}
+
 func makeHandler(state *serverState, staticRoot string) http.Handler {
 	mux := http.NewServeMux()
 
 	// Ecosystem middleware, configured to match the C++ fixture's policies.
 	sessionStore := sessions.NewCookieStore([]byte("0123456789abcdef0123456789abcdef"))
 	sessionStore.Options = &sessions.Options{
+		Path: "/", MaxAge: 86400, HttpOnly: true, Secure: false, SameSite: http.SameSiteLaxMode,
+	}
+	cookieSessionStore := sessions.NewCookieStore([]byte("0123456789abcdef0123456789abcdef"))
+	cookieSessionStore.Options = &sessions.Options{
 		Path: "/", MaxAge: 86400, HttpOnly: true, Secure: false, SameSite: http.SameSiteLaxMode,
 	}
 	corsRoute := cors.New(cors.Options{
@@ -661,6 +876,84 @@ func makeHandler(state *serverState, staticRoot string) http.Handler {
 		}
 	})
 	mux.HandleFunc("GET /jwt/me", jwtHandler)
+	basicUsers := map[string]string{
+		"svc": "s3cret",
+	}
+	{
+		sum256 := sha256.Sum256([]byte("sha256pass"))
+		basicUsers["sha256"] = "{SHA256}" + base64.StdEncoding.EncodeToString(sum256[:])
+		sum512 := sha512.Sum512([]byte("sha512pass"))
+		basicUsers["sha512"] = "{SHA512}" + base64.StdEncoding.EncodeToString(sum512[:])
+	}
+	mux.HandleFunc("GET /auth/basic", basicConfigHandler(basicUsers, "Admin", false))
+	mux.HandleFunc("GET /auth/basic-proxy", basicConfigHandler(map[string]string{"pu": "pp"}, "Proxy", true))
+	keyLookups := []diffKeyLookup{
+		{source: "header", name: "X-API-Key"},
+		{source: "query", name: "api_key"},
+		{source: "cookie", name: "api_cookie"},
+	}
+	keySuccess := func(w http.ResponseWriter, _ *http.Request, key, source, name string) {
+		writeText(w, http.StatusOK, key+"|"+source+"|"+name)
+	}
+	mux.HandleFunc("GET /auth/key", keyAuthHandler(keyLookups, []string{"key-one", "key-two"}, false, false, keySuccess))
+	bearerKeyLookups := []diffKeyLookup{{source: "header", name: "Authorization", prefix: "Bearer "}}
+	mux.HandleFunc("GET /auth/key-bearer", keyAuthHandler(bearerKeyLookups, []string{"key-one"}, false, true,
+		func(w http.ResponseWriter, _ *http.Request, key, _, _ string) {
+			writeText(w, http.StatusOK, key)
+		}))
+	mux.HandleFunc("GET /auth/key-optional", keyAuthHandler(bearerKeyLookups, []string{"key-one"}, true, true,
+		func(w http.ResponseWriter, _ *http.Request, key, _, _ string) {
+			if key == "" {
+				writeText(w, http.StatusOK, "anon")
+				return
+			}
+			writeText(w, http.StatusOK, "key")
+		}))
+	queryLookups := []diffJwtLookup{{source: "query", name: "token"}, {source: "cookie", name: "jwt"}}
+	simpleKey := func(key string) jwt.Keyfunc {
+		return func(*jwt.Token) (any, error) { return []byte(key), nil }
+	}
+	mux.HandleFunc("GET /auth/jwt-query", jwtLookupHandler(queryLookups, []string{"HS256"}, simpleKey("secret"),
+		func(w http.ResponseWriter, _ *http.Request, token *jwt.Token) {
+			claims, _ := token.Claims.(jwt.MapClaims)
+			subject, _ := claims["sub"].(string)
+			writeText(w, http.StatusOK, subject)
+		}))
+	mux.HandleFunc("GET /auth/jwt-hs512", jwtLookupHandler([]diffJwtLookup{{source: "header", name: "Authorization"}},
+		[]string{"HS512"}, simpleKey("secret512"),
+		func(w http.ResponseWriter, _ *http.Request, token *jwt.Token) {
+			claims, _ := token.Claims.(jwt.MapClaims)
+			subject, _ := claims["sub"].(string)
+			writeText(w, http.StatusOK, subject)
+		}))
+	keysByKid := map[string]string{"k1": "s1", "k2": "s2"}
+	mux.HandleFunc("GET /auth/jwt-keys", jwtLookupHandler([]diffJwtLookup{{source: "header", name: "Authorization"}},
+		[]string{"HS256"}, func(token *jwt.Token) (any, error) {
+			kid, _ := token.Header["kid"].(string)
+			secret, ok := keysByKid[kid]
+			if !ok {
+				return nil, fmt.Errorf("unknown kid")
+			}
+			return []byte(secret), nil
+		}, func(w http.ResponseWriter, _ *http.Request, token *jwt.Token) {
+			claims, _ := token.Claims.(jwt.MapClaims)
+			subject, _ := claims["sub"].(string)
+			writeText(w, http.StatusOK, subject)
+		}))
+	mux.HandleFunc("GET /auth/cookie-session/set", func(w http.ResponseWriter, r *http.Request) {
+		session, _ := cookieSessionStore.Get(r, "csid")
+		session.Values["uid"] = "42"
+		_ = session.Save(r, w)
+		writeText(w, http.StatusOK, "set")
+	})
+	mux.HandleFunc("GET /auth/cookie-session/get", func(w http.ResponseWriter, r *http.Request) {
+		session, _ := cookieSessionStore.Get(r, "csid")
+		if uid, ok := session.Values["uid"].(string); ok {
+			writeText(w, http.StatusOK, uid)
+			return
+		}
+		writeText(w, http.StatusOK, "none")
+	})
 	guarded := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool {
 		return r.Header.Get("Origin") == "https://app.example.com"
 	}}

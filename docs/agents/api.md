@@ -135,10 +135,12 @@ router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
   用 `std::regex`（非线性时间引擎）。CORS 不覆盖 WebSocket 升级；Host 路由只作用于
   HTTP dispatch。
 - 内置中间件（`simple_http::middleware`）：`access_log`、`request_id`、
-  `recovery`、`timeout`、`basic_auth`、`real_ip`、`clean_path`、
+  `recovery`、`timeout`、`basic_auth`、`key_auth`、`real_ip`、`clean_path`、
   `strip_prefix`、`redirect_slashes`、`secure_headers`、`cors`
   （或 `server.cors(cfg)`）、`compression`、`request_decompression`、`rate_limit`、
-  `session`、`csrf`、`etag`、`jwt`、`require_scope`、`require_role`。
+  `session`、`cookie_session`、`csrf`、`etag`、`jwt`、`require_scope`、`require_role`，
+  以及 glaze 门控、不在 `middleware/middleware.h` 聚合里的
+  `oidc_login`、`require_oidc`（`middleware/oidc.h`）。
 - 中间件线程安全：`Middleware` 实例注册后由所有 worker 线程并发调用。无状态或只读
   配置的中间件天然安全；自定义中间件若持有可变状态（计数器、缓存、限流等）必须自行
   同步（mutex / atomic / `thread_local`），或委托给线程安全组件（`RateLimiter`、
@@ -153,12 +155,45 @@ router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
   时一律 fail-closed（rs/cors 会发 `*` + credentials，浏览器不允许；镜像任意
   Origin 则会放开所有站点的凭据请求）。
 - `middleware::csrf`：double-submit，另做 gorilla/csrf 式 Origin/Referer 校验
-  （`trusted_origins`）；明文请求跳过 Referer 要求；仍只读 header、不读表单。
+  （`trusted_origins`）；明文请求跳过 Referer 要求；非安全方法依次从
+  header（`header_name`）、urlencoded 表单字段（`form_field`，默认 `_csrf`，
+  对齐 Echo/Fiber；gorilla 默认字段名是 `gorilla.csrf.Token`，可配置；读取后
+  回放 body，受 `max_form_bytes` 限制；表单读取失败直接拒绝，不走 query 回退）
+  与可选 query 参数（`query_param`）取 token。
+- `middleware::basic_auth`：保留 `basic_auth(user, password)`（realm
+  `restricted`）；`basic_auth(BasicAuthConfig)` 支持 `users`（明文或
+  `{SHA256}`/`{SHA512}` base64 摘要，常时间比较）、异步 `validator`、
+  `realm`/`charset`、`proxy`（`Proxy-Authorization` + 407）、`skip`、
+  `error_handler`（返回 true 表示已写响应）；成功后发布 `BasicAuthIdentity`，
+  用 `basic_auth_user(req)` 读取。引擎在响应中保留 handler 设置的
+  `Proxy-Authenticate`（RFC 407 需要），反向代理仍按 hop-by-hop 过滤。
+- `middleware::key_auth`：`KeyAuthConfig::key_lookup` 使用 Echo 风格
+  `<source>:<name>[:<prefix>]` 逗号列表（`header/query/cookie/form`；form
+  缓冲并回放 body）；`keys` 常时间比较或异步 `validator(req, key, "source:name")`；
+  `optional` 允许缺凭据匿名放行（无效 key 仍 401）；默认 challenge 按 lookup
+  推导 `Bearer`/`ApiKey`，RFC 6750 `error="invalid_token"`；支持 `skip`、
+  `error_handler`；成功发布 `ApiKeyIdentity{key, source, name}`，
+  用 `api_key(req)` 读取。
 - `middleware::jwt`：按 RFC 6750 发 challenge——缺凭据/错误 scheme 只发
   `Bearer`，无效 token 发 `error="invalid_token"`，权限不足 403 +
-  `error="insufficient_scope"`。
+  `error="insufficient_scope"`。`JwtConfig` 支持全部常见 JWS 算法
+  （HS256/384/512、RS256/384/512、PS256/384/512、ES256/384/512、EdDSA）、
+  多 issuer/audience（含 `aud` 数组）、`keys`（kid）、`key_resolver`、
+  Echo 风格 `token_lookup`（含 `cookie:/query:/form:` 与前缀）、`skip`、
+  `error_handler`，以及 `jwks_url` 惰性刷新（`jwks_ttl`、
+  `jwks_refresh_interval` 冷却；`jwks_fetcher` 可接
+  `make_jwks_fetcher(client_config)`，在请求 executor 上创建临时 Client）。
+  `JwtClaims` 额外携带 `audiences`、`jti` 与 `raw_payload_json`（自定义 claim
+  自行解析）。签发用根层 `jwt.h` 的 `sign_jwt()` / `JwtSigner` /
+  `jwt_claims_to_json()`（同一算法集，HMAC secret 或 PEM 私钥）。
 - `middleware::session`：在响应头发出前落库，客户端看到响应时即可读到会话；
-  流式响应开始后再改会话只能尽力保存。
+  流式响应开始后再改会话只能尽力保存。`Session` 支持 `fresh()`、
+  `destroy()`（提交时删除 store 条目并清 cookie）、`set_flash()` /
+  `take_flash()`；`SessionConfig::domain` 写 Domain 属性。
+- `middleware::cookie_session`：无状态加密会话（gorilla CookieStore 对齐），
+  AES-256-GCM 封装 `SessionData` + 过期时间，第一把 `keys` 加密、全部 key
+  尝试解密以支持轮换（key 必须 32 字节）；同一 `Session` API，
+  `skip_empty` 跳过未触碰空会话。
 - WS 升级是普通路由 + `WebSocketUpgrade`：h1 方法为 `Get`，h2 extended
   CONNECT 为 `Connect`，两者都置 `req.is_websocket()`。路由应显式注册
   `{Method::Get, Method::Connect}`；普通 GET 由 handler 自行回 426。
@@ -582,6 +617,63 @@ struct ClientObserver {
   精确 duration 截止点与 Go RoundTrip 返回有轻微时序差异；ClientTrace 按 Go 语义阶段而非
   逐帧触发（h2/h3 不产生帧级事件）。
 
+## 4.6.3 OAuth2 / OIDC（glaze 门控）
+
+```cpp
+// OAuth2 primitives (oauth2.h): PKCE authorization request + token grants.
+auto [ec, req] = oauth2_authorization_request(oauth_cfg, /*use_pkce=*/true, /*include_nonce=*/true);
+auto [tok_ec, token] = co_await oauth2_exchange_code(client, oauth_cfg, code, req.code_verifier);
+auto [ref_ec, refreshed] = co_await oauth2_refresh_token(client, oauth_cfg, token.refresh_token);
+auto [cc_ec, svc_token] = co_await oauth2_client_credentials(client, oauth_cfg);
+auto [p_ec, parsed] = parse_oauth2_token_response(status, body, now); // pure parser
+
+// OIDC (oidc.h): discovery, verification, userinfo.
+auto [d_ec, discovery] = co_await async_discover_oidc(client, issuer);
+OidcVerifier verifier = OidcVerifier::from_discovery(discovery, client_id, make_jwks_fetcher(cc));
+auto [v_ec, idc] = co_await verifier.verify_async(req, id_token, expected_nonce);
+auto [u_ec, ui] = co_await async_fetch_oidc_userinfo(client, discovery, token.access_token);
+
+// Session-backed login middleware (middleware/oidc.h).
+router.use(middleware::session(store, cfg));  // or cookie_session
+router.use(middleware::oidc_login(OidcLoginConfig{.discovery = discovery, ...}));
+router.route(Method::Get, "/private", {middleware::require_oidc()}, handler);
+```
+
+- `oauth2_authorization_request` 生成随机 `state`/`nonce`/PKCE verifier 与
+  `code_challenge_method=S256`，校验
+  `client_id`/`authorization_endpoint`/`redirect_uri` 非空。
+- `OAuth2Config`：`client_id`、`client_secret`、`authorization_endpoint`、
+  `token_endpoint`、`redirect_uri`、`scopes`、
+  `client_auth`（`Basic` 默认 / `Post`）。授权/令牌端点要求 HTTPS 或
+  loopback 明文；`Basic` 模式按 RFC 6749 §2.3.1 先 form-urlencode 再 Base64
+  （与 Go `x/oauth2` 一致）；token 请求不跟随重定向、限制响应体 1 MiB
+  （head/idle timeout 10s/30s）。`parse_oauth2_token_response` 忽略未知字段，
+  优先识别 OAuth `error` JSON（含 HTTP 400 `invalid_grant`），区分 4xx
+  `http_client_error` / 5xx `http_error` 与非空 `access_token`，并饱和计算
+  `expires_at_unix`；`OAuth2Token::is_expired()`。
+- `async_discover_oidc` 请求 `<issuer>/.well-known/openid-configuration`
+  （仅 HTTPS 或 loopback 明文）、要求返回 issuer 与请求 issuer 完全一致，且
+  discovery 返回的 issuer/授权/令牌/JWKS/userinfo 端点均为 HTTPS 或 loopback；
+  `parse_oidc_discovery` 为纯解析入口。
+- `OidcVerifier` 强制绑定构造时的 `issuer` / `client_id`（覆盖并清空
+  `JwtConfig` 中冲突或额外的 issuer/audience 列表；空值或冲突抛
+  `std::invalid_argument`），复用 `JwtVerifier`（exp/aud，JWKS 可远程刷新），
+  要求 `sub` 非空、校验 `nonce`（期望 nonce 非空时恒定时间比较）与 `azp`
+  （多 audience 时必须存在且等于 client_id；单 audience 时若存在也必须匹配），
+  从 payload 提取 `name/email/preferred_username/picture/email_verified`。
+  `async_fetch_oidc_userinfo` 带 Bearer token，可选校验 `sub` 等于期望 subject。
+- `oidc_login` 拦截 `login_path`（写 `oidc_state`/`oidc_nonce`/`oidc_verifier`/
+  `oidc_return_to` 到 session 后 302）、`callback_path`（校验 state，
+  换 token、校验 ID token nonce，写 session 身份并 303 跳回仅限本地相对路径的
+  return_to；错误 400/401/502）与 `logout_path`（`session->destroy()` 后 303）；
+  其余请求把 session 身份发布为 `OidcIdentity`（`oidc_identity(req)`）。
+  `store_tokens` 默认 false；`client_config` 用于 token exchange 与 JWKS
+  拉取的临时 Client（userinfo 由调用方自己的 `Client` 调用）。回调登录成功会
+  `regenerate_id()` 轮换会话 ID（防会话固定）。需要先挂 session/cookie_session；callback 需要
+  `req.io_context()`。
+- `require_oidc`：无身份时 302 到 `login_path?return_to=<target>`，或
+  `json_response=true` 时 401 JSON。
+
 ## 4.7 OpenAPI / 数据 / 其他
 
 ```cpp
@@ -657,10 +749,13 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
     走字节透明 tunnel，带 `guard`、`rewrite_path`、`preserve_host`、
     `preserve_inbound_forwarding`；`handshake_timeout` 约束拨号后的 TLS 握手、
     upgrade 写、响应头和拒绝响应体读取，`idle_timeout` 是隧道双向活动刷新预算。
-- 会话/安全：`MemorySessionStore` + `middleware::session`；`middleware::csrf`；
-  `jwt` / `jwks` / `jwks_fetch`（HS256/RS256/ES256，JWKS 可选）；JWT 只验证这 3 种算法，
-  `aud` 单字符串，无自动 JWKS 刷新（`jwks_fetch` 只拉取文档，刷新时机由调用方决定）；
-  `TokenBucket` / `RateLimiter` + `middleware::rate_limit`。
+- 会话/安全：`MemorySessionStore` + `middleware::session`；
+  `middleware::cookie_session`；`middleware::csrf`；`jwt.h` / `jwks.h` /
+  `jwks_fetch.h`（全部常见 JWS 算法、签发/验签、kid 多 key、JWKS 含
+  RSA/EC P-256/384/521/OKP Ed25519/Ed448/oct 与 `use`/`key_ops` 过滤，
+  `JwtConfig::jwks_url` 自动刷新；`jwks_fetch.h` 提供
+  `make_jwks_fetcher()`）；`oauth2.h` / `oidc.h` / `middleware/oidc.h`
+  （见 4.6.3）；`TokenBucket` / `RateLimiter` + `middleware::rate_limit`。
 - 应用状态：`server.state<T>(shared_ptr<T>)` 与 `req.app_state<T>()`；
   `start()` 后冻结，运行期替换被忽略。
 

@@ -17,9 +17,13 @@ router.get("/hello", [](Request &, Response &res) -> Task {
 
 Headers and compile time:
 
-- `#include <simple_http.h>` — the full API (server, client, OpenAPI, JWT).
+- `#include <simple_http.h>` — the full API (server, client, OpenAPI, JWT/OAuth2/OIDC).
 - `#include <simple_http/no_glaze.h>` — server, client, routing and middleware
   without glaze.
+- `#include <simple_http/jwt.h>` / `<simple_http/oauth2.h>` / `<simple_http/oidc.h>` —
+  JWT issuance/verification, OAuth2 and OIDC primitives; the middleware wrappers
+  live in `<simple_http/middleware/jwt.h>` / `<simple_http/middleware/oidc.h>`
+  (both glaze-gated).
 - `#include <simple_http/server/server.h>` or `<simple_http/client/client.h>` — one direction only.
 - `#include <simple_http/proto.h>` — lightweight version-agnostic model and core helpers
   (encoding/compression live in `<simple_http/encoding/encoding.h>`).
@@ -40,7 +44,9 @@ Headers and compile time:
   optional HTTP/3 with 0-RTT for GET/HEAD, redirects, cookies, status-code
   retries, transparent gzip/brotli decoding, HTTP and SOCKS5 proxies.
 - **Web framework:** path templates, middleware chains, typed extractors,
-  validators, sessions, CSRF, JWT/JWKS, rate limiting, CORS, compression.
+  validators, sessions (server-side and encrypted cookies), CSRF, Basic/API
+  key/JWT (signing, verification, automatic JWKS refresh), OAuth2/OIDC login,
+  rate limiting, CORS, compression.
 - **OpenAPI:** per-route descriptors generate an OAS 3.1 document (typed
   components named after their C++ types, `required` derived from nullable
   fields, schema annotations for formats/bounds/examples); optional Swagger UI.
@@ -462,14 +468,30 @@ server.router()
 - Built-in middleware: `access_log`, `request_id`, `recovery`, `timeout`,
   `basic_auth`, `real_ip`, `clean_path`, `strip_prefix`, `redirect_slashes`,
   `secure_headers`, `cors` (or `server.cors(cfg)`),
-  `compression`, `request_decompression`, `rate_limit`, `session`, `csrf`, `jwt`,
-  `require_scope`, `require_role`.
+  `compression`, `request_decompression`, `rate_limit`, `session`, `cookie_session`, `csrf`,
+  `key_auth`, `jwt`, `require_scope`, `require_role`, `oidc_login`, `require_oidc`.
+- Authentication middleware matches the common Go framework shapes:
+  `basic_auth` supports multiple users, `{SHA256}`/`{SHA512}` digests, an async
+  validator, realm/charset, proxy mode and skip/error handlers; `key_auth`
+  supports `header:/query:/cookie:/form:` lookup specs (with header prefixes),
+  constant-time static keys or a validator, optional pass-through and RFC 6750
+  challenges; `jwt` supports HS256/384/512, RS/PS256/384/512, ES256/384/512
+  and EdDSA, `sign_jwt`/`JwtSigner`, multiple kid keys, `key_resolver`,
+  `token_lookup` and lazy `jwks_url` refresh (TTL + unknown-kid refresh with a
+  cooldown; `make_jwks_fetcher()`); `cookie_session` encrypts the whole session
+  with AES-256-GCM and supports key rotation; `csrf` accepts header, urlencoded
+  form field and optional query tokens (form bodies are replayed);
+  `oauth2.h`/`oidc.h`/`middleware/oidc.h` provide PKCE authorization,
+  token exchange/refresh, OIDC discovery, ID token verification, UserInfo and
+  session-based login/callback/logout.
 - Conditional responses are not a middleware: call
   `maybe_not_modified(req, res, etag, last_modified)` from the handler, which
   sends 304 and returns `true` when the handler should skip the body.
 - `csrf` also performs gorilla-style Origin/Referer checks on unsafe methods
-  (configure `trusted_origins`); `jwt` emits RFC 6750 challenges; `session`
-  commits before the response head is sent.
+  (configure `trusted_origins`), reading the token from the header, a
+  urlencoded form field (buffered and replayed to the handler) or an optional
+  query parameter; `jwt` emits RFC 6750 challenges; `session`/`cookie_session`
+  commit before the response head is sent.
 
 ### Extraction and validation
 

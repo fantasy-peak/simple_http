@@ -6,8 +6,10 @@
 // On a safe request (GET/HEAD/OPTIONS/TRACE) the middleware makes sure a random
 // CSRF cookie exists and publishes its value on the request. The page/API reads
 // it with csrf_token(req) (or reads the non-HttpOnly cookie directly) and sends
-// it back in the configured header on unsafe requests. The middleware compares
-// cookie and header in constant time; a mismatch is 403.
+// it back in the configured header, a urlencoded form field (gorilla/csrf
+// style; the body is buffered and replayed to the handler) or an optional query
+// parameter on unsafe requests. The middleware compares cookie and token in
+// constant time; a mismatch is 403.
 //
 //     router.use(simple_http::middleware::csrf({
 //         .cookie_name = "__Host-csrf",
@@ -17,9 +19,9 @@
 // Double-submit is stateless and does not require a server-side session. It is
 // weaker than a synchronizer token when subdomains are untrusted, so use
 // `__Host-` cookies, keep the application on one origin, and combine it with
-// SameSite cookies. The middleware only inspects a header (reading the body
-// would consume it), so form submissions should use an adapter that copies the
-// hidden field into the header.
+// SameSite cookies. Form lookups only parse application/x-www-form-urlencoded
+// bodies up to max_form_bytes; multipart forms should copy the token into the
+// configured header.
 //
 // Exempt paths are for signature-verified webhooks. Do not exempt /login or any
 // route that changes state just because it is unauthenticated: login CSRF is a
@@ -40,6 +42,7 @@
 #include "simple_http/core/types.h"     // constant_time_equal
 #include "simple_http/core/url_parse.h" // parse_url
 #include "simple_http/core/url_path.h"
+#include "simple_http/detail/auth.h" // form/query token extraction
 #include "simple_http/http/handler_types.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
@@ -70,6 +73,13 @@ struct CsrfConfig {
     // Additional accepted Origin/Referer hosts (host[:port]), like gorilla's
     // TrustedOrigins. Same-origin requests always pass.
     std::vector<std::string> trusted_origins;
+    // Token lookup order on unsafe requests: header first, then the urlencoded
+    // form field (gorilla/csrf checks headers then the form body), then an
+    // optional query parameter. Form lookups buffer the body (bounded by
+    // max_form_bytes) and install a replay reader so handlers still see it.
+    std::string form_field{"_csrf"};
+    std::string query_param{};
+    std::size_t max_form_bytes{64 * 1024};
 };
 
 namespace detail {
@@ -238,10 +248,44 @@ inline Middleware csrf(CsrfConfig config = {}) {
                 co_return;
             }
             const auto state = req.get_request_state<CsrfToken>();
-            const auto supplied = req.header(config.header_name);
-            if (!state || !supplied || !constant_time_equal(state->value, *supplied)) {
+            std::string supplied_value;
+            bool supplied_present = false;
+            if (const auto header = req.header(config.header_name); header && !header->empty()) {
+                supplied_value.assign(*header);
+                supplied_present = true;
+            }
+            if (!supplied_present && !config.form_field.empty() &&
+                simple_http::detail::is_urlencoded_content_type(req)) {
+                auto [form_ec, form] =
+                    co_await simple_http::detail::read_urlencoded_form_body(req, config.max_form_bytes);
+                if (form_ec) {
+                    // The body has been (partially) consumed and cannot be
+                    // replayed; reject rather than letting a query token pass
+                    // through with a damaged request body.
+                    const bool too_large = form_ec == make_error_code(std::errc::message_size);
+                    res.status(too_large ? status::payload_too_large : status::forbidden);
+                    res.content_type("text/plain; charset=utf-8");
+                    res.header(field::x_content_type_options, "nosniff");
+                    co_await res.send(too_large ? "Forbidden - CSRF form body too large\n"
+                                                : "Forbidden - CSRF token invalid\n");
+                    co_return;
+                }
+                if (const auto value = simple_http::detail::form_first(form.fields, config.form_field)) {
+                    supplied_value = *value;
+                    supplied_present = true;
+                }
+            }
+            if (!supplied_present && !config.query_param.empty()) {
+                const auto fields = simple_http::detail::parse_urlencoded(req.query());
+                if (const auto value = simple_http::detail::form_first(fields, config.query_param)) {
+                    supplied_value = *value;
+                    supplied_present = true;
+                }
+            }
+            if (!state || !supplied_present || supplied_value.empty() ||
+                !constant_time_equal(state->value, supplied_value)) {
                 // Same rejection shape as gorilla/csrf's default ErrorHandler.
-                const bool missing = !supplied || supplied->empty();
+                const bool missing = !supplied_present || supplied_value.empty();
                 res.status(status::forbidden);
                 res.content_type("text/plain; charset=utf-8");
                 res.header(field::x_content_type_options, "nosniff");

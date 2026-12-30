@@ -205,7 +205,7 @@ class H3Engine : public std::enable_shared_from_this<H3Engine>, public quic::Pro
         std::string status_text = std::to_string(status);
         nva.push_back(make_nv(":status", status_text));
         for (const auto &[name, value] : headers.fields()) {
-            if (is_connection_specific_field(name) || is_hop_by_hop_field(name))
+            if (is_connection_specific_field(name) || (is_hop_by_hop_field(name) && name != field::proxy_authenticate))
                 continue;
             if (contains_ctl(name) || contains_invalid_field_value(value) || has_leading_or_trailing_ws(value) ||
                 !is_http_token(name))

@@ -13,7 +13,7 @@ targets=(
     test_smoke
     test_e2e_h1 test_e2e_tls test_e2e_middleware test_e2e_session
     test_e2e_ws test_e2e_h2 test_e2e_static test_e2e_client
-    test_e2e_extract test_e2e_jwt test_e2e_quic_udp test_e2e_access_log
+    test_e2e_extract test_e2e_jwt test_e2e_auth test_e2e_quic_udp test_e2e_access_log
     test_e2e_h3_tls test_e2e_h3_quic test_e2e_h3_server test_e2e_h3_client
     test_e2e_ws_client test_e2e_sse_client test_e2e_client_stream
     test_e2e_proxy test_e2e_ws_proxy test_e2e_listeners test_e2e_helpers

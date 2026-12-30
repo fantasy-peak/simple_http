@@ -31,7 +31,7 @@ sys.path.insert(0, str(DIFF / "support"))
 
 import harness  # noqa: E402
 
-ALL_GROUPS = ("routing", "body", "semantics", "middleware", "framework", "static", "ws", "raw", "h2raw",
+ALL_GROUPS = ("routing", "body", "semantics", "middleware", "framework", "auth", "static", "ws", "raw", "h2raw",
               "h3raw")
 
 # The two reference servers bind different ports, and /echo reports the Host
@@ -83,6 +83,14 @@ CASE_OPTIONS: dict[str, dict] = {
     "framework.jwt_malformed": {"body_mode": "none"},
     # Both report "invalid authorization scheme"; the JSON body is identical.
     "framework.jwt_bad_scheme": {"body_mode": "json"},
+    # New auth middleware differential: failure bodies from different JWT
+    # verifiers are library-specific; status/WWW-Authenticate are the contract.
+    "auth.jwt_query_invalid": {"body_mode": "none"},
+    "auth.jwt_keys_unknown": {"body_mode": "none"},
+    "auth.cookie_session_empty": {"ignore_headers": ["set-cookie"]},
+    "auth.cookie_session_set": {"ignore_headers": ["set-cookie"]},
+    "auth.cookie_session_loaded": {"ignore_headers": ["set-cookie"]},
+    "auth.cookie_session_tampered": {"ignore_headers": ["set-cookie"]},
     # WebSocket origin gate: the 403 bodies are framework-specific; the
     # handshake status is the contract under test. The failed handshakes carry
     # an error observation, so pin the status explicitly rather than letting the

@@ -246,7 +246,9 @@ TEST_CASE("[review-fix] h1 streaming response over unread chunked body advertise
     ServerConfig cfg;
     cfg.listen = corosio::endpoint(corosio::ipv4_address::any(), 0);
     cfg.h1_limits = H1Limits::go_defaults();
-    cfg.h1_limits.rst_avoidance_delay = std::chrono::milliseconds{0};
+    // Keep the default RST-avoidance delay: this test writes a large unread
+    // chunked body, and closing immediately lets an RST discard the response
+    // before the client reads it.
     TestServer server{cfg, [](Router &r) {
                           r.post("/y", [](Request &, Response &res) -> capy::task<> {
                               res.content_type("text/plain");

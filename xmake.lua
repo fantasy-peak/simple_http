@@ -137,6 +137,7 @@ local e2e = {
     { "client_pool", "client_pool_test.cpp" },
     { "extract", "extract_test.cpp", packages = { "glaze" } },
     { "jwt", "jwt_test.cpp", packages = { "glaze" } },
+    { "auth", "auth_test.cpp", packages = { "glaze" } },
     { "quic_udp", "quic_udp_test.cpp" },
     { "access_log", "access_log_test.cpp" },
     { "h3_tls", "h3_tls_test.cpp", http3 = true },

@@ -587,8 +587,12 @@ template <ByteStream Stream> class H1Sink final : public ResponseSink {
 
         for (const auto &header : headers.fields()) {
             const bool allow_upgrade_426 = wants_upgrade && header.first == field::upgrade;
-            if ((is_hop_by_hop_field(header.first) && !allow_upgrade_426) || header.first == field::content_length ||
-                header.first == field::transfer_encoding) {
+            // Proxy-Authenticate is a hop-by-hop field in forwarding, but a
+            // server answering 407 (Gin BasicAuthForProxy / proxy middleware)
+            // must be able to send the challenge to its own client.
+            const bool allow_proxy_challenge = header.first == field::proxy_authenticate;
+            if ((is_hop_by_hop_field(header.first) && !allow_upgrade_426 && !allow_proxy_challenge) ||
+                header.first == field::content_length || header.first == field::transfer_encoding) {
                 continue;
             }
             // Reject injection attempts rather than emit a split response.

@@ -1,6 +1,6 @@
 #pragma once
 
-// Umbrella header: the full public API (server, client, OpenAPI, JWT).
+// Umbrella header: the full public API (server, client, OpenAPI, JWT, OAuth2/OIDC).
 
 #include "simple_http/client/client.h"
 #include "simple_http/client/multipart_stream.h"
@@ -23,6 +23,9 @@
 #include "simple_http/jwks_fetch.h"
 #include "simple_http/middleware/jwt.h"
 #include "simple_http/middleware/middleware.h"
+#include "simple_http/middleware/oidc.h"
+#include "simple_http/oauth2.h"
+#include "simple_http/oidc.h"
 #include "simple_http/openapi/openapi.h"
 #include "simple_http/proxy/proxy.h"
 #include "simple_http/server/server.h"

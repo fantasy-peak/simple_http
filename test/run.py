@@ -58,6 +58,7 @@ E2E_TARGETS = (
     "test_e2e_client",
     "test_e2e_extract",
     "test_e2e_jwt",
+    "test_e2e_auth",
     "test_e2e_quic_udp",
     "test_e2e_access_log",
     "test_e2e_h3_tls",

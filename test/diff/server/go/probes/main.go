@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -1213,6 +1214,126 @@ func runJWT(h harness, target string) {
 	emitAuth("framework.jwt_bad_scheme", "Basic abc")
 }
 
+func basicCredential(user, pass string) string {
+	return base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+}
+
+func mintHS512(header, payload, secret string) string {
+	encodedHeader := base64.RawURLEncoding.EncodeToString([]byte(header))
+	encodedPayload := base64.RawURLEncoding.EncodeToString([]byte(payload))
+	mac := hmac.New(sha512.New, []byte(secret))
+	_, _ = mac.Write([]byte(encodedHeader + "." + encodedPayload))
+	return encodedHeader + "." + encodedPayload + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func runAuth(h harness, target string) {
+	base := h.base(target, caseSpec{})
+	emitResp := func(caseName string, resp *http.Response, err error) {
+		obs := observe(resp, err, false)
+		obs.Case = caseName
+		obs.Target = target
+		emit(obs)
+	}
+	do := func(caseName, method, path string, headers map[string]string, body string) {
+		var reader io.Reader
+		if body != "" {
+			reader = strings.NewReader(body)
+		}
+		request, _ := http.NewRequest(method, base+path, reader)
+		for name, value := range headers {
+			request.Header.Set(name, value)
+		}
+		resp, err := clientFor("h1", nil).Do(request)
+		emitResp(caseName, resp, err)
+	}
+
+	// Basic auth: plaintext + SHA-256/SHA-512 digests, realm challenge, proxy mode.
+	do("auth.basic_plain_ok", "GET", "/auth/basic",
+		map[string]string{"Authorization": "Basic " + basicCredential("svc", "s3cret")}, "")
+	do("auth.basic_sha256_ok", "GET", "/auth/basic",
+		map[string]string{"Authorization": "Basic " + basicCredential("sha256", "sha256pass")}, "")
+	do("auth.basic_sha512_ok", "GET", "/auth/basic",
+		map[string]string{"Authorization": "Basic " + basicCredential("sha512", "sha512pass")}, "")
+	do("auth.basic_wrong", "GET", "/auth/basic",
+		map[string]string{"Authorization": "Basic " + basicCredential("svc", "wrong")}, "")
+	do("auth.basic_malformed", "GET", "/auth/basic",
+		map[string]string{"Authorization": "Basic !!!not-base64!!!"}, "")
+	do("auth.basic_missing", "GET", "/auth/basic", nil, "")
+	do("auth.proxy_missing", "GET", "/auth/basic-proxy", nil, "")
+	do("auth.proxy_ok", "GET", "/auth/basic-proxy",
+		map[string]string{"Proxy-Authorization": "Basic " + basicCredential("pu", "pp")}, "")
+	for _, protocol := range []string{"h2c", "h3"} {
+		request, _ := http.NewRequest("GET", h.base(target, caseSpec{Protocol: protocol})+"/auth/basic-proxy", nil)
+		resp, err := clientFor(protocol, nil).Do(request)
+		emitResp("auth.proxy_missing_"+protocol, resp, err)
+	}
+
+	// KeyAuth lookups, failures and optional mode.
+	do("auth.key_header_ok", "GET", "/auth/key", map[string]string{"X-API-Key": "key-one"}, "")
+	do("auth.key_query_ok", "GET", "/auth/key?api_key=key-two", nil, "")
+	do("auth.key_cookie_ok", "GET", "/auth/key", map[string]string{"Cookie": "api_cookie=key-one"}, "")
+	do("auth.key_missing", "GET", "/auth/key", nil, "")
+	do("auth.key_invalid", "GET", "/auth/key", map[string]string{"X-API-Key": "wrong"}, "")
+	do("auth.key_bearer_ok", "GET", "/auth/key-bearer", map[string]string{"Authorization": "Bearer key-one"}, "")
+	do("auth.key_bearer_invalid", "GET", "/auth/key-bearer",
+		map[string]string{"Authorization": "Bearer wrong"}, "")
+	do("auth.key_bearer_malformed", "GET", "/auth/key-bearer",
+		map[string]string{"Authorization": "Basic key-one"}, "")
+	do("auth.key_optional_missing", "GET", "/auth/key-optional", nil, "")
+	do("auth.key_optional_invalid", "GET", "/auth/key-optional",
+		map[string]string{"Authorization": "Bearer wrong"}, "")
+
+	// JWT lookup sources, HS512 and static multi-key selection.
+	now := time.Now()
+	const header = `{"alg":"HS256","typ":"JWT"}`
+	validClaims := jwtClaims("iss", "aud", now.Add(time.Hour).Unix(), 0)
+	valid := mintHS256(header, validClaims, "secret")
+	do("auth.jwt_query_ok", "GET", "/auth/jwt-query?token="+valid, nil, "")
+	do("auth.jwt_cookie_ok", "GET", "/auth/jwt-query", map[string]string{"Cookie": "jwt=" + valid}, "")
+	do("auth.jwt_query_missing", "GET", "/auth/jwt-query", nil, "")
+	do("auth.jwt_query_invalid", "GET", "/auth/jwt-query?token="+mintHS256(header, validClaims, "wrong"), nil, "")
+	const header512 = `{"alg":"HS512","typ":"JWT"}`
+	hs512 := mintHS512(header512, validClaims, "secret512")
+	do("auth.jwt_hs512_ok", "GET", "/auth/jwt-hs512", map[string]string{"Authorization": "Bearer " + hs512}, "")
+	// RFC 7519 §2 NumericDate may be fractional; golang-jwt accepts it.
+	fractionalClaims := fmt.Sprintf(`{"sub":"alice","iss":"iss","aud":"aud","exp":%.1f,"nbf":%.1f,"iat":%.1f}`,
+		float64(now.Add(time.Hour).Unix())+0.5, float64(now.Add(-time.Minute).Unix())+0.25,
+		float64(now.Add(-time.Minute).Unix())+0.25)
+	fractional := mintHS512(header512, fractionalClaims, "secret512")
+	do("auth.jwt_fractional_numeric_date", "GET", "/auth/jwt-hs512",
+		map[string]string{"Authorization": "Bearer " + fractional}, "")
+	// Optional claims explicitly null must be tolerated.
+	nullClaims := fmt.Sprintf(
+		`{"sub":"alice","iss":"iss","aud":"aud","exp":%d,"scope":null,"roles":null,"jti":null,"name":null}`,
+		now.Add(time.Hour).Unix())
+	nullToken := mintHS512(header512, nullClaims, "secret512")
+	do("auth.jwt_null_optional_claims", "GET", "/auth/jwt-hs512",
+		map[string]string{"Authorization": "Bearer " + nullToken}, "")
+	const kidHeader = `{"alg":"HS256","typ":"JWT","kid":"k1"}`
+	withKid := mintHS256(kidHeader, validClaims, "s1")
+	do("auth.jwt_keys_ok", "GET", "/auth/jwt-keys", map[string]string{"Authorization": "Bearer " + withKid}, "")
+	const badKidHeader = `{"alg":"HS256","typ":"JWT","kid":"k3"}`
+	badKid := mintHS256(badKidHeader, validClaims, "s2")
+	do("auth.jwt_keys_unknown", "GET", "/auth/jwt-keys", map[string]string{"Authorization": "Bearer " + badKid}, "")
+
+	// Stateless encrypted cookie session round-trip.
+	jar, _ := cookiejar.New(nil)
+	cookieClient := clientFor("h1", jar)
+	cookieGet := func(caseName, path string, client *http.Client, cookieHeader string) {
+		request, _ := http.NewRequest("GET", base+path, nil)
+		if cookieHeader != "" {
+			request.Header.Set("Cookie", cookieHeader)
+		}
+		resp, err := client.Do(request)
+		emitResp(caseName, resp, err)
+	}
+	cookieGet("auth.cookie_session_empty", "/auth/cookie-session/get", cookieClient, "")
+	cookieGet("auth.cookie_session_set", "/auth/cookie-session/set", cookieClient, "")
+	cookieGet("auth.cookie_session_loaded", "/auth/cookie-session/get", cookieClient, "")
+	cookieGet("auth.cookie_session_tampered", "/auth/cookie-session/get", clientFor("h1", nil),
+		"csid=not-a-valid-cookie")
+}
+
 // If-Modified-Since: fetch Last-Modified, then re-request with it. Both servers
 // should answer 304 and send no body.
 func runIfModifiedSince(h harness, target string) {
@@ -1375,6 +1496,11 @@ func main() {
 		cases = middlewareCases()
 	case "framework":
 		cases = frameworkCases()
+	case "auth":
+		for _, target := range []string{"cpp", "go"} {
+			runAuth(h, target)
+		}
+		return
 	case "static":
 		cases = staticCases()
 	case "ws":

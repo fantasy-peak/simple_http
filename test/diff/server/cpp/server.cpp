@@ -15,6 +15,7 @@
 #include <simple_http/encoding/content_encoding.h>
 
 #include <glaze/glaze.hpp>
+#include <openssl/evp.h>
 
 #include "../../../support/ws_test_support.h"
 
@@ -74,6 +75,13 @@ int parse_int(std::string_view value, int fallback) {
     int out = fallback;
     const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), out);
     return ec == std::errc{} ? out : fallback;
+}
+
+std::string digest_prefixed(std::string_view prefix, const EVP_MD *md, std::string_view password) {
+    unsigned char digest[EVP_MAX_MD_SIZE]{};
+    unsigned int length = 0;
+    (void)EVP_Digest(password.data(), password.size(), digest, &length, md, nullptr);
+    return std::string{prefix} + http::base64_encode(std::string_view{reinterpret_cast<const char *>(digest), length});
 }
 
 } // namespace
@@ -405,6 +413,48 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
     auto strip_mw = http::middleware::strip_prefix("/strip");
     auto rate_mw = http::middleware::rate_limit(http::middleware::make_token_bucket(0.001, 1));
 
+    auto basic_hash_mw = http::middleware::basic_auth(http::BasicAuthConfig{
+        .realm = "Admin",
+        .users = {{"svc", "s3cret"},
+                  {"sha256", digest_prefixed("{SHA256}", EVP_sha256(), "sha256pass")},
+                  {"sha512", digest_prefixed("{SHA512}", EVP_sha512(), "sha512pass")}},
+    });
+    auto basic_proxy_mw = http::middleware::basic_auth(http::BasicAuthConfig{
+        .realm = "Proxy",
+        .users = {{"pu", "pp"}},
+        .proxy = true,
+    });
+    auto key_mw = http::middleware::key_auth(http::KeyAuthConfig{
+        .key_lookup = "header:X-API-Key,query:api_key,cookie:api_cookie",
+        .keys = {"key-one", "key-two"},
+    });
+    auto key_bearer_mw = http::middleware::key_auth(http::KeyAuthConfig{.keys = {"key-one"}});
+    auto key_optional_mw = http::middleware::key_auth(http::KeyAuthConfig{.keys = {"key-one"}, .optional = true});
+    auto jwt_query_mw = http::middleware::jwt(http::JwtConfig{
+        .algorithms = {"HS256"},
+        .secret = "secret",
+        .issuer = "iss",
+        .audience = "aud",
+        .token_lookup = "query:token,cookie:jwt",
+    });
+    auto jwt_hs512_mw = http::middleware::jwt(http::JwtConfig{
+        .algorithms = {"HS512"},
+        .secret = "secret512",
+        .issuer = "iss",
+        .audience = "aud",
+    });
+    auto jwt_keys_mw = http::middleware::jwt(http::JwtConfig{
+        .algorithms = {"HS256"},
+        .issuer = "iss",
+        .audience = "aud",
+        .keys = {{"k1", "s1", {}}, {"k2", "s2", {}}},
+    });
+    auto cookie_sess_mw = http::middleware::cookie_session(http::CookieSessionConfig{
+        .cookie = http::SessionConfig{.cookie_name = "csid", .secure = false, .rolling = false},
+        .keys = {"0123456789abcdef0123456789abcdef"},
+        .skip_empty = true,
+    });
+
     router.use([=](http::Request &req, http::Response &res, http::Next next) -> http::Task {
         const std::string_view path = req.path();
         if (path == "/cors") {
@@ -427,6 +477,24 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
             co_await csrf_mw(req, res, next);
         } else if (path == "/jwt/me") {
             co_await jwt_mw(req, res, next);
+        } else if (path == "/auth/basic") {
+            co_await basic_hash_mw(req, res, next);
+        } else if (path == "/auth/basic-proxy") {
+            co_await basic_proxy_mw(req, res, next);
+        } else if (path == "/auth/key") {
+            co_await key_mw(req, res, next);
+        } else if (path == "/auth/key-bearer") {
+            co_await key_bearer_mw(req, res, next);
+        } else if (path == "/auth/key-optional") {
+            co_await key_optional_mw(req, res, next);
+        } else if (path == "/auth/jwt-query") {
+            co_await jwt_query_mw(req, res, next);
+        } else if (path == "/auth/jwt-hs512") {
+            co_await jwt_hs512_mw(req, res, next);
+        } else if (path == "/auth/jwt-keys") {
+            co_await jwt_keys_mw(req, res, next);
+        } else if (path.starts_with("/auth/cookie-session/")) {
+            co_await cookie_sess_mw(req, res, next);
         } else {
             co_await next();
         }
@@ -675,6 +743,50 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
     router.get("/jwt/me", [](http::Request &req, http::Response &res) -> http::Task {
         const http::Principal *value = http::principal(req);
         co_await send_text(res, http::status::ok, value ? value->subject : "missing");
+    });
+    router.get("/auth/basic", [](http::Request &req, http::Response &res) -> http::Task {
+        const http::BasicAuthIdentity *value = http::basic_auth_user(req);
+        co_await send_text(res, http::status::ok, value ? value->username : "none");
+    });
+    router.get("/auth/basic-proxy", [](http::Request &req, http::Response &res) -> http::Task {
+        const http::BasicAuthIdentity *value = http::basic_auth_user(req);
+        co_await send_text(res, http::status::ok, value ? value->username : "none");
+    });
+    router.get("/auth/key", [](http::Request &req, http::Response &res) -> http::Task {
+        const http::ApiKeyIdentity *value = http::api_key(req);
+        co_await send_text(res, http::status::ok,
+                           value ? value->key + "|" + value->source + "|" + value->name : "none");
+    });
+    router.get("/auth/key-bearer", [](http::Request &req, http::Response &res) -> http::Task {
+        const http::ApiKeyIdentity *value = http::api_key(req);
+        co_await send_text(res, http::status::ok, value ? value->key : "none");
+    });
+    router.get("/auth/key-optional", [](http::Request &req, http::Response &res) -> http::Task {
+        const http::ApiKeyIdentity *value = http::api_key(req);
+        co_await send_text(res, http::status::ok, value ? "key" : "anon");
+    });
+    router.get("/auth/jwt-query", [](http::Request &req, http::Response &res) -> http::Task {
+        const http::Principal *value = http::principal(req);
+        co_await send_text(res, http::status::ok, value ? value->subject : "none");
+    });
+    router.get("/auth/jwt-hs512", [](http::Request &req, http::Response &res) -> http::Task {
+        const http::Principal *value = http::principal(req);
+        co_await send_text(res, http::status::ok, value ? value->subject : "none");
+    });
+    router.get("/auth/jwt-keys", [](http::Request &req, http::Response &res) -> http::Task {
+        const http::Principal *value = http::principal(req);
+        co_await send_text(res, http::status::ok, value ? value->subject : "none");
+    });
+    router.get("/auth/cookie-session/set", [](http::Request &req, http::Response &res) -> http::Task {
+        if (auto *state = http::session(req)) {
+            state->set("uid", "42");
+        }
+        co_await send_text(res, http::status::ok, "set");
+    });
+    router.get("/auth/cookie-session/get", [](http::Request &req, http::Response &res) -> http::Task {
+        const auto *state = http::session(req);
+        const auto uid = state ? state->get("uid") : std::nullopt;
+        co_await send_text(res, http::status::ok, uid ? std::string{*uid} : "none");
     });
 
     // WebSocket.

@@ -2,17 +2,20 @@
 
 // JSON Web Key Set (RFC 7517) support for the coroutine-native JWT verifier.
 //
-// A JWKS document is parsed once (at middleware construction, not per request)
-// and keys are selected by the token's `kid` plus algorithm. Supported key
-// types:
+// A JWKS document is parsed once (at middleware construction, or after an
+// explicit refresh) and keys are selected by the token's `kid` plus algorithm.
+// Supported key types / curves:
 //
-//   * RSA  -- kty:"RSA", n, e
-//   * EC   -- kty:"EC", crv:"P-256", x, y
-//   * oct  -- kty:"oct", k (an HS* shared secret)
+//   * RSA  -- kty:"RSA", n, e (RS256/384/512 and PS256/384/512)
+//   * EC   -- kty:"EC", crv:"P-256" / "P-384" / "P-521", x, y
+//   * OKP  -- kty:"OKP", crv:"Ed25519" / "Ed448", x (EdDSA)
+//   * oct  -- kty:"oct", k (an HS256/384/512 shared secret)
 //
-// There is no fetching here: async JWKS refresh belongs to a client layer and
-// is intentionally out of scope for this slice. Pass the fetched JSON through
-// JwtConfig::jwks_json.
+// Keys marked `"use":"enc"` or without a `"verify"` key_ops entry are skipped.
+//
+// There is no fetching here: remote JWKS refresh is layered on top by the JWT
+// middleware (`JwtConfig::jwks_url` + `jwks_fetcher` in middleware/jwt.h), with
+// async_fetch_jwks_json in jwks_fetch.h supplying the HTTP fetch.
 //
 // Gated on glaze (core/glaze_support.h): the document parser uses glaze
 // reflection, so a translation unit without glaze on its include path does not
@@ -22,6 +25,7 @@
 
 #if SIMPLE_HTTP_HAS_GLAZE
 
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -40,12 +44,14 @@
 namespace simple_http {
 
 // The wire shape of a JWKS document. Members this verifier does not consume
-// (`use`, `key_ops`, `x5c`, ...) are ignored by the parser below.
+// (`x5c`, ...) are ignored by the parser below.
 struct JwkDocument {
     struct Key {
         std::string kty;
         std::string kid;
         std::string alg;
+        std::string use;
+        std::optional<std::vector<std::string>> key_ops;
         std::string n;
         std::string e;
         std::string crv;
@@ -56,13 +62,14 @@ struct JwkDocument {
     std::vector<Key> keys;
 };
 
-// A key ready for signature verification. Exactly one of public_key / secret is
-// set; `alg` empty means "usable for any algorithm matching this key type".
+// A key ready for signature verification. Exactly one of public_key / secret
+// is set; `alg` empty means "usable for any algorithm matching this key type".
 struct JwkKey {
     std::string kty;
     std::string kid;
     std::string alg;
-    std::shared_ptr<EVP_PKEY> public_key; // RSA / EC
+    std::string crv;                      // normalized curve name for EC / OKP
+    std::shared_ptr<EVP_PKEY> public_key; // RSA / EC / OKP
     std::string secret;                   // oct
 };
 
@@ -70,13 +77,71 @@ namespace detail {
 
 // JWT/JWKS allow unknown extension members, but the JSON document itself must
 // end after the object; reject trailing garbage that another parser would see.
+// JSON `null` for an optional string/array member is treated as absent (Go's
+// encoding/json behavior); fields that are actually required are validated
+// after parsing by the callers.
 struct StrictJwtJsonOpts : glz::opts {
     bool validate_trailing_whitespace = true;
+    bool skip_null_members_on_read = true;
     // `Jwks::parse(std::string_view)` must not assume data()[size()] is NUL.
     constexpr StrictJwtJsonOpts() : glz::opts{.null_terminated = false, .error_on_unknown_keys = false} {}
 };
 
 } // namespace detail
+
+namespace jwks_detail {
+
+// OpenSSL's canonical curve name ("prime256v1", "secp384r1", "secp521r1"), or
+// empty when the key is not an EC key.
+inline std::string ec_group_name(EVP_PKEY *key) {
+    if (key == nullptr || EVP_PKEY_is_a(key, "EC") != 1) {
+        return {};
+    }
+    std::array<char, 64> group{};
+    std::size_t group_len = 0;
+    if (EVP_PKEY_get_utf8_string_param(key, OSSL_PKEY_PARAM_GROUP_NAME, group.data(), group.size(), &group_len) != 1) {
+        return {};
+    }
+    return std::string{group.data(), group_len};
+}
+
+inline std::string_view ec_group_for_jwk(std::string_view crv) {
+    if (crv == "P-256" || crv == "prime256v1") {
+        return "prime256v1";
+    }
+    if (crv == "P-384" || crv == "secp384r1") {
+        return "secp384r1";
+    }
+    if (crv == "P-521" || crv == "secp521r1") {
+        return "secp521r1";
+    }
+    return {};
+}
+
+inline std::size_t ec_coordinate_bytes(std::string_view group) {
+    if (group == "prime256v1") {
+        return 32;
+    }
+    if (group == "secp384r1") {
+        return 48;
+    }
+    if (group == "secp521r1") {
+        return 66;
+    }
+    return 0;
+}
+
+inline std::string_view okp_curve(std::string_view crv) {
+    if (crv == "Ed25519") {
+        return "Ed25519";
+    }
+    if (crv == "Ed448") {
+        return "Ed448";
+    }
+    return {};
+}
+
+} // namespace jwks_detail
 
 class Jwks {
   public:
@@ -95,6 +160,23 @@ class Jwks {
 
         Jwks out;
         for (auto &jwk : document.keys) {
+            // Honor RFC 7517 key usage metadata when present: encryption keys
+            // (or keys restricted to other operations) must not verify JWS.
+            if (!jwk.use.empty() && jwk.use != "sig") {
+                continue;
+            }
+            if (jwk.key_ops.has_value()) {
+                bool can_verify = false;
+                for (const auto &op : *jwk.key_ops) {
+                    if (op == "verify") {
+                        can_verify = true;
+                        break;
+                    }
+                }
+                if (!can_verify) {
+                    continue;
+                }
+            }
             JwkKey key;
             key.kty = jwk.kty;
             key.kid = jwk.kid;
@@ -102,9 +184,19 @@ class Jwks {
             if (jwk.kty == "RSA") {
                 key.public_key = make_rsa(jwk.n, jwk.e);
             } else if (jwk.kty == "EC") {
-                key.public_key = make_ec(jwk.crv, jwk.x, jwk.y);
+                const auto group = jwks_detail::ec_group_for_jwk(jwk.crv);
+                key.public_key = group.empty() ? nullptr : make_ec(group, jwk.x, jwk.y);
+                if (key.public_key) {
+                    key.crv = std::string{group};
+                }
+            } else if (jwk.kty == "OKP") {
+                const auto crv = jwks_detail::okp_curve(jwk.crv);
+                key.public_key = crv.empty() ? nullptr : make_okp(crv, jwk.x);
+                if (key.public_key) {
+                    key.crv = std::string{crv};
+                }
             } else if (jwk.kty == "oct") {
-                if (auto secret = base64_url_decode_strict(jwk.k)) {
+                if (auto secret = base64_url_decode_strict(jwk.k); secret && !secret->empty()) {
                     key.secret = std::move(*secret);
                 }
             }
@@ -121,21 +213,31 @@ class Jwks {
 
     // Selects a key for a token. A non-empty kid must match exactly; an empty
     // kid is only accepted when exactly one key can speak `alg`. A key with an
-    // explicit `alg` must match the token's algorithm, and the key type must
-    // match the algorithm family.
+    // explicit `alg` must match the token's algorithm, and the key type/curve
+    // must match the algorithm family.
     const JwkKey *find(std::string_view kid, std::string_view alg) const {
         const auto compatible = [alg](const JwkKey &key) {
             if (!key.alg.empty() && key.alg != alg) {
                 return false;
             }
-            if (alg == "HS256") {
+            if (alg == "HS256" || alg == "HS384" || alg == "HS512") {
                 return !key.secret.empty();
             }
-            if (alg == "RS256") {
+            if (alg == "RS256" || alg == "RS384" || alg == "RS512" || alg == "PS256" || alg == "PS384" ||
+                alg == "PS512") {
                 return key.kty == "RSA" && key.public_key != nullptr;
             }
             if (alg == "ES256") {
-                return key.kty == "EC" && key.public_key != nullptr;
+                return key.kty == "EC" && key.crv == "prime256v1" && key.public_key != nullptr;
+            }
+            if (alg == "ES384") {
+                return key.kty == "EC" && key.crv == "secp384r1" && key.public_key != nullptr;
+            }
+            if (alg == "ES512") {
+                return key.kty == "EC" && key.crv == "secp521r1" && key.public_key != nullptr;
+            }
+            if (alg == "EdDSA") {
+                return key.kty == "OKP" && (key.crv == "Ed25519" || key.crv == "Ed448") && key.public_key != nullptr;
             }
             return false;
         };
@@ -202,23 +304,26 @@ class Jwks {
         return from_params("RSA", params);
     }
 
-    static std::shared_ptr<EVP_PKEY> make_ec(std::string_view crv, std::string_view x, std::string_view y) {
-        if (crv != "P-256" && crv != "prime256v1") {
+    static std::shared_ptr<EVP_PKEY> make_ec(std::string_view group, std::string_view x, std::string_view y) {
+        const std::size_t coordinate = jwks_detail::ec_coordinate_bytes(group);
+        if (coordinate == 0) {
             return nullptr;
         }
         const auto xb = base64_url_decode_strict(x);
         const auto yb = base64_url_decode_strict(y);
-        if (!xb || !yb || xb->size() != 32 || yb->size() != 32) {
+        if (!xb || !yb || xb->size() != coordinate || yb->size() != coordinate) {
             return nullptr;
         }
         std::string point;
-        point.reserve(65);
+        point.reserve(1 + coordinate * 2);
         point.push_back('\x04'); // uncompressed point
         point += *xb;
         point += *yb;
 
         OSSL_PARAM_BLD *builder = OSSL_PARAM_BLD_new();
-        if (!builder || OSSL_PARAM_BLD_push_utf8_string(builder, OSSL_PKEY_PARAM_GROUP_NAME, "prime256v1", 0) != 1 ||
+        const std::string group_string{group};
+        if (!builder ||
+            OSSL_PARAM_BLD_push_utf8_string(builder, OSSL_PKEY_PARAM_GROUP_NAME, group_string.c_str(), 0) != 1 ||
             OSSL_PARAM_BLD_push_octet_string(builder, OSSL_PKEY_PARAM_PUB_KEY, point.data(), point.size()) != 1) {
             OSSL_PARAM_BLD_free(builder);
             return nullptr;
@@ -226,6 +331,23 @@ class Jwks {
         OSSL_PARAM *params = OSSL_PARAM_BLD_to_param(builder);
         OSSL_PARAM_BLD_free(builder);
         return from_params("EC", params);
+    }
+
+    static std::shared_ptr<EVP_PKEY> make_okp(std::string_view crv, std::string_view x) {
+        const auto raw = base64_url_decode_strict(x);
+        if (!raw) {
+            return nullptr;
+        }
+        const int type = crv == "Ed25519" ? EVP_PKEY_ED25519 : (crv == "Ed448" ? EVP_PKEY_ED448 : 0);
+        if (type == 0 || (crv == "Ed25519" && raw->size() != 32) || (crv == "Ed448" && raw->size() != 57)) {
+            return nullptr;
+        }
+        EVP_PKEY *key = EVP_PKEY_new_raw_public_key(type, nullptr, reinterpret_cast<const unsigned char *>(raw->data()),
+                                                    raw->size());
+        if (!key) {
+            return nullptr;
+        }
+        return std::shared_ptr<EVP_PKEY>(key, EVP_PKEY_free);
     }
 
     static std::shared_ptr<EVP_PKEY> from_params(const char *type, OSSL_PARAM *params) {

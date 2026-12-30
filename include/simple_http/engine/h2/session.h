@@ -2947,7 +2947,7 @@ template <ByteStream Stream> class H2Sink final : public ResponseSink {
             h2::hpack_append_literal(block, field::content_length, std::to_string(*content_length));
         }
         for (const auto &header : headers.fields()) {
-            if (is_hop_by_hop_field(header.first)) {
+            if (is_hop_by_hop_field(header.first) && header.first != field::proxy_authenticate) {
                 continue;
             }
             if (!detail::h2_valid_header_name(header.first) || !detail::h2_valid_header_value(header.second)) {

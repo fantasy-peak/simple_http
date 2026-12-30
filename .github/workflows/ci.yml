@@ -110,7 +110,7 @@ jobs:
           done
           export SIMPLE_HTTP_TEST_BIN_DIR="$PWD/build/linux/x86_64/release"
           test/.venv/bin/python test/diff/client/run.py --groups basic,body,policy,ws
-          test/.venv/bin/python test/diff/server/run.py --groups routing,body,semantics,middleware,ws
+          test/.venv/bin/python test/diff/server/run.py --groups routing,body,semantics,middleware,auth,ws
 
       - name: CMake configure smoke
         run: |

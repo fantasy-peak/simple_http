@@ -87,13 +87,16 @@ C++ 与 Go 驱动读同一份 `cases/*.json`：
 - 语义：状态、header、framing、keep-alive、重定向、gzip、响应 trailers、h1/h2/h3
 - 中间件：CORS、security headers、Basic Auth、request-id、限流
 - 框架层：State、extractor、validation、Session、CSRF、JWT、Host
+- 认证（`auth` 组）：BasicAuth（明文、`{SHA256}`/`{SHA512}`、proxy 407）、
+  KeyAuth（header/query/cookie/bearer/optional）、JWT（query/cookie 查找、HS512、
+  kid 多 key）、加密 Cookie session 往返；Go 参考端用 gorilla/sessions + golang-jwt
 - 静态文件：`http.FileServer` 标准行为（Last-Modified/304、Range/206）；SPA fallback 与预压缩 `.gz`/`.br` 由单测覆盖
 - 原始 HTTP/1.x：CL+TE、重复 CL、obs-fold、431、HTTP/1.0
 - 请求解压：gzip / deflate 415 / 畸形 400 / 超限 413
 - WebSocket
 
 Go 探针按 group 构建：`routing`、`body`、`semantics`、`middleware`、`framework`、
-`static`、`ws`、`raw`。
+`auth`、`static`、`ws`、`raw`。
 
 ## 观测与归一化
 

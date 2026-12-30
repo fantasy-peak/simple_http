@@ -17,8 +17,11 @@ router.get("/hello", [](Request &, Response &res) -> Task {
 
 头文件与编译开销：
 
-- `#include <simple_http.h>`：完整 API（服务端、客户端、OpenAPI、JWT）。
+- `#include <simple_http.h>`：完整 API（服务端、客户端、OpenAPI、JWT/OAuth2/OIDC）。
 - `#include <simple_http/no_glaze.h>`：server + client + 路由/中间件，不拉 glaze。
+- `#include <simple_http/jwt.h>` / `<simple_http/oauth2.h>` / `<simple_http/oidc.h>`：
+  JWT 签发/验签、OAuth2 与 OIDC 原语；对应中间件在
+  `<simple_http/middleware/jwt.h>` / `<simple_http/middleware/oidc.h>`（均依赖 glaze）。
 - `#include <simple_http/server/server.h>` / `<simple_http/client/client.h>`：只用一侧时选其一。
 - `#include <simple_http/proto.h>`：轻量的版本无关模型与 core 辅助类型
   （编码/压缩聚合在 `<simple_http/encoding/encoding.h>`）。
@@ -38,8 +41,9 @@ router.get("/hello", [](Request &, Response &res) -> Task {
 - **客户端**：HTTP/1.1 空闲连接池、HTTP/2 持久多流会话、可选 HTTP/3
   （GET/HEAD 0-RTT）、重定向、Cookie、状态码重试、自动 gzip/brotli 解压、
   HTTP 与 SOCKS5 代理。
-- **Web 框架**：路径模板、中间件链、类型化提取器、校验器、会话、CSRF、
-  JWT/JWKS、限流、CORS、压缩。
+- **Web 框架**：路径模板、中间件链、类型化提取器、校验器、会话（服务端 +
+  加密 Cookie）、CSRF、Basic/API Key/JWT（签发、验签、JWKS 自动刷新）、
+  OAuth2/OIDC 登录、限流、CORS、压缩。
 - **OpenAPI**：按路由声明生成 OAS 3.1 文档（组件按 C++ 类型名命名，
   `required` 由 nullable 字段推导，schema 注解提供 format/边界/示例），
   可选 Swagger UI。
@@ -422,12 +426,24 @@ server.router()
 - 内置中间件：`access_log`、`request_id`、`recovery`、`timeout`、
   `basic_auth`、`real_ip`、`clean_path`、`strip_prefix`、`redirect_slashes`、
   `secure_headers`、`cors`（或 `server.cors(cfg)`）、
-  `compression`、`request_decompression`、`rate_limit`、`session`、`csrf`、`jwt`、
-  `require_scope`、`require_role`。
+  `compression`、`request_decompression`、`rate_limit`、`session`、`cookie_session`、`csrf`、
+  `key_auth`、`jwt`、`require_scope`、`require_role`、`oidc_login`、`require_oidc`。
+- 认证中间件对齐 Go 框架常见形态：`basic_auth` 支持多用户、`{SHA256}`/`{SHA512}`
+  摘要、异步 validator、realm/charset、proxy 模式与 skip/error_handler；
+  `key_auth` 支持 `header:/query:/cookie:/form:` 查找规格（含 header 前缀）、静态
+  key 常时间比较或 validator、optional 与 RFC 6750 challenge；`jwt` 支持
+  HS256/384/512、RS/PS256/384/512、ES256/384/512、EdDSA、签发
+  `sign_jwt`/`JwtSigner`、多 key/kid、`key_resolver`、`token_lookup` 与
+  `jwks_url` 惰性刷新（TTL + 未知 kid + 冷却，`jwks_fetcher` 可用
+  `make_jwks_fetcher()`）；`cookie_session` 用 AES-256-GCM 加密整个会话并支持
+  密钥轮换；`csrf` 支持 header、urlencoded 表单字段与可配置 query token；
+  `oauth2.h`/`oidc.h`/`middleware/oidc.h` 提供 PKCE 授权、token exchange/refresh、
+  OIDC discovery、ID token 校验、UserInfo 与 session 登录/回调/登出流程。
 - 条件请求不是中间件：handler 调用
   `maybe_not_modified(req, res, etag, last_modified)`，返回 true 时跳过 body。
-- `csrf` 对非安全方法另做 gorilla 式 Origin/Referer 校验（`trusted_origins`）；
-  `jwt` 按 RFC 6750 发 challenge；`session` 在响应头发出前落库。
+- `csrf` 对非安全方法另做 gorilla 式 Origin/Referer 校验（`trusted_origins`），
+  依次从 header、urlencoded 表单字段（缓冲并回放 body）和可选 query 参数找 token；
+  `jwt` 按 RFC 6750 发 challenge；`session`/`cookie_session` 在响应头发出前持久化。
 
 ### 提取与校验
 

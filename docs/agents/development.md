@@ -98,8 +98,11 @@ test/.venv/bin/python test/diff/openapi/run.py
 - **client-diff**（`test/diff/client/`）：C++ 与 Go 客户端打同一个 Go 参考
   服务端，差异只能来自客户端。组：`basic`、`body`、`policy`、`ws`、`h3`。
 - **server-diff**（`test/diff/server/`）：Go 探针分别打 C++ 与 Go 参考服务端。
-  组：`routing`、`body`、`semantics`、`middleware`、`framework`、`static`、
-  `ws`、`raw`、`h2raw`、`h3raw`。h3raw 用 aioquic 发畸形 h3 字段。
+  组：`routing`、`body`、`semantics`、`middleware`、`framework`、`auth`、`static`、
+  `ws`、`raw`、`h2raw`、`h3raw`。`auth` 组覆盖 BasicAuth（明文/SHA256/SHA512/
+  proxy 407）、KeyAuth（header/query/cookie/bearer/optional）、JWT（query/cookie
+  查找、HS512、kid 多 key）与加密 Cookie session 往返；Go 参考端用
+  `net/http` + `gorilla/sessions` + `golang-jwt/jwt`。h3raw 用 aioquic 发畸形 h3 字段。
   Go 参考端直接用 `net/http.ServeMux` 的方法+通配符模式与 `http.FileServer`，
   不手写路由/405/Allow；中间件用 `rs/cors`、`unrolled/secure`、
   `gorilla/sessions`、`gorilla/csrf`、`golang-jwt/jwt`、`x/time/rate`。
@@ -159,7 +162,7 @@ test/fuzz/run.sh --libfuzzer --time 60
 - `test/run.sh --suites unit,e2e --jobs "$XMAKE_JOBS" --parallel 1`；
 - `test/run.sh openapi`；
 - 核心差分子集：客户端 `basic,body,policy,ws`，服务端
-  `routing,body,semantics,middleware,ws`；
+  `routing,body,semantics,middleware,auth,ws`；
 - CMake configure smoke（用 xmake 包目录拼 `CMAKE_PREFIX_PATH`，仅 configure）；
 - `test/fuzz/run.sh`（默认 20k 次/目标的 ASan/UBSan 确定性变异 smoke）；
 - `python3 test/lint_field_literals.py` 禁止在 `core/http_field.h` 之外重新引入

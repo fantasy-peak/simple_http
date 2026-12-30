@@ -245,6 +245,8 @@ struct SessionConfig {
     bool http_only{true}; // the session id is never read by JavaScript
     bool rolling{true};   // refresh the cookie Max-Age on each request
     std::chrono::seconds max_age{86400};
+    // Optional Domain attribute (host-only when empty).
+    std::string domain{};
 };
 
 namespace detail {
@@ -268,9 +270,11 @@ inline bool valid_cookie_attribute(std::string_view value, bool allow_space) noe
 // failing closed beats emitting a split cookie.
 inline std::optional<std::string> format_cookie(std::string_view name, std::string_view value,
                                                 std::chrono::seconds max_age, std::string_view path, bool secure,
-                                                bool http_only, std::string_view same_site) {
+                                                bool http_only, std::string_view same_site,
+                                                std::string_view domain = {}) {
     if (!is_http_token(name) || !valid_cookie_value(value, /*allow_quoted=*/false) ||
-        !valid_cookie_attribute(path, true) || (!same_site.empty() && !is_http_token(same_site))) {
+        !valid_cookie_attribute(path, true) || (!same_site.empty() && !is_http_token(same_site)) ||
+        !valid_cookie_attribute(domain, false)) {
         return std::nullopt;
     }
     std::string field_value{name};
@@ -279,6 +283,10 @@ inline std::optional<std::string> format_cookie(std::string_view name, std::stri
     if (!path.empty()) {
         field_value += "; Path=";
         field_value.append(path);
+    }
+    if (!domain.empty()) {
+        field_value += "; Domain=";
+        field_value.append(domain);
     }
     // Match gorilla/sessions' NewCookie and Go's Cookie.String order: Expires
     // before Max-Age, then HttpOnly/Secure. A negative Max-Age deletes the
@@ -317,10 +325,17 @@ inline std::optional<std::string> format_cookie(std::string_view name, std::stri
 // valid while the request is being served.
 class Session {
   public:
-    Session(std::string id, SessionData data, std::function<void(std::string_view)> set_cookie)
-        : m_id(std::move(id)), m_data(std::move(data)), m_set_cookie(std::move(set_cookie)) {}
+    Session(std::string id, SessionData data, std::function<void(std::string_view)> set_cookie, bool fresh = false,
+            std::function<void()> clear_cookie = {})
+        : m_id(std::move(id)), m_data(std::move(data)), m_set_cookie(std::move(set_cookie)),
+          m_clear_cookie(std::move(clear_cookie)), m_fresh(fresh) {}
 
     [[nodiscard]] std::string_view id() const noexcept { return m_id; }
+    // True when this request did not carry a live session.
+    [[nodiscard]] bool fresh() const noexcept { return m_fresh; }
+    // True after destroy(); the next commit removes the server entry and
+    // clears the cookie.
+    [[nodiscard]] bool destroyed() const noexcept { return m_destroyed; }
     [[nodiscard]] bool contains(std::string_view key) const { return m_data.values.find(key) != m_data.values.end(); }
 
     [[nodiscard]] std::optional<std::string_view> get(std::string_view key) const {
@@ -336,6 +351,22 @@ class Session {
         mark_dirty();
     }
 
+    // Keyed flash message: stored in the session until take_flash() reads it
+    // once (gorilla/sessions-style "lasts until read").
+    void set_flash(std::string name, std::string value) { set("__flash." + std::move(name), std::move(value)); }
+
+    std::optional<std::string> take_flash(std::string_view name) {
+        const std::string key = "__flash." + std::string{name};
+        const auto it = m_data.values.find(key);
+        if (it == m_data.values.end()) {
+            return std::nullopt;
+        }
+        std::string value = it->second;
+        m_data.values.erase(it);
+        mark_dirty();
+        return value;
+    }
+
     void erase(std::string_view key) {
         if (const auto it = m_data.values.find(key); it != m_data.values.end()) {
             m_data.values.erase(it);
@@ -347,6 +378,21 @@ class Session {
         if (!m_data.values.empty()) {
             m_data.values.clear();
             mark_dirty();
+        }
+    }
+
+    // Clears the data, expires the cookie immediately and removes the store
+    // entry when the response head is committed. Terminal: values written
+    // after destroy() are not persisted.
+    void destroy() {
+        if (m_destroyed) {
+            return;
+        }
+        m_data.values.clear();
+        m_destroyed = true;
+        mark_dirty();
+        if (m_clear_cookie) {
+            m_clear_cookie();
         }
     }
 
@@ -365,7 +411,10 @@ class Session {
     void clear_dirty() noexcept { m_dirty = false; }
     // The cookie callback writes through the middleware's live Response and
     // request state; it must not be invoked after that frame has returned.
-    void detach() noexcept { m_set_cookie = nullptr; }
+    void detach() noexcept {
+        m_set_cookie = nullptr;
+        m_clear_cookie = nullptr;
+    }
     [[nodiscard]] const SessionData &data() const noexcept { return m_data; }
 
   private:
@@ -377,8 +426,11 @@ class Session {
     std::string m_id;
     SessionData m_data;
     bool m_dirty{false};
+    bool m_destroyed{false};
+    bool m_fresh{false};
     std::uint64_t m_dirty_version{0};
     std::function<void(std::string_view)> m_set_cookie;
+    std::function<void()> m_clear_cookie;
 };
 
 namespace detail {
@@ -395,6 +447,26 @@ class SessionCommit {
           m_expires(expires) {}
 
     capy::task<void> commit() {
+        if (m_session->destroyed()) {
+            if (m_destroyed_committed) {
+                co_return;
+            }
+            m_destroyed_committed = true;
+            if (!m_persisted_id.empty()) {
+                if (auto ec = co_await m_store->destroy(m_persisted_id)) {
+                    SIMPLE_HTTP_ERROR_LOG("session: destroy failed: {}", ec.message());
+                }
+            }
+            if (const std::string current{m_session->id()}; current != m_persisted_id) {
+                if (auto ec = co_await m_store->destroy(current)) {
+                    SIMPLE_HTTP_ERROR_LOG("session: destroy failed: {}", ec.message());
+                }
+            }
+            m_persisted_id.clear();
+            m_session->clear_dirty();
+            m_committed = true;
+            co_return;
+        }
         if (!m_session->dirty()) {
             co_return;
         }
@@ -429,6 +501,7 @@ class SessionCommit {
     std::string m_persisted_id;
     std::int64_t m_expires;
     bool m_committed{false};
+    bool m_destroyed_committed{false};
 };
 
 // ResponseSink decorator that flushes pending session changes immediately
@@ -521,9 +594,9 @@ inline Middleware session(std::shared_ptr<SessionStore> store, SessionConfig con
 
         std::string emitted_cookie;
         auto set_cookie = [&res, &config, &emitted_cookie](std::string_view value) {
-            if (auto field_value =
-                    simple_http::detail::format_cookie(config.cookie_name, value, config.max_age, config.path,
-                                                       config.secure, config.http_only, config.same_site)) {
+            if (auto field_value = simple_http::detail::format_cookie(config.cookie_name, value, config.max_age,
+                                                                      config.path, config.secure, config.http_only,
+                                                                      config.same_site, config.domain)) {
                 // Rolling writes the session cookie before the handler runs;
                 // regenerate_id() may replace it before the head is sent.
                 // Replace only this session cookie, keeping other Set-Cookie
@@ -535,8 +608,19 @@ inline Middleware session(std::shared_ptr<SessionStore> store, SessionConfig con
                 res.header(std::string{field::set_cookie}, std::move(*field_value));
             }
         };
+        auto clear_cookie = [&res, &config, &emitted_cookie]() {
+            if (auto field_value = simple_http::detail::format_cookie(config.cookie_name, {}, std::chrono::seconds{-1},
+                                                                      config.path, config.secure, config.http_only,
+                                                                      config.same_site, config.domain)) {
+                if (!emitted_cookie.empty()) {
+                    res.remove_header(field::set_cookie, emitted_cookie);
+                }
+                emitted_cookie = *field_value;
+                res.header(std::string{field::set_cookie}, std::move(*field_value));
+            }
+        };
 
-        auto current = std::make_shared<Session>(std::move(id), std::move(data), set_cookie);
+        auto current = std::make_shared<Session>(std::move(id), std::move(data), set_cookie, fresh, clear_cookie);
         struct CallbackDetach {
             std::shared_ptr<Session> session;
             ~CallbackDetach() {
@@ -569,7 +653,7 @@ inline Middleware session(std::shared_ptr<SessionStore> store, SessionConfig con
         // Covers a handler that never sent, or changed the session after the
         // head. A session committed at head time is clean, so this is a no-op.
         co_await commit.commit();
-        if (!commit.committed() && config.rolling && loaded_existing) {
+        if (!commit.committed() && !current->destroyed() && config.rolling && loaded_existing) {
             // `rolling` refreshes only the expiry; the payload is unchanged.
             if (auto ec = co_await store->touch(current->id(), expires)) {
                 SIMPLE_HTTP_ERROR_LOG("session: touch failed: {}", ec.message());
