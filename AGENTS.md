@@ -58,7 +58,7 @@
 | 异步模型 | 原生协程：`capy::task<T>` |
 | I/O | Boost.Corosio reactor（`corosio::io_context` / `tcp_socket` / `openssl_stream`） |
 | 错误模型 | `std::error_code`（`simple_http::Error`）；`Result<T...> = capy::results<T...>` |
-| 依赖 | Boost.Corosio + Boost.Capy、OpenSSL、zlib、brotli；glaze（JSON/OpenAPI/JWT）；HTTP/3 需 ngtcp2 + nghttp3 |
+| 依赖 | Boost.Corosio + Boost.Capy、OpenSSL、zlib、brotli、RE2（正则）；glaze（JSON/OpenAPI/JWT）；HTTP/3 需 ngtcp2 + nghttp3 |
 | 构建 | xmake（主构建，`simple_http` 为 static 目标）或 CMake（INTERFACE 目标） |
 | 许可 | MIT |
 

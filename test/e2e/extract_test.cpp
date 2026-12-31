@@ -39,6 +39,11 @@ struct SearchQuery {
 struct CreateUser {
     std::string name;
     std::int64_t age{};
+
+    struct glaze_json_schema {
+        glz::schema name{.minLength = 1};
+        glz::schema age{.minimum = 1, .maximum = 150};
+    };
 };
 
 struct FormInput {
@@ -225,15 +230,6 @@ bool contains(std::string_view haystack, std::string_view needle) {
 
 } // namespace
 
-template <> struct simple_http::Validator<CreateUser> {
-    static simple_http::ValidationResult validate(const CreateUser &user) {
-        simple_http::ValidationResult result;
-        simple_http::push_if(result.errors, simple_http::required_field("name", !user.name.empty()));
-        simple_http::push_if(result.errors, simple_http::range("age", user.age, std::int64_t{1}, std::int64_t{150}));
-        return result;
-    }
-};
-
 namespace {
 
 std::string json_post(std::string_view path, std::string_view content_type, std::string_view body) {
@@ -341,7 +337,7 @@ int main() {
 
     check(exchange(port, json_post("/validate", "application/json", R"({"name":"","age":200})"), true, response) &&
               response.status == 422 && contains(response.body, "\"code\":\"validation_failed\"") &&
-              contains(response.body, "required") && contains(response.body, "range"),
+              contains(response.body, "\"code\":\"length\"") && contains(response.body, "\"code\":\"range\""),
           "validation failure is a 422 with field errors");
 
     check(exchange(port, get("/state", "X-App-State: 1\r\n"), true, response) && response.status == 200 &&

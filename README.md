@@ -63,6 +63,8 @@ Headers and compile time:
 - [Boost.Corosio](https://github.com/cppalliance/corosio) and Boost.Capy
   (pinned by this repository's xmake packages).
 - OpenSSL, zlib, Brotli.
+- [RE2](https://github.com/google/re2) for linear-time route regexes and
+  validation patterns.
 - [glaze](https://github.com/stephenberry/glaze) for JSON, OpenAPI, JWT and
   typed parameters.
 - Optional: ngtcp2 + nghttp3 for HTTP/3.
@@ -515,9 +517,24 @@ take `(values...)`, `(values..., Request &)`, or
 At most one body extractor (`Json` / `Form`) is allowed per extraction.
 Available extractors: `Path`, `Query`, `Json`, `Form`, `State`,
 `Header<T, "Name">`, `Cookie<T, "name">`, and `Valid<E>`. `Path` / `Query` /
-`Json` / `Form` require glaze. A `Validator<T>` provides
-`static ValidationResult validate(const T &)`; `ValidationResult` exposes
-`.errors`, `has_value()` and `operator bool`.
+`Json` / `Form` require glaze.
+
+Validation is declarative. Annotate fields with `glz::schema` constraints in a
+nested `glaze_json_schema` struct (or a `glz::json_schema<T>` specialization);
+`Valid<E>` runs `validate<T>()` over those annotations and any `Rules<T>`
+sidecar field/schema rules, returning 422 `validation_failed` with a JSON
+`details` array of `{"path","code","message","params"}` objects. Request
+bodies (`Json<T>`) enable glaze's `error_on_missing_keys`: a missing
+non-nullable field (unless `glz::meta<T>::requires_key` says otherwise) is
+rejected as 422 with a `required` error, while malformed JSON remains 400.
+Field paths are dotted/indexed (`items[0].sku`, `meta[key]`); lengths count
+Unicode code points, and strings must be valid UTF-8 (`invalid_utf8`). Regex
+`pattern` uses RE2 (linear time); malformed patterns fail closed. `Rules<T>`
+supplies `contains`, `does_not_contain`, `must_match`, `credit_card`,
+`non_control_character`, `custom`, and `url` (absolute URL, RFC 3986); `format = uri`
+stays RFC 3986. The glaze-free `validate_rules<T>()` in `validation.h` applies
+sidecar rules only. Validation limits (max errors 100, depth 24, 10000
+collection items) are configurable through `ValidationContext`.
 
 ### Typed handler results
 
@@ -538,8 +555,9 @@ Route handlers are coroutine-only: `route`/`get`/`post`/... accept
 `capy::task<void>` (write the response yourself), `capy::task<HttpError>` (the
 standard `JsonError` envelope is rendered), and `capy::task<JsonResult<T>>`
 (serialized with glaze, gated on `SIMPLE_HTTP_HAS_GLAZE`). `extract<...>(fn)`
-accepts the same coroutine return shapes. Once `res.started()` is true, a
-returned error can only close the connection. Handlers receive `Response&`, so
+accepts the same coroutine return shapes; synchronous handlers are rejected
+there too. Once `res.started()` is true, a returned error can only close the
+connection. Handlers receive `Response&`, so
 they can set response headers with `res.header(...)` on both success and error;
 error headers such as `WWW-Authenticate` or `Retry-After` are preserved and the
 default renderer replaces `Content-Type` with `application/json`. `JsonResult`

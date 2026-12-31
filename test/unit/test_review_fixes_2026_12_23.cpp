@@ -75,6 +75,33 @@ TEST_CASE("[review-fix] url_parse rejects unbracketed IPv6 authority", "[core][u
     REQUIRE(ok->port == 8080);
 }
 
+TEST_CASE("[review-fix] url_parse preserves the authority and path contract", "[core][unit]") {
+    // Explicit default ports stay in the authority used for Host/absolute-form.
+    auto explicit_default = detail::parse_url("http://example.com:80/echo?q=1");
+    REQUIRE(explicit_default.has_value());
+    CHECK(explicit_default->scheme == "http");
+    CHECK(explicit_default->host == "example.com");
+    CHECK(explicit_default->port == 80);
+    CHECK(explicit_default->authority == "example.com:80");
+    CHECK(explicit_default->path_query == "/echo?q=1");
+
+    // The host and path/query spelling are preserved verbatim.
+    auto canonical = detail::parse_url("http://EXAMPLE.COM/Path/%7Euser?a=%2B");
+    REQUIRE(canonical.has_value());
+    CHECK(canonical->host == "EXAMPLE.COM");
+    CHECK(canonical->authority == "EXAMPLE.COM");
+    CHECK(canonical->path_query == "/Path/%7Euser?a=%2B");
+
+    // The library's stricter URL contract still rejects userinfo, raw spaces,
+    // backslashes, empty/zero ports and non-http schemes.
+    REQUIRE_FALSE(detail::parse_url("http://user:pass@example.com/").has_value());
+    REQUIRE_FALSE(detail::parse_url("http://example.com/a b").has_value());
+    REQUIRE_FALSE(detail::parse_url("http://example.com/a\\b").has_value());
+    REQUIRE_FALSE(detail::parse_url("http://example.com:/").has_value());
+    REQUIRE_FALSE(detail::parse_url("http://example.com:0/").has_value());
+    REQUIRE_FALSE(detail::parse_url("ftp://example.com/x").has_value());
+}
+
 TEST_CASE("[review-fix] jwt exp=0 and now==exp with zero leeway", "[jwt][unit]") {
     JwtConfig cfg;
     cfg.secret = "secret";

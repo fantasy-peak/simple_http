@@ -9,6 +9,7 @@ find_dependency(boost_corosio CONFIG)
 find_dependency(Threads)
 find_dependency(OpenSSL)
 find_dependency(glaze CONFIG)
+find_dependency(re2 CONFIG)
 find_dependency(ZLIB)
 find_dependency(Brotli)
 

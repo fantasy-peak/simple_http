@@ -60,6 +60,7 @@ router.get("/hello", [](Request &, Response &res) -> Task {
 - [Boost.Corosio](https://github.com/cppalliance/corosio) 与 Boost.Capy
   （由本仓库的 xmake 包固定版本）。
 - OpenSSL、zlib、Brotli。
+- [RE2](https://github.com/google/re2)：线性时间的路由正则与校验 pattern。
 - [glaze](https://github.com/stephenberry/glaze)：JSON、OpenAPI、JWT 与
   类型化参数。
 - 可选：ngtcp2 + nghttp3（HTTP/3）。
@@ -465,9 +466,21 @@ server.router().route(Method::Post, "/users/{id}",
 `(values..., Request &)` 或 `(values..., Request &, Response &)`）；同一次提取最多一个
 body extractor（`Json` / `Form`）。可用提取器：`Path`、`Query`、`Json`、
 `Form`、`State`、`Header<T, "Name">`、`Cookie<T, "name">`、`Valid<E>`。
-`Path` / `Query` / `Json` / `Form` 需要 glaze。`Validator<T>` 提供
-`static ValidationResult validate(const T &)`，`ValidationResult` 暴露
-`.errors`、`has_value()` 与 `operator bool`。
+`Path` / `Query` / `Json` / `Form` 需要 glaze。
+
+校验是声明式的：在嵌套的 `glaze_json_schema` 结构体（或 `glz::json_schema<T>`
+特化）中用 `glz::schema` 标注字段约束；`Valid<E>` 调用 `validate<T>()` 执行这些
+注解与 `Rules<T>` 附带的字段/结构规则，失败返回 422 `validation_failed`，`details`
+为 `{"path","code","message","params"}` 的 JSON 数组。请求体（`Json<T>`）启用 glaze
+的 `error_on_missing_keys`：缺失非可空字段（除非 `glz::meta<T>::requires_key`
+另行指定）返回 422 及 `required` 错误，语法/类型错误仍为 400。字段路径采用点号/
+下标形式（`items[0].sku`、`meta[key]`）；长度按 Unicode 码点计数，字符串必须是合法
+UTF-8（错误码 `invalid_utf8`）。正则 `pattern` 使用 RE2（线性时间），非法 pattern
+按失败关闭处理。`Rules<T>` 提供 `contains`、`does_not_contain`、`must_match`、
+`credit_card`、`non_control_character`、`custom` 与 `url`（绝对 URL，RFC 3986）；
+`format = uri` 仍按 RFC 3986。无 glaze 构建可用 `validation.h` 中的
+`validate_rules<T>()` 仅执行 sidecar 规则。上限（100 条错误、深度 24、集合元素
+10000）可通过 `ValidationContext` 配置。
 
 ### Typed handler 结果
 
@@ -486,8 +499,8 @@ router.get("/users/{id}",
 路由 handler 只接受协程：`route`/`get`/`post`/... 可接收 `capy::task<void>`
 （自行写响应）、`capy::task<HttpError>`（渲染标准 `JsonError` 包装）与
 `capy::task<JsonResult<T>>`（glaze 序列化，受 `SIMPLE_HTTP_HAS_GLAZE` 门控）。
-`extract<...>(fn)` 接受同样的协程返回形态。一旦 `res.started()` 为真，返回错误只能
-关闭连接。handler 收到 `Response&`，成功与错误路径都可用 `res.header(...)` 设置
+`extract<...>(fn)` 接受同样的协程返回形态，同步 handler 同样不被接受。一旦
+`res.started()` 为真，返回错误只能关闭连接。handler 收到 `Response&`，成功与错误路径都可用 `res.header(...)` 设置
 响应头；错误路径保留 `WWW-Authenticate`、`Retry-After` 等头，默认渲染器用
 `application/json` 替换 `Content-Type`（不追加重复字段）。`JsonResult` 在成功路径
 只在 handler 未设置 `Content-Type` 时补 `application/json`。`JsonResult<T>` 位于

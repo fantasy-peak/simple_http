@@ -36,6 +36,11 @@ struct FrameworkUserParams {
 struct FrameworkCreateUser {
     std::string name;
     std::int64_t age{};
+
+    struct glaze_json_schema {
+        glz::schema name{.minLength = 1};
+        glz::schema age{.minimum = 1, .maximum = 150};
+    };
 };
 
 struct FrameworkListQuery {
@@ -46,17 +51,6 @@ struct FrameworkListQuery {
 struct FrameworkRestParams {
     std::string rest;
 };
-
-namespace simple_http {
-template <> struct Validator<FrameworkCreateUser> {
-    static ValidationResult validate(const FrameworkCreateUser &value) {
-        ValidationResult result;
-        push_if(result.errors, required_field("name", !value.name.empty()));
-        push_if(result.errors, range("age", value.age, std::int64_t{1}, std::int64_t{150}));
-        return result;
-    }
-};
-} // namespace simple_http
 
 namespace {
 
@@ -227,7 +221,7 @@ TEST_CASE("framework: Json/Form extractors consume the body once", "[framework][
     CHECK(dispatch(router, bad_form)->last_status == status::bad_request);
 }
 
-TEST_CASE("framework: Valid<E> turns a Validator failure into 422 with details", "[framework][validation]") {
+TEST_CASE("framework: Valid<E> turns a validation failure into 422 with details", "[framework][validation]") {
     Router router;
     router.route(
         {Method::Post}, "/users",

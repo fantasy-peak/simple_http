@@ -29,6 +29,9 @@ find_package(OpenSSL REQUIRED)
 # glaze backs the JSON helpers and the OpenAPI layer.
 find_package(glaze CONFIG REQUIRED)
 
+# RE2 backs declarative validation patterns and router regexes (linear time).
+find_package(re2 CONFIG REQUIRED)
+
 # Compression codecs are compiled in unconditionally.
 find_package(ZLIB REQUIRED)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
@@ -60,6 +63,7 @@ target_link_libraries(simple_http INTERFACE
     brotli::brotlienc
     brotli::brotlidec
     glaze::glaze
+    re2::re2
 )
 
 if(SIMPLE_HTTP_ENABLE_HTTP3)

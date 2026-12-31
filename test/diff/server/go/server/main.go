@@ -515,6 +515,33 @@ func jwtLookupHandler(lookups []diffJwtLookup, methods []string, keyFunc jwt.Key
 	}
 }
 
+func decodeCreateUser(r *http.Request) (createUser, string, error) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return createUser{}, "", err
+	}
+	var in createUser
+	if err := json.Unmarshal(body, &in); err != nil {
+		return createUser{}, "", err
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return createUser{}, "", err
+	}
+	for _, key := range []string{"name", "age"} {
+		if _, ok := raw[key]; !ok {
+			return createUser{}, key, nil
+		}
+	}
+	return in, "", nil
+}
+
+func writeMissingRequired(w http.ResponseWriter, path string) {
+	writeError(w, 422, "validation_failed", "request validation failed", []map[string]any{
+		{"path": path, "code": "required", "message": "missing required field"},
+	})
+}
+
 func makeHandler(state *serverState, staticRoot string) http.Handler {
 	mux := http.NewServeMux()
 
@@ -654,25 +681,41 @@ func makeHandler(state *serverState, staticRoot string) http.Handler {
 		writeText(w, http.StatusOK, r.URL.Query().Get("q")+":"+strconv.Itoa(page))
 	})
 	mux.HandleFunc("POST /json", func(w http.ResponseWriter, r *http.Request) {
-		var in createUser
-		if json.NewDecoder(r.Body).Decode(&in) != nil {
+		in, missing, err := decodeCreateUser(r)
+		if err != nil {
 			writeError(w, 400, "invalid_json", "malformed JSON request body", nil)
+			return
+		}
+		if missing != "" {
+			writeMissingRequired(w, missing)
 			return
 		}
 		writeText(w, http.StatusCreated, in.Name+":"+strconv.Itoa(in.Age))
 	})
 	mux.HandleFunc("POST /valid", func(w http.ResponseWriter, r *http.Request) {
-		var in createUser
-		if json.NewDecoder(r.Body).Decode(&in) != nil {
+		in, missing, err := decodeCreateUser(r)
+		if err != nil {
 			writeError(w, 400, "invalid_json", "malformed JSON request body", nil)
 			return
 		}
-		details := []map[string]string{}
+		if missing != "" {
+			writeMissingRequired(w, missing)
+			return
+		}
+		details := []map[string]any{}
 		if in.Name == "" {
-			details = append(details, map[string]string{"field": "name", "code": "required", "message": "required"})
+			details = append(details, map[string]any{
+				"path": "name", "code": "length",
+				"message": "length is outside the allowed bounds",
+				"params":  map[string]string{"min": "1"},
+			})
 		}
 		if in.Age < 1 || in.Age > 150 {
-			details = append(details, map[string]string{"field": "age", "code": "range", "message": "must be between the allowed bounds"})
+			details = append(details, map[string]any{
+				"path": "age", "code": "range",
+				"message": "must be within the allowed range",
+				"params":  map[string]string{"minimum": "1", "maximum": "150"},
+			})
 		}
 		if len(details) != 0 {
 			writeError(w, 422, "validation_failed", "request validation failed", details)

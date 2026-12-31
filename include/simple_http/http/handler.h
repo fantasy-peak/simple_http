@@ -3,7 +3,7 @@
 // Lightweight handler/middleware vocabulary shared by Router, middleware,
 // extractors, proxies and JSON helpers. Keeping the type aliases and handler
 // result adapters out of router.h lets headers that only need Handler or
-// Middleware avoid pulling the full Router implementation and std::regex.
+// Middleware avoid pulling the full Router implementation and RE2.
 
 #include <memory>
 #include <type_traits>
@@ -41,18 +41,16 @@ template <class R> struct handler_result_supported {
         (std::is_void_v<inner> || std::is_same_v<inner, HttpError> || is_json_result_type<inner>::value);
 };
 
-// Invokes fn(args...) and normalizes a direct return or a capy::task<Expected>
-// return to capy::task<Expected>.
+// Invokes a coroutine handler returning capy::task<Expected>. Synchronous
+// callables are rejected: server handlers are coroutine-only.
 template <class Expected, class Fn, class... Args> capy::task<Expected> await_handler_call(Fn &fn, Args &&...args) {
     using R = std::invoke_result_t<Fn &, Args...>;
-    if constexpr (handler_return_traits<R>::is_task) {
-        static_assert(std::is_same_v<typename handler_return_traits<R>::inner, Expected>,
-                      "handler return type does not match the expected result type");
-        co_return co_await fn(std::forward<Args>(args)...);
-    } else {
-        static_assert(std::is_same_v<R, Expected>, "handler return type does not match the expected result type");
-        co_return fn(std::forward<Args>(args)...);
-    }
+    static_assert(handler_return_traits<R>::is_task,
+                  "server handler must return capy::task<void | HttpError | JsonResult<T>>; "
+                  "synchronous functions are not accepted");
+    static_assert(std::is_same_v<typename handler_return_traits<R>::inner, Expected>,
+                  "handler return type does not match the expected result type");
+    co_return co_await fn(std::forward<Args>(args)...);
 }
 
 } // namespace detail
@@ -87,21 +85,23 @@ struct is_adapted_callable<F, std::void_t<std::invoke_result_t<F &, Request &, R
 template <typename Fn, typename... Args>
 capy::task<void> invoke_adapted_callable(Fn &fn, Response &res, Args &&...args) {
     using R = std::invoke_result_t<Fn &, Args...>;
+    static_assert(handler_return_traits<R>::is_task,
+                  "server handler must return capy::task<void | HttpError | JsonResult<T>>; "
+                  "synchronous functions are not accepted");
     using Inner = typename handler_return_traits<R>::inner;
     if constexpr (std::is_void_v<Inner>) {
         co_await fn(std::forward<Args>(args)...);
         co_return;
     } else if constexpr (std::is_same_v<Inner, HttpError>) {
-        HttpError error = co_await fn(std::forward<Args>(args)...);
+        HttpError error = co_await await_handler_call<HttpError>(fn, std::forward<Args>(args)...);
         co_await write_adapted_handler_result(res, std::move(error));
         co_return;
     } else if constexpr (is_json_result_type<Inner>::value) {
-        Inner result = co_await fn(std::forward<Args>(args)...);
+        Inner result = co_await await_handler_call<Inner>(fn, std::forward<Args>(args)...);
         co_await write_adapted_handler_result(res, std::move(result));
         co_return;
     } else {
-        static_assert(sizeof(Fn) == 0,
-                      "route handler must be a coroutine returning capy::task<void | HttpError | JsonResult<T>>");
+        static_assert(sizeof(Fn) == 0, "server handler must return capy::task<void | HttpError | JsonResult<T>>");
     }
 }
 

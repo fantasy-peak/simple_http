@@ -55,6 +55,7 @@ CASE_OPTIONS: dict[str, dict] = {
     # Error envelopes are library-specific; compare status, not body text.
     "body.json_invalid": {"body_mode": "none"},
     "body.json_type_mismatch": {"body_mode": "none"},
+    "body.json_missing": {"body_mode": "none"},
     "body.too_large": {"body_mode": "none", "ignore_headers": ["content-type"]},
     "body.deflate_request": {"body_mode": "none", "ignore_headers": ["accept-encoding"]},
     "body.bad_gzip": {"body_mode": "none"},
@@ -69,6 +70,7 @@ CASE_OPTIONS: dict[str, dict] = {
     "middleware.cors_options_actual": {"body_mode": "exact"},
     # Validation error bodies are library-specific; compare status only.
     "framework.valid_fail": {"body_mode": "none"},
+    "framework.valid_fail_missing": {"body_mode": "none"},
     "framework.valid_fail_h2": {"body_mode": "none"},
     "framework.header_missing": {"body_mode": "json"},
     "framework.jwt_missing": {"body_mode": "json"},

@@ -35,7 +35,7 @@ target_link_libraries(app PRIVATE simple_http::simple_http)
 
 - `simple_http` 是 `INTERFACE` 目标，`cxx_std_23`。
 - 依赖：`boost_capy` / `boost_corosio`（导出 `Boost::corosio_openssl` 等）、
-  OpenSSL、Threads、ZLIB、Brotli、glaze。
+  OpenSSL、Threads、ZLIB、Brotli、glaze、RE2（含 abseil 传递依赖）。
 - `SIMPLE_HTTP_ENABLE_HTTP3=ON` 时额外找 ngtcp2/nghttp3 并定义宏。
 - CI 做 CMake configure smoke（HTTP/3 选项默认关闭），不构建安装产物；改动 CMake 时要本地验证。
 

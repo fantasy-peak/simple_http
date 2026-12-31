@@ -40,6 +40,14 @@ struct StrictJsonOpts : glz::opts {
     constexpr StrictJsonOpts() : glz::opts{.null_terminated = false} {}
 };
 
+// Request JSON bodies enforce glaze's requiredness rule: every non-nullable
+// field must be present unless meta<T>::requires_key overrides it. Missing
+// keys are reported by the extractor as a 422 validation failure.
+struct StrictBodyJsonOpts : glz::opts {
+    bool validate_trailing_whitespace = true;
+    constexpr StrictBodyJsonOpts() : glz::opts{.null_terminated = false, .error_on_missing_keys = true} {}
+};
+
 template <class T> struct is_non_owning_view : std::false_type {};
 template <> struct is_non_owning_view<std::string_view> : std::true_type {};
 template <class T, std::size_t N> struct is_non_owning_view<std::span<T, N>> : std::true_type {};

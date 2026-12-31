@@ -351,4 +351,21 @@ TEST_CASE("typed_handler: extract handler may omit Request and Response", "[hand
     CHECK(refused->last_body.find("\"code\":\"forbidden\"") != std::string::npos);
 }
 
-#endif // SIMPLE_HTTP_HAS_GLAZE
+TEST_CASE("typed_handler: extract handlers must be coroutines", "[handler][typed][json]") {
+    using Values = std::tuple<std::string>;
+    auto sync_void = [](std::string) {};
+    auto sync_error = [](std::string) -> HttpError { return HttpError{}; };
+    auto sync_json = [](std::string) -> JsonResult<std::string> { return JsonResult<std::string>{std::string{"x"}}; };
+    static_assert(!detail::is_extract_handler<decltype(sync_void), Values>::value);
+    static_assert(!detail::is_extract_handler<decltype(sync_error), Values>::value);
+    static_assert(!detail::is_extract_handler<decltype(sync_json), Values>::value);
+    auto coroutine_error = [](std::string) -> capy::task<HttpError> { co_return HttpError{}; };
+    auto coroutine_json = [](std::string) -> capy::task<JsonResult<std::string>> {
+        co_return JsonResult<std::string>{std::string{"x"}};
+    };
+    static_assert(detail::is_extract_handler<decltype(coroutine_error), Values>::value);
+    static_assert(detail::is_extract_handler<decltype(coroutine_json), Values>::value);
+    CHECK(true);
+}
+
+#endif

@@ -336,19 +336,13 @@ struct is_time_point<std::chrono::time_point<Clock, Duration>> : std::true_type 
 
 // glaze's requiredness rule: with error_on_missing_keys a member is required
 // unless it is nullable; meta<T>::requires_key may override it per field.
-template <typename T, typename F> constexpr bool field_required(std::string_view key) {
-    if constexpr (requires { glz::meta<T>::requires_key(key, glz::nullable_like<F>); }) {
-        return glz::meta<T>::requires_key(key, glz::nullable_like<F>);
-    } else if constexpr (requires { glz::meta<T>::required; }) {
-        for (const auto value : glz::meta<T>::required) {
-            if (std::string_view{value} == key) {
-                return true;
-            }
-        }
-        return !glz::nullable_like<F>;
-    } else {
-        return !glz::nullable_like<F>;
-    }
+// Ask glaze itself so documented requiredness cannot drift from the parser.
+struct OpenApiRequiredOpts : glz::opts {
+    constexpr OpenApiRequiredOpts() : glz::opts{.error_on_missing_keys = true} {}
+};
+
+template <typename T, std::size_t I> constexpr bool field_required() {
+    return glz::required_fields<T, OpenApiRequiredOpts{}>()[I];
 }
 
 // Whether a field's annotation declares `format`, so emit_type leaves its
@@ -605,7 +599,7 @@ void emit_type(JsonOut &j, type_list<Seen...>, std::size_t depth, bool skip_defa
                                               annotation_has_enumeration<D>(field_name));
                                  render_field_annotations<D, F>(j, field_name);
                                  j.end_object();
-                                 if (field_required<D, F>(field_name)) {
+                                 if (field_required<D, I>()) {
                                      required_fields.push_back(field_name);
                                  }
                              }

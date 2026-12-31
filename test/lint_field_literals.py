@@ -23,6 +23,7 @@ EXCLUDE = {
 # Names that share a spelling with an HTTP field but live in another namespace.
 ALLOW = {
     ("http/validation.h", "range"),           # validation rule name
+    ("http/validation_rules.h", "range"),     # validation rule name
     ("openapi/openapi_doc.h", "cookie"),      # OpenAPI parameter location
     ("client/cookie_jar.h", "expires"),       # cookie attribute
 }

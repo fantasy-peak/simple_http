@@ -132,7 +132,7 @@ router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
 - 路径语义与 Go 1.22 ServeMux 的已知差异：尾斜杠模式是精确字面量（不按子树匹配，
   不做 `/dir` → `/dir/` 重定向）；不干净路径在 dispatch 前内部归一化（`//a` → `/a`，
   Go 是 301），`..` 遍历返回 400；`{*rest}` / `{name...}` 可匹配空余量；`route_regex`
-  用 `std::regex`（非线性时间引擎）。CORS 不覆盖 WebSocket 升级；Host 路由只作用于
+  使用 RE2 `FullMatch`（线性时间；非法或不支持的语法在注册时抛 `runtime_error`；不支持回溯引用/lookaround）。CORS 不覆盖 WebSocket 升级；Host 路由只作用于
   HTTP dispatch。
 - 内置中间件（`simple_http::middleware`）：`access_log`、`request_id`、
   `recovery`、`timeout`、`basic_auth`、`key_auth`、`real_ip`、`clean_path`、
@@ -245,8 +245,29 @@ server.router().route(Method::Post, "/users/{id}",
   `Cookie<T, "name">` / `Valid<E>`。
 - `Path` / `Query` / `Json` / `Form` 需要 glaze（C++23）。`Path<T>` 的值来自
   路由捕获的原始路径段，不做百分号解码；需要解码时应用自行处理。
-- `Validator<T>` 提供 `static ValidationResult validate(const T&)`；
-  `ValidationResult` 有 `.errors`、`has_value()`、`operator bool`。
+- 校验（`http/validation.h` + `http/validation_rules.h`）：字段用 `glz::schema`
+  注解（嵌套 `glaze_json_schema` 或 `glz::json_schema<T>`），`Valid<E>` 调
+  `validate<T>()`（glaze 注解 + `Rules<T>`）；无 glaze 可用 `validate_rules<T>()`
+  （`Rules<T>` 的 `url` 等 sidecar 规则同样可用）。
+  `ValidationResult` 有 `.errors`、`.truncated`、`.ok()`/`has_value()`/`operator bool`、
+  `add(path, code, message, params)`、`merge`；`FieldError{path, code, message, params}`。
+  `Rules<T>` 提供 `fields`（`rule(&T::field, "name", contains(...), ...)`，支持
+  `.code()`/`.message()` 覆盖）与 `schema(value, ctx, out)` 回调。
+- `Json<T>` 启用 `error_on_missing_keys`，缺失必填字段 422 `validation_failed`
+  （`Details` 中 `required`）；语法/类型错误 400 `invalid_json`。
+- `ValidationContext{request, max_errors=100, max_depth=24, max_items=10000}`；
+  错误 JSON 形如 `{"path","code","message","params"}`，超出错误上限追加
+  `too_many_errors` 标记。错误码稳定：`required`、`length`、`range`、`pattern`、
+  `email`、`url`、`ip`、`uuid`、`one_of`、`const`、`min_items`、`max_items`、
+  `min_properties`、`max_properties`、`unique_items`、`must_match`、`contains`、
+  `does_not_contain`、`credit_card`、`non_control_character`、`invalid_utf8`、
+  `format`、`custom` 等。
+- `format = uri` / `uri_reference` 按 RFC 3986；`url` 规则按绝对 URL（RFC 3986
+  要求 scheme；http/https/ws/wss/ftp/ftps 要求 `//host[:port]` 且 host/port 合法）。
+  pattern/regex 使用 RE2；`format = regex` 值长度上限 4096。
+- `detail::parse_url` 与客户端重定向解析保持严格 RFC 3986 语义（仅
+  http/https/ws/wss、拒绝 userinfo/原始空格/控制字符/反斜杠、保留 authority 与
+  path/query 拼写）；percent 编码、表单/query 解码与服务端请求路径规范化使用原有实现。
 - `req.set_request_state<T>(...)` / `get_request_state<T>()` / `app_state<T>()`；state 用
   `shared_ptr`，按类型键 last-set-wins。
 
@@ -708,8 +729,9 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   `typed_handler.h` / `json_handler.h` 已删除。响应已开始（`res.started()`）时返回
   错误只关闭连接。handler 收到 `Response&`，可调用 `res.header(...)` 设置响应头；
   `JsonResult` 只在 handler 未设置 `Content-Type` 时补 `application/json`。
-  `extract<...>` 的 handler 同样接受 `capy::task<HttpError>` /
-  `capy::task<JsonResult<T>>` 返回值。
+  `extract<...>` 的 handler 同样只接受协程：`capy::task<void>` /
+  `capy::task<HttpError>` / `capy::task<JsonResult<T>>`；Router 自身的
+  `get`/`post` 等与 `extract<...>` 都拒绝同步 callable。
 - multipart：
   - 服务端整块：`parse_multipart(...)` 解析（`multipart.h`）；`MultipartForm` 是内存编码器；
   - 服务端增量：`MultipartStreamParser` / `read_multipart_stream`；

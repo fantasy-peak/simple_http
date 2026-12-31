@@ -20,6 +20,7 @@ add_requires("nghttp3")
 add_requires("catch2")
 add_requires("glaze")
 add_requires("zlib", "brotli")
+add_requires("re2")
 
 option("otel")
     set_default(false)
@@ -35,7 +36,7 @@ add_cxflags("-O2 -Wextra -Wno-missing-field-initializers -Wno-ignored-qualifiers
 target("simple_http")
     set_kind("static")
     add_includedirs("include", { public = true })
-    add_packages("corosio", "capy", "openssl3", "glaze", "zlib", "brotli", "ngtcp2", "nghttp3", { public = true })
+    add_packages("re2", "corosio", "capy", "openssl3", "glaze", "zlib", "brotli", "ngtcp2", "nghttp3", { public = true })
 target_end()
 
 

@@ -19,7 +19,8 @@
 //
 // Extracted values are passed first, then Request& and Response&. At most one
 // body extractor (Json/Form) may appear: the body stream can be consumed only
-// once. Use Valid<E> around an extractor to run Validator<T> (validation.h).
+// once. Use Valid<E> around an extractor to run validate<T>() (validation.h /
+// validation_rules.h).
 //
 // Path/Query/Json/Form use glaze reflection and are gated on
 // SIMPLE_HTTP_HAS_GLAZE (core/glaze_support.h); State, Header, Cookie and
@@ -46,6 +47,12 @@
 #include "simple_http/http/response.h"
 #include "simple_http/http/validation.h"
 
+#if SIMPLE_HTTP_HAS_GLAZE
+#include <glaze/json/generic.hpp>
+
+#include "simple_http/http/validation_rules.h"
+#endif
+
 namespace simple_http {
 
 // Extractors share HttpError with handler error returns so both layers render
@@ -54,6 +61,97 @@ using ExtractError = HttpError;
 
 namespace detail {
 inline ExtractError extract_ok() { return HttpError{}; }
+
+#if SIMPLE_HTTP_HAS_GLAZE
+// Walks a lenient JSON DOM together with T's requiredness metadata to recover
+// the full field path for a missing required key (glaze itself only reports the
+// leaf key in `custom_error_message`). Returns false when no required key is
+// missing, e.g. when `missing_key` came from a variant discriminator or another
+// non-object shape error, so the caller keeps the 400 invalid_json response.
+template <typename T>
+bool locate_missing_required(const glz::generic &json, const std::string &path, std::string &missing_path,
+                             std::size_t depth) {
+    using D = std::remove_cvref_t<T>;
+    if (depth > 24) {
+        return false;
+    }
+    if constexpr (nullable_traits<D>::value) {
+        if (json.holds<std::nullptr_t>()) {
+            return false;
+        }
+        using Inner = typename nullable_traits<D>::type;
+        return locate_missing_required<Inner>(json, path, missing_path, depth + 1);
+    } else if constexpr (is_std_variant<D>::value || is_std_pair<D>::value) {
+        return false;
+    } else if constexpr (is_map_v<D>) {
+        using K = typename D::key_type;
+        if constexpr (std::is_convertible_v<const K &, std::string_view>) {
+            const auto *object = json.template get_if<typename glz::generic::object_t>();
+            if (object == nullptr) {
+                return false;
+            }
+            for (const auto &entry : *object) {
+                const std::string child_path = key_path(path, std::string_view{entry.first});
+                if (locate_missing_required<typename D::mapped_type>(entry.second, child_path, missing_path,
+                                                                     depth + 1)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    } else if constexpr (is_sequence_v<D>) {
+        const auto *array = json.template get_if<typename glz::generic::array_t>();
+        if (array == nullptr) {
+            return false;
+        }
+        for (std::size_t i = 0; i < array->size(); ++i) {
+            if (locate_missing_required<typename D::value_type>((*array)[i], index_path(path, i), missing_path,
+                                                                depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    } else if constexpr (is_reflectable_struct_v<D>) {
+        const auto *object = json.template get_if<typename glz::generic::object_t>();
+        if (object == nullptr) {
+            return false;
+        }
+        constexpr auto required_bits = glz::required_fields<D, simple_http::detail::StrictBodyJsonOpts{}>();
+        bool found = false;
+        [&]<std::size_t... I>(std::index_sequence<I...>) {
+            (
+                [&] {
+                    if (found) {
+                        return;
+                    }
+                    if constexpr (field_is_validated<D, I>()) {
+                        constexpr std::string_view key = glz::reflect<D>::keys[I];
+                        const auto entry = object->find(key);
+                        if (entry == object->end()) {
+                            if (required_bits[I]) {
+                                missing_path = join_path(path, key);
+                                found = true;
+                            }
+                            return;
+                        }
+                        using F = std::remove_cvref_t<glz::refl_t<D, I>>;
+                        if constexpr (!is_glaze_field_wrapper_v<F>) {
+                            if (locate_missing_required<F>(entry->second, join_path(path, key), missing_path,
+                                                           depth + 1)) {
+                                found = true;
+                            }
+                        }
+                    }
+                }(),
+                ...);
+        }(std::make_index_sequence<glz::reflect<D>::size>{});
+        return found;
+    } else {
+        return false;
+    }
+}
+#endif
+
 } // namespace detail
 
 // A body read can fail because it was malformed/truncated (400) or because the
@@ -104,8 +202,9 @@ template <typename T, FixedString Name> struct Cookie {
     using value_type = T;
     static constexpr std::string_view name = Name.view();
 };
-// Runs Validator<T> after the inner extractor succeeds. Use it around the
-// extractor that produced the value: Valid<Json<CreateUser>>.
+// Runs declarative validation (glaze annotations + Rules<T>) after the inner
+// extractor succeeds. Use it around the extractor that produced the value:
+// Valid<Json<CreateUser>>.
 template <typename E> struct Valid {
     using inner = E;
 };
@@ -165,9 +264,25 @@ template <typename T> struct Extractor<Json<T>> {
             co_return ExtractionResult<T>{
                 ExtractError{body_error_status(ec), "invalid_json", "malformed JSON request body", ec.message()}, T{}};
         }
-        constexpr simple_http::detail::StrictJsonOpts strict_json{};
+        constexpr simple_http::detail::StrictBodyJsonOpts strict_json{};
         T value{};
-        if (glz::read<strict_json>(value, raw)) {
+        glz::context context{};
+        const auto parsed = glz::read<strict_json>(value, raw, context);
+        if (parsed) {
+            if (parsed.ec == glz::error_code::missing_key) {
+                glz::generic document{};
+                constexpr simple_http::detail::StrictJsonOpts lenient_json{};
+                std::string missing_path;
+                if (!glz::read<lenient_json>(document, raw) &&
+                    detail::locate_missing_required<T>(document, {}, missing_path, 0)) {
+                    ValidationResult result;
+                    result.add(std::move(missing_path), "required", "missing required field");
+                    co_return ExtractionResult<T>{ExtractError{status::unprocessable_content, "validation_failed",
+                                                               "request validation failed", field_errors_json(result),
+                                                               true},
+                                                  T{}};
+                }
+            }
             const Error parse_error = make_error_code(std::errc::invalid_argument);
             co_return ExtractionResult<T>{
                 ExtractError{status::bad_request, "invalid_json", "malformed JSON request body", parse_error.message()},
@@ -286,11 +401,16 @@ template <typename E> struct Extractor<Valid<E>> {
         if (!result.ok()) {
             co_return ExtractionResult<value_type>{std::move(result.error), value_type{}};
         }
-        auto valid = Validator<value_type>::validate(result.value);
+        const ValidationContext validation_context{.request = &req};
+#if SIMPLE_HTTP_HAS_GLAZE
+        auto valid = validate<value_type>(result.value, validation_context);
+#else
+        auto valid = validate_rules<value_type>(result.value, validation_context);
+#endif
         if (!valid) {
             co_return ExtractionResult<value_type>{ExtractError{status::unprocessable_content, "validation_failed",
-                                                                "request validation failed",
-                                                                field_errors_json(valid.error()), true},
+                                                                "request validation failed", field_errors_json(valid),
+                                                                true},
                                                    value_type{}};
         }
         co_return ExtractionResult<value_type>{detail::extract_ok(), std::move(result.value)};
@@ -314,22 +434,31 @@ template <std::size_t I, typename E, typename... Rest> struct type_at<I, E, Rest
 
 template <typename... Es> using extracted_values = std::tuple<typename Extractor<Es>::value_type...>;
 
+// Supported extract handler return shapes: coroutine tasks returning void,
+// HttpError, or JsonResult<T>. Synchronous callables are rejected.
+template <class R> struct extract_result_supported {
+    using inner = typename handler_return_traits<R>::inner;
+    static constexpr bool value =
+        handler_return_traits<R>::is_task &&
+        (std::is_void_v<inner> || std::is_same_v<inner, HttpError> || is_json_result_type<inner>::value);
+};
+
 // Arity of an extract handler: 2 = (values..., Request&, Response&),
 // 1 = (values..., Request&), 0 = (values...). Request/Response are optional
 // trailing parameters so handlers that do not touch them can omit them.
 template <typename Fn, typename... Vs> constexpr int extract_call_arity() noexcept {
     if constexpr (std::is_invocable_v<Fn &, Vs &&..., Request &, Response &>) {
-        if constexpr (handler_result_supported<std::invoke_result_t<Fn &, Vs &&..., Request &, Response &>>::value) {
+        if constexpr (extract_result_supported<std::invoke_result_t<Fn &, Vs &&..., Request &, Response &>>::value) {
             return 2;
         }
     }
     if constexpr (std::is_invocable_v<Fn &, Vs &&..., Request &>) {
-        if constexpr (handler_result_supported<std::invoke_result_t<Fn &, Vs &&..., Request &>>::value) {
+        if constexpr (extract_result_supported<std::invoke_result_t<Fn &, Vs &&..., Request &>>::value) {
             return 1;
         }
     }
     if constexpr (std::is_invocable_v<Fn &, Vs &&...>) {
-        if constexpr (handler_result_supported<std::invoke_result_t<Fn &, Vs &&...>>::value) {
+        if constexpr (extract_result_supported<std::invoke_result_t<Fn &, Vs &&...>>::value) {
             return 0;
         }
     }
@@ -376,8 +505,10 @@ capy::task<void> invoke_extracted(Fn &fn, Tuple values, Request &req, Response &
 
 } // namespace detail
 
-// Wraps a handler with extractors. The handler receives the extracted values
-// first; Request& and Response& are optional trailing parameters.
+// Wraps a coroutine handler with extractors. The handler receives the
+// extracted values first; Request& and Response& are optional trailing
+// parameters. It must return capy::task<void>, capy::task<HttpError>, or
+// capy::task<JsonResult<T>>; synchronous callables are rejected.
 template <typename... Es, typename F> Handler extract(F &&fn) {
     static_assert((std::size_t{0} + ... + (detail::is_body_extractor<Es>::value ? std::size_t{1} : std::size_t{0})) <=
                       std::size_t{1},
@@ -385,9 +516,9 @@ template <typename... Es, typename F> Handler extract(F &&fn) {
 
     using Fn = std::decay_t<F>;
     using Values = detail::extracted_values<Es...>;
-    static_assert(
-        detail::is_extract_handler<Fn, Values>::value,
-        "extract handler must be callable as (extracted..., [Request&, Response&]) with a supported return type");
+    static_assert(detail::is_extract_handler<Fn, Values>::value,
+                  "extract handler must be callable as (extracted..., [Request&, Response&]) and return "
+                  "capy::task<void | HttpError | JsonResult<T>>");
 
     auto function = std::make_shared<Fn>(std::forward<F>(fn));
     return [function](Request &req, Response &res) -> capy::task<void> {

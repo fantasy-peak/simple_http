@@ -14,7 +14,6 @@
 #include <iterator>
 #include <memory>
 #include <optional>
-#include <regex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -27,6 +26,8 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <re2/re2.h>
 
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/http_date.h"
@@ -541,10 +542,11 @@ class Router {
     }
 
     // A regular-expression path stage, evaluated after exact/template matching
-    // and before the HTTP proxy/static stages. std::regex_match, so the
-    // expression must describe the whole path ("/api/.*"). An invalid pattern
-    // throws std::runtime_error at registration so a bad route fails at startup
-    // instead of silently disappearing.
+    // and before the HTTP proxy/static stages. Matching is RE2 FullMatch, so
+    // the expression must describe the whole path ("/api/.*") and runs in
+    // linear time. An invalid or unsupported pattern throws std::runtime_error
+    // at registration so a bad route fails at startup instead of silently
+    // disappearing.
     Router &route_regex(Method method, std::string pattern, Handler handler) {
         return route_regex(std::vector<Method>{method}, std::move(pattern), {}, std::move(handler));
     }
@@ -810,7 +812,7 @@ class Router {
         std::string pattern;
         std::vector<Method> methods;
         std::vector<std::string> custom_methods;
-        std::regex regex;
+        std::shared_ptr<const RE2> regex;
         Handler handler;
         std::vector<Middleware> middleware;
         std::string mount_prefix; // set by nest(); matched against the stripped path
@@ -1112,11 +1114,13 @@ class Router {
         route.pattern = full;
         route.methods = std::move(methods);
         route.custom_methods = std::move(custom_methods);
-        try {
-            route.regex = std::regex(full);
-        } catch (const std::regex_error &error) {
-            throw std::runtime_error("simple_http: invalid route regex [" + full + "]: " + error.what());
+        RE2::Options options;
+        options.set_log_errors(false);
+        auto regex = std::make_shared<RE2>(full, options);
+        if (!regex->ok()) {
+            throw std::runtime_error("simple_http: invalid route regex [" + full + "]: " + regex->error());
         }
+        route.regex = std::move(regex);
         route.handler = std::move(handler);
         route.middleware = std::move(inherited);
         m_regex.push_back(std::move(route));
@@ -1330,8 +1334,11 @@ class Router {
     }
 
     bool regex_matches_path(const RegexRoute &route, std::string_view path) const {
+        if (route.regex == nullptr) {
+            return false;
+        }
         if (route.mount_prefix.empty() || route.mount_prefix == "/") {
-            return std::regex_match(path.begin(), path.end(), route.regex);
+            return RE2::FullMatch(path, *route.regex);
         }
         if (path.size() < route.mount_prefix.size() ||
             path.compare(0, route.mount_prefix.size(), route.mount_prefix) != 0) {
@@ -1341,7 +1348,7 @@ class Router {
             return false;
         }
         const std::string_view rest = path.substr(route.mount_prefix.size());
-        return std::regex_match(rest.begin(), rest.end(), route.regex);
+        return RE2::FullMatch(rest, *route.regex);
     }
 
     // Segment trie lookup: literal child > `{param}` child > `{*rest}` child.

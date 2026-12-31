@@ -76,7 +76,12 @@ using namespace review_2026_12_24_types;
 template <> struct glz::meta<NullableRequired> {
     using T = NullableRequired;
     static constexpr auto value = glz::object("name", &T::name, "note", &T::note);
-    static constexpr auto required = std::array{"note"};
+    static constexpr bool requires_key(std::string_view key, bool nullable) {
+        if (key == "note") {
+            return true;
+        }
+        return !nullable;
+    }
 };
 
 // --- core / parsing -----------------------------------------------------------

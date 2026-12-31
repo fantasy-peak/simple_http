@@ -103,6 +103,11 @@ struct UserParams {
 struct CreateUser {
     std::string name;
     int age{};
+
+    struct glaze_json_schema {
+        glz::schema name{.minLength = 1};
+        glz::schema age{.minimum = 1, .maximum = 150};
+    };
 };
 
 struct ListQuery {
@@ -130,18 +135,6 @@ struct EchoResponse {
 };
 
 } // namespace diff
-
-namespace simple_http {
-template <> struct Validator<diff::CreateUser> {
-    using CreateUser = diff::CreateUser;
-    static ValidationResult validate(const CreateUser &value) {
-        ValidationResult result;
-        push_if(result.errors, required_field("name", !value.name.empty()));
-        push_if(result.errors, range("age", value.age, 1, 150));
-        return result;
-    }
-};
-} // namespace simple_http
 
 namespace {
 
