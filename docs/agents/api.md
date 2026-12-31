@@ -135,7 +135,7 @@ router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
   使用 RE2 `FullMatch`（线性时间；非法或不支持的语法在注册时抛 `runtime_error`；不支持回溯引用/lookaround）。CORS 不覆盖 WebSocket 升级；Host 路由只作用于
   HTTP dispatch。
 - 内置中间件（`simple_http::middleware`）：`access_log`、`request_id`、
-  `recovery`、`timeout`、`basic_auth`、`key_auth`、`real_ip`、`clean_path`、
+  `recovery`、`timeout`、`body_limit`、`basic_auth`、`key_auth`、`real_ip`、`clean_path`、
   `strip_prefix`、`redirect_slashes`、`secure_headers`、`cors`
   （或 `server.cors(cfg)`）、`compression`、`request_decompression`、`rate_limit`、
   `session`、`cookie_session`、`csrf`、`etag`、`jwt`、`require_scope`、`require_role`，
@@ -289,7 +289,11 @@ req.cancel_token(); req.cancel(); req.cancel(reason); req.abort(); req.cancelled
 req.cancel_reason(); req.deadline(); req.is_websocket(); used_zero_rtt(); app_state<T>();
 req.matched_route(); user_context(); set_user_context(...)
 req.set_target(...); req.set_path(...); req.set_peer(...);
+req.set_body_limit(n); req.body_limit();
 ```
+
+> `middleware::body_limit(n)` 是 `req.set_body_limit(n)` 的薄封装；
+> `Body::set_read_limit()` 也可直接用于测试或自定义读取路径。
 
 - `Body::read()` → `Result<ReadResult>`；`read_all()` → `Result<std::string>`。
   `ReadResult{data, eof}` 区分 EOF 与空 chunk。
@@ -317,6 +321,11 @@ req.set_target(...); req.set_path(...); req.set_peer(...);
   H1 在 handler 返回后先解除 body pump 与 transport token 的绑定，再做 drain；H1 server stop
   token 映射到 `Request::cancel(ServerShutdown)`，H1 请求体读/响应写遇到 peer 断开错误映射为
   `ClientDisconnected`。
+- `middleware::body_limit(n)` 为当前路由安装单请求 body 读取上限（`n=0` 关闭，
+  继续使用协议层 `max_body_bytes`）：设置 `Request::set_body_limit(n)`，`Body::read()` /
+  `read_all()` 累计读取超限返回 `message_size`，`Json`/`Form`/`Text`/`Bytes` 统一映射为
+  413；中间件返回时恢复调用前的 limit。它统计的是 handler 实际读到的字节，若
+  `request_decompression` 在 chain 中先替换 body reader，则计入解压后大小。
 - `middleware::timeout()` 用 `req.cancel_token().child()` 为内层链创建子 token，并设置
   `deadline = min(现有 deadline, now + budget)`；用 `corosio::timeout` 等待并退出挂起链，
   到期以 `RequestTimeout` 取消子 token（transport token 不变），未开始响应写 504、已开始响应

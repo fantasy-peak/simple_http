@@ -26,6 +26,7 @@
 #include "simple_http/middleware/access_log.h"
 #include "simple_http/middleware/auth/basic_auth.h"
 #include "simple_http/middleware/auth/key_auth.h"
+#include "simple_http/middleware/body_limit.h"
 #include "simple_http/middleware/compression.h"
 #include "simple_http/middleware/cookie_session.h"
 #include "simple_http/middleware/cors.h"

@@ -18,9 +18,9 @@
 //             }));
 //
 // Extracted values are passed first, then Request& and Response&. At most one
-// body extractor (Json/Form) may appear: the body stream can be consumed only
-// once. Use Valid<E> around an extractor to run validate<T>() (validation.h /
-// validation_rules.h).
+// body extractor (Json/Form/Text/Bytes) may appear: the body stream can be
+// consumed only once. Use Valid<E> around an extractor to run validate<T>()
+// (validation.h / validation_rules.h).
 //
 // Path/Query/Json/Form use glaze reflection and are gated on
 // SIMPLE_HTTP_HAS_GLAZE (core/glaze_support.h); Text, Bytes, State, Header,
@@ -561,7 +561,7 @@ capy::task<void> invoke_extracted(Fn &fn, Tuple values, Request &req, Response &
 template <typename... Es, typename F> Handler extract(F &&fn) {
     static_assert((std::size_t{0} + ... + (detail::is_body_extractor<Es>::value ? std::size_t{1} : std::size_t{0})) <=
                       std::size_t{1},
-                  "at most one body extractor (Json/Form) may be used in one extract<...>");
+                  "at most one body extractor (Json/Form/Text/Bytes) may be used in one extract<...>");
 
     using Fn = std::decay_t<F>;
     using Values = detail::extracted_values<Es...>;

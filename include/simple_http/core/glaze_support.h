@@ -21,6 +21,7 @@
 
 #if SIMPLE_HTTP_HAS_GLAZE
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -53,6 +54,7 @@ template <> struct is_non_owning_view<std::string_view> : std::true_type {};
 template <class T, std::size_t N> struct is_non_owning_view<std::span<T, N>> : std::true_type {};
 template <> struct is_non_owning_view<glz::raw_json_view> : std::true_type {};
 template <> struct is_non_owning_view<glz::text_view> : std::true_type {};
+template <class T> struct is_non_owning_view<std::optional<T>> : is_non_owning_view<T> {};
 
 // True when a reflected type has a field that borrows from the parse buffer.
 // Returning such a value from a helper whose buffer is local would leave a

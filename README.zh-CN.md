@@ -410,6 +410,9 @@ server.router()
   `std::runtime_error`；`Server::start()` 后注册被冻结。与 Go 1.22 ServeMux 不同，
   不干净路径在内部归一化（`//a` -> `/a`），`..` 等遍历返回 400 而非 301 重定向。
 - 路由级中间件：`route(method, pattern, {middleware...}, handler)`。
+  `middleware::body_limit(n)` 限制单请求 body 累计读取字节数（`n=0` 关闭并沿用协议层
+  `max_body_bytes`）；`Body::read()`/`read_all()` 超限返回 `message_size`，body extractor
+  统一映射为 413。与请求解压组合时统计解压后的读取字节。
   `group(prefix, middleware, registrar)` 嵌套前缀，registrar 内的 `use()`
   作用域限于该分组。`nest(prefix, router)` / `merge(router)` 组合子路由器（同时合并子路由器的
   OpenAPI 操作，`nest` 自动加前缀），
@@ -425,7 +428,7 @@ server.router()
 - 通过 `get` / `post` / `put` / `del` / `patch` / `add` / `route` / `any` 注册的
   handler 必须返回协程：`capy::task<void>`、`capy::task<HttpError>` 或
   `capy::task<JsonResult<T>>`，适配器自动渲染错误与 JSON；同步 callable 不被接受。
-- 内置中间件：`access_log`、`request_id`、`recovery`、`timeout`、
+- 内置中间件：`access_log`、`request_id`、`recovery`、`timeout`、`body_limit`、
   `basic_auth`、`real_ip`、`clean_path`、`strip_prefix`、`redirect_slashes`、
   `secure_headers`、`cors`（或 `server.cors(cfg)`）、
   `compression`、`request_decompression`、`rate_limit`、`session`、`cookie_session`、`csrf`、

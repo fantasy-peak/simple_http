@@ -437,6 +437,10 @@ server.router()
            });
 ```
 
+- `middleware::body_limit(n)` caps cumulative request-body reads per route
+  (`n = 0` disables it and keeps the protocol-level `max_body_bytes`); body
+  extractors map `message_size` to 413. It composes with request decompression
+  (counts decoded bytes when decompression replaces the body reader).
 - `{name}` matches one non-empty segment; a trailing `{*rest}` (or Go-style
   `{name...}`) captures the remainder (possibly empty); `{$}` anchors the end.
   A trailing slash in a pattern is an exact literal segment, not a subtree.
@@ -468,7 +472,7 @@ server.router()
   `route` / `any` may be coroutines returning `capy::task<void>`,
   `capy::task<HttpError>`, or `capy::task<JsonResult<T>>`; the adapter renders
   errors and JSON automatically. Sync callables are rejected.
-- Built-in middleware: `access_log`, `request_id`, `recovery`, `timeout`,
+- Built-in middleware: `access_log`, `request_id`, `recovery`, `timeout`, `body_limit`,
   `basic_auth`, `real_ip`, `clean_path`, `strip_prefix`, `redirect_slashes`,
   `secure_headers`, `cors` (or `server.cors(cfg)`),
   `compression`, `request_decompression`, `rate_limit`, `session`, `cookie_session`, `csrf`,
@@ -518,7 +522,7 @@ Extracted values are forwarded as rvalues: take read-only values as
 `const T&` (zero copy/move) and values you mutate or consume as `T` by value
 (moved, no deep copy). Non-const `T&` is not supported; `Request&` /
 `Response&` are always mutable references.
-At most one body extractor (`Json` / `Form`) is allowed per extraction.
+At most one body extractor (`Json` / `Form` / `Text` / `Bytes`) is allowed per extraction.
 Available extractors: `Path`, `Query`, `Json`, `Form`, `Text`, `Bytes`,
 `State`, `Header<T, "Name">`, `Cookie<T, "name">`, and `Valid<E>`. `Path` /
 `Query` / `Json` / `Form` require glaze; `Text` reads the whole body and

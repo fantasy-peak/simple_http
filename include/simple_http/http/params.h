@@ -9,9 +9,10 @@
 //     const auto p = simple_http::path_params<Params>(req);
 //     const auto q = simple_http::query_params<Params>(req);
 //
-// A missing or unparsable value yields nullopt; the caller decides the status.
-// Names are read as JSON scalars, so numeric and boolean fields parse exactly
-// like their JSON spellings and std::string fields take the raw text.
+// A missing required or unparsable value yields nullopt; std::optional fields
+// may be absent (yielding nullopt) and are parsed only when present. Names are
+// read as JSON scalars, so numeric and boolean fields parse exactly like their
+// JSON spellings and std::string fields take the raw text.
 //
 // Everything here is gated on SIMPLE_HTTP_HAS_GLAZE (core/glaze_support.h).
 

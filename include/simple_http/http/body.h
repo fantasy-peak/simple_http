@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -36,7 +37,8 @@ class Body {
     Body(Body &&other) noexcept
         : m_reader(std::move(other.m_reader)), m_trailers(std::move(other.m_trailers)),
           m_on_read(std::move(other.m_on_read)), m_invalid(other.m_invalid), m_cancelled(other.m_cancelled),
-          m_moved_out(other.m_moved_out), m_invalid_error(other.m_invalid_error) {
+          m_moved_out(other.m_moved_out), m_invalid_error(other.m_invalid_error), m_read_limit(other.m_read_limit),
+          m_bytes_read(other.m_bytes_read), m_limit_exceeded(other.m_limit_exceeded) {
         other.m_reader = {};
         other.m_moved_out = true;
     }
@@ -48,6 +50,9 @@ class Body {
             m_invalid = other.m_invalid;
             m_cancelled = other.m_cancelled;
             m_invalid_error = other.m_invalid_error;
+            m_read_limit = other.m_read_limit;
+            m_bytes_read = other.m_bytes_read;
+            m_limit_exceeded = other.m_limit_exceeded;
             m_moved_out = m_moved_out || other.m_moved_out;
             other.m_reader = {};
             other.m_moved_out = true;
@@ -76,13 +81,27 @@ class Body {
     void set_read_callback(std::function<void(Error, std::size_t)> callback) { m_on_read = std::move(callback); }
 
     // Internal: replace the provider (e.g. after request decompression) while
-    // preserving the observer callback and invalid/cancel state.
+    // preserving the observer callback and invalid/cancel state. The new
+    // provider starts a new byte representation, so route-limit accounting
+    // restarts at zero (a sticky exceeded state stays set).
     void replace_reader(Reader reader, std::shared_ptr<Headers> trailers = {}) {
         m_reader = std::move(reader);
         if (trailers) {
             m_trailers = std::move(trailers);
         }
+        m_bytes_read = 0;
     }
+
+    // Cumulative read limit for this request body. nullopt/0 disables the
+    // extra limit; protocol-level limits still apply. Once exceeded, reads fail
+    // with message_size (mapped by extractors to 413).
+    void set_read_limit(std::optional<std::size_t> limit) noexcept {
+        if (limit && *limit == 0) {
+            limit.reset();
+        }
+        m_read_limit = limit;
+    }
+    [[nodiscard]] std::optional<std::size_t> read_limit() const noexcept { return m_read_limit; }
 
     // After a protocol takeover (Hijack) the request body is no longer
     // readable: further reads fail with the supplied error instead of racing
@@ -98,10 +117,25 @@ class Body {
         if (m_invalid) {
             co_return Result<ReadResult>{m_invalid_error, ReadResult{}};
         }
+        if (m_limit_exceeded || (m_read_limit && m_bytes_read > *m_read_limit)) {
+            m_limit_exceeded = true;
+            co_return Result<ReadResult>{make_error_code(std::errc::message_size), ReadResult{}};
+        }
         if (!m_reader) {
             co_return Result<ReadResult>{Error{}, ReadResult::end()};
         }
         auto [ec, result] = co_await m_reader();
+        if (!ec) {
+            // Re-check the limit after the await: set_read_limit() may have
+            // been called while the provider read was suspended.
+            if (m_read_limit && (m_bytes_read > *m_read_limit || result.data.size() > (*m_read_limit - m_bytes_read))) {
+                ec = make_error_code(std::errc::message_size);
+                m_limit_exceeded = true;
+                result = ReadResult{};
+            } else {
+                m_bytes_read += result.data.size();
+            }
+        }
         if (m_on_read) {
             try {
                 m_on_read(ec, ec ? 0 : result.data.size());
@@ -155,6 +189,9 @@ class Body {
     bool m_cancelled = false;
     bool m_moved_out = false;
     Error m_invalid_error;
+    std::optional<std::size_t> m_read_limit;
+    std::size_t m_bytes_read = 0;
+    bool m_limit_exceeded = false;
 };
 
 } // namespace simple_http

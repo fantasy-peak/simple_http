@@ -8,17 +8,21 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include <simple_http/core/async_types.h>
 #include <simple_http/core/http_status.h>
+#include <simple_http/detail/form.h>
 #include <simple_http/http/extract.h>
 #include <simple_http/http/request.h>
 #include <simple_http/http/response.h>
 #include <simple_http/http/router.h>
 #include <simple_http/http/validation.h>
+#include <simple_http/middleware/body_limit.h>
 #include <simple_http/openapi/openapi.h>
 
 #include "coro_test_support.h"
@@ -61,6 +65,20 @@ struct FrameworkOptionalPath {
     std::int64_t id{};
     std::optional<int> extra;
 };
+
+struct FrameworkOptionalViewQuery {
+    std::optional<std::string_view> f;
+};
+
+struct FrameworkOptionalStringQuery {
+    std::optional<std::string> f;
+};
+
+// std::optional must not hide non-owning view fields from the compile-time guard.
+static_assert(detail::has_non_owning_view_fields<FrameworkOptionalViewQuery>(),
+              "std::optional<std::string_view> must be rejected as non-owning");
+static_assert(!detail::has_non_owning_view_fields<FrameworkOptionalStringQuery>(),
+              "std::optional<std::string> is owning and must stay accepted");
 
 struct FrameworkRestParams {
     std::string rest;
@@ -311,6 +329,122 @@ TEST_CASE("framework: Header and Cookie extractors parse typed values", "[framew
     CHECK(dispatch(router, bad)->last_status == status::bad_request);
     auto no_cookie = make_request("/headers", Method::Get, {{"x-page", "3"}});
     CHECK(dispatch(router, no_cookie)->last_status == status::bad_request);
+}
+
+TEST_CASE("framework: body_limit middleware caps cumulative body reads", "[framework][extract]") {
+    Router router;
+    router.route({Method::Post}, "/limited-text", std::vector<Middleware>{middleware::body_limit(5)},
+                 extract<Text>([](const std::string &body, Request &, Response &res) -> Task {
+                     co_await res.status(status::ok).send(body);
+                 }));
+    router.route(
+        {Method::Post}, "/limited-json", std::vector<Middleware>{middleware::body_limit(5)},
+        extract<Json<FrameworkCreateUser>>([](const FrameworkCreateUser &user, Request &, Response &res) -> Task {
+            co_await res.status(status::created).send(user.name);
+        }));
+    router.route({Method::Post}, "/limited-stream", std::vector<Middleware>{middleware::body_limit(3)},
+                 [](Request &req, Response &res) -> Task {
+                     std::string received;
+                     for (;;) {
+                         auto [ec, chunk] = co_await req.body().read();
+                         if (ec) {
+                             co_await res.status(status::payload_too_large).send(ec.message());
+                             co_return;
+                         }
+                         if (chunk.eof) {
+                             break;
+                         }
+                         received += chunk.data;
+                     }
+                     co_await res.status(status::ok).send(std::move(received));
+                 });
+    router.route({Method::Post}, "/unlimited", std::vector<Middleware>{middleware::body_limit(0)},
+                 extract<Bytes>([](const std::string &body, Request &, Response &res) -> Task {
+                     co_await res.status(status::ok).send(body);
+                 }));
+
+    CHECK(dispatch(router, make_request("/limited-text", Method::Post, {}, body_from("abcde")))->last_body == "abcde");
+    auto too_large = dispatch(router, make_request("/limited-text", Method::Post, {}, body_from("abcdef")));
+    CHECK(too_large->last_status == status::payload_too_large);
+    CHECK(too_large->last_body.find("invalid_body") != std::string::npos);
+
+    auto json_too_large =
+        dispatch(router, make_request("/limited-json", Method::Post, {}, body_from(R"({"name":"a","age":1})")));
+    CHECK(json_too_large->last_status == status::payload_too_large);
+
+    CHECK(dispatch(router, make_request("/limited-stream", Method::Post, {}, body_chunks({"ab", "c"})))->last_body ==
+          "abc");
+    auto stream_too_large =
+        dispatch(router, make_request("/limited-stream", Method::Post, {}, body_chunks({"ab", "cd"})));
+    CHECK(stream_too_large->last_status == status::payload_too_large);
+    CHECK(stream_too_large->last_body == make_error_code(std::errc::message_size).message());
+
+    CHECK(dispatch(router, make_request("/unlimited", Method::Post, {}, body_from(std::string(64, 'x'))))->last_body ==
+          std::string(64, 'x'));
+}
+
+TEST_CASE("framework: body_limit counts replayed form body once", "[framework][extract]") {
+    Router router;
+    router.route({Method::Post}, "/form", std::vector<Middleware>{middleware::body_limit(10)},
+                 [](Request &req, Response &res) -> Task {
+                     auto [form_ec, form] = co_await detail::read_urlencoded_form_body(req, 1024);
+                     if (form_ec) {
+                         co_await res.status(status::bad_request).send("read");
+                         co_return;
+                     }
+                     CHECK(form.fields.size() == 2);
+                     auto [ec, raw] = co_await req.body().read_all();
+                     if (ec) {
+                         co_await res.status(status::payload_too_large).send(ec.message());
+                         co_return;
+                     }
+                     co_await res.status(status::ok).send(raw);
+                 });
+
+    auto replayed =
+        dispatch(router, make_request("/form", Method::Post, {{"content-type", "application/x-www-form-urlencoded"}},
+                                      body_from("a=b&c=d")));
+    CHECK(replayed->last_status == status::ok);
+    CHECK(replayed->last_body == "a=b&c=d");
+}
+
+TEST_CASE("framework: body_limit counts decoded bytes after replace_reader", "[framework][extract]") {
+    const auto decompress_like = [](Request &req, Response &, Next next) -> Task {
+        auto [ec, wire] = co_await req.body().read_all();
+        if (ec) {
+            co_return;
+        }
+        struct Replay {
+            std::string data;
+            bool sent{false};
+        };
+        auto state = std::make_shared<Replay>(Replay{"abc", false});
+        req.body().replace_reader([state]() -> capy::task<Result<ReadResult>> {
+            if (state->sent) {
+                co_return Result<ReadResult>{Error{}, ReadResult::end()};
+            }
+            state->sent = true;
+            co_return Result<ReadResult>{Error{}, ReadResult::chunk(std::move(state->data))};
+        });
+        co_await next();
+    };
+
+    for (const bool limit_outer : {true, false}) {
+        Router router;
+        std::vector<Middleware> chain;
+        if (limit_outer) {
+            chain = {middleware::body_limit(10), decompress_like};
+        } else {
+            chain = {decompress_like, middleware::body_limit(10)};
+        }
+        router.route({Method::Post}, "/decoded", std::move(chain),
+                     extract<Text>([](const std::string &body, Request &, Response &res) -> Task {
+                         co_await res.status(status::ok).send(body);
+                     }));
+        auto decoded = dispatch(router, make_request("/decoded", Method::Post, {}, body_from("wire8byt")));
+        CHECK(decoded->last_status == status::ok);
+        CHECK(decoded->last_body == "abc");
+    }
 }
 
 TEST_CASE("framework: Text/Bytes extract raw request bodies", "[framework][extract]") {

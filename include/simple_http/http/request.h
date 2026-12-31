@@ -117,6 +117,10 @@ class Request {
     }
 
     [[nodiscard]] Body &body() noexcept { return m_body; }
+    // Per-request body read limit (middleware::body_limit). nullopt disables
+    // the extra limit; 0 is normalized to nullopt.
+    void set_body_limit(std::optional<std::size_t> max_bytes) noexcept { m_body.set_read_limit(max_bytes); }
+    [[nodiscard]] std::optional<std::size_t> body_limit() const noexcept { return m_body.read_limit(); }
     // Trailer fields received after the request body (h1 chunked trailers,
     // h2 trailing HEADERS). Empty when the peer sent none.
     [[nodiscard]] const Headers &trailers() const noexcept { return m_body.trailers(); }

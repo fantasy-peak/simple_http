@@ -77,7 +77,19 @@ inline Middleware request_decompression(RequestDecompressionConfig config = {},
         std::optional<int> fail_status;
         std::string fail_body;
         {
+            // The route body limit applies to the decoded representation the
+            // handler sees; the wire body is bounded by the protocol-level
+            // max_body_bytes. Suspend the limit while buffering the wire body,
+            // then restore it so decoded reads are counted from zero
+            // (replace_reader resets the counter).
+            const auto route_limit = req.body_limit();
+            if (route_limit) {
+                req.set_body_limit(std::nullopt);
+            }
             auto [read_ec, wire] = co_await req.body().read_all();
+            if (route_limit) {
+                req.set_body_limit(route_limit);
+            }
             std::unique_ptr<ContentDecoder> decoder;
             if (read_ec) {
                 fail_status = read_ec == std::errc::message_size ? status::payload_too_large : status::bad_request;
