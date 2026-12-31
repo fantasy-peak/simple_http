@@ -140,7 +140,7 @@ router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
   （或 `server.cors(cfg)`）、`compression`、`request_decompression`、`rate_limit`、
   `session`、`cookie_session`、`csrf`、`etag`、`jwt`、`require_scope`、`require_role`，
   以及 glaze 门控、不在 `middleware/middleware.h` 聚合里的
-  `oidc_login`、`require_oidc`（`middleware/oidc.h`）。
+  `oidc_login`、`require_oidc`（`middleware/auth/oidc.h`）。
 - 中间件线程安全：`Middleware` 实例注册后由所有 worker 线程并发调用。无状态或只读
   配置的中间件天然安全；自定义中间件若持有可变状态（计数器、缓存、限流等）必须自行
   同步（mutex / atomic / `thread_local`），或委托给线程安全组件（`RateLimiter`、
@@ -176,16 +176,17 @@ router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
   用 `api_key(req)` 读取。
 - `middleware::jwt`：按 RFC 6750 发 challenge——缺凭据/错误 scheme 只发
   `Bearer`，无效 token 发 `error="invalid_token"`，权限不足 403 +
-  `error="insufficient_scope"`。`JwtConfig` 支持全部常见 JWS 算法
+  `error="insufficient_scope"`。`middleware::jwt` 接收 `JwtMiddlewareConfig`
+  （`verification = JwtConfig` 加 token 提取/`skip`/`error_handler`/`optional`），
+  其中 `JwtConfig` 在 `auth/jwt.h` 只描述验签：全部常见 JWS 算法
   （HS256/384/512、RS256/384/512、PS256/384/512、ES256/384/512、EdDSA）、
   多 issuer/audience（含 `aud` 数组）、`keys`（kid）、`key_resolver`、
-  Echo 风格 `token_lookup`（含 `cookie:/query:/form:` 与前缀）、`skip`、
-  `error_handler`，以及 `jwks_url` 惰性刷新（`jwks_ttl`、
-  `jwks_refresh_interval` 冷却；`jwks_fetcher` 可接
-  `make_jwks_fetcher(client_config)`，在请求 executor 上创建临时 Client）。
+  `jwks_url` 惰性刷新（`jwks_ttl`、`jwks_refresh_interval` 冷却；`jwks_fetcher`
+  可接 `make_jwks_fetcher(client_config)`，在执行器上创建临时 Client）。
   `JwtClaims` 额外携带 `audiences`、`jti` 与 `raw_payload_json`（自定义 claim
-  自行解析）。签发用根层 `jwt.h` 的 `sign_jwt()` / `JwtSigner` /
-  `jwt_claims_to_json()`（同一算法集，HMAC secret 或 PEM 私钥）。
+  自行解析）；`claims(req)`/`principal(req)` 由 `middleware/auth/jwt.h` 提供。
+  签发用 `auth/jwt.h` 的 `sign_jwt()` / `JwtSigner` / `jwt_claims_to_json()`
+  （同一算法集，HMAC secret 或 PEM 私钥）。
 - `middleware::session`：在响应头发出前落库，客户端看到响应时即可读到会话；
   流式响应开始后再改会话只能尽力保存。`Session` 支持 `fresh()`、
   `destroy()`（提交时删除 store 条目并清 cookie）、`set_flash()` /
@@ -620,20 +621,20 @@ struct ClientObserver {
 ## 4.6.3 OAuth2 / OIDC（glaze 门控）
 
 ```cpp
-// OAuth2 primitives (oauth2.h): PKCE authorization request + token grants.
+// OAuth2 primitives (auth/oauth2.h): PKCE authorization request + token grants.
 auto [ec, req] = oauth2_authorization_request(oauth_cfg, /*use_pkce=*/true, /*include_nonce=*/true);
 auto [tok_ec, token] = co_await oauth2_exchange_code(client, oauth_cfg, code, req.code_verifier);
 auto [ref_ec, refreshed] = co_await oauth2_refresh_token(client, oauth_cfg, token.refresh_token);
 auto [cc_ec, svc_token] = co_await oauth2_client_credentials(client, oauth_cfg);
 auto [p_ec, parsed] = parse_oauth2_token_response(status, body, now); // pure parser
 
-// OIDC (oidc.h): discovery, verification, userinfo.
+// OIDC (auth/oidc.h): discovery, verification, userinfo.
 auto [d_ec, discovery] = co_await async_discover_oidc(client, issuer);
 OidcVerifier verifier = OidcVerifier::from_discovery(discovery, client_id, make_jwks_fetcher(cc));
-auto [v_ec, idc] = co_await verifier.verify_async(req, id_token, expected_nonce);
+auto [v_ec, idc] = co_await verifier.verify_async(*req.io_context(), id_token, expected_nonce);
 auto [u_ec, ui] = co_await async_fetch_oidc_userinfo(client, discovery, token.access_token);
 
-// Session-backed login middleware (middleware/oidc.h).
+// Session-backed login middleware (middleware/auth/oidc.h).
 router.use(middleware::session(store, cfg));  // or cookie_session
 router.use(middleware::oidc_login(OidcLoginConfig{.discovery = discovery, ...}));
 router.route(Method::Get, "/private", {middleware::require_oidc()}, handler);
@@ -750,12 +751,13 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
     `preserve_inbound_forwarding`；`handshake_timeout` 约束拨号后的 TLS 握手、
     upgrade 写、响应头和拒绝响应体读取，`idle_timeout` 是隧道双向活动刷新预算。
 - 会话/安全：`MemorySessionStore` + `middleware::session`；
-  `middleware::cookie_session`；`middleware::csrf`；`jwt.h` / `jwks.h` /
-  `jwks_fetch.h`（全部常见 JWS 算法、签发/验签、kid 多 key、JWKS 含
+  `middleware::cookie_session`；`middleware::csrf`；`auth/jwt.h` / `auth/jwks.h` /
+  `auth/jwks_fetch.h`（全部常见 JWS 算法、签发/验签、kid 多 key、JWKS 含
   RSA/EC P-256/384/521/OKP Ed25519/Ed448/oct 与 `use`/`key_ops` 过滤，
-  `JwtConfig::jwks_url` 自动刷新；`jwks_fetch.h` 提供
-  `make_jwks_fetcher()`）；`oauth2.h` / `oidc.h` / `middleware/oidc.h`
-  （见 4.6.3）；`TokenBucket` / `RateLimiter` + `middleware::rate_limit`。
+  `JwtConfig::jwks_url` 自动刷新；`auth/jwks_fetch.h` 提供
+  `make_jwks_fetcher()`）；`auth/oauth2.h` / `auth/oidc.h` /
+  `middleware/auth/oidc.h`（见 4.6.3）；`TokenBucket` / `RateLimiter` +
+  `middleware::rate_limit`。
 - 应用状态：`server.state<T>(shared_ptr<T>)` 与 `req.app_state<T>()`；
   `start()` 后冻结，运行期替换被忽略。
 

@@ -28,7 +28,7 @@
 #include <simple_http/http/request.h>
 #include <simple_http/http/response.h>
 #include <simple_http/http/router.h>
-#include <simple_http/middleware/jwt.h>
+#include <simple_http/middleware/auth/jwt.h>
 
 #include "coro_test_support.h"
 
@@ -167,12 +167,8 @@ std::shared_ptr<Request> bearer_request(std::string token, std::string path = "/
 
 TEST_CASE("framework: JWT verifies HS256, claims and scopes", "[framework][jwt]") {
     Router router;
-    router.use(middleware::jwt(JwtConfig{
-        .algorithms = {"HS256"},
-        .secret = "secret",
-        .issuer = "iss",
-        .audience = "aud",
-    }));
+    router.use(middleware::jwt(JwtMiddlewareConfig{
+        .verification = JwtConfig{.algorithms = {"HS256"}, .secret = "secret", .issuer = "iss", .audience = "aud"}}));
     router.get("/me", [](Request &req, Response &res) -> Task {
         const JwtClaims *identity = principal(req);
         if (identity == nullptr) {
@@ -223,7 +219,7 @@ TEST_CASE("framework: JWT treats a negative leeway as zero", "[framework][jwt]")
     JwtConfig config;
     config.secret = "secret";
     config.leeway = std::chrono::seconds{-1};
-    router.use(middleware::jwt(config));
+    router.use(middleware::jwt(JwtMiddlewareConfig{.verification = config}));
     router.get("/me", [](Request &, Response &res) -> Task { co_await res.send("ok"); });
 
     const std::string header = R"({"alg":"HS256","typ":"JWT"})";
@@ -244,12 +240,8 @@ TEST_CASE("framework: JWT rejects malformed, unsigned and mismatched tokens", "[
     };
 
     Router router;
-    router.use(middleware::jwt(JwtConfig{
-        .algorithms = {"HS256"},
-        .secret = "secret",
-        .issuer = "iss",
-        .audience = "aud",
-    }));
+    router.use(middleware::jwt(JwtMiddlewareConfig{
+        .verification = JwtConfig{.algorithms = {"HS256"}, .secret = "secret", .issuer = "iss", .audience = "aud"}}));
     router.get("/me", [](Request &req, Response &res) -> Task {
         const JwtClaims *identity = principal(req);
         co_await res.status(status::ok).send(identity ? identity->subject : std::string{"none"});
@@ -289,12 +281,9 @@ TEST_CASE("framework: JWT rejects malformed, unsigned and mismatched tokens", "[
 
     TestKey rsa = make_rsa_key();
     Router rs_only;
-    rs_only.use(middleware::jwt(JwtConfig{
-        .algorithms = {"RS256"},
-        .public_key_pem = rsa.public_pem,
-        .issuer = "iss",
-        .audience = "aud",
-    }));
+    rs_only.use(middleware::jwt(JwtMiddlewareConfig{
+        .verification =
+            JwtConfig{.algorithms = {"RS256"}, .public_key_pem = rsa.public_pem, .issuer = "iss", .audience = "aud"}}));
     rs_only.get("/me", [](Request &, Response &res) -> Task { co_await res.send("rs"); });
     // Algorithm confusion: an HS256 token must not be accepted by an RS256-only
     // verifier even though its MAC would verify.
@@ -314,13 +303,9 @@ TEST_CASE("framework: JWT rejects malformed, unsigned and mismatched tokens", "[
     // optional=true: no header passes through anonymously; an invalid token is
     // still rejected.
     Router optional;
-    optional.use(middleware::jwt(JwtConfig{
-        .algorithms = {"HS256"},
-        .secret = "secret",
-        .issuer = "iss",
-        .audience = "aud",
-        .optional = true,
-    }));
+    optional.use(middleware::jwt(JwtMiddlewareConfig{
+        .verification = JwtConfig{.algorithms = {"HS256"}, .secret = "secret", .issuer = "iss", .audience = "aud"},
+        .optional = true}));
     optional.get("/me", [](Request &req, Response &res) -> Task {
         const JwtClaims *identity = principal(req);
         co_await res.status(status::ok).send(identity ? identity->subject : std::string{"none"});
@@ -340,12 +325,9 @@ TEST_CASE("framework: JWT verifies RS256 and ES256 signatures", "[framework][jwt
     const std::string rs_token = jws(rs_header, payload, sign_evp(rsa.key.get(), rs_input));
 
     Router rs_router;
-    rs_router.use(middleware::jwt(JwtConfig{
-        .algorithms = {"RS256"},
-        .public_key_pem = rsa.public_pem,
-        .issuer = "iss",
-        .audience = "aud",
-    }));
+    rs_router.use(middleware::jwt(JwtMiddlewareConfig{
+        .verification =
+            JwtConfig{.algorithms = {"RS256"}, .public_key_pem = rsa.public_pem, .issuer = "iss", .audience = "aud"}}));
     rs_router.get("/me", [](Request &, Response &res) -> Task { co_await res.send("rs"); });
     CHECK(dispatch(rs_router, bearer_request(rs_token))->last_body == "rs");
 
@@ -355,12 +337,9 @@ TEST_CASE("framework: JWT verifies RS256 and ES256 signatures", "[framework][jwt
     const std::string es_token = jws(es_header, payload, ecdsa_der_to_raw(sign_evp(ec.key.get(), es_input)));
 
     Router es_router;
-    es_router.use(middleware::jwt(JwtConfig{
-        .algorithms = {"ES256"},
-        .public_key_pem = ec.public_pem,
-        .issuer = "iss",
-        .audience = "aud",
-    }));
+    es_router.use(middleware::jwt(JwtMiddlewareConfig{
+        .verification =
+            JwtConfig{.algorithms = {"ES256"}, .public_key_pem = ec.public_pem, .issuer = "iss", .audience = "aud"}}));
     es_router.get("/me", [](Request &, Response &res) -> Task { co_await res.send("es"); });
     CHECK(dispatch(es_router, bearer_request(es_token))->last_body == "es");
 }
@@ -387,12 +366,9 @@ TEST_CASE("framework: JWKS selects RSA/EC keys by kid", "[framework][jwt][jwks]"
     };
 
     Router router;
-    router.use(middleware::jwt(JwtConfig{
-        .algorithms = {"RS256", "ES256"},
-        .jwks_json = jwks,
-        .issuer = "iss",
-        .audience = "aud",
-    }));
+    router.use(middleware::jwt(JwtMiddlewareConfig{
+        .verification =
+            JwtConfig{.algorithms = {"RS256", "ES256"}, .jwks_json = jwks, .issuer = "iss", .audience = "aud"}}));
     router.get("/me", [](Request &, Response &res) -> Task { co_await res.send("ok"); });
 
     CHECK(dispatch(router, bearer_request(make_token(rsa.key.get(), "RS256", "rsa1")))->last_body == "ok");
@@ -410,24 +386,23 @@ TEST_CASE("framework: JWKS selects RSA/EC keys by kid", "[framework][jwt][jwks]"
 
     // ...but is rejected when several keys share the algorithm.
     Router ambiguous;
-    ambiguous.use(middleware::jwt(JwtConfig{
-        .algorithms = {"RS256"},
-        .jwks_json = R"({"keys":[)" + rsa_jwk(rsa.key.get(), "rsa1") + "," + rsa_jwk(rsa.key.get(), "rsa2") + "]}",
-        .issuer = "iss",
-        .audience = "aud",
-    }));
+    ambiguous.use(middleware::jwt(
+        JwtMiddlewareConfig{.verification = JwtConfig{.algorithms = {"RS256"},
+                                                      .jwks_json = R"({"keys":[)" + rsa_jwk(rsa.key.get(), "rsa1") +
+                                                                   "," + rsa_jwk(rsa.key.get(), "rsa2") + "]}",
+                                                      .issuer = "iss",
+                                                      .audience = "aud"}}));
     ambiguous.get("/me", [](Request &, Response &res) -> Task { co_await res.send("ambiguous"); });
     CHECK(dispatch(ambiguous, bearer_request(make_no_kid_token(rsa.key.get(), "RS256")))->last_status ==
           status::unauthorized);
 
     // A single key is usable without a kid.
     Router single;
-    single.use(middleware::jwt(JwtConfig{
-        .algorithms = {"RS256"},
-        .jwks_json = R"({"keys":[)" + rsa_jwk(rsa.key.get(), "rsa1") + "]}",
-        .issuer = "iss",
-        .audience = "aud",
-    }));
+    single.use(middleware::jwt(JwtMiddlewareConfig{
+        .verification = JwtConfig{.algorithms = {"RS256"},
+                                  .jwks_json = R"({"keys":[)" + rsa_jwk(rsa.key.get(), "rsa1") + "]}",
+                                  .issuer = "iss",
+                                  .audience = "aud"}}));
     single.get("/me", [](Request &, Response &res) -> Task { co_await res.send("single"); });
     CHECK(dispatch(single, bearer_request(make_no_kid_token(rsa.key.get(), "RS256")))->last_body == "single");
 }

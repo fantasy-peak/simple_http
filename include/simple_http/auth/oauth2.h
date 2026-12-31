@@ -9,7 +9,7 @@
 //   * typed token response parsing with expires_at tracking.
 //
 // The login middleware built on these primitives lives in
-// middleware/oidc.h. Gated on glaze (core/glaze_support.h) for the token
+// middleware/auth/oidc.h. Gated on glaze (core/glaze_support.h) for the token
 // endpoint JSON parser and the HTTP client.
 
 #include "simple_http/core/glaze_support.h"
@@ -32,6 +32,7 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 
+#include "simple_http/auth/detail/json.h"
 #include "simple_http/client/client.h"
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/base64.h"
@@ -140,15 +141,6 @@ inline void oauth_append_query(std::string &url, std::string_view name, std::str
     url.push_back('=');
     url += query_escape(value);
 }
-
-// Token endpoints routinely return extension fields; unknown keys are ignored
-// while the JSON text must still end cleanly. A JSON null for an optional
-// field (for example refresh_token/id_token on code-less grants) means absent.
-struct OAuth2JsonOpts : glz::opts {
-    bool validate_trailing_whitespace = true;
-    bool skip_null_members_on_read = true;
-    constexpr OAuth2JsonOpts() : glz::opts{.null_terminated = false, .error_on_unknown_keys = false} {}
-};
 
 inline std::string oauth_form_encode(const std::vector<std::pair<std::string, std::string>> &fields) {
     std::string out;

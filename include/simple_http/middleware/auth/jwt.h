@@ -1,8 +1,8 @@
 #pragma once
 
-// JWT bearer middleware (verification + scope/role gates). The verifier,
-// signer and JwtConfig live in simple_http/jwt.h and stay usable without the
-// middleware layer (OAuth2/OIDC and direct callers include it).
+// JWT bearer middleware (token extraction, Skip/ErrorHandler hooks, scope/role
+// gates). Verification/signing primitives and JwtConfig live in auth/jwt.h and
+// stay usable without HTTP middleware.
 
 #include "simple_http/core/glaze_support.h"
 
@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include "simple_http/auth/jwt.h"
+#include "simple_http/core/http_date.h"
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/json_escape.h"
@@ -22,7 +24,6 @@
 #include "simple_http/http/handler_types.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
-#include "simple_http/jwt.h"
 
 namespace simple_http {
 
@@ -32,6 +33,37 @@ namespace simple_http {
 struct JwtAuthScheme {
     std::string scheme;
 };
+
+// HTTP middleware configuration: verification settings plus token extraction
+// and request-policy hooks.
+struct JwtMiddlewareConfig {
+    // Verification/signing configuration (algorithms, keys, issuer, audience,
+    // leeway, remote JWKS, ...).
+    JwtConfig verification;
+    // Where the compact JWS arrives, and the scheme to strip. Used when
+    // token_lookup is empty.
+    std::string header_name{field::authorization};
+    std::string scheme{"Bearer"};
+    // When true, a request without credentials passes through anonymously;
+    // require_scope/require_role can still reject it later. An invalid token
+    // is always 401.
+    bool optional{false};
+    // Echo-style lookup spec; when non-empty overrides header_name/scheme.
+    // Example: "header:Authorization:Bearer ,cookie:jwt,query:token".
+    std::string token_lookup;
+    // Per-request bypass (Echo Skipper / Fiber Next).
+    AuthSkip skip;
+    // Custom failure response. Return true if the hook wrote the response.
+    AuthErrorHandler error_handler;
+};
+
+// The verified identity published by the jwt() middleware.
+inline const JwtClaims *claims(const Request &req) {
+    auto state = req.get_request_state<JwtClaims>();
+    return state ? state.get() : nullptr;
+}
+
+inline const JwtClaims *principal(const Request &req) { return claims(req); }
 
 namespace middleware {
 
@@ -56,7 +88,7 @@ inline capy::task<void> jwt_reject(Response &res, int code, std::string_view mes
 // Verifies the bearer token and publishes JwtClaims on the request. The
 // verifier (PEM key import, JWKS parse) is built once, when the middleware is
 // constructed.
-inline Middleware jwt(JwtConfig config = {}) {
+inline Middleware jwt(JwtMiddlewareConfig config = {}) {
     std::vector<simple_http::detail::AuthLookup> lookups;
     if (!config.token_lookup.empty()) {
         lookups = simple_http::detail::parse_auth_lookups(config.token_lookup);
@@ -76,7 +108,7 @@ inline Middleware jwt(JwtConfig config = {}) {
     const bool optional = config.optional;
     auto skip = std::move(config.skip);
     auto error_handler = std::move(config.error_handler);
-    auto verifier = std::make_shared<JwtVerifier>(std::move(config));
+    auto verifier = std::make_shared<JwtVerifier>(std::move(config.verification));
 
     return [verifier = std::move(verifier), lookups = std::move(lookups), challenge_scheme, optional,
             skip = std::move(skip),
@@ -117,7 +149,12 @@ inline Middleware jwt(JwtConfig config = {}) {
             co_return;
         }
 
-        auto result = co_await verifier->verify_async(req, found.value, now_unix());
+        Result<JwtClaims> result{Error{}, JwtClaims{}};
+        if (req.io_context() != nullptr) {
+            result = co_await verifier->verify_async(*req.io_context(), found.value, now_unix());
+        } else {
+            result = verifier->verify(found.value, now_unix());
+        }
         auto &[ec, verified] = result;
         if (ec) {
             std::string challenge = challenge_scheme;

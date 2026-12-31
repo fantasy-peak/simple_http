@@ -5,8 +5,8 @@
 // Covers valid tokens, expiry, bad signatures, "alg":"none", claim checks and
 // JWKS key selection.
 
-#include <simple_http/jwks.h>
-#include <simple_http/middleware/jwt.h>
+#include <simple_http/auth/jwks.h>
+#include <simple_http/middleware/auth/jwt.h>
 
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
@@ -445,7 +445,7 @@ int main() {
 
     // --- Middleware construction (compile + non-empty) -----------------------
     {
-        auto jwt_middleware = sh::middleware::jwt(hs_config);
+        auto jwt_middleware = sh::middleware::jwt(sh::JwtMiddlewareConfig{.verification = hs_config});
         auto scope_middleware = sh::middleware::require_scope("read");
         auto role_middleware = sh::middleware::require_role("admin");
         check(static_cast<bool>(jwt_middleware) && static_cast<bool>(scope_middleware) &&

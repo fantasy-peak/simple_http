@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include <simple_http/auth/oauth2.h>
+#include <simple_http/auth/oidc.h>
 #include <simple_http/core/async_types.h>
 #include <simple_http/core/base64.h>
 #include <simple_http/core/http_date.h>
@@ -26,12 +28,10 @@
 #include <simple_http/http/request.h>
 #include <simple_http/http/response.h>
 #include <simple_http/http/router.h>
+#include <simple_http/middleware/auth/oidc.h>
 #include <simple_http/middleware/cookie_session.h>
 #include <simple_http/middleware/csrf.h>
-#include <simple_http/middleware/oidc.h>
 #include <simple_http/middleware/session.h>
-#include <simple_http/oauth2.h>
-#include <simple_http/oidc.h>
 
 #include "coro_test_support.h"
 
@@ -460,9 +460,9 @@ TEST_CASE("auth: OIDC discovery and ID token verification", "[auth][oidc]") {
         return sign_payload(make_payload(nonce, "user-1", "\"" + std::string{aud} + "\"", azp));
     };
 
-    auto request = make_request("/cb");
+    corosio::io_context context{1};
     const std::string token = make_id_token("nonce-1", "client-1", "client-1");
-    auto [ec, verified] = run_result(verifier.verify_async(*request, token, "nonce-1", now));
+    auto [ec, verified] = run_result(verifier.verify_async(context, token, "nonce-1", now));
     REQUIRE_FALSE(ec);
     CHECK(verified.claims.subject == "user-1");
     CHECK(verified.nonce == "nonce-1");
@@ -470,48 +470,49 @@ TEST_CASE("auth: OIDC discovery and ID token verification", "[auth][oidc]") {
     CHECK(verified.email == "ada@example.com");
     CHECK(verified.email_verified);
 
-    auto [nonce_ec, nonce_claims] = run_result(verifier.verify_async(*request, token, "wrong", now));
+    auto [nonce_ec, nonce_claims] = run_result(verifier.verify_async(context, token, "wrong", now));
     (void)nonce_claims;
     CHECK(nonce_ec == make_error_code(OAuth2Errc::invalid_id_token));
 
     const std::string bad_azp = make_id_token("nonce-1", "client-1", "someone-else");
-    auto [azp_ec, azp_claims] = run_result(verifier.verify_async(*request, bad_azp, "nonce-1", now));
+    auto [azp_ec, azp_claims] = run_result(verifier.verify_async(context, bad_azp, "nonce-1", now));
     (void)azp_claims;
     CHECK(azp_ec == make_error_code(OAuth2Errc::invalid_id_token));
 
     const std::string bad_aud = make_id_token("nonce-1", "other-client", "other-client");
-    auto [aud_ec, aud_claims] = run_result(verifier.verify_async(*request, bad_aud, "nonce-1", now));
+    auto [aud_ec, aud_claims] = run_result(verifier.verify_async(context, bad_aud, "nonce-1", now));
     (void)aud_claims;
     CHECK(aud_ec == make_error_code(JwtErrc::audience_mismatch));
 
     // Missing/empty subject is rejected (OIDC Core requires sub).
     const std::string empty_sub = sign_payload(make_payload("nonce-1", "", "\"client-1\"", "client-1"));
-    auto [sub_ec, sub_claims] = run_result(verifier.verify_async(*request, empty_sub, "nonce-1", now));
+    auto [sub_ec, sub_claims] = run_result(verifier.verify_async(context, empty_sub, "nonce-1", now));
     (void)sub_claims;
     CHECK(sub_ec == make_error_code(OAuth2Errc::invalid_id_token));
 
     // Multiple audiences require azp == client_id.
     const std::string multi_no_azp = sign_payload(make_payload("nonce-1", "user-1", "[\"client-1\",\"other\"]", ""));
-    auto [multi_ec, multi_claims] = run_result(verifier.verify_async(*request, multi_no_azp, "nonce-1", now));
+    auto [multi_ec, multi_claims] = run_result(verifier.verify_async(context, multi_no_azp, "nonce-1", now));
     (void)multi_claims;
     CHECK(multi_ec == make_error_code(OAuth2Errc::invalid_id_token));
     const std::string multi_ok =
         sign_payload(make_payload("nonce-1", "user-1", "[\"client-1\",\"other\"]", "client-1"));
-    auto [multi_ok_ec, multi_ok_claims] = run_result(verifier.verify_async(*request, multi_ok, "nonce-1", now));
+    auto [multi_ok_ec, multi_ok_claims] = run_result(verifier.verify_async(context, multi_ok, "nonce-1", now));
     REQUIRE_FALSE(multi_ok_ec);
     CHECK(multi_ok_claims.claims.audiences.size() == 2);
 
     // from_discovery wires the JWKS URI through the async fetcher.
     auto fetch_count = std::make_shared<int>(0);
     const std::string jwks = rsa_jwks(rsa.key.get(), "kid-1");
-    OidcVerifier remote = OidcVerifier::from_discovery(
-        discovery, "client-1",
-        [fetch_count, jwks](Request &, std::string_view url, std::size_t) -> capy::task<Result<std::string>> {
-            ++*fetch_count;
-            CHECK(url == "https://idp.example/jwks");
-            co_return Result<std::string>{Error{}, jwks};
-        });
-    auto [remote_ec, remote_claims] = run_result(remote.verify_async(*request, token, "nonce-1", now));
+    OidcVerifier remote =
+        OidcVerifier::from_discovery(discovery, "client-1",
+                                     [fetch_count, jwks](corosio::io_context &, std::string_view url,
+                                                         std::size_t) -> capy::task<Result<std::string>> {
+                                         ++*fetch_count;
+                                         CHECK(url == "https://idp.example/jwks");
+                                         co_return Result<std::string>{Error{}, jwks};
+                                     });
+    auto [remote_ec, remote_claims] = run_result(remote.verify_async(context, token, "nonce-1", now));
     REQUIRE_FALSE(remote_ec);
     CHECK(remote_claims.claims.subject == "user-1");
     CHECK(*fetch_count == 1);
@@ -669,8 +670,8 @@ TEST_CASE("auth: OIDC ID token tolerates null optional profile claims", "[auth][
     auto [sign_ec, token] = sign_jwt(payload, options);
     REQUIRE_FALSE(sign_ec);
 
-    auto request = make_request("/cb");
-    auto [ec, verified] = run_result(verifier.verify_async(*request, token, "nonce-1", now));
+    corosio::io_context context{1};
+    auto [ec, verified] = run_result(verifier.verify_async(context, token, "nonce-1", now));
     REQUIRE_FALSE(ec);
     CHECK(verified.name.empty());
     CHECK(verified.email.empty());

@@ -19,9 +19,9 @@
 include/simple_http.h               伞形头（拉入 glaze）
 include/simple_http/
   no_glaze.h  proto.h               轻量聚合头
-  http/  server/  client/  proxy/  websocket/  sse/  middleware/
+  auth/{jwt,jwks,jwks_fetch,oauth2,oidc,auth}.h  auth/detail/
+  http/  server/  client/  proxy/  websocket/  sse/  middleware/  middleware/auth/
   encoding/  openapi/  otel/  engine/{h1,h2,h3}/  quic/  core/  detail/  proto/
-  jwks.h  jwks_fetch.h
 test/
   support/  unit/  e2e/  manual/  fixtures/  diff/{client,server,openapi}/
   external/{conformance,stress}/  sanitizer/  fuzz/  tls_certificates/
@@ -49,19 +49,27 @@ test/
   这些轻量头获取 Handler / Middleware 等词汇，不包含完整的 `http/router.h`，避免重复解析
   Router 的 trie / regex / OpenAPI 实现。
   `core/observer.h` 包含 `proto/headers.h`，回调中可直接访问 `Headers`。
-- 中间件在 `middleware/` 下按依赖簇独立成头。`middleware/middleware.h` 聚合全部非 glaze
-  中间件（含 `basic_auth`、`key_auth`、`session`、`cookie_session`、`csrf` 等）；glaze
-  门控的 JWT 原语在根层 `jwt.h`、中间件在 `middleware/jwt.h`，OAuth2/OIDC 在根层
-  `oauth2.h` / `oidc.h`、登录中间件在 `middleware/oidc.h`（JWT 中间件与 OIDC 均不在
-  `middleware.h` 聚合中），所以 `no_glaze.h` 包含 `middleware/middleware.h` 也不会拉入
-  glaze；`SIMPLE_HTTP_HAS_GLAZE=0` 下所有这些头仍可被包含。`server/server.h` 只为 `Server::cors()` 依赖 `middleware/cors.h`，不再间接拉入
-  zlib/brotli 与其他中间件。
-- 认证分层：JWT 原语（`JwtConfig`/`JwtClaims`/`JwtVerifier`/`JwtSigner`/`sign_jwt`）在根层
-  `jwt.h`，与 `jwks.h`、`jwks_fetch.h` 并列；`oauth2.h`、`oidc.h` 在根层只依赖 `jwt.h`、
-  `jwks.h` 与客户端，不依赖 `middleware/`。`middleware/jwt.h` 只放 `jwt()` /
-  `require_scope` / `require_role`，`middleware/oidc.h` 放 `oidc_login` / `require_oidc`。
-  共享的认证 lookup 语法、urlencoded 表单缓冲回放、统一 JSON 拒绝与 `AuthErrc` 在
-  `detail/auth.h`（根层 detail，不是 middleware 内部）。
+- 中间件在 `middleware/` 下按依赖簇独立成头，认证中间件位于 `middleware/auth/` 下。
+  `middleware/middleware.h` 聚合全部非 glaze 中间件（含 `middleware/auth/basic_auth.h`、
+  `middleware/auth/key_auth.h`、`session`、`cookie_session`、`csrf` 等）；glaze 门控的
+  JWT/OIDC 中间件在 `middleware/auth/jwt.h`、`middleware/auth/oidc.h`，不在
+  `middleware.h` 聚合中，所以 `no_glaze.h` 包含 `middleware/middleware.h` 也不会拉入
+  glaze；`SIMPLE_HTTP_HAS_GLAZE=0` 下这些头仍可被包含。`server/server.h` 只为
+  `Server::cors()` 依赖 `middleware/cors.h`，不间接拉入 zlib/brotli 与其他中间件。
+- 认证分层：
+  - `auth/` 是传输无关的协议原语层：`jwt.h`（`JwtConfig`/`JwtClaims`/`JwtVerifier`/
+    `JwtSigner`/`sign_jwt`）、`jwks.h`、`jwks_fetch.h`、`oauth2.h`、`oidc.h`；
+    `auth/auth.h` 是域聚合入口。`auth/` 不得依赖 `http/`、`middleware/`、`server/`、
+    `engine/`；`JwksFetcher` 接收 `corosio::io_context&` 而不是 HTTP `Request&`。
+  - `auth/detail/` 放协议内部实现（JSON opts、NumericDate、OpenSSL JWS 算法、
+    payload 转换、RemoteJwks、OIDC wire 类型），只允许被 `auth/` 包含。
+  - `middleware/auth/jwt.h` 只放 `JwtMiddlewareConfig`（`JwtConfig verification` 加
+    `token_lookup`/`scheme`/`optional`/`skip`/`error_handler`）、`jwt()`、
+    `require_scope`、`require_role` 与 `claims()/principal()`；
+    `middleware/auth/oidc.h` 放 `oidc_login`/`require_oidc`。中间件通过
+    `req.io_context()` 调用 `verify_async(context, ...)`。
+  - 跨领域内部共享：`detail/form.h` 放 urlencoded 解析与 body 回放（CSRF 与认证中间件
+    共用）；`detail/auth.h` 放 `AuthErrc`、lookup 语法、提取与统一拒绝响应，非 glaze。
 - `proto.h` 是轻量模型聚合头，不包含 `encoding/`、`websocket/` 或 `core/glaze_support.h`
   （代码分别依赖 zlib/brotli、OpenSSL/zlib 与 glaze）。内容编码/压缩聚合在
   `encoding/encoding.h`；需要 `SIMPLE_HTTP_HAS_GLAZE` 时显式包含

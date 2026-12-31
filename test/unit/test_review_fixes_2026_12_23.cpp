@@ -17,6 +17,7 @@
 
 #include <boost/corosio/io_context.hpp>
 
+#include "simple_http/auth/jwks.h"
 #include "simple_http/client/client.h"
 #include "simple_http/core/base64.h"
 #include "simple_http/core/types.h"
@@ -26,10 +27,9 @@
 #include "simple_http/http/multipart.h"
 #include "simple_http/http/router.h"
 #include "simple_http/http/upload.h"
-#include "simple_http/jwks.h"
+#include "simple_http/middleware/auth/jwt.h"
 #include "simple_http/middleware/compression.h"
 #include "simple_http/middleware/cors.h"
-#include "simple_http/middleware/jwt.h"
 #include "simple_http/openapi/openapi.h"
 #include "simple_http/sse/stream.h"
 #include "simple_http/websocket/deflate.h"

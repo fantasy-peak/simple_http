@@ -19,9 +19,10 @@ router.get("/hello", [](Request &, Response &res) -> Task {
 
 - `#include <simple_http.h>`：完整 API（服务端、客户端、OpenAPI、JWT/OAuth2/OIDC）。
 - `#include <simple_http/no_glaze.h>`：server + client + 路由/中间件，不拉 glaze。
-- `#include <simple_http/jwt.h>` / `<simple_http/oauth2.h>` / `<simple_http/oidc.h>`：
-  JWT 签发/验签、OAuth2 与 OIDC 原语；对应中间件在
-  `<simple_http/middleware/jwt.h>` / `<simple_http/middleware/oidc.h>`（均依赖 glaze）。
+- `#include <simple_http/auth/jwt.h>` / `<simple_http/auth/oauth2.h>` / `<simple_http/auth/oidc.h>`：
+  JWT 签发/验签、OAuth2 与 OIDC 原语；`<simple_http/auth/auth.h>` 为聚合入口。
+  对应中间件在 `<simple_http/middleware/auth/jwt.h>` / `<simple_http/middleware/auth/oidc.h>`
+  （均依赖 glaze）。
 - `#include <simple_http/server/server.h>` / `<simple_http/client/client.h>`：只用一侧时选其一。
 - `#include <simple_http/proto.h>`：轻量的版本无关模型与 core 辅助类型
   （编码/压缩聚合在 `<simple_http/encoding/encoding.h>`）。
@@ -437,7 +438,7 @@ server.router()
   `jwks_url` 惰性刷新（TTL + 未知 kid + 冷却，`jwks_fetcher` 可用
   `make_jwks_fetcher()`）；`cookie_session` 用 AES-256-GCM 加密整个会话并支持
   密钥轮换；`csrf` 支持 header、urlencoded 表单字段与可配置 query token；
-  `oauth2.h`/`oidc.h`/`middleware/oidc.h` 提供 PKCE 授权、token exchange/refresh、
+  `auth/oauth2.h`/`auth/oidc.h`/`middleware/auth/oidc.h` 提供 PKCE 授权、token exchange/refresh、
   OIDC discovery、ID token 校验、UserInfo 与 session 登录/回调/登出流程。
 - 条件请求不是中间件：handler 调用
   `maybe_not_modified(req, res, etag, last_modified)`，返回 true 时跳过 body。

@@ -11,7 +11,7 @@
 //     token.
 //
 // The session-based login/callback/logout middleware built on this lives in
-// middleware/oidc.h. Gated on glaze (core/glaze_support.h).
+// middleware/auth/oidc.h. Gated on glaze (core/glaze_support.h).
 
 #include "simple_http/core/glaze_support.h"
 
@@ -28,6 +28,14 @@
 #include <utility>
 #include <vector>
 
+#include <boost/corosio/io_context.hpp>
+
+#include "simple_http/auth/detail/json.h"
+#include "simple_http/auth/detail/oidc_wire.h"
+#include "simple_http/auth/jwks.h"
+#include "simple_http/auth/jwks_fetch.h"
+#include "simple_http/auth/jwt.h"
+#include "simple_http/auth/oauth2.h"
 #include "simple_http/client/client.h"
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/http_date.h"
@@ -35,9 +43,6 @@
 #include "simple_http/core/http_status.h"
 #include "simple_http/core/types.h"
 #include "simple_http/core/url_parse.h"
-#include "simple_http/jwks.h"
-#include "simple_http/jwt.h"
-#include "simple_http/oauth2.h"
 
 namespace simple_http {
 
@@ -55,27 +60,6 @@ namespace oidc_detail {
 inline bool secure_or_loopback_url(std::string_view url) {
     return simple_http::detail::oauth_secure_or_loopback_url(url);
 }
-
-// Glaze reflection needs namespace-scope types; GCC 13 rejects local classes
-// as reflected types.
-struct IdTokenExtra {
-    std::string nonce;
-    std::string azp;
-    std::string name;
-    std::string email;
-    std::string preferred_username;
-    std::string picture;
-    std::optional<bool> email_verified;
-};
-
-struct UserInfoWire {
-    std::string sub;
-    std::string name;
-    std::string email;
-    std::string preferred_username;
-    std::string picture;
-    std::optional<bool> email_verified;
-};
 
 } // namespace oidc_detail
 
@@ -187,13 +171,13 @@ class OidcVerifier {
         return {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"};
     }
 
-    capy::task<Result<OidcIdTokenClaims>> verify_async(Request &req, std::string_view id_token,
+    capy::task<Result<OidcIdTokenClaims>> verify_async(corosio::io_context &context, std::string_view id_token,
                                                        std::string_view expected_nonce,
                                                        std::int64_t now = now_unix()) const {
         if (id_token.empty()) {
             co_return Result<OidcIdTokenClaims>{make_error_code(OAuth2Errc::invalid_id_token), OidcIdTokenClaims{}};
         }
-        auto [ec, claims] = co_await m_verifier.verify_async(req, id_token, now);
+        auto [ec, claims] = co_await m_verifier.verify_async(context, id_token, now);
         if (ec) {
             co_return Result<OidcIdTokenClaims>{ec, OidcIdTokenClaims{}};
         }

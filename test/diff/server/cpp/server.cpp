@@ -398,8 +398,9 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
                                                            .secure = false,
                                                            .exempt_paths = {"/csrf/exempt"},
                                                            .trusted_origins = {"trusted.example"}});
-    auto jwt_mw = http::middleware::jwt(
-        http::JwtConfig{.algorithms = {"HS256"}, .secret = "secret", .issuer = "iss", .audience = "aud"});
+    auto jwt_mw = http::middleware::jwt(http::JwtMiddlewareConfig{
+        .verification =
+            http::JwtConfig{.algorithms = {"HS256"}, .secret = "secret", .issuer = "iss", .audience = "aud"}});
     // Same policy as the Go reference's rs/cors Options.
     auto cors_mw = http::middleware::cors(http::middleware::CorsConfig{.allow_origins = {"https://*.example.com"},
                                                                        .allow_credentials = true,
@@ -430,24 +431,20 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
     });
     auto key_bearer_mw = http::middleware::key_auth(http::KeyAuthConfig{.keys = {"key-one"}});
     auto key_optional_mw = http::middleware::key_auth(http::KeyAuthConfig{.keys = {"key-one"}, .optional = true});
-    auto jwt_query_mw = http::middleware::jwt(http::JwtConfig{
-        .algorithms = {"HS256"},
-        .secret = "secret",
-        .issuer = "iss",
-        .audience = "aud",
+    auto jwt_query_mw = http::middleware::jwt(http::JwtMiddlewareConfig{
+        .verification =
+            http::JwtConfig{.algorithms = {"HS256"}, .secret = "secret", .issuer = "iss", .audience = "aud"},
         .token_lookup = "query:token,cookie:jwt",
     });
-    auto jwt_hs512_mw = http::middleware::jwt(http::JwtConfig{
-        .algorithms = {"HS512"},
-        .secret = "secret512",
-        .issuer = "iss",
-        .audience = "aud",
+    auto jwt_hs512_mw = http::middleware::jwt(http::JwtMiddlewareConfig{
+        .verification =
+            http::JwtConfig{.algorithms = {"HS512"}, .secret = "secret512", .issuer = "iss", .audience = "aud"},
     });
-    auto jwt_keys_mw = http::middleware::jwt(http::JwtConfig{
-        .algorithms = {"HS256"},
-        .issuer = "iss",
-        .audience = "aud",
-        .keys = {{"k1", "s1", {}}, {"k2", "s2", {}}},
+    auto jwt_keys_mw = http::middleware::jwt(http::JwtMiddlewareConfig{
+        .verification = http::JwtConfig{.algorithms = {"HS256"},
+                                        .issuer = "iss",
+                                        .audience = "aud",
+                                        .keys = {{"k1", "s1", {}}, {"k2", "s2", {}}}},
     });
     auto cookie_sess_mw = http::middleware::cookie_session(http::CookieSessionConfig{
         .cookie = http::SessionConfig{.cookie_name = "csid", .secure = false, .rolling = false},

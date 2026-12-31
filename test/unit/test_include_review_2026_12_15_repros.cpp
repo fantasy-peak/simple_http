@@ -30,13 +30,13 @@
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
 
+#include <simple_http/auth/jwks_fetch.h>
 #include <simple_http/client/client.h>
 #include <simple_http/client/stream.h>
 #include <simple_http/encoding/content_encoding.h>
 #include <simple_http/engine/h2/hpack_encoder.h>
 #include <simple_http/engine/h2/session.h>
 #include <simple_http/http/router.h>
-#include <simple_http/jwks_fetch.h>
 #include <simple_http/server/server.h>
 
 #include "review_test_support.h"

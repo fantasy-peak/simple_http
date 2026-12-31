@@ -22,6 +22,7 @@
 
 #include <unistd.h>
 
+#include <simple_http/auth/jwks_fetch.h>
 #include <simple_http/client/client.h>
 #include <simple_http/core/base64.h>
 #include <simple_http/core/url_parse.h>
@@ -30,7 +31,6 @@
 #include <simple_http/engine/h2/session.h>
 #include <simple_http/http/error_body.h>
 #include <simple_http/http/file_response.h>
-#include <simple_http/jwks_fetch.h>
 
 #include "coro_test_support.h"
 #include <simple_http/http/multipart.h>
@@ -39,7 +39,7 @@
 #include <simple_http/http/response.h>
 #include <simple_http/http/router.h>
 #include <simple_http/http/upload.h>
-#include <simple_http/middleware/jwt.h>
+#include <simple_http/middleware/auth/jwt.h>
 #include <simple_http/middleware/middleware.h>
 #include <simple_http/middleware/session.h>
 

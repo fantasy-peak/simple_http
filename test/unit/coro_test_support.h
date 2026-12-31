@@ -127,13 +127,14 @@ inline Body body_then_error(std::string wire, Error error) {
 inline std::shared_ptr<Request> make_request(std::string target, Method method = Method::Get,
                                              std::vector<std::pair<std::string, std::string>> fields = {},
                                              Body body = Body(Body::Reader{}), std::string peer = {},
-                                             bool secure = false, const AppStateRegistry *app_state = nullptr) {
+                                             bool secure = false, const AppStateRegistry *app_state = nullptr,
+                                             corosio::io_context *context = nullptr) {
     Headers headers;
     for (auto &[name, value] : fields) {
         headers.add(std::move(name), std::move(value));
     }
     return std::make_shared<Request>(method, std::string(to_string(method)), Version::Http11, std::move(target),
-                                     std::move(headers), std::move(body), std::move(peer), false, secure, nullptr,
+                                     std::move(headers), std::move(body), std::move(peer), false, secure, context,
                                      app_state);
 }
 

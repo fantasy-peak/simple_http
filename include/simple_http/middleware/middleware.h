@@ -2,11 +2,12 @@
 
 // Built-in middleware for the coroutine-native backend.
 //
-// Each middleware has its own header under simple_http/middleware/; include
-// that header directly to keep a translation unit narrow. This aggregate is
-// the single "all middleware" entry point. The glaze-gated JWT middleware is
-// the one exception: it lives in middleware/jwt.h, so this header stays usable
-// from <simple_http/no_glaze.h>.
+// Each middleware has its own header under simple_http/middleware/ (auth
+// middlewares under middleware/auth/); include that header directly to keep a
+// translation unit narrow. This aggregate is the "all non-glaze middleware"
+// entry point. The glaze-gated JWT/OIDC middleware live in middleware/auth/
+// and are intentionally not included here, so this header stays usable from
+// <simple_http/no_glaze.h>.
 //
 // It also keeps maybe_not_modified(), the conditional-request helper that is
 // not a middleware (the handler owns the validators).
@@ -23,13 +24,13 @@
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
 #include "simple_http/middleware/access_log.h"
-#include "simple_http/middleware/basic_auth.h"
+#include "simple_http/middleware/auth/basic_auth.h"
+#include "simple_http/middleware/auth/key_auth.h"
 #include "simple_http/middleware/compression.h"
 #include "simple_http/middleware/cookie_session.h"
 #include "simple_http/middleware/cors.h"
 #include "simple_http/middleware/csrf.h"
 #include "simple_http/middleware/etag.h"
-#include "simple_http/middleware/key_auth.h"
 #include "simple_http/middleware/path.h"
 #include "simple_http/middleware/rate_limit.h"
 #include "simple_http/middleware/real_ip.h"

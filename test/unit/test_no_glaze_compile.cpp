@@ -6,7 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <simple_http.h>
-#include <simple_http/middleware/jwt.h>
+#include <simple_http/middleware/auth/jwt.h>
 #include <simple_http/no_glaze.h>
 
 TEST_CASE("headers: glaze-disabled translation unit compiles", "[headers][no_glaze]") { CHECK(true); }

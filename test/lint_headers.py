@@ -118,6 +118,15 @@ def check_boundaries(graph: dict[str, list[str]]) -> list[str]:
             forbidden = target_groups & {"server", "proxy", "middleware"}
             if forbidden:
                 errors.append(f"{rel}: client must not include {sorted(forbidden)}")
+        if src_group == "auth":
+            # Protocol primitives are transport-independent: no HTTP model,
+            # middleware, server or engine headers.
+            forbidden = target_groups & {"http", "server", "proxy", "middleware", "engine", "openapi", "otel"}
+            if forbidden:
+                errors.append(f"{rel}: auth must not include {sorted(forbidden)}")
+        for target in targets:
+            if target.startswith("auth/detail/") and not rel.startswith("auth/"):
+                errors.append(f"{rel}: auth/detail headers are internal to auth/ (included {target})")
 
     # proto.h is a lightweight model aggregate: no codecs/WebSocket/OpenSSL
     # frames through the transitive closure.
@@ -172,10 +181,22 @@ def check_boundaries(graph: dict[str, list[str]]) -> list[str]:
     return errors
 
 
+def check_root_headers(graph: dict[str, list[str]]) -> list[str]:
+    # Public headers live in domain directories; only the umbrella and the two
+    # deliberate root/detail-free aggregates stay at the package root.
+    allowed = {"simple_http.h", "no_glaze.h", "proto.h"}
+    errors: list[str] = []
+    for rel in graph:
+        if "/" not in rel and rel not in allowed:
+            errors.append(f"{rel}: public headers must live in a domain directory (auth/, http/, ...)")
+    return errors
+
+
 def static_check() -> int:
     graph, errors = load_graph()
     errors.extend(find_cycles(graph))
     errors.extend(check_boundaries(graph))
+    errors.extend(check_root_headers(graph))
     if errors:
         for err in errors:
             print(f"header lint: {err}", file=sys.stderr)

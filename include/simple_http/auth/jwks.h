@@ -14,8 +14,8 @@
 // Keys marked `"use":"enc"` or without a `"verify"` key_ops entry are skipped.
 //
 // There is no fetching here: remote JWKS refresh is layered on top by the JWT
-// middleware (`JwtConfig::jwks_url` + `jwks_fetcher` in middleware/jwt.h), with
-// async_fetch_jwks_json in jwks_fetch.h supplying the HTTP fetch.
+// verifier (`JwtConfig::jwks_url` + `jwks_fetcher` in auth/jwt.h), with
+// make_jwks_fetcher in auth/jwks_fetch.h supplying the HTTP fetch.
 //
 // Gated on glaze (core/glaze_support.h): the document parser uses glaze
 // reflection, so a translation unit without glaze on its include path does not
@@ -39,6 +39,7 @@
 #include <openssl/evp.h>
 #include <openssl/param_build.h>
 
+#include "simple_http/auth/detail/json.h"
 #include "simple_http/core/base64.h"
 
 namespace simple_http {
@@ -72,22 +73,6 @@ struct JwkKey {
     std::shared_ptr<EVP_PKEY> public_key; // RSA / EC / OKP
     std::string secret;                   // oct
 };
-
-namespace detail {
-
-// JWT/JWKS allow unknown extension members, but the JSON document itself must
-// end after the object; reject trailing garbage that another parser would see.
-// JSON `null` for an optional string/array member is treated as absent (Go's
-// encoding/json behavior); fields that are actually required are validated
-// after parsing by the callers.
-struct StrictJwtJsonOpts : glz::opts {
-    bool validate_trailing_whitespace = true;
-    bool skip_null_members_on_read = true;
-    // `Jwks::parse(std::string_view)` must not assume data()[size()] is NUL.
-    constexpr StrictJwtJsonOpts() : glz::opts{.null_terminated = false, .error_on_unknown_keys = false} {}
-};
-
-} // namespace detail
 
 namespace jwks_detail {
 

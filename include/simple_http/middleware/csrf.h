@@ -42,7 +42,7 @@
 #include "simple_http/core/types.h"     // constant_time_equal
 #include "simple_http/core/url_parse.h" // parse_url
 #include "simple_http/core/url_path.h"
-#include "simple_http/detail/auth.h" // form/query token extraction
+#include "simple_http/detail/form.h" // form/query token extraction
 #include "simple_http/http/handler_types.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"

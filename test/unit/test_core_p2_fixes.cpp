@@ -20,6 +20,7 @@
 
 #include <boost/corosio/delay.hpp>
 
+#include <simple_http/auth/jwks.h>
 #include <simple_http/client/client.h>
 #include <simple_http/client/cookie_jar.h>
 #include <simple_http/core/base64.h>
@@ -38,9 +39,8 @@
 #include <simple_http/http/request.h>
 #include <simple_http/http/response.h>
 #include <simple_http/http/router.h>
-#include <simple_http/jwks.h>
+#include <simple_http/middleware/auth/jwt.h>
 #include <simple_http/middleware/detail/path.h>
-#include <simple_http/middleware/jwt.h>
 #include <simple_http/middleware/middleware.h>
 #include <simple_http/openapi/openapi.h>
 #include <simple_http/sse/stream.h>

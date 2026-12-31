@@ -44,6 +44,9 @@
 #include <utility>
 #include <vector>
 
+#include "simple_http/auth/jwks_fetch.h"
+#include "simple_http/auth/oauth2.h"
+#include "simple_http/auth/oidc.h"
 #include "simple_http/client/client.h"
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/http_field.h"
@@ -55,10 +58,7 @@
 #include "simple_http/http/handler_types.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
-#include "simple_http/jwks_fetch.h"
 #include "simple_http/middleware/session.h"
-#include "simple_http/oauth2.h"
-#include "simple_http/oidc.h"
 
 namespace simple_http {
 
@@ -279,7 +279,7 @@ inline Middleware oidc_login(OidcLoginConfig config) {
                 co_await oidc_login_detail::send_text(res, status::unauthorized, "token response has no id_token");
                 co_return;
             }
-            auto [id_ec, id_claims] = co_await verifier->verify_async(req, token.id_token, nonce);
+            auto [id_ec, id_claims] = co_await verifier->verify_async(*req.io_context(), token.id_token, nonce);
             if (id_ec) {
                 co_await oidc_login_detail::send_text(res, status::unauthorized, "invalid id_token");
                 co_return;

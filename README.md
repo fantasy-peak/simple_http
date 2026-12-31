@@ -20,9 +20,10 @@ Headers and compile time:
 - `#include <simple_http.h>` — the full API (server, client, OpenAPI, JWT/OAuth2/OIDC).
 - `#include <simple_http/no_glaze.h>` — server, client, routing and middleware
   without glaze.
-- `#include <simple_http/jwt.h>` / `<simple_http/oauth2.h>` / `<simple_http/oidc.h>` —
-  JWT issuance/verification, OAuth2 and OIDC primitives; the middleware wrappers
-  live in `<simple_http/middleware/jwt.h>` / `<simple_http/middleware/oidc.h>`
+- `#include <simple_http/auth/jwt.h>` / `<simple_http/auth/oauth2.h>` / `<simple_http/auth/oidc.h>` —
+  JWT issuance/verification, OAuth2 and OIDC primitives; `<simple_http/auth/auth.h>`
+  aggregates them, while the middleware wrappers live in
+  `<simple_http/middleware/auth/jwt.h>` / `<simple_http/middleware/auth/oidc.h>`
   (both glaze-gated).
 - `#include <simple_http/server/server.h>` or `<simple_http/client/client.h>` — one direction only.
 - `#include <simple_http/proto.h>` — lightweight version-agnostic model and core helpers
@@ -481,7 +482,7 @@ server.router()
   cooldown; `make_jwks_fetcher()`); `cookie_session` encrypts the whole session
   with AES-256-GCM and supports key rotation; `csrf` accepts header, urlencoded
   form field and optional query tokens (form bodies are replayed);
-  `oauth2.h`/`oidc.h`/`middleware/oidc.h` provide PKCE authorization,
+  `auth/oauth2.h`/`auth/oidc.h`/`middleware/auth/oidc.h` provide PKCE authorization,
   token exchange/refresh, OIDC discovery, ID token verification, UserInfo and
   session-based login/callback/logout.
 - Conditional responses are not a middleware: call

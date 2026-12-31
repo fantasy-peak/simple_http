@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include <simple_http/auth/jwks.h>
 #include <simple_http/core/async_types.h>
 #include <simple_http/core/base64.h>
 #include <simple_http/core/http_date.h>
@@ -28,10 +29,9 @@
 #include <simple_http/http/request.h>
 #include <simple_http/http/response.h>
 #include <simple_http/http/router.h>
-#include <simple_http/jwks.h>
-#include <simple_http/middleware/basic_auth.h>
-#include <simple_http/middleware/jwt.h>
-#include <simple_http/middleware/key_auth.h>
+#include <simple_http/middleware/auth/basic_auth.h>
+#include <simple_http/middleware/auth/jwt.h>
+#include <simple_http/middleware/auth/key_auth.h>
 
 #include "coro_test_support.h"
 
@@ -510,13 +510,9 @@ TEST_CASE("auth: JWT middleware supports lookup sources, key lists and hooks", "
     REQUIRE_FALSE(sign_ec);
 
     Router router;
-    router.use(middleware::jwt(JwtConfig{
-        .algorithms = {"HS256"},
-        .secret = "secret",
-        .issuer = "iss",
-        .audience = "aud",
-        .token_lookup = "query:token,cookie:jwt",
-    }));
+    router.use(middleware::jwt(JwtMiddlewareConfig{
+        .verification = JwtConfig{.algorithms = {"HS256"}, .secret = "secret", .issuer = "iss", .audience = "aud"},
+        .token_lookup = "query:token,cookie:jwt"}));
     router.get("/me", [](Request &req, Response &res) -> Task {
         const JwtClaims *identity = principal(req);
         co_await res.send(identity ? identity->subject : std::string{"none"});
@@ -530,13 +526,9 @@ TEST_CASE("auth: JWT middleware supports lookup sources, key lists and hooks", "
     // An empty Authorization header is treated as missing, so a cookie lookup
     // still applies; a wrong scheme is malformed and stops the search.
     Router fallback;
-    fallback.use(middleware::jwt(JwtConfig{
-        .algorithms = {"HS256"},
-        .secret = "secret",
-        .issuer = "iss",
-        .audience = "aud",
-        .token_lookup = "header:Authorization:Bearer ,cookie:jwt",
-    }));
+    fallback.use(middleware::jwt(JwtMiddlewareConfig{
+        .verification = JwtConfig{.algorithms = {"HS256"}, .secret = "secret", .issuer = "iss", .audience = "aud"},
+        .token_lookup = "header:Authorization:Bearer ,cookie:jwt"}));
     fallback.get("/me", [](Request &req, Response &res) -> Task {
         const JwtClaims *identity = principal(req);
         co_await res.send(identity ? identity->subject : std::string{"none"});
@@ -549,19 +541,15 @@ TEST_CASE("auth: JWT middleware supports lookup sources, key lists and hooks", "
 
     // Skip predicate + custom error handler + custom scheme.
     Router custom;
-    custom.use(middleware::jwt(JwtConfig{
-        .algorithms = {"HS256"},
-        .secret = "secret",
-        .issuer = "iss",
-        .audience = "aud",
+    custom.use(middleware::jwt(JwtMiddlewareConfig{
+        .verification = JwtConfig{.algorithms = {"HS256"}, .secret = "secret", .issuer = "iss", .audience = "aud"},
         .scheme = "Token",
         .skip = [](const Request &req) { return req.path() == "/public"; },
         .error_handler = [](Request &, Response &res, const Error &) -> capy::task<bool> {
             res.status(status::gateway_timeout).content_type("text/plain");
             co_await res.send("pay");
             co_return true;
-        },
-    }));
+        }}));
     custom.get("/public", [](Request &, Response &res) -> Task { co_await res.send("public"); });
     custom.get("/me", [](Request &req, Response &res) -> Task { co_await res.send(principal(req) ? "ok" : "none"); });
     custom.route(Method::Get, "/scope", {middleware::require_scope("missing")},
@@ -584,12 +572,11 @@ TEST_CASE("auth: JWT middleware supports lookup sources, key lists and hooks", "
     REQUIRE_FALSE(ec_a);
 
     Router keys;
-    keys.use(middleware::jwt(JwtConfig{
-        .algorithms = {"HS256"},
-        .issuer = "iss",
-        .audience = "aud",
-        .keys = {{"a", "secret-a", {}}, {"b", "secret-b", {}}},
-    }));
+    keys.use(middleware::jwt(
+        JwtMiddlewareConfig{.verification = JwtConfig{.algorithms = {"HS256"},
+                                                      .issuer = "iss",
+                                                      .audience = "aud",
+                                                      .keys = {{"a", "secret-a", {}}, {"b", "secret-b", {}}}}}));
     keys.get("/me", [](Request &, Response &res) -> Task { co_await res.send("ok"); });
     CHECK(dispatch(keys, make_request("/me", Method::Get, {{"authorization", "Bearer " + token_a}}))->last_body ==
           "ok");
@@ -600,17 +587,16 @@ TEST_CASE("auth: JWT middleware supports lookup sources, key lists and hooks", "
           status::unauthorized);
 
     Router resolver;
-    resolver.use(middleware::jwt(JwtConfig{
-        .algorithms = {"HS256"},
-        .issuer = "iss",
-        .audience = "aud",
-        .key_resolver = [](std::string_view kid, std::string_view) -> std::optional<JwtKey> {
-            if (kid == "a") {
-                return JwtKey{"a", "secret-a", {}};
-            }
-            return std::nullopt;
-        },
-    }));
+    resolver.use(middleware::jwt(JwtMiddlewareConfig{
+        .verification = JwtConfig{.algorithms = {"HS256"},
+                                  .issuer = "iss",
+                                  .audience = "aud",
+                                  .key_resolver = [](std::string_view kid, std::string_view) -> std::optional<JwtKey> {
+                                      if (kid == "a") {
+                                          return JwtKey{"a", "secret-a", {}};
+                                      }
+                                      return std::nullopt;
+                                  }}}));
     resolver.get("/me", [](Request &, Response &res) -> Task { co_await res.send("ok"); });
     CHECK(dispatch(resolver, make_request("/me", Method::Get, {{"authorization", "Bearer " + token_a}}))->last_body ==
           "ok");
@@ -694,22 +680,23 @@ TEST_CASE("auth: JWT remote JWKS refreshes on TTL/unknown kid with cooldown", "[
 
     auto calls = std::make_shared<int>(0);
     auto fetch_mode = std::make_shared<int>(0); // 0 ok, 1 fail
+    corosio::io_context context{1};
     Router router;
-    router.use(middleware::jwt(JwtConfig{
-        .algorithms = {"HS256"},
-        .jwks_url = "https://idp.example/jwks",
-        .jwks_ttl = std::chrono::seconds{300},
-        .jwks_refresh_interval = std::chrono::seconds{0},
-        .jwks_fetcher = [calls, fetch_mode, jwks1, jwks2](Request &, std::string_view url,
-                                                          std::size_t) -> capy::task<Result<std::string>> {
-            ++*calls;
-            CHECK(url == "https://idp.example/jwks");
-            if (*fetch_mode != 0) {
-                co_return Result<std::string>{make_error_code(std::errc::connection_refused), {}};
-            }
-            co_return Result<std::string>{Error{}, *calls >= 2 ? jwks2 : jwks1};
-        },
-    }));
+    router.use(middleware::jwt(JwtMiddlewareConfig{
+        .verification = JwtConfig{
+            .algorithms = {"HS256"},
+            .jwks_url = "https://idp.example/jwks",
+            .jwks_ttl = std::chrono::seconds{300},
+            .jwks_refresh_interval = std::chrono::seconds{0},
+            .jwks_fetcher = [calls, fetch_mode, jwks1, jwks2](corosio::io_context &, std::string_view url,
+                                                              std::size_t) -> capy::task<Result<std::string>> {
+                ++*calls;
+                CHECK(url == "https://idp.example/jwks");
+                if (*fetch_mode != 0) {
+                    co_return Result<std::string>{make_error_code(std::errc::connection_refused), {}};
+                }
+                co_return Result<std::string>{Error{}, *calls >= 2 ? jwks2 : jwks1};
+            }}}));
     router.get("/me", [](Request &req, Response &res) -> Task {
         const JwtClaims *identity = principal(req);
         co_await res.send(identity ? identity->subject : std::string{"none"});
@@ -728,23 +715,28 @@ TEST_CASE("auth: JWT remote JWKS refreshes on TTL/unknown kid with cooldown", "[
     const std::string token_k2 = make("s2", "k2");
 
     // First request fetches and verifies.
-    CHECK(dispatch(router, make_request("/me", Method::Get, {{"authorization", "Bearer " + token_k1}}))->last_body ==
-          "alice");
+    CHECK(dispatch(router, make_request("/me", Method::Get, {{"authorization", "Bearer " + token_k1}},
+                                        Body(Body::Reader{}), std::string{}, false, nullptr, &context))
+              ->last_body == "alice");
     CHECK(*calls == 1);
     // TTL is fresh: no second fetch.
-    CHECK(dispatch(router, make_request("/me", Method::Get, {{"authorization", "Bearer " + token_k1}}))->last_body ==
-          "alice");
+    CHECK(dispatch(router, make_request("/me", Method::Get, {{"authorization", "Bearer " + token_k1}},
+                                        Body(Body::Reader{}), std::string{}, false, nullptr, &context))
+              ->last_body == "alice");
     CHECK(*calls == 1);
     // Unknown kid forces a refresh; the retry verifies k2.
-    CHECK(dispatch(router, make_request("/me", Method::Get, {{"authorization", "Bearer " + token_k2}}))->last_body ==
-          "alice");
+    CHECK(dispatch(router, make_request("/me", Method::Get, {{"authorization", "Bearer " + token_k2}},
+                                        Body(Body::Reader{}), std::string{}, false, nullptr, &context))
+              ->last_body == "alice");
     CHECK(*calls == 2);
     // Unknown kid after refresh fails without breaking cached keys.
     const std::string token_bad = make("s3", "k3");
-    CHECK(dispatch(router, make_request("/me", Method::Get, {{"authorization", "Bearer " + token_bad}}))->last_status ==
-          status::unauthorized);
-    CHECK(dispatch(router, make_request("/me", Method::Get, {{"authorization", "Bearer " + token_k1}}))->last_body ==
-          "alice");
+    CHECK(dispatch(router, make_request("/me", Method::Get, {{"authorization", "Bearer " + token_bad}},
+                                        Body(Body::Reader{}), std::string{}, false, nullptr, &context))
+              ->last_status == status::unauthorized);
+    CHECK(dispatch(router, make_request("/me", Method::Get, {{"authorization", "Bearer " + token_k1}},
+                                        Body(Body::Reader{}), std::string{}, false, nullptr, &context))
+              ->last_body == "alice");
 }
 
 TEST_CASE("auth: JWT remote JWKS cold-start reentrant fetch does not reject", "[auth][jwt][jwks]") {
@@ -765,6 +757,7 @@ TEST_CASE("auth: JWT remote JWKS cold-start reentrant fetch does not reject", "[
         std::string token;
         std::int64_t now{0};
     };
+    corosio::io_context context{1};
     auto state = std::make_shared<State>();
     state->token = token;
     state->now = now;
@@ -775,23 +768,25 @@ TEST_CASE("auth: JWT remote JWKS cold-start reentrant fetch does not reject", "[
     config.jwks_url = "https://idp.example/jwks";
     config.jwks_ttl = std::chrono::seconds{300};
     config.jwks_refresh_interval = std::chrono::seconds{30};
-    config.jwks_fetcher = [state, jwks](Request &, std::string_view, std::size_t) -> capy::task<Result<std::string>> {
+    config.jwks_fetcher = [state, jwks, &context](corosio::io_context &, std::string_view,
+                                                  std::size_t) -> capy::task<Result<std::string>> {
         ++state->calls;
         if (state->calls == 1) {
             // Simulate a second worker arriving while the first cold-start
             // fetch is still in flight (same thread, nested coroutine).
-            auto nested_request = make_request("/nested");
-            auto [ec, verified] = co_await state->verifier->verify_async(*nested_request, state->token, state->now);
+            auto nested_request =
+                make_request("/nested", Method::Get, {}, Body(Body::Reader{}), std::string{}, false, nullptr, &context);
+            auto [ec, verified] = co_await state->verifier->verify_async(context, state->token, state->now);
             state->nested_ok = !ec && verified.subject == "alice";
         }
         co_return Result<std::string>{Error{}, jwks};
     };
     JwtVerifier verifier(config);
     state->verifier = &verifier;
-    auto request = make_request("/me");
+    auto request = make_request("/me", Method::Get, {}, Body(Body::Reader{}), std::string{}, false, nullptr, &context);
     bool outer_ok = false;
     run_task([&]() -> capy::task<> {
-        auto [ec, verified] = co_await verifier.verify_async(*request, token, now);
+        auto [ec, verified] = co_await verifier.verify_async(context, token, now);
         outer_ok = !ec && verified.subject == "alice";
         co_return;
     }());
