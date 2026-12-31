@@ -15,12 +15,19 @@ package("corosio")
 
     add_links("boost_corosio")
 
+    add_configs("openssl", {
+        description = "OpenSSL package to link against.",
+        default = "openssl3",
+        type = "string",
+        values = {"openssl3", "openssl4"}
+    })
+
     on_load(function (package)
         -- TLS is optional upstream; we always want the OpenSSL backend because
-        -- the HTTP server speaks TLS and ALPN. xmake's openssl4 package is the
-        -- same one the rest of this project links.
+        -- the HTTP server speaks TLS and ALPN. Defaults to openssl3; use
+        -- {configs = {openssl = "openssl4"}} to build against OpenSSL 4.
         if is_plat("linux", "macosx", "bsd", "mingw", "windows") then
-            package:add("deps", "openssl3")
+            package:add("deps", package:config("openssl"))
             package:add("links", "boost_corosio_openssl")
         end
         if is_plat("linux", "bsd") then
@@ -73,7 +80,7 @@ package("corosio")
             table.insert(configs, "-DCMAKE_PREFIX_PATH=" .. table.concat(prefix_paths, ";"))
         end
 
-        local openssl = package:dep("openssl3")
+        local openssl = package:dep(package:config("openssl"))
         if openssl and not openssl:is_system() then
             table.insert(configs, "-DOPENSSL_ROOT_DIR=" .. openssl:installdir())
         end

@@ -747,7 +747,7 @@ test/run.sh unit '[h2]'
 
 ## 状态与限制
 
-版本 `0.7.0`，尚未到 1.0：API 仍可能调整。已知限制包括：
+版本 `0.7.1`，尚未到 1.0：API 仍可能调整。已知限制包括：
 
 - HTTP/3 服务端不支持 WebSocket、请求 trailers、`Expect: 100-continue` 与
   push；HTTP/3 客户端不支持代理、请求 trailers 与 1xx。

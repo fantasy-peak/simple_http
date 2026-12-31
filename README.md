@@ -817,7 +817,7 @@ tools.
 
 ## Status and limitations
 
-Version `0.7.0`, pre-1.0: the API may still change. Known limitations include:
+Version `0.7.1`, pre-1.0: the API may still change. Known limitations include:
 
 - HTTP/3 server lacks WebSocket, request trailers, `Expect: 100-continue` and
   push; the HTTP/3 client lacks proxies, request trailers and 1xx.
