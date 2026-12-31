@@ -123,8 +123,25 @@ class QueryParams {
 
 namespace params_detail {
 
+template <typename T> struct is_optional : std::false_type {};
+template <typename T> struct is_optional<std::optional<T>> : std::true_type {};
+
+// Parses one present wire value into a non-optional field value: strings take
+// the raw text; numbers and booleans arrive bare and are read as JSON scalars.
+template <typename Field> bool parse_present_field(Field &field, std::string_view value) {
+    if constexpr (std::is_same_v<Field, std::string>) {
+        field = std::string{value}; // a segment / query value is a bare string
+        return true;
+    } else {
+        constexpr simple_http::detail::StrictJsonOpts strict_json{};
+        return !glz::read<strict_json>(field, value);
+    }
+}
+
 // Fills `out` field by field from `get(name)`: glaze reflection names the
-// fields, the getter supplies the values. Any missing or unparsable field marks
+// fields, the getter supplies the values. Required fields must be present and
+// parsable; std::optional fields may be absent (left empty) and are only
+// parsed when present. Any missing required or unparsable present value marks
 // the parse incomplete (nullopt upstream).
 template <typename T, typename Getter> bool params_from(T &out, const Getter &get) {
     static_assert(!simple_http::detail::has_non_owning_view_fields<T>(),
@@ -132,20 +149,32 @@ template <typename T, typename Getter> bool params_from(T &out, const Getter &ge
     bool complete = true;
     std::size_t i = 0;
     glz::for_each_field(out, [&](auto &field) {
+        using Field = std::remove_cvref_t<decltype(field)>;
         const std::string_view name = glz::reflect<T>::keys[i++];
         const auto value = get(name);
-        if (!value) {
-            complete = false;
-            return;
-        }
-        using Field = std::remove_cvref_t<decltype(field)>;
-        if constexpr (std::is_same_v<Field, std::string>) {
-            field = std::string{*value}; // a segment / query value is a bare string
+        if constexpr (is_optional<Field>::value) {
+            if (!value) {
+                field.reset();
+                return;
+            }
+            using Inner = typename Field::value_type;
+            if constexpr (std::is_same_v<Inner, std::string>) {
+                field.emplace(*value); // present empty value is still present
+            } else {
+                Inner parsed{};
+                if (!parse_present_field(parsed, *value)) {
+                    field.reset();
+                    complete = false;
+                    return;
+                }
+                field = std::move(parsed);
+            }
         } else {
-            // Numbers and booleans arrive bare on the wire, which is valid JSON
-            // scalar input; any read error marks the parse incomplete.
-            constexpr simple_http::detail::StrictJsonOpts strict_json{};
-            if (glz::read<strict_json>(field, *value)) {
+            if (!value) {
+                complete = false;
+                return;
+            }
+            if (!parse_present_field(field, *value)) {
                 complete = false;
             }
         }

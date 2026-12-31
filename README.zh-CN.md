@@ -455,7 +455,7 @@ struct CreateUser { std::string name; };
 
 server.router().route(Method::Post, "/users/{id}",
     extract<Path<UserParams>, Valid<Json<CreateUser>>>(
-        [](const UserParams &params, CreateUser in, Request &, Response &res)
+        [](const UserParams &params, const CreateUser &in, Request &, Response &res)
             -> Task {
             co_await res.send(params.id + ":" + in.name);
         }));
@@ -464,9 +464,15 @@ server.router().route(Method::Post, "/users/{id}",
 提取值按模板参数顺序排在 `Request &` / `Response &` 之前；末尾的
 `Request &` / `Response &` 可省略（handler 可只接收 `(values...)`、
 `(values..., Request &)` 或 `(values..., Request &, Response &)`）；同一次提取最多一个
-body extractor（`Json` / `Form`）。可用提取器：`Path`、`Query`、`Json`、
-`Form`、`State`、`Header<T, "Name">`、`Cookie<T, "name">`、`Valid<E>`。
-`Path` / `Query` / `Json` / `Form` 需要 glaze。
+body extractor（`Json` / `Form` / `Text` / `Bytes`）。提取值以右值转发：只读请用 `const T&`（零拷贝/移动），需要修改或消费所有权请用
+`T` 按值（由框架 move，无深拷贝）；非 const `T&` 不支持，`Request&` / `Response&`
+永远是可写引用。可用提取器：`Path`、`Query`、`Json`、`Form`、`Text`、`Bytes`、
+`State`、`Header<T, "Name">`、`Cookie<T, "name">`、`Valid<E>`。
+`Path` / `Query` / `Json` / `Form` 需要 glaze；`Text` 读取整个请求体并要求合法
+UTF-8，`Bytes` 返回原始字节、不校验 UTF-8；两者都会消费 body（同一次提取最多一个
+body extractor），读取失败 400 `invalid_body`，超限 413。`Path<T>` / `Query<T>` /
+`Form<T>` 结构体中的 `std::optional<U>` 字段可以缺省（得到 `nullopt`）；存在但
+类型解析失败仍失败提取，空串视为存在的值。
 
 校验是声明式的：在嵌套的 `glaze_json_schema` 结构体（或 `glz::json_schema<T>`
 特化）中用 `glz::schema` 标注字段约束；`Valid<E>` 调用 `validate<T>()` 执行这些

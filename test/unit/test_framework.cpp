@@ -6,7 +6,10 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <system_error>
+#include <tuple>
 #include <utility>
 
 #include <simple_http/core/async_types.h>
@@ -46,6 +49,17 @@ struct FrameworkCreateUser {
 struct FrameworkListQuery {
     std::string q;
     std::int64_t page{};
+};
+
+struct FrameworkOptionalQuery {
+    std::string q;
+    std::optional<int> page;
+    std::optional<std::string> filter;
+};
+
+struct FrameworkOptionalPath {
+    std::int64_t id{};
+    std::optional<int> extra;
 };
 
 struct FrameworkRestParams {
@@ -146,11 +160,11 @@ TEST_CASE("framework: {*rest} captures the remaining path", "[framework][wildcar
 TEST_CASE("framework: Path/Query/State extractors run before the handler", "[framework][extract]") {
     Router router;
     router.route({Method::Get}, "/users/{id}",
-                 extract<Path<FrameworkUserParams>, State<FrameworkState>>([](const FrameworkUserParams &params,
-                                                                              std::shared_ptr<FrameworkState> state,
-                                                                              Request &, Response &res) -> Task {
-                     co_await res.status(status::ok).send(std::to_string(params.id) + ":" + state->name);
-                 }));
+                 extract<Path<FrameworkUserParams>, State<FrameworkState>>(
+                     [](const FrameworkUserParams &params, const std::shared_ptr<FrameworkState> &state, Request &,
+                        Response &res) -> Task {
+                         co_await res.status(status::ok).send(std::to_string(params.id) + ":" + state->name);
+                     }));
     router.route(
         {Method::Get}, "/list",
         extract<Query<FrameworkListQuery>>([](const FrameworkListQuery &query, Request &, Response &res) -> Task {
@@ -173,15 +187,117 @@ TEST_CASE("framework: Path/Query/State extractors run before the handler", "[fra
     Router no_state;
     no_state.route({Method::Get}, "/state",
                    extract<State<FrameworkState>>(
-                       [](std::shared_ptr<FrameworkState>, Request &, Response &) -> Task { co_return; }));
+                       [](const std::shared_ptr<FrameworkState> &, Request &, Response &) -> Task { co_return; }));
     CHECK(dispatch(no_state, make_request("/state"))->last_status == status::internal_server_error);
+}
+
+TEST_CASE("framework: Path/Query structs support std::optional fields", "[framework][extract]") {
+    Router router;
+    router.route({Method::Get}, "/search",
+                 extract<Query<FrameworkOptionalQuery>>(
+                     [](const FrameworkOptionalQuery &query, Request &, Response &res) -> Task {
+                         const std::string page = query.page ? std::to_string(*query.page) : std::string{"none"};
+                         const std::string filter = query.filter ? "[" + *query.filter + "]" : std::string{"none"};
+                         co_await res.status(status::ok).send(query.q + ":" + page + ":" + filter);
+                     }));
+    router.route(
+        {Method::Get}, "/users/{id}",
+        extract<Path<FrameworkOptionalPath>>([](const FrameworkOptionalPath &path, Request &, Response &res) -> Task {
+            co_await res.status(status::ok)
+                .send(std::to_string(path.id) + ":" + (path.extra ? std::to_string(*path.extra) : "none"));
+        }));
+    router.route(
+        {Method::Get}, "/users/{id}/{extra}",
+        extract<Path<FrameworkOptionalPath>>([](const FrameworkOptionalPath &path, Request &, Response &res) -> Task {
+            co_await res.status(status::ok)
+                .send(std::to_string(path.id) + ":" + (path.extra ? std::to_string(*path.extra) : "none"));
+        }));
+
+    // Optional query fields may be absent, present, or present-but-empty.
+    CHECK(dispatch(router, make_request("/search?q=hello"))->last_body == "hello:none:none");
+    CHECK(dispatch(router, make_request("/search?q=hello&page=2"))->last_body == "hello:2:none");
+    CHECK(dispatch(router, make_request("/search?q=hello&filter="))->last_body == "hello:none:[]");
+
+    // Missing required fields and invalid present optional values still fail.
+    CHECK(dispatch(router, make_request("/search?page=2"))->last_status == status::bad_request);
+    CHECK(dispatch(router, make_request("/search?q=hello&page=abc"))->last_status == status::bad_request);
+
+    // Optional path fields work through the same params parser.
+    CHECK(dispatch(router, make_request("/users/42"))->last_body == "42:none");
+    CHECK(dispatch(router, make_request("/users/42/7"))->last_body == "42:7");
+    CHECK(dispatch(router, make_request("/users/42/not-an-int"))->last_status == status::bad_request);
+}
+
+TEST_CASE("framework: missing required non-optional fields fail extraction", "[framework][extract]") {
+    Router router;
+    router.route(
+        {Method::Get}, "/required-query",
+        extract<Query<FrameworkListQuery>>([](const FrameworkListQuery &query, Request &, Response &res) -> Task {
+            co_await res.status(status::ok).send(query.q + ":" + std::to_string(query.page));
+        }));
+    router.route(
+        {Method::Post}, "/required-form",
+        extract<Form<FrameworkCreateUser>>([](const FrameworkCreateUser &user, Request &, Response &res) -> Task {
+            co_await res.status(status::created).send(user.name + ":" + std::to_string(user.age));
+        }));
+    router.route(
+        {Method::Get}, "/required-path/{id}",
+        extract<Path<FrameworkUserParams>>([](const FrameworkUserParams &params, Request &, Response &res) -> Task {
+            co_await res.status(status::ok).send(std::to_string(params.id));
+        }));
+    // A route with no capture still uses Path<T>: the required field is absent.
+    router.route(
+        {Method::Get}, "/required-path",
+        extract<Path<FrameworkUserParams>>([](const FrameworkUserParams &params, Request &, Response &res) -> Task {
+            co_await res.status(status::ok).send(std::to_string(params.id));
+        }));
+
+    const auto query_missing_page = dispatch(router, make_request("/required-query?q=x"));
+    CHECK(query_missing_page->last_status == status::bad_request);
+    CHECK(query_missing_page->last_body.find("invalid_query") != std::string::npos);
+    const auto query_missing_q = dispatch(router, make_request("/required-query?page=2"));
+    CHECK(query_missing_q->last_status == status::bad_request);
+    CHECK(query_missing_q->last_body.find("invalid_query") != std::string::npos);
+    CHECK(dispatch(router, make_request("/required-query?q=x&page=2"))->last_body == "x:2");
+
+    auto form_no_age = make_request("/required-form", Method::Post, {}, body_from("name=ada"));
+    const auto form_missing_age_result = dispatch(router, form_no_age);
+    CHECK(form_missing_age_result->last_status == status::bad_request);
+    CHECK(form_missing_age_result->last_body.find("invalid_form") != std::string::npos);
+    auto form_no_name = make_request("/required-form", Method::Post, {}, body_from("age=36"));
+    CHECK(dispatch(router, form_no_name)->last_status == status::bad_request);
+    auto form_ok = make_request("/required-form", Method::Post, {}, body_from("name=ada&age=36"));
+    CHECK(dispatch(router, form_ok)->last_body == "ada:36");
+
+    const auto path_missing = dispatch(router, make_request("/required-path"));
+    CHECK(path_missing->last_status == status::bad_request);
+    CHECK(path_missing->last_body.find("invalid_path") != std::string::npos);
+    CHECK(dispatch(router, make_request("/required-path/7"))->last_body == "7");
+}
+
+TEST_CASE("framework: extract values accept const-ref and by-value handler forms", "[framework][extract]") {
+    Router router;
+    router.get("/const-ref",
+               extract<Header<std::string, "x-msg">>([](const std::string &msg, Request &, Response &res) -> Task {
+                   co_await res.status(status::ok).send(msg + ":ref");
+               }));
+    router.get("/by-value",
+               extract<Header<std::string, "x-msg">>([](std::string msg, Request &, Response &res) -> Task {
+                   msg += ":owned";
+                   co_await res.status(status::ok).send(std::move(msg));
+               }));
+    auto non_const_ref = [](std::string &, Request &, Response &) -> Task { co_return; };
+    static_assert(!detail::is_extract_handler<decltype(non_const_ref), std::tuple<std::string>>::value);
+
+    CHECK(dispatch(router, make_request("/const-ref", Method::Get, {{"x-msg", "hello"}}))->last_body == "hello:ref");
+    CHECK(dispatch(router, make_request("/by-value", Method::Get, {{"x-msg", "hello"}}))->last_body == "hello:owned");
 }
 
 TEST_CASE("framework: Header and Cookie extractors parse typed values", "[framework][extract]") {
     Router router;
     router.route({Method::Get}, "/headers",
                  extract<Header<int, "x-page">, Cookie<std::string, "sid">>(
-                     [](int page, std::string sid, Request &, Response &res) -> Task {
+                     [](int page, const std::string &sid, Request &, Response &res) -> Task {
                          co_await res.status(status::ok).send(std::to_string(page) + ":" + sid);
                      }));
 
@@ -197,16 +313,51 @@ TEST_CASE("framework: Header and Cookie extractors parse typed values", "[framew
     CHECK(dispatch(router, no_cookie)->last_status == status::bad_request);
 }
 
+TEST_CASE("framework: Text/Bytes extract raw request bodies", "[framework][extract]") {
+    static_assert(detail::is_body_extractor<Text>::value);
+    static_assert(detail::is_body_extractor<Bytes>::value);
+    Router router;
+    router.route({Method::Post}, "/text", extract<Text>([](const std::string &body, Request &, Response &res) -> Task {
+                     co_await res.status(status::ok).send(body);
+                 }));
+    router.route({Method::Post}, "/bytes",
+                 extract<Bytes>([](const std::string &body, Request &, Response &res) -> Task {
+                     co_await res.status(status::ok).send(body);
+                 }));
+
+    CHECK(dispatch(router, make_request("/text", Method::Post, {}, body_from("hello")))->last_body == "hello");
+    CHECK(dispatch(router, make_request("/text", Method::Post, {}, body_from("")))->last_body == "");
+
+    auto invalid_text =
+        dispatch(router, make_request("/text", Method::Post, {}, body_from(std::string{"\xC0\xAF", 2})));
+    CHECK(invalid_text->last_status == status::bad_request);
+    CHECK(invalid_text->last_body.find("invalid_utf8") != std::string::npos);
+
+    const std::string raw{"a\0b\xFF", 4};
+    auto bytes = dispatch(router, make_request("/bytes", Method::Post, {}, body_from(raw)));
+    CHECK(bytes->last_status == status::ok);
+    CHECK(bytes->last_body == raw);
+
+    auto too_large = dispatch(router, make_request("/bytes", Method::Post, {},
+                                                   body_then_error("x", make_error_code(std::errc::message_size))));
+    CHECK(too_large->last_status == status::payload_too_large);
+    auto read_error = dispatch(
+        router, make_request("/text", Method::Post, {}, body_then_error("x", make_error_code(std::errc::io_error))));
+    CHECK(read_error->last_status == status::bad_request);
+}
+
 TEST_CASE("framework: Json/Form extractors consume the body once", "[framework][extract][json]") {
     Router router;
-    router.route({Method::Post}, "/json",
-                 extract<Json<FrameworkCreateUser>>([](FrameworkCreateUser user, Request &, Response &res) -> Task {
-                     co_await res.status(status::created).send(user.name + ":" + std::to_string(user.age));
-                 }));
-    router.route({Method::Post}, "/form",
-                 extract<Form<FrameworkCreateUser>>([](FrameworkCreateUser user, Request &, Response &res) -> Task {
-                     co_await res.status(status::created).send(user.name + ":" + std::to_string(user.age));
-                 }));
+    router.route(
+        {Method::Post}, "/json",
+        extract<Json<FrameworkCreateUser>>([](const FrameworkCreateUser &user, Request &, Response &res) -> Task {
+            co_await res.status(status::created).send(user.name + ":" + std::to_string(user.age));
+        }));
+    router.route(
+        {Method::Post}, "/form",
+        extract<Form<FrameworkCreateUser>>([](const FrameworkCreateUser &user, Request &, Response &res) -> Task {
+            co_await res.status(status::created).send(user.name + ":" + std::to_string(user.age));
+        }));
 
     auto json = make_request("/json", Method::Post, {}, body_from(R"({"name":"ada","age":36})"));
     CHECK(dispatch(router, json)->last_body == "ada:36");
@@ -223,11 +374,11 @@ TEST_CASE("framework: Json/Form extractors consume the body once", "[framework][
 
 TEST_CASE("framework: Valid<E> turns a validation failure into 422 with details", "[framework][validation]") {
     Router router;
-    router.route(
-        {Method::Post}, "/users",
-        extract<Valid<Json<FrameworkCreateUser>>>([](FrameworkCreateUser user, Request &, Response &res) -> Task {
-            co_await res.status(status::created).send(user.name);
-        }));
+    router.route({Method::Post}, "/users",
+                 extract<Valid<Json<FrameworkCreateUser>>>(
+                     [](const FrameworkCreateUser &user, Request &, Response &res) -> Task {
+                         co_await res.status(status::created).send(user.name);
+                     }));
 
     auto ok = make_request("/users", Method::Post, {}, body_from(R"({"name":"ada","age":36})"));
     CHECK(dispatch(router, ok)->last_status == status::created);

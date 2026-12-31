@@ -23,8 +23,8 @@
 // validation_rules.h).
 //
 // Path/Query/Json/Form use glaze reflection and are gated on
-// SIMPLE_HTTP_HAS_GLAZE (core/glaze_support.h); State, Header, Cookie and
-// Valid<...> work in a plain build.
+// SIMPLE_HTTP_HAS_GLAZE (core/glaze_support.h); Text, Bytes, State, Header,
+// Cookie and Valid<...> work in a plain build.
 
 #include <array>
 #include <cstddef>
@@ -191,6 +191,14 @@ template <typename T> struct Json {
 template <typename T> struct Form {
     using value_type = T;
 };
+// Raw body extractors: Text reads the whole body and requires valid UTF-8;
+// Bytes returns the raw bytes without UTF-8 validation.
+struct Text {
+    using value_type = std::string;
+};
+struct Bytes {
+    using value_type = std::string;
+};
 template <typename T> struct State {
     using value_type = std::shared_ptr<T>;
 };
@@ -312,6 +320,39 @@ template <typename T> struct Extractor<Form<T>> {
 };
 #endif // SIMPLE_HTTP_HAS_GLAZE
 
+template <> struct Extractor<Text> {
+    using value_type = std::string;
+
+    static capy::task<ExtractionResult<std::string>> run(Request &req) {
+        auto [ec, raw] = co_await req.body().read_all();
+        if (ec) {
+            co_return ExtractionResult<std::string>{
+                ExtractError{body_error_status(ec), "invalid_body", "request body read failed", ec.message()},
+                std::string{}};
+        }
+        if (!detail::utf8_valid(raw)) {
+            co_return ExtractionResult<std::string>{
+                ExtractError{status::bad_request, "invalid_utf8", "request body is not valid UTF-8", {}},
+                std::string{}};
+        }
+        co_return ExtractionResult<std::string>{detail::extract_ok(), std::move(raw)};
+    }
+};
+
+template <> struct Extractor<Bytes> {
+    using value_type = std::string;
+
+    static capy::task<ExtractionResult<std::string>> run(Request &req) {
+        auto [ec, raw] = co_await req.body().read_all();
+        if (ec) {
+            co_return ExtractionResult<std::string>{
+                ExtractError{body_error_status(ec), "invalid_body", "request body read failed", ec.message()},
+                std::string{}};
+        }
+        co_return ExtractionResult<std::string>{detail::extract_ok(), std::move(raw)};
+    }
+};
+
 template <typename T> struct Extractor<State<T>> {
     using value_type = std::shared_ptr<T>;
 
@@ -424,6 +465,8 @@ namespace detail {
 template <typename E> struct is_body_extractor : std::false_type {};
 template <typename T> struct is_body_extractor<Json<T>> : std::true_type {};
 template <typename T> struct is_body_extractor<Form<T>> : std::true_type {};
+template <> struct is_body_extractor<Text> : std::true_type {};
+template <> struct is_body_extractor<Bytes> : std::true_type {};
 template <typename E> struct is_body_extractor<Valid<E>> : is_body_extractor<E> {};
 
 template <std::size_t I, typename... Es> struct type_at;
@@ -509,6 +552,12 @@ capy::task<void> invoke_extracted(Fn &fn, Tuple values, Request &req, Response &
 // extracted values first; Request& and Response& are optional trailing
 // parameters. It must return capy::task<void>, capy::task<HttpError>, or
 // capy::task<JsonResult<T>>; synchronous callables are rejected.
+//
+// Extracted values are forwarded as rvalues: take read-only values as
+// `const T&` (zero copy/move) and values you mutate or consume as `T` by
+// value (moved). Non-const `T&` is intentionally not supported; Request and
+// Response are always mutable references. Both `const T&` and by-value forms
+// are accepted.
 template <typename... Es, typename F> Handler extract(F &&fn) {
     static_assert((std::size_t{0} + ... + (detail::is_body_extractor<Es>::value ? std::size_t{1} : std::size_t{0})) <=
                       std::size_t{1},

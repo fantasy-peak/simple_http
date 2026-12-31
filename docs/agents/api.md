@@ -234,17 +234,25 @@ co_await raw->write_some(capy::const_buffer(bytes.data(), bytes.size()));
 ```cpp
 server.router().route(Method::Post, "/users/{id}",
     extract<Path<UserParams>, Valid<Json<CreateUser>>>(
-        [](const UserParams &p, CreateUser in, Request &, Response &res)
+        [](const UserParams &p, const CreateUser &in, Request &, Response &res)
             -> capy::task<> { ... }));
 ```
 
 - 提取值按模板参数顺序排在 `Request &` / `Response &` 之前；末尾的 `Request &` /
   `Response &` 可省略（`(values...)`、`(values..., Request &)`、`(values..., Request &, Response &)`）。
-- 同一次提取最多一个 body extractor（`Json` / `Form`）。
-- 提取器：`Path` / `Query` / `Json` / `Form` / `State` / `Header<T, "Name">` /
-  `Cookie<T, "name">` / `Valid<E>`。
+- 参数约定：提取值以右值转发；只读值用 `const T&`（零拷贝/移动），需要修改或
+  取得所有权用 `T` 按值（move，无深拷贝）；非 const `T&` 不支持，`Request&` /
+  `Response&` 始终为可写引用。框架同时接受 `const T&` 与按值 `T` 两种写法。
+- 同一次提取最多一个 body extractor（`Json` / `Form` / `Text` / `Bytes`）。
+- 提取器：`Path` / `Query` / `Json` / `Form` / `Text` / `Bytes` / `State` /
+  `Header<T, "Name">` / `Cookie<T, "name">` / `Valid<E>`。
+- `Text` 读取整个 body 并要求合法 UTF-8（非法返回 400 `invalid_utf8`）；
+  `Bytes` 返回原始字节（可含 NUL/非法 UTF-8）；读取失败 400 `invalid_body`，
+  超限 413。两者不依赖 glaze。
 - `Path` / `Query` / `Json` / `Form` 需要 glaze（C++23）。`Path<T>` 的值来自
   路由捕获的原始路径段，不做百分号解码；需要解码时应用自行处理。
+  `Path<T>` / `Query<T>` / `Form<T>` 的 `std::optional<U>` 字段可以缺省（缺省为
+  `nullopt`，存在但为空串仍视为有值；存在但类型解析失败仍返回 400）。
 - 校验（`http/validation.h` + `http/validation_rules.h`）：字段用 `glz::schema`
   注解（嵌套 `glaze_json_schema` 或 `glz::json_schema<T>`），`Valid<E>` 调
   `validate<T>()`（glaze 注解 + `Rules<T>`）；无 glaze 可用 `validate_rules<T>()`

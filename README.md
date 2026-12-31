@@ -504,7 +504,7 @@ struct CreateUser { std::string name; };
 
 server.router().route(Method::Post, "/users/{id}",
     extract<Path<UserParams>, Valid<Json<CreateUser>>>(
-        [](const UserParams &params, CreateUser in, Request &, Response &res)
+        [](const UserParams &params, const CreateUser &in, Request &, Response &res)
             -> Task {
             co_await res.send(params.id + ":" + in.name);
         }));
@@ -514,10 +514,19 @@ Extracted values come before `Request &` / `Response &`, in template order;
 the trailing `Request &` / `Response &` parameters are optional (a handler may
 take `(values...)`, `(values..., Request &)`, or
 `(values..., Request &, Response &)`).
+Extracted values are forwarded as rvalues: take read-only values as
+`const T&` (zero copy/move) and values you mutate or consume as `T` by value
+(moved, no deep copy). Non-const `T&` is not supported; `Request&` /
+`Response&` are always mutable references.
 At most one body extractor (`Json` / `Form`) is allowed per extraction.
-Available extractors: `Path`, `Query`, `Json`, `Form`, `State`,
-`Header<T, "Name">`, `Cookie<T, "name">`, and `Valid<E>`. `Path` / `Query` /
-`Json` / `Form` require glaze.
+Available extractors: `Path`, `Query`, `Json`, `Form`, `Text`, `Bytes`,
+`State`, `Header<T, "Name">`, `Cookie<T, "name">`, and `Valid<E>`. `Path` /
+`Query` / `Json` / `Form` require glaze; `Text` reads the whole body and
+requires valid UTF-8, while `Bytes` returns raw bytes without UTF-8
+validation. Both consume the body (at most one body extractor per
+extraction). In `Path<T>` / `Query<T>` / `Form<T>` structs,
+`std::optional<U>` fields may be absent (yielding `nullopt`); a present but
+unparsable value still fails extraction, and an empty string is a present value.
 
 Validation is declarative. Annotate fields with `glz::schema` constraints in a
 nested `glaze_json_schema` struct (or a `glz::json_schema<T>` specialization);

@@ -278,23 +278,23 @@ int main() {
                                 co_await res.send("q=" + query.q + " page=" + std::to_string(query.page));
                             }))
         .post("/json", coro::extract<coro::Json<CreateUser>>(
-                           [](CreateUser user, coro::Request &, coro::Response &res) -> coro::Task {
+                           [](const CreateUser &user, coro::Request &, coro::Response &res) -> coro::Task {
                                co_await res.send("name=" + user.name + " age=" + std::to_string(user.age));
                            }))
         .post("/validate", coro::extract<coro::Valid<coro::Json<CreateUser>>>(
                                [](const CreateUser &user, coro::Request &, coro::Response &res) -> coro::Task {
                                    co_await res.send("valid:" + user.name);
                                }))
-        .get("/state", coro::extract<coro::State<AppState>>(
-                           [](std::shared_ptr<AppState> state, coro::Request &, coro::Response &res) -> coro::Task {
-                               co_await res.send("state=" + std::to_string(state->value));
-                           }))
+        .get("/state", coro::extract<coro::State<AppState>>([](const std::shared_ptr<AppState> &state, coro::Request &,
+                                                               coro::Response &res) -> coro::Task {
+                 co_await res.send("state=" + std::to_string(state->value));
+             }))
         .get("/header", coro::extract<coro::Header<std::int64_t, "x-page">>(
                             [](std::int64_t page, coro::Request &, coro::Response &res) -> coro::Task {
                                 co_await res.send("page=" + std::to_string(page));
                             }))
         .post("/form", coro::extract<coro::Form<FormInput>>(
-                           [](FormInput input, coro::Request &, coro::Response &res) -> coro::Task {
+                           [](const FormInput &input, coro::Request &, coro::Response &res) -> coro::Task {
                                co_await res.send("name=" + input.name + " age=" + std::to_string(input.age));
                            }));
 

@@ -558,20 +558,20 @@ void register_routes(http::Router &router, const std::shared_ptr<RouteOptions> &
                             [](const ListQuery &query, http::Request &, http::Response &res) -> http::Task {
                                 co_await send_text(res, http::status::ok, query.q + ":" + std::to_string(query.page));
                             }));
-    router.post("/json", http::extract<http::Json<CreateUser>>([](CreateUser value, http::Request &,
+    router.post("/json", http::extract<http::Json<CreateUser>>([](const CreateUser &value, http::Request &,
                                                                   http::Response &res) -> http::Task {
                     co_await send_text(res, http::status::created, value.name + ":" + std::to_string(value.age));
                 }));
     router.post("/valid", http::extract<http::Valid<http::Json<CreateUser>>>(
-                              [](CreateUser value, http::Request &, http::Response &res) -> http::Task {
+                              [](const CreateUser &value, http::Request &, http::Response &res) -> http::Task {
                                   co_await send_text(res, http::status::created, value.name);
                               }));
-    router.post("/form", http::extract<http::Form<CreateUser>>([](CreateUser value, http::Request &,
+    router.post("/form", http::extract<http::Form<CreateUser>>([](const CreateUser &value, http::Request &,
                                                                   http::Response &res) -> http::Task {
                     co_await send_text(res, http::status::created, value.name + ":" + std::to_string(value.age));
                 }));
     router.get("/header", http::extract<http::Header<int, "x-page">, http::Cookie<std::string, "sid">>(
-                              [](int page, std::string sid, http::Request &, http::Response &res) -> http::Task {
+                              [](int page, const std::string &sid, http::Request &, http::Response &res) -> http::Task {
                                   co_await send_text(res, http::status::ok, std::to_string(page) + ":" + sid);
                               }));
 

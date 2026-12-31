@@ -276,7 +276,7 @@ TEST_CASE("typed_handler: json handler accepts only coroutine return", "[handler
 
 TEST_CASE("typed_handler: extract composes with JsonResult and errors", "[handler][typed][json]") {
     Router router;
-    router.post("/users", extract<Json<TypedTestCreateUser>>([](TypedTestCreateUser in, Request &,
+    router.post("/users", extract<Json<TypedTestCreateUser>>([](const TypedTestCreateUser &in, Request &,
                                                                 Response &) -> capy::task<JsonResult<TypedTestUser>> {
                     if (in.name.empty()) {
                         co_return HttpError{status::unprocessable_content, "invalid_name", "name is required"};
@@ -303,7 +303,7 @@ TEST_CASE("typed_handler: extract composes with JsonResult and errors", "[handle
 TEST_CASE("typed_handler: extract composes with response-style HttpError", "[handler][typed]") {
     Router router;
     router.get("/hdr", extract<Header<std::string, "x-test">>(
-                           [](std::string value, Request &, Response &res) -> capy::task<HttpError> {
+                           [](const std::string &value, Request &, Response &res) -> capy::task<HttpError> {
                                if (value != "ok") {
                                    co_return HttpError{status::forbidden, "forbidden", "bad header"};
                                }
@@ -322,15 +322,16 @@ TEST_CASE("typed_handler: extract composes with response-style HttpError", "[han
 
 TEST_CASE("typed_handler: extract handler may omit Request and Response", "[handler][typed][json]") {
     Router router;
-    router.get("/value",
-               extract<Header<std::string, "x-test">>([](std::string value) -> capy::task<JsonResult<std::string>> {
-                   co_return JsonResult<std::string>{value};
-               }));
+    router.get("/value", extract<Header<std::string, "x-test">>(
+                             [](const std::string &value) -> capy::task<JsonResult<std::string>> {
+                                 co_return JsonResult<std::string>{value};
+                             }));
     router.get("/with-request", extract<Header<std::string, "x-test">>(
-                                    [](std::string value, Request &) -> capy::task<JsonResult<std::string>> {
+                                    [](const std::string &value, Request &) -> capy::task<JsonResult<std::string>> {
                                         co_return JsonResult<std::string>{value};
                                     }));
-    router.get("/only-error", extract<Header<std::string, "x-test">>([](std::string value) -> capy::task<HttpError> {
+    router.get("/only-error",
+               extract<Header<std::string, "x-test">>([](const std::string &value) -> capy::task<HttpError> {
                    if (value != "ok") {
                        co_return HttpError{status::forbidden, "forbidden", "bad header"};
                    }
