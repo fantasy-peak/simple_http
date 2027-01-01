@@ -467,15 +467,58 @@ server.router().route(Method::Post, "/users/{id}",
 提取值按模板参数顺序排在 `Request &` / `Response &` 之前；末尾的
 `Request &` / `Response &` 可省略（handler 可只接收 `(values...)`、
 `(values..., Request &)` 或 `(values..., Request &, Response &)`）；同一次提取最多一个
-body extractor（`Json` / `Form` / `Text` / `Bytes`）。提取值以右值转发：只读请用 `const T&`（零拷贝/移动），需要修改或消费所有权请用
+body extractor（`Json` / `Form` / `TypedMultipart<...>` / `Text` / `Bytes` /
+`Multipart` / `UploadFile<...>` / `StreamingMultipart` /
+`StreamingMultipartLimits<...>` / `UploadFileTo<...>`）。
+提取值以右值转发：只读请用 `const T&`（零拷贝/移动），需要修改或消费所有权请用
 `T` 按值（由框架 move，无深拷贝）；非 const `T&` 不支持，`Request&` / `Response&`
-永远是可写引用。可用提取器：`Path`、`Query`、`Json`、`Form`、`Text`、`Bytes`、
+永远是可写引用。可用提取器：`Path`、`Query`、`Json`、`Form`、`TypedMultipart<T>`、`Text`、`Bytes`、
+`Multipart`、`UploadFile<"field">`、`StreamingMultipart`、
+`StreamingMultipartLimits<MaxPartBytes, MaxParts>`、`UploadFileTo<"field">`、
 `State`、`Header<T, "Name">`、`Cookie<T, "name">`、`Valid<E>`。
 `Path` / `Query` / `Json` / `Form` 需要 glaze；`Text` 读取整个请求体并要求合法
 UTF-8，`Bytes` 返回原始字节、不校验 UTF-8；两者都会消费 body（同一次提取最多一个
-body extractor），读取失败 400 `invalid_body`，超限 413。`Path<T>` / `Query<T>` /
-`Form<T>` 结构体中的 `std::optional<U>` 字段可以缺省（得到 `nullopt`）；存在但
-类型解析失败仍失败提取，空串视为存在的值。
+body extractor），读取失败 400 `invalid_body`，超限 413。`Multipart` 将缓冲的
+`multipart/form-data` 请求体解析为 `MultipartData`（`field`/`fields` 取文本字段，
+`file`/`files` 取文件部分）；`UploadFile<"field">` 返回首个匹配的 `UploadedFile`
+（`MultipartPart` 的别名）。两者不依赖 glaze；Content-Type 非 multipart 返回
+415 `invalid_multipart`，multipart 格式错误 400 `invalid_multipart`，缺文件 400
+`missing_file`；受 `parse_multipart` 的 16 MiB/part、100 parts 上限及协议/路由 body
+限制约束（超过解析器上限返回 413 `invalid_multipart`）。`StreamingMultipart` 是拉取式大文件替代：校验 Content-Type/boundary 后
+返回 `MultipartStream`（handler 按值接收）；`co_await stream.next_field()`
+（`Result<std::optional<MultipartField>>`）得到字段对象，提供
+`name()`/`filename()`/`content_type()`/`is_file()`，并用
+`co_await field.chunk()`（`Result<std::optional<std::string>>`，`nullopt` 表示当前
+part 结束）、`co_await field.bytes()` 或 `co_await field.text()`（校验 UTF-8，失败
+返回 `illegal_byte_sequence`）读取自身数据。再次 `next_field()` 会跳过未读完的
+当前 part 并使旧字段句柄失效。`StreamingMultipart` 默认不设额外的 part 大小/
+数量上限（协议 `max_body_bytes` 与 `body_limit` 仍约束总 body）；需要显式上限时用
+`StreamingMultipartLimits<MaxPartBytes, MaxParts>`（`0` 表示关闭该项）。
+`UploadFileTo<"field">` 把首个匹配文件 part 直接流式写入 `TempFile`
+（`http/temp_file.h`：`name()`/`filename()`/`content_type()`/`path()`/`size()`/
+`write()`/`close()`/`commit(destination)`；目标在另一文件系统上时 commit 先复制到
+目标目录的临时兄弟文件再重命名；未 commit 时析构自动删除），临时文件
+I/O 失败映射为 500 `temp_file_error`。`UploadFileTo` 还会排空并校验剩余 multipart
+body，因此匹配文件之后的畸形 part 或缺失结束 boundary 仍以 400 `invalid_multipart`
+失败。格式错误/失效句柄返回 `invalid_argument`，
+上限及 body 限制返回 `message_size`（可用 `body_error_status` 映射为 400/413）。
+`Path<T>` / `Query<T>` / `Form<T>` 结构体中的 `std::optional<U>` 字段可以缺省（得到
+`nullopt`）；存在但类型解析失败仍失败提取，空串视为存在的值。参数绑定还支持：
+重复键绑定到 `std::vector` / `std::deque` / `std::list` / `std::set` /
+`std::unordered_set`（`?tag=a&tag=b`；缺失时必需容器为空，`std::optional` 容器为
+`nullopt`）；`name[key]=value` 绑定 `std::map` / `std::unordered_map`（支持 struct
+值递归）；`name[field]=value` 绑定嵌套反射 struct（含 `std::optional` 嵌套）；
+`name[0]=a&name[1]=b` 索引序列；容器/映射/struct 也保留单个 JSON 数组/对象值的
+兼容写法。
+`TypedMultipart<T>` 是 `multipart/form-data` 版的 `Form<T>`：按 part 的字段名用
+glaze 反射绑定到 `T` 的文本字段（标量、`std::optional`、重复键序列、嵌套
+struct/map 规则同上），文件 part 绑定到 `UploadedFile` /
+`std::optional<UploadedFile>` / `UploadedFile` 序列字段；可套
+`Valid<TypedMultipart<T>>`。它缓冲整个 body（沿用 `parse_multipart` 的
+16 MiB/part、100 parts 上限及协议/路由 body 限制）；Content-Type 错误 415，
+格式错误/缺字段/字段解析失败/缺必需文件均为 400 `invalid_multipart`，body
+超限或超过解析器上限为 413 `invalid_multipart`。命名为 `TypedMultipart` 以避开已有的内存编码器类 `MultipartForm`；
+大文件用 `UploadFileTo` / `StreamingMultipart`。
 
 校验是声明式的：在嵌套的 `glaze_json_schema` 结构体（或 `glz::json_schema<T>`
 特化）中用 `glz::schema` 标注字段约束；`Valid<E>` 调用 `validate<T>()` 执行这些
@@ -539,7 +582,17 @@ co_await res.write("chunk");
 co_await res.finish("last");
 res.header("x-trace", "1").trailer("grpc-status", "0");
 res.status(302).header("location", "/new");
+res.set_cookie(ResponseCookie{.name = "sid", .value = token, .path = "/",
+                              .max_age = std::chrono::hours{24}, .secure = true,
+                              .http_only = true, .same_site = SameSite::Lax});
+res.clear_cookie("sid", "/");
 ```
+
+`ResponseCookie`（`http/cookie.h`）按 `Path`、`Domain`、`Expires`、`Max-Age`、
+`HttpOnly`、`Secure`、`SameSite`、`Partitioned` 序列化 `Set-Cookie`；
+`format_set_cookie` 与 `Response::set_cookie`/`clear_cookie` 校验名称与属性值，
+非法时按失败关闭处理（返回 `invalid_argument` 且不添加响应头）。`Request::cookie(name)`
+仍负责读取请求 Cookie。
 
 一个响应只能发一次头；`status()` 只接受 100..599。`send()` 自动补
 `Date`、`Server`、`Content-Type` 并剥离 hop-by-hop 字段。trailer 需要流式

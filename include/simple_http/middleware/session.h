@@ -56,6 +56,7 @@
 #include "simple_http/core/http_field.h"
 #include "simple_http/core/logging.h"
 #include "simple_http/core/types.h"
+#include "simple_http/http/cookie.h"
 #include "simple_http/http/handler_types.h" // Middleware, Next
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
@@ -240,6 +241,7 @@ class MemorySessionStore final : public SessionStore {
 struct SessionConfig {
     std::string cookie_name{"sid"};
     std::string path{"/"};
+    // "Lax", "Strict", "None", or empty to omit the SameSite attribute.
     std::string same_site{"Lax"};
     bool secure{true};    // set false for plaintext development only
     bool http_only{true}; // the session id is never read by JavaScript
@@ -251,20 +253,6 @@ struct SessionConfig {
 
 namespace detail {
 
-// A Path allows SP; a Domain/host does not. Both exclude ';', ',' and control
-// bytes, which would inject another cookie attribute.
-inline bool valid_cookie_attribute(std::string_view value, bool allow_space) noexcept {
-    for (const unsigned char c : value) {
-        if (c < 0x20 || c == 0x7F || c == ';' || c == ',') {
-            return false;
-        }
-        if (!allow_space && c == ' ') {
-            return false;
-        }
-    }
-    return true;
-}
-
 // Serializes a Set-Cookie field value, or nullopt when an attribute would let
 // the value inject a second attribute. Callers skip the header on nullopt:
 // failing closed beats emitting a split cookie.
@@ -272,49 +260,28 @@ inline std::optional<std::string> format_cookie(std::string_view name, std::stri
                                                 std::chrono::seconds max_age, std::string_view path, bool secure,
                                                 bool http_only, std::string_view same_site,
                                                 std::string_view domain = {}) {
-    if (!is_http_token(name) || !valid_cookie_value(value, /*allow_quoted=*/false) ||
-        !valid_cookie_attribute(path, true) || (!same_site.empty() && !is_http_token(same_site)) ||
-        !valid_cookie_attribute(domain, false)) {
-        return std::nullopt;
-    }
-    std::string field_value{name};
-    field_value.push_back('=');
-    field_value.append(value);
-    if (!path.empty()) {
-        field_value += "; Path=";
-        field_value.append(path);
-    }
-    if (!domain.empty()) {
-        field_value += "; Domain=";
-        field_value.append(domain);
-    }
-    // Match gorilla/sessions' NewCookie and Go's Cookie.String order: Expires
-    // before Max-Age, then HttpOnly/Secure. A negative Max-Age deletes the
-    // cookie and also gets the epoch Expires.
-    if (max_age.count() < 0) {
-        field_value += "; Expires=";
-        field_value += http_date(1);
-        field_value += "; Max-Age=0";
-    } else if (max_age.count() > 0) {
-        constexpr std::int64_t kMaxUnix = std::numeric_limits<std::int64_t>::max();
-        const std::int64_t now = now_unix();
-        const std::int64_t expires = max_age.count() > kMaxUnix - now ? kMaxUnix : now + max_age.count();
-        field_value += "; Expires=";
-        field_value += http_date(expires);
-        field_value += "; Max-Age=";
-        field_value += std::to_string(max_age.count());
-    }
-    if (http_only) {
-        field_value += "; HttpOnly";
-    }
-    if (secure) {
-        field_value += "; Secure";
-    }
+    SameSite policy = SameSite::Unset;
     if (!same_site.empty()) {
-        field_value += "; SameSite=";
-        field_value.append(same_site);
+        if (iequals_ci(same_site, "Lax")) {
+            policy = SameSite::Lax;
+        } else if (iequals_ci(same_site, "Strict")) {
+            policy = SameSite::Strict;
+        } else if (iequals_ci(same_site, "None")) {
+            policy = SameSite::None;
+        } else {
+            return std::nullopt;
+        }
     }
-    return field_value;
+    return format_set_cookie(ResponseCookie{
+        .name = std::string{name},
+        .value = std::string{value},
+        .path = std::string{path},
+        .domain = std::string{domain},
+        .max_age = max_age,
+        .secure = secure,
+        .http_only = http_only,
+        .same_site = policy,
+    });
 }
 
 } // namespace detail

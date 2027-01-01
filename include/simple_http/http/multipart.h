@@ -37,6 +37,68 @@ struct MultipartPart {
     bool is_file = false;     // a filename parameter was present
 };
 
+// The value type yielded by the UploadFile<"field"> extractor.
+using UploadedFile = MultipartPart;
+
+inline constexpr std::size_t kDefaultMultipartMaxPartBytes = 16 * 1024 * 1024;
+inline constexpr std::size_t kDefaultMultipartMaxParts = 100;
+
+// All parts of one multipart/form-data body, as produced by the Multipart
+// extractor. Accessors return views into the owned parts.
+class MultipartData {
+  public:
+    MultipartData() = default;
+    explicit MultipartData(std::vector<MultipartPart> parts) : m_parts(std::move(parts)) {}
+
+    [[nodiscard]] const std::vector<MultipartPart> &parts() const noexcept { return m_parts; }
+    [[nodiscard]] bool empty() const noexcept { return m_parts.empty(); }
+    [[nodiscard]] std::size_t size() const noexcept { return m_parts.size(); }
+    [[nodiscard]] auto begin() const noexcept { return m_parts.begin(); }
+    [[nodiscard]] auto end() const noexcept { return m_parts.end(); }
+
+    // First plain text field with `name` (file parts are skipped).
+    [[nodiscard]] std::optional<std::string_view> field(std::string_view name) const noexcept {
+        for (const auto &part : m_parts) {
+            if (!part.is_file && part.name == name) {
+                return std::string_view{part.data};
+            }
+        }
+        return std::nullopt;
+    }
+    // Every plain text field with `name`, in wire order.
+    [[nodiscard]] std::vector<std::string_view> fields(std::string_view name) const {
+        std::vector<std::string_view> out;
+        for (const auto &part : m_parts) {
+            if (!part.is_file && part.name == name) {
+                out.emplace_back(part.data);
+            }
+        }
+        return out;
+    }
+    // First file part with `name`, or nullptr.
+    [[nodiscard]] const UploadedFile *file(std::string_view name) const noexcept {
+        for (const auto &part : m_parts) {
+            if (part.is_file && part.name == name) {
+                return &part;
+            }
+        }
+        return nullptr;
+    }
+    // Every file part with `name`, in wire order.
+    [[nodiscard]] std::vector<const UploadedFile *> files(std::string_view name) const {
+        std::vector<const UploadedFile *> out;
+        for (const auto &part : m_parts) {
+            if (part.is_file && part.name == name) {
+                out.push_back(&part);
+            }
+        }
+        return out;
+    }
+
+  private:
+    std::vector<MultipartPart> m_parts;
+};
+
 namespace multipart_detail {
 
 // CR/LF would splice a part header; NUL makes receivers that use c_str() see a
@@ -278,12 +340,21 @@ inline std::optional<std::string> multipart_boundary(std::string_view content_ty
 
 // Parses `body` as multipart/form-data with `boundary` (raw token, no leading
 // "--"). Returns nullopt for malformed framing, a parameter containing
-// CR/LF/NUL, or a part/count exceeding the caps.
-inline std::optional<std::vector<MultipartPart>> parse_multipart(std::string_view body, std::string_view boundary,
-                                                                 std::size_t max_part_bytes = 16 * 1024 * 1024,
-                                                                 std::size_t max_parts = 100) {
-    if (boundary.empty() || !multipart_detail::valid_param(boundary)) {
+// CR/LF/NUL, or a part/count exceeding the caps. When `error` is non-null it is
+// set to std::errc::message_size for a cap violation and
+// std::errc::invalid_argument for malformed input (cleared on success).
+inline std::optional<std::vector<MultipartPart>>
+parse_multipart(std::string_view body, std::string_view boundary,
+                std::size_t max_part_bytes = kDefaultMultipartMaxPartBytes,
+                std::size_t max_parts = kDefaultMultipartMaxParts, std::error_code *error = nullptr) {
+    const auto fail = [error](std::errc code) -> std::optional<std::vector<MultipartPart>> {
+        if (error != nullptr) {
+            *error = make_error_code(code);
+        }
         return std::nullopt;
+    };
+    if (boundary.empty() || !multipart_detail::valid_param(boundary)) {
+        return fail(std::errc::invalid_argument);
     }
     const std::string delim = "--" + std::string{boundary};
     std::vector<MultipartPart> parts;
@@ -320,13 +391,13 @@ inline std::optional<std::vector<MultipartPart>> parse_multipart(std::string_vie
             search = first + 1;
         }
         if (!found) {
-            return std::nullopt;
+            return fail(std::errc::invalid_argument);
         }
     }
 
     for (;;) {
         if (body.substr(pos, delim.size()) != delim) {
-            return std::nullopt;
+            return fail(std::errc::invalid_argument);
         }
         pos += delim.size();
         while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t')) {
@@ -336,7 +407,7 @@ inline std::optional<std::vector<MultipartPart>> parse_multipart(std::string_vie
             break; // closing delimiter
         }
         if (body.substr(pos, 2) != "\r\n") {
-            return std::nullopt;
+            return fail(std::errc::invalid_argument);
         }
         pos += 2;
 
@@ -348,7 +419,7 @@ inline std::optional<std::vector<MultipartPart>> parse_multipart(std::string_vie
         } else {
             const std::size_t head_end = body.find("\r\n\r\n", pos);
             if (head_end == std::string_view::npos) {
-                return std::nullopt;
+                return fail(std::errc::invalid_argument);
             }
             head = body.substr(pos, head_end - pos);
             pos = head_end + 4;
@@ -361,7 +432,7 @@ inline std::optional<std::vector<MultipartPart>> parse_multipart(std::string_vie
         for (;;) {
             body_end = body.find(break_delim, body_end);
             if (body_end == std::string_view::npos) {
-                return std::nullopt;
+                return fail(std::errc::invalid_argument);
             }
             std::size_t tail = body_end + break_delim.size();
             while (tail < body.size() && (body[tail] == ' ' || body[tail] == '\t')) {
@@ -376,7 +447,7 @@ inline std::optional<std::vector<MultipartPart>> parse_multipart(std::string_vie
         }
         const std::string_view data = body.substr(pos, body_end - pos);
         if (data.size() > max_part_bytes) {
-            return std::nullopt;
+            return fail(std::errc::message_size);
         }
 
         MultipartPart part;
@@ -384,15 +455,18 @@ inline std::optional<std::vector<MultipartPart>> parse_multipart(std::string_vie
         multipart_detail::parse_part_head(head, part, &head_error);
         if (head_error || !multipart_detail::valid_param(part.name) || !multipart_detail::valid_param(part.filename) ||
             !multipart_detail::valid_param(part.content_type)) {
-            return std::nullopt;
+            return fail(std::errc::invalid_argument);
         }
         part.data.assign(data);
         parts.push_back(std::move(part));
         if (parts.size() > max_parts) {
-            return std::nullopt;
+            return fail(std::errc::message_size);
         }
         // `next_pos` points at "--boundary" of the next part.
         pos = next_pos;
+    }
+    if (error != nullptr) {
+        *error = std::error_code{};
     }
     return parts;
 }

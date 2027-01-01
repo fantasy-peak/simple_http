@@ -522,15 +522,71 @@ Extracted values are forwarded as rvalues: take read-only values as
 `const T&` (zero copy/move) and values you mutate or consume as `T` by value
 (moved, no deep copy). Non-const `T&` is not supported; `Request&` /
 `Response&` are always mutable references.
-At most one body extractor (`Json` / `Form` / `Text` / `Bytes`) is allowed per extraction.
-Available extractors: `Path`, `Query`, `Json`, `Form`, `Text`, `Bytes`,
-`State`, `Header<T, "Name">`, `Cookie<T, "name">`, and `Valid<E>`. `Path` /
-`Query` / `Json` / `Form` require glaze; `Text` reads the whole body and
-requires valid UTF-8, while `Bytes` returns raw bytes without UTF-8
-validation. Both consume the body (at most one body extractor per
-extraction). In `Path<T>` / `Query<T>` / `Form<T>` structs,
-`std::optional<U>` fields may be absent (yielding `nullopt`); a present but
-unparsable value still fails extraction, and an empty string is a present value.
+At most one body extractor (`Json` / `Form` / `TypedMultipart<...>` / `Text` /
+`Bytes` / `Multipart` / `UploadFile<...>` / `StreamingMultipart` /
+`StreamingMultipartLimits<...>` / `UploadFileTo<...>`) is allowed per
+extraction.
+Available extractors: `Path`, `Query`, `Json`, `Form`, `TypedMultipart<T>`,
+`Text`, `Bytes`, `Multipart`, `UploadFile<"field">`, `StreamingMultipart`,
+`StreamingMultipartLimits<MaxPartBytes, MaxParts>`, `UploadFileTo<"field">`,
+`State`, `Header<T, "Name">`, `Cookie<T, "name">`, and `Valid<E>`. `Path` / `Query` /
+`Json` / `Form` require glaze; `Text` reads the whole body and requires valid
+UTF-8, while `Bytes` returns raw bytes without UTF-8 validation. Both consume
+the body (at most one body extractor per extraction). `Multipart` parses a
+buffered `multipart/form-data` body into `MultipartData` (`field`/`fields` for
+text fields, `file`/`files` for file parts); `UploadFile<"field">` yields the
+first matching `UploadedFile` (an alias of `MultipartPart`); both buffer the
+whole body and are bounded by `parse_multipart`'s 16 MiB-per-part / 100 part
+caps plus the protocol/route body limits (exceeding a parser cap is 413
+`invalid_multipart`). `StreamingMultipart` is the
+pull-style alternative for large uploads: it validates Content-Type/boundary,
+then yields a `MultipartStream` consumed by value. `co_await stream.next_field()`
+returns `Result<std::optional<MultipartField>>`; the field exposes
+`name()`/`filename()`/`content_type()`/`is_file()` and reads its own body with
+`co_await field.chunk()` (`Result<std::optional<std::string>>`, `nullopt` ends
+the part), `co_await field.bytes()` or `co_await field.text()` (UTF-8 checked,
+`illegal_byte_sequence` on failure). The next `next_field()` skips unread bytes
+and invalidates the previous field handle. `StreamingMultipart` sets no extra
+per-part/part-count cap by default (protocol `max_body_bytes` and `body_limit`
+still bound the body); use `StreamingMultipartLimits<MaxPartBytes, MaxParts>`
+for explicit caps (`0` disables one). `UploadFileTo<"field">` streams the first
+matching file part directly to a `TempFile` (`http/temp_file.h`: `name()`,
+`filename()`, `content_type()`, `path()`, `size()`, `write()`, `close()`,
+`commit(destination)`; commit copies through a sibling temp file when the
+destination is on another filesystem; auto-removed on destruction unless
+committed), mapping temp I/O failures to 500 `temp_file_error`. `UploadFileTo`
+also drains the rest of the multipart body, so malformed trailing parts or a
+missing closing boundary still fail extraction with 400 `invalid_multipart`.
+Streaming errors are
+`invalid_argument` for malformed framing or stale field handles and
+`message_size` for configured caps and body limits (`body_error_status`
+maps them to 400/413). The multipart extractors work without glaze and reject
+non-multipart
+Content-Type with 415 `invalid_multipart`, malformed multipart bodies with 400
+`invalid_multipart`, and missing files with 400 `missing_file`. In
+`Path<T>` / `Query<T>` / `Form<T>` structs, `std::optional<U>` fields may be
+absent (yielding `nullopt`); a present but unparsable value still fails
+extraction, and an empty string is a present value.
+Binding also supports repeated keys into `std::vector` / `std::deque` /
+`std::list` / `std::set` / `std::unordered_set` (`?tag=a&tag=b`; absent
+required containers stay empty, optional containers stay `nullopt`),
+`name[key]=value` into `std::map` / `std::unordered_map` (recursively for
+struct values), `name[field]=value` into nested reflected structs (including
+`std::optional` nested structs), and indexed `name[0]=a&name[1]=b` for
+sequences; a single JSON array/object value remains accepted for
+containers/maps/structs.
+`TypedMultipart<T>` is the typed multipart form extractor (the `T` equivalent
+of `Form<T>` for `multipart/form-data`): text parts bind to `T` fields by field
+name via glaze reflection using the same rules (scalars, `std::optional`,
+repeated sequences, nested bracket structs/maps), and file parts bind to
+`UploadedFile` / `std::optional<UploadedFile>` / sequence-of-`UploadedFile`
+fields by field name. `Valid<TypedMultipart<T>>` composes validation. It
+buffers the body (same 16 MiB-per-part / 100-part parser caps plus body
+limits); Content-Type failures are 415, malformed/missing/unparsable fields or
+missing required files are 400 `invalid_multipart`, and body limits or parser
+caps are 413 `invalid_multipart`.
+The name avoids the existing `MultipartForm` in-memory encoder class; use
+`UploadFileTo` / `StreamingMultipart` for large files.
 
 Validation is declarative. Annotate fields with `glz::schema` constraints in a
 nested `glaze_json_schema` struct (or a `glz::json_schema<T>` specialization);
@@ -602,7 +658,18 @@ co_await res.write("chunk");
 co_await res.finish("last");
 res.header("x-trace", "1").trailer("grpc-status", "0");
 res.status(302).header("location", "/new");
+res.set_cookie(ResponseCookie{.name = "sid", .value = token, .path = "/",
+                              .max_age = std::chrono::hours{24}, .secure = true,
+                              .http_only = true, .same_site = SameSite::Lax});
+res.clear_cookie("sid", "/");
 ```
+
+`ResponseCookie` (`http/cookie.h`) serializes `Set-Cookie` with `Path`,
+`Domain`, `Expires`, `Max-Age`, `HttpOnly`, `Secure`, `SameSite` and
+`Partitioned`; `format_set_cookie` and `Response::set_cookie`/`clear_cookie`
+validate names and attribute values and fail closed (`invalid_argument`, no
+header added) instead of emitting an injectable field. `Request::cookie(name)`
+still reads request cookies.
 
 A response sends exactly one head; `status()` accepts 100..599. `send()` adds
 `Date`, `Server` and `Content-Type` and strips hop-by-hop fields. Trailers need

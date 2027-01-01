@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -110,9 +111,21 @@ TEST_CASE("proto/multipart: a leading CRLF is tolerated and framing errors are n
 }
 
 TEST_CASE("proto/multipart: part and count caps are enforced", "[multipart]") {
-    CHECK_FALSE(parse_multipart(kBody, "X", /*max_part_bytes=*/4, /*max_parts=*/100).has_value());
-    CHECK_FALSE(parse_multipart(kBody, "X", /*max_part_bytes=*/1024, /*max_parts=*/1).has_value());
-    CHECK(parse_multipart(kBody, "X", /*max_part_bytes=*/1024, /*max_parts=*/2).has_value());
+    std::error_code ec;
+    CHECK_FALSE(parse_multipart(kBody, "X", /*max_part_bytes=*/4, /*max_parts=*/100, &ec).has_value());
+    CHECK(ec == make_error_code(std::errc::message_size));
+
+    ec.clear();
+    CHECK_FALSE(parse_multipart(kBody, "X", /*max_part_bytes=*/1024, /*max_parts=*/1, &ec).has_value());
+    CHECK(ec == make_error_code(std::errc::message_size));
+
+    ec.clear();
+    REQUIRE(parse_multipart(kBody, "X", /*max_part_bytes=*/1024, /*max_parts=*/2, &ec).has_value());
+    CHECK_FALSE(ec);
+
+    ec = make_error_code(std::errc::io_error);
+    CHECK_FALSE(parse_multipart("malformed", "X", /*max_part_bytes=*/1024, /*max_parts=*/100, &ec).has_value());
+    CHECK(ec == make_error_code(std::errc::invalid_argument));
 }
 
 TEST_CASE("proto/multipart: a parameter containing NUL is rejected", "[multipart][security]") {
@@ -384,4 +397,99 @@ TEST_CASE("proto/multipart: a urlencoded request body parses as form fields", "[
     const auto form = QueryParams::parse(raw);
     CHECK(form.get("a") == "1");
     CHECK(form.get("b") == "two words");
+}
+
+TEST_CASE("multipart_stream: pull MultipartStream enforces limits and reports errors", "[multipart]") {
+    const std::string body_text = "--B\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\nabcdef\r\n--B--\r\n";
+
+    auto run_ok = [&]() -> Task {
+        Body body = body_chunks({body_text.substr(0, 10), body_text.substr(10)});
+        MultipartStream stream(body, "B");
+        auto [fec, field] = co_await stream.next_field();
+        CHECK_FALSE(fec);
+        REQUIRE(field.has_value());
+        CHECK(field->name() == "n");
+        CHECK_FALSE(field->is_file());
+        std::string data;
+        for (;;) {
+            auto [cec, chunk] = co_await field->chunk();
+            CHECK_FALSE(cec);
+            if (!chunk) {
+                break;
+            }
+            data += *chunk;
+        }
+        CHECK(data == "abcdef");
+        auto [e2, f2] = co_await stream.next_field();
+        CHECK_FALSE(e2);
+        CHECK_FALSE(f2.has_value());
+        CHECK(stream.done());
+        CHECK(stream.part_count() == 1);
+    };
+    run_task(run_ok());
+
+    auto run_limit = [&]() -> Task {
+        Body body = body_from(body_text);
+        MultipartStream stream(body, "B", 3, 10);
+        auto [fec, field] = co_await stream.next_field();
+        CHECK_FALSE(fec);
+        REQUIRE(field.has_value());
+        auto [cec, chunk] = co_await field->chunk();
+        CHECK(cec == make_error_code(std::errc::message_size));
+        CHECK_FALSE(chunk.has_value());
+    };
+    run_task(run_limit());
+
+    auto run_truncated = [&]() -> Task {
+        Body body = body_from("--B\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\nabc");
+        MultipartStream stream(body, "B");
+        auto [fec, field] = co_await stream.next_field();
+        CHECK_FALSE(fec);
+        REQUIRE(field.has_value());
+        auto [cec, chunk] = co_await field->chunk();
+        CHECK(cec == make_error_code(std::errc::invalid_argument));
+        CHECK_FALSE(chunk.has_value());
+    };
+    run_task(run_truncated());
+
+    auto run_invalid_boundary = [&]() -> Task {
+        Body body = body_from("--B--\r\n");
+        MultipartStream stream(body, "");
+        auto [fec, field] = co_await stream.next_field();
+        CHECK(fec == make_error_code(std::errc::invalid_argument));
+        CHECK_FALSE(field.has_value());
+    };
+    run_task(run_invalid_boundary());
+}
+
+TEST_CASE("multipart_stream: MultipartField bytes/text and invalidation", "[multipart]") {
+    const std::string raw = "--B\r\nContent-Disposition: form-data; name=\"s\"\r\n\r\nhello\r\n--B\r\n"
+                            "Content-Disposition: form-data; name=\"bad\"\r\n\r\n\xff\r\n--B--\r\n";
+    auto run_helpers = [&]() -> Task {
+        Body body = body_from(raw);
+        MultipartStream stream(body, "B");
+        auto [e1, f1] = co_await stream.next_field();
+        CHECK_FALSE(e1);
+        REQUIRE(f1.has_value());
+        CHECK(f1->name() == "s");
+        auto [te, text] = co_await f1->text();
+        CHECK_FALSE(te);
+        CHECK(text == "hello");
+        auto [be, more] = co_await f1->bytes();
+        CHECK_FALSE(be);
+        CHECK(more.empty());
+
+        auto [e2, f2] = co_await stream.next_field();
+        CHECK_FALSE(e2);
+        REQUIRE(f2.has_value());
+        // next_field() invalidates the previous field handle.
+        auto [se, stale] = co_await f1->chunk();
+        CHECK(se == make_error_code(std::errc::invalid_argument));
+        CHECK_FALSE(stale.has_value());
+        // Invalid UTF-8 is rejected by text(), not bytes()/chunk().
+        auto [ie, bad] = co_await f2->text();
+        CHECK(ie == make_error_code(std::errc::illegal_byte_sequence));
+        CHECK(bad.empty());
+    };
+    run_task(run_helpers());
 }

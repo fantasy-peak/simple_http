@@ -3,6 +3,7 @@
 // Coroutine-native response facade. Protocol framing lives in the concrete
 // sink (HTTP/1.x here); the facade only tracks status, headers and state.
 
+#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <memory>
@@ -15,6 +16,7 @@
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/mime.h"
 #include "simple_http/detail/deadline.h"
+#include "simple_http/http/cookie.h"
 #include "simple_http/proto/headers.h"
 
 namespace simple_http {
@@ -219,6 +221,28 @@ class Response {
         return header(std::string{name}, std::move(value));
     }
     Response &content_type(std::string_view type) { return header(field::content_type, std::string(type)); }
+    // Appends a Set-Cookie field. Returns invalid_argument (and adds nothing)
+    // when the cookie name, value or an attribute would let the field inject a
+    // second attribute.
+    Error set_cookie(const ResponseCookie &cookie) {
+        auto field_value = format_set_cookie(cookie);
+        if (!field_value) {
+            return make_error_code(std::errc::invalid_argument);
+        }
+        header(field::set_cookie, std::move(*field_value));
+        return Error{};
+    }
+    // Expires a cookie immediately: empty value, Max-Age=0 and epoch Expires.
+    // A __Host-/__Secure- cookie may need its Secure/Path flags echoed; use
+    // set_cookie() directly for that.
+    Error clear_cookie(std::string_view name, std::string_view path = {}, std::string_view domain = {}) {
+        ResponseCookie cookie;
+        cookie.name = std::string{name};
+        cookie.path = std::string{path};
+        cookie.domain = std::string{domain};
+        cookie.max_age = std::chrono::seconds{-1};
+        return set_cookie(cookie);
+    }
     // Adds a response trailer field. Must be called before the response head is
     // sent (HTTP/1.x needs the names in a Trailer header). Ignored for bodyless
     // responses.

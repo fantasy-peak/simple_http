@@ -18,13 +18,15 @@
 //             }));
 //
 // Extracted values are passed first, then Request& and Response&. At most one
-// body extractor (Json/Form/Text/Bytes) may appear: the body stream can be
-// consumed only once. Use Valid<E> around an extractor to run validate<T>()
-// (validation.h / validation_rules.h).
+// body extractor (Json/Form/Text/Bytes/Multipart/UploadFile/StreamingMultipart/
+// UploadFileTo/TypedMultipart) may appear: the body stream can be consumed only
+// once. Use Valid<E> around an
+// extractor to run validate<T>() (validation.h / validation_rules.h).
 //
-// Path/Query/Json/Form use glaze reflection and are gated on
-// SIMPLE_HTTP_HAS_GLAZE (core/glaze_support.h); Text, Bytes, State, Header,
-// Cookie and Valid<...> work in a plain build.
+// Path/Query/Json/Form/TypedMultipart use glaze reflection and are gated on
+// SIMPLE_HTTP_HAS_GLAZE (core/glaze_support.h); Text, Bytes, Multipart,
+// UploadFile, StreamingMultipart, UploadFileTo, State, Header, Cookie and
+// Valid<...> work in a plain build.
 
 #include <array>
 #include <cstddef>
@@ -35,16 +37,22 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "simple_http/core/async_types.h"
 #include "simple_http/core/glaze_support.h"
+#include "simple_http/core/http_field.h"
 #include "simple_http/core/http_status.h"
+#include "simple_http/core/types.h"
 #include "simple_http/http/error_body.h"
 #include "simple_http/http/handler.h" // Handler
 #include "simple_http/http/json.h"
+#include "simple_http/http/multipart.h"
+#include "simple_http/http/multipart_stream.h"
 #include "simple_http/http/params.h"
 #include "simple_http/http/request.h"
 #include "simple_http/http/response.h"
+#include "simple_http/http/temp_file.h"
 #include "simple_http/http/validation.h"
 
 #if SIMPLE_HTTP_HAS_GLAZE
@@ -191,6 +199,13 @@ template <typename T> struct Json {
 template <typename T> struct Form {
     using value_type = T;
 };
+// Typed multipart/form-data binding: maps text parts (including repeated keys,
+// nested structs and maps) onto T via glaze reflection, and file parts onto
+// UploadedFile / std::optional<UploadedFile> / sequence<UploadedFile> fields.
+// Buffered in memory; use UploadFileTo/StreamingMultipart for large files.
+template <typename T> struct TypedMultipart {
+    using value_type = T;
+};
 // Raw body extractors: Text reads the whole body and requires valid UTF-8;
 // Bytes returns the raw bytes without UTF-8 validation.
 struct Text {
@@ -199,6 +214,22 @@ struct Text {
 struct Bytes {
     using value_type = std::string;
 };
+// Parses a multipart/form-data body into all parts (fields and files). The
+// body is buffered in memory and bounded by parse_multipart's limits (16 MiB
+// per part, 100 parts) plus the protocol/route body limits; use
+// StreamingMultipart (or MultipartStreamParser) for large uploads.
+struct Multipart {
+    using value_type = MultipartData;
+};
+// Pull-style multipart extractor: validates Content-Type/boundary, then yields
+// a MultipartStream the handler consumes by value with co_await
+// stream.next_field() and co_await field->chunk()/bytes()/text() without
+// buffering the whole body. 0 disables the per-part / part-count cap (the
+// protocol max_body_bytes and body_limit middleware still bound the body).
+template <std::size_t MaxPartBytes = 0, std::size_t MaxParts = 0> struct StreamingMultipartLimits {
+    using value_type = MultipartStream;
+};
+using StreamingMultipart = StreamingMultipartLimits<0, 0>;
 template <typename T> struct State {
     using value_type = std::shared_ptr<T>;
 };
@@ -209,6 +240,21 @@ template <typename T, FixedString Name> struct Header {
 template <typename T, FixedString Name> struct Cookie {
     using value_type = T;
     static constexpr std::string_view name = Name.view();
+};
+// Extracts the first file part named Name from a multipart/form-data body.
+// Yields UploadedFile (an alias of MultipartPart); a plain field with the
+// same name is not a file and is rejected as missing_file.
+template <FixedString Name> struct UploadFile {
+    using value_type = UploadedFile;
+    static constexpr std::string_view field_name = Name.view();
+};
+// Streams the first file part named Name straight to a TempFile (Rocket
+// TempFile style, no whole-body buffering). The temp file is removed on
+// destruction unless commit() renamed it away. The rest of the multipart body
+// is still drained and validated so malformed trailing parts fail extraction.
+template <FixedString Name> struct UploadFileTo {
+    using value_type = TempFile;
+    static constexpr std::string_view field_name = Name.view();
 };
 // Runs declarative validation (glaze annotations + Rules<T>) after the inner
 // extractor succeeds. Use it around the extractor that produced the value:
@@ -353,6 +399,305 @@ template <> struct Extractor<Bytes> {
     }
 };
 
+namespace detail {
+
+// Validates Content-Type/boundary for multipart extractors without reading the
+// body. Shared by the buffered and streaming paths.
+inline ExtractionResult<std::string> multipart_request_boundary(const Request &req) {
+    const auto content_type = req.header(field::content_type);
+    if (!content_type) {
+        return ExtractionResult<std::string>{
+            ExtractError{status::unsupported_media_type, "invalid_multipart", "request is not multipart/form-data", {}},
+            {}};
+    }
+    std::string_view media = *content_type;
+    const std::size_t semi = media.find(';');
+    if (semi != std::string_view::npos) {
+        media = media.substr(0, semi);
+    }
+    media = trim_ows(media);
+    if (!iequals_ci(media, "multipart/form-data")) {
+        return ExtractionResult<std::string>{
+            ExtractError{status::unsupported_media_type, "invalid_multipart", "request is not multipart/form-data", {}},
+            {}};
+    }
+    const auto boundary = multipart_boundary(*content_type);
+    if (!boundary) {
+        return ExtractionResult<std::string>{
+            ExtractError{status::bad_request, "invalid_multipart", "invalid multipart boundary", {}}, {}};
+    }
+    return ExtractionResult<std::string>{detail::extract_ok(), std::move(*boundary)};
+}
+
+// Shared multipart read/parse for Multipart and UploadFile. Content-Type and
+// boundary are validated before the body is consumed.
+inline capy::task<ExtractionResult<std::vector<MultipartPart>>> read_multipart_parts(Request &req) {
+    auto boundary = multipart_request_boundary(req);
+    if (!boundary.ok()) {
+        co_return ExtractionResult<std::vector<MultipartPart>>{std::move(boundary.error), {}};
+    }
+    auto [ec, raw] = co_await req.body().read_all();
+    if (ec) {
+        co_return ExtractionResult<std::vector<MultipartPart>>{ExtractError{body_error_status(ec), "invalid_multipart",
+                                                                            "multipart request body read failed",
+                                                                            ec.message()},
+                                                               {}};
+    }
+    Error parse_ec;
+    auto parts =
+        parse_multipart(raw, boundary.value, kDefaultMultipartMaxPartBytes, kDefaultMultipartMaxParts, &parse_ec);
+    if (!parts) {
+        const bool too_large = parse_ec == std::errc::message_size;
+        co_return ExtractionResult<std::vector<MultipartPart>>{
+            ExtractError{body_error_status(parse_ec),
+                         "invalid_multipart",
+                         too_large ? "multipart body exceeds size or part count limit"
+                                   : "malformed multipart/form-data body",
+                         {}},
+            {}};
+    }
+    co_return ExtractionResult<std::vector<MultipartPart>>{detail::extract_ok(), std::move(*parts)};
+}
+
+} // namespace detail
+
+template <> struct Extractor<Multipart> {
+    using value_type = MultipartData;
+
+    static capy::task<ExtractionResult<MultipartData>> run(Request &req) {
+        auto parsed = co_await detail::read_multipart_parts(req);
+        if (!parsed.ok()) {
+            co_return ExtractionResult<MultipartData>{std::move(parsed.error), MultipartData{}};
+        }
+        co_return ExtractionResult<MultipartData>{detail::extract_ok(), MultipartData{std::move(parsed.value)}};
+    }
+};
+
+template <std::size_t MaxPartBytes, std::size_t MaxParts>
+struct Extractor<StreamingMultipartLimits<MaxPartBytes, MaxParts>> {
+    using value_type = MultipartStream;
+
+    static capy::task<ExtractionResult<MultipartStream>> run(Request &req) {
+        auto boundary = detail::multipart_request_boundary(req);
+        if (!boundary.ok()) {
+            co_return ExtractionResult<MultipartStream>{std::move(boundary.error), MultipartStream{}};
+        }
+        co_return ExtractionResult<MultipartStream>{
+            detail::extract_ok(), MultipartStream{req.body(), std::move(boundary.value), MaxPartBytes, MaxParts}};
+    }
+};
+
+template <FixedString Name> struct Extractor<UploadFile<Name>> {
+    using value_type = UploadedFile;
+
+    static capy::task<ExtractionResult<UploadedFile>> run(Request &req) {
+        auto parsed = co_await detail::read_multipart_parts(req);
+        if (!parsed.ok()) {
+            co_return ExtractionResult<UploadedFile>{std::move(parsed.error), UploadedFile{}};
+        }
+        for (auto &part : parsed.value) {
+            if (part.is_file && part.name == Name.view()) {
+                co_return ExtractionResult<UploadedFile>{detail::extract_ok(), std::move(part)};
+            }
+        }
+        co_return ExtractionResult<UploadedFile>{
+            ExtractError{status::bad_request, "missing_file", "missing multipart file field", std::string{Name.view()}},
+            UploadedFile{}};
+    }
+};
+
+template <FixedString Name> struct Extractor<UploadFileTo<Name>> {
+    using value_type = TempFile;
+
+    static capy::task<ExtractionResult<TempFile>> run(Request &req) {
+        auto boundary = detail::multipart_request_boundary(req);
+        if (!boundary.ok()) {
+            co_return ExtractionResult<TempFile>{std::move(boundary.error), TempFile{}};
+        }
+        MultipartStream stream{req.body(), std::move(boundary.value)};
+        for (;;) {
+            auto [fec, field] = co_await stream.next_field();
+            if (fec) {
+                co_return ExtractionResult<TempFile>{ExtractError{body_error_status(fec), "invalid_multipart",
+                                                                  "malformed multipart/form-data body", fec.message()},
+                                                     TempFile{}};
+            }
+            if (!field) {
+                break;
+            }
+            if (!field->is_file() || field->name() != Name.view()) {
+                continue;
+            }
+            auto [create_ec, temp] = co_await TempFile::create(std::string{Name.view()}, std::string{field->filename()},
+                                                               std::string{field->content_type()});
+            if (create_ec) {
+                co_return ExtractionResult<TempFile>{ExtractError{status::internal_server_error, "temp_file_error",
+                                                                  "could not create temporary upload file",
+                                                                  create_ec.message()},
+                                                     TempFile{}};
+            }
+            for (;;) {
+                auto [cec, chunk] = co_await field->chunk();
+                if (cec) {
+                    co_return ExtractionResult<TempFile>{ExtractError{body_error_status(cec), "invalid_multipart",
+                                                                      "multipart request body read failed",
+                                                                      cec.message()},
+                                                         TempFile{}};
+                }
+                if (!chunk) {
+                    break;
+                }
+                if (const auto wec = co_await temp.write(*chunk)) {
+                    co_return ExtractionResult<TempFile>{ExtractError{status::internal_server_error, "temp_file_error",
+                                                                      "could not write temporary upload file",
+                                                                      wec.message()},
+                                                         TempFile{}};
+                }
+            }
+            if (const auto close_ec = temp.close()) {
+                co_return ExtractionResult<TempFile>{ExtractError{status::internal_server_error, "temp_file_error",
+                                                                  "could not close temporary upload file",
+                                                                  close_ec.message()},
+                                                     TempFile{}};
+            }
+            // The handler receives only the file, not the stream, so drain the
+            // rest of the multipart body here: a malformed trailing part or a
+            // missing closing boundary must fail extraction instead of
+            // succeeding with a truncated request.
+            for (;;) {
+                auto [rest_ec, ignored] = co_await stream.next_field();
+                if (rest_ec) {
+                    co_return ExtractionResult<TempFile>{ExtractError{body_error_status(rest_ec), "invalid_multipart",
+                                                                      "malformed multipart/form-data body",
+                                                                      rest_ec.message()},
+                                                         TempFile{}};
+                }
+                if (!ignored) {
+                    break;
+                }
+            }
+            co_return ExtractionResult<TempFile>{detail::extract_ok(), std::move(temp)};
+        }
+        co_return ExtractionResult<TempFile>{
+            ExtractError{status::bad_request, "missing_file", "missing multipart file field", std::string{Name.view()}},
+            TempFile{}};
+    }
+};
+
+#if SIMPLE_HTTP_HAS_GLAZE
+
+namespace detail {
+
+template <typename T, typename = void> struct is_upload_file_sequence : std::false_type {};
+template <typename T>
+struct is_upload_file_sequence<T, std::void_t<typename T::value_type>>
+    : std::bool_constant<params_detail::is_sequence<T>::value && std::is_same_v<typename T::value_type, UploadedFile>> {
+};
+
+template <typename T> struct is_optional_file_sequence : std::false_type {};
+template <typename T> struct is_optional_file_sequence<std::optional<T>> : is_upload_file_sequence<T> {};
+
+template <typename T>
+inline constexpr bool is_file_field_v =
+    std::is_same_v<T, UploadedFile> || std::is_same_v<T, std::optional<UploadedFile>> ||
+    is_upload_file_sequence<T>::value || is_optional_file_sequence<T>::value;
+
+template <typename Field> bool bind_file_field(Field &out, std::vector<MultipartPart> &files, std::string_view name) {
+    using D = std::remove_cvref_t<Field>;
+    if constexpr (std::is_same_v<D, UploadedFile>) {
+        for (auto &file : files) {
+            if (file.name == name) {
+                out = std::move(file);
+                return true;
+            }
+        }
+        return false;
+    } else if constexpr (std::is_same_v<D, std::optional<UploadedFile>>) {
+        for (auto &file : files) {
+            if (file.name == name) {
+                out.emplace(std::move(file));
+                return true;
+            }
+        }
+        out.reset();
+        return true;
+    } else if constexpr (is_optional_file_sequence<D>::value) {
+        using Seq = typename D::value_type;
+        Seq seq{};
+        bool any = false;
+        for (auto &file : files) {
+            if (file.name == name) {
+                any = true;
+                params_detail::append_element(seq, std::move(file));
+            }
+        }
+        if (any) {
+            out.emplace(std::move(seq));
+        } else {
+            out.reset();
+        }
+        return true;
+    } else {
+        for (auto &file : files) {
+            if (file.name == name) {
+                params_detail::append_element(out, std::move(file));
+            }
+        }
+        return true;
+    }
+}
+
+template <typename T> bool bind_typed_multipart(T &out, std::vector<MultipartPart> &parts) {
+    params_detail::ParamItems text_items;
+    std::vector<MultipartPart> files;
+    for (auto &part : parts) {
+        if (part.is_file) {
+            files.push_back(std::move(part));
+        } else {
+            text_items.emplace_back(std::move(part.name), std::move(part.data));
+        }
+    }
+    bool complete = true;
+    std::size_t i = 0;
+    glz::for_each_field(out, [&](auto &field) {
+        using Field = std::remove_cvref_t<decltype(field)>;
+        const std::string_view name = glz::reflect<T>::keys[i++];
+        if constexpr (is_file_field_v<Field>) {
+            if (!bind_file_field(field, files, name)) {
+                complete = false;
+            }
+        } else {
+            if (!params_detail::bind_field(field, text_items, std::string{name})) {
+                complete = false;
+            }
+        }
+    });
+    return complete;
+}
+
+} // namespace detail
+
+template <typename T> struct Extractor<TypedMultipart<T>> {
+    using value_type = T;
+
+    static capy::task<ExtractionResult<T>> run(Request &req) {
+        static_assert(!simple_http::detail::has_non_owning_view_fields<T>(),
+                      "TypedMultipart<T>: non-owning view fields (string_view/span) would dangle; use std::string");
+        auto parsed = co_await detail::read_multipart_parts(req);
+        if (!parsed.ok()) {
+            co_return ExtractionResult<T>{std::move(parsed.error), T{}};
+        }
+        T out{};
+        if (!detail::bind_typed_multipart(out, parsed.value)) {
+            co_return ExtractionResult<T>{
+                ExtractError{status::bad_request, "invalid_multipart", "invalid or missing multipart fields", {}}, T{}};
+        }
+        co_return ExtractionResult<T>{detail::extract_ok(), std::move(out)};
+    }
+};
+
+#endif // SIMPLE_HTTP_HAS_GLAZE
+
 template <typename T> struct Extractor<State<T>> {
     using value_type = std::shared_ptr<T>;
 
@@ -465,8 +810,14 @@ namespace detail {
 template <typename E> struct is_body_extractor : std::false_type {};
 template <typename T> struct is_body_extractor<Json<T>> : std::true_type {};
 template <typename T> struct is_body_extractor<Form<T>> : std::true_type {};
+template <typename T> struct is_body_extractor<TypedMultipart<T>> : std::true_type {};
 template <> struct is_body_extractor<Text> : std::true_type {};
 template <> struct is_body_extractor<Bytes> : std::true_type {};
+template <> struct is_body_extractor<Multipart> : std::true_type {};
+template <std::size_t MaxPartBytes, std::size_t MaxParts>
+struct is_body_extractor<StreamingMultipartLimits<MaxPartBytes, MaxParts>> : std::true_type {};
+template <FixedString Name> struct is_body_extractor<UploadFile<Name>> : std::true_type {};
+template <FixedString Name> struct is_body_extractor<UploadFileTo<Name>> : std::true_type {};
 template <typename E> struct is_body_extractor<Valid<E>> : is_body_extractor<E> {};
 
 template <std::size_t I, typename... Es> struct type_at;
@@ -561,7 +912,8 @@ capy::task<void> invoke_extracted(Fn &fn, Tuple values, Request &req, Response &
 template <typename... Es, typename F> Handler extract(F &&fn) {
     static_assert((std::size_t{0} + ... + (detail::is_body_extractor<Es>::value ? std::size_t{1} : std::size_t{0})) <=
                       std::size_t{1},
-                  "at most one body extractor (Json/Form/Text/Bytes) may be used in one extract<...>");
+                  "at most one body extractor (Json/Form/TypedMultipart/Text/Bytes/Multipart/UploadFile/"
+                  "StreamingMultipart/UploadFileTo) may be used in one extract<...>");
 
     using Fn = std::decay_t<F>;
     using Values = detail::extracted_values<Es...>;

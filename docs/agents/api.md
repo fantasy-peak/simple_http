@@ -243,16 +243,71 @@ server.router().route(Method::Post, "/users/{id}",
 - 参数约定：提取值以右值转发；只读值用 `const T&`（零拷贝/移动），需要修改或
   取得所有权用 `T` 按值（move，无深拷贝）；非 const `T&` 不支持，`Request&` /
   `Response&` 始终为可写引用。框架同时接受 `const T&` 与按值 `T` 两种写法。
-- 同一次提取最多一个 body extractor（`Json` / `Form` / `Text` / `Bytes`）。
-- 提取器：`Path` / `Query` / `Json` / `Form` / `Text` / `Bytes` / `State` /
-  `Header<T, "Name">` / `Cookie<T, "name">` / `Valid<E>`。
+- 同一次提取最多一个 body extractor（`Json` / `Form` / `TypedMultipart<...>` /
+  `Text` / `Bytes` / `Multipart` / `UploadFile<...>` / `StreamingMultipart` /
+  `StreamingMultipartLimits<...>` / `UploadFileTo<...>`）。
+- 提取器：`Path` / `Query` / `Json` / `Form` / `TypedMultipart<T>` / `Text` /
+  `Bytes` / `Multipart` / `UploadFile<"field">` / `StreamingMultipart` /
+  `StreamingMultipartLimits<MaxPartBytes, MaxParts>` / `UploadFileTo<"field">` /
+  `State` / `Header<T, "Name">` / `Cookie<T, "name">` / `Valid<E>`。
 - `Text` 读取整个 body 并要求合法 UTF-8（非法返回 400 `invalid_utf8`）；
   `Bytes` 返回原始字节（可含 NUL/非法 UTF-8）；读取失败 400 `invalid_body`，
   超限 413。两者不依赖 glaze。
+- `Multipart` 读取并缓冲整个 body，解析为 `MultipartData`（`field`/`fields` 取
+  文本字段，`file`/`files` 取文件部分，`parts()` 返回 `MultipartPart` 列表）；
+  `UploadFile<"field">` 返回首个匹配文件部分的 `UploadedFile`（`MultipartPart`
+  别名）。两者不依赖 glaze；Content-Type 缺失或非 `multipart/form-data` 返回
+  415 `invalid_multipart`，boundary 非法或 body 畸形返回 400 `invalid_multipart`，
+  body 读取错误 400/413（`body_limit`/协议 `message_size` → 413），`UploadFile`
+  找不到文件部分返回 400 `missing_file`。上限沿用 `parse_multipart` 的
+  16 MiB/part、100 parts，超限返回 413 `invalid_multipart`；大文件用
+  `StreamingMultipart` 或低层 helper。
+- `StreamingMultipart` 是拉取式 multipart 提取器（对齐 axum `Multipart`/`Field`）：
+  只校验 Content-Type/boundary，不读 body；handler 按值接收 `MultipartStream`，
+  循环 `co_await stream.next_field()` → `Result<std::optional<MultipartField>>`
+  （`name()`/`filename()`/`content_type()`/`is_file()`；`nullopt` 表示结束）。
+  字段对象提供 `co_await field.chunk()` → `Result<std::optional<std::string>>`
+  （`nullopt` 表示当前 part 结束）、`co_await field.bytes()`（读完当前 part）与
+  `co_await field.text()`（校验 UTF-8，非法返回 `illegal_byte_sequence`）。
+  再次 `next_field()` 自动跳过当前 part 未读完的字节并使旧字段句柄失效（之后
+  `chunk()` 等返回 `invalid_argument`）。格式错误/截断返回 `invalid_argument`，
+  per-part/part 数量/header 上限及 body 读取超限返回 `message_size`（用
+  `body_error_status(ec)` 映射 400/413）。Content-Type 校验失败仍在进入 handler
+  前返回 415/400 `invalid_multipart`。
+- `StreamingMultipart` 默认 `max_part_bytes=0`、`max_parts=0`（不设额外上限，
+  由协议 `max_body_bytes` / `body_limit` 约束）；`StreamingMultipartLimits<
+  MaxPartBytes, MaxParts>` 可显式设置，`0` 关闭对应上限。
+- `UploadFileTo<"field">` 走流式解析，把首个匹配文件 part 直接异步写入
+  `TempFile`（`http/temp_file.h`），不把文件读入内存；匹配文件之后仍会排空并校验
+  剩余 multipart body，畸形尾部或缺失结束 boundary 同样返回 400
+  `invalid_multipart`。`TempFile` 提供
+  `valid()`/`name()`/`filename()`/`content_type()`/`path()`/`size()`、
+  协程 `write(string_view)`、`close()`、`commit(destination)`（关闭并移动到目标；
+  跨文件系统时先复制到目标目录的临时兄弟文件再重命名；成功后析构不再删除；
+  失败/未 commit 时析构自动删除临时文件）。缺失字段返回
+  400 `missing_file`，multipart 错误同 StreamingMultipart，临时文件 I/O 失败
+  返回 500 `temp_file_error`。
 - `Path` / `Query` / `Json` / `Form` 需要 glaze（C++23）。`Path<T>` 的值来自
   路由捕获的原始路径段，不做百分号解码；需要解码时应用自行处理。
   `Path<T>` / `Query<T>` / `Form<T>` 的 `std::optional<U>` 字段可以缺省（缺省为
   `nullopt`，存在但为空串仍视为有值；存在但类型解析失败仍返回 400）。
+- 参数绑定扩展（`params.h`）：重复键绑定序列容器（`std::vector`/`deque`/`list`/
+  `set`/`unordered_set`；缺失时必需容器为空，`std::optional<C>` 为 `nullopt`）；
+  `name[key]=v` 绑定 `std::map`/`std::unordered_map`（Mapped 可为 struct，递归
+  `name[key][field]`）；`name[field]=v` 绑定嵌套反射 struct；`name[0]=v` 索引序列。
+  存在无法解析的值仍返回 400；单个 JSON 数组/对象值（如 `ids=[1,2]`、
+  `user={"name":"a"}`）保持兼容。
+- `TypedMultipart<T>`（glaze 门控）：`multipart/form-data` 版的 `Form<T>`。文本
+  part 按字段名通过 glaze 反射绑定到 `T`（标量、`std::optional`、重复键序列、
+  嵌套 `[field]`/map 规则同参数绑定）；文件 part 按字段名绑定到
+  `UploadedFile` / `std::optional<UploadedFile>` / `UploadedFile` 序列字段
+  （序列缺省为空，optional 缺省为 `nullopt`）。可套
+  `Valid<TypedMultipart<T>>`。缓冲整块 body，限制沿用 `parse_multipart` 的
+  16 MiB/part、100 parts 及协议/路由 body 限制；Content-Type 错 415，格式错误、
+  缺必需字段/文件或字段解析失败 400 `invalid_multipart`，body 超限或超过解析器
+  上限 413 `invalid_multipart`。
+  命名避开已有的 `MultipartForm` 编码器类；大文件用 `UploadFileTo` /
+  `StreamingMultipart`。
 - 校验（`http/validation.h` + `http/validation_rules.h`）：字段用 `glz::schema`
   注解（嵌套 `glaze_json_schema` 或 `glz::json_schema<T>`），`Valid<E>` 调
   `validate<T>()`（glaze 注解 + `Rules<T>`）；无 glaze 可用 `validate_rules<T>()`
@@ -323,9 +378,10 @@ req.set_body_limit(n); req.body_limit();
   `ClientDisconnected`。
 - `middleware::body_limit(n)` 为当前路由安装单请求 body 读取上限（`n=0` 关闭，
   继续使用协议层 `max_body_bytes`）：设置 `Request::set_body_limit(n)`，`Body::read()` /
-  `read_all()` 累计读取超限返回 `message_size`，`Json`/`Form`/`Text`/`Bytes` 统一映射为
-  413；中间件返回时恢复调用前的 limit。它统计的是 handler 实际读到的字节，若
-  `request_decompression` 在 chain 中先替换 body reader，则计入解压后大小。
+  `read_all()` 累计读取超限返回 `message_size`，`Json`/`Form`/`Text`/`Bytes`/
+  `Multipart`/`UploadFile`/`StreamingMultipart`/`UploadFileTo` 统一映射为 413；中间件返回时恢复调用前的 limit。它统计的是
+  handler 实际读到的字节，若 `request_decompression` 在 chain 中先替换 body reader，
+  则计入解压后大小。
 - `middleware::timeout()` 用 `req.cancel_token().child()` 为内层链创建子 token，并设置
   `deadline = min(现有 deadline, now + budget)`；用 `corosio::timeout` 等待并退出挂起链，
   到期以 `RequestTimeout` 取消子 token（transport token 不变），未开始响应写 504、已开始响应
@@ -340,9 +396,22 @@ co_await res.finish("last");
 res.header("x", "y"); res.trailer("grpc-status", "0");
 res.replace_header("etag", "\"v1\"");
 res.status(302).header("location", "/new");
+res.set_cookie(ResponseCookie{.name = "sid", .value = token, .path = "/",
+                              .max_age = std::chrono::hours{24}, .secure = true,
+                              .http_only = true, .same_site = SameSite::Lax});
+res.clear_cookie("sid", "/");
 ```
 
 - 一个响应只能发一次头；`status()` 只接受 100..599；bodyless 仅 HEAD/204/304。
+- `ResponseCookie`（`http/cookie.h`）：`name`/`value`/`path`/`domain`/`max_age`/
+  `expires_unix`/`secure`/`http_only`/`same_site`（`SameSite::Unset/Lax/Strict/None`）/
+  `partitioned`。`format_set_cookie(cookie)` 返回 `optional<string>` 字段值（顺序：
+  Path、Domain、Expires、Max-Age、HttpOnly、Secure、SameSite、Partitioned）；
+  `Response::set_cookie(cookie)` 追加 `Set-Cookie`，非法 name/value/属性返回
+  `invalid_argument` 且不添加头（失败关闭）；`Response::clear_cookie(name, path, domain)`
+  生成空值、`Max-Age=0`、epoch `Expires` 的删除 Cookie。`max_age < 0` 同样立即删除；
+  `max_age > 0` 生成 `Expires=now+max_age` 与 `Max-Age`；`expires_unix` 显式指定
+  `Expires`（Unix 秒）。`Request::cookie(name)` 仍读取请求 Cookie。
 - `send()` 自动补 Date/Server/Content-Type，并剥离 hop-by-hop。
 - trailer 需要流式 framing；HTTP/1.0 不支持时保持 Content-Length 并丢弃。
 - HEAD 用 `send_head_only(content_length)`；普通 `send()` 也会按 HEAD 语义
@@ -750,7 +819,14 @@ server.serve_swagger_ui("/swagger", "/openapi.json");
   `capy::task<HttpError>` / `capy::task<JsonResult<T>>`；Router 自身的
   `get`/`post` 等与 `extract<...>` 都拒绝同步 callable。
 - multipart：
-  - 服务端整块：`parse_multipart(...)` 解析（`multipart.h`）；`MultipartForm` 是内存编码器；
+  - 高层提取器：`extract<Multipart>` → `MultipartData`（`field`/`fields`/`file`/`files`）；
+    `extract<UploadFile<"field">>` → `UploadedFile`（`MultipartPart` 别名）；
+    `extract<StreamingMultipart>` → `MultipartStream`（拉取式 `next_field`，字段上
+    `chunk`/`bytes`/`text`）；`StreamingMultipartLimits<MaxPartBytes, MaxParts>` 可设上限；
+    `extract<UploadFileTo<"field">>` → `TempFile`（流式落临时文件 + `commit()`）；
+    `extract<TypedMultipart<T>>` → 结构体（文本字段 glaze 绑定 + `UploadedFile` 文件字段）；
+  - 服务端整块：`parse_multipart(...)` 解析（`multipart.h`；可选 `std::error_code*`
+    区分 `invalid_argument` 畸形与 `message_size` 超限）；`MultipartForm` 是内存编码器；
   - 服务端增量：`MultipartStreamParser` / `read_multipart_stream`；
   - 客户端流式上传：`client/multipart_stream.h` 的 `MultipartStreamWriter`。
   - 参数拒绝 CR/LF/NUL；拒绝重复的 `Content-Disposition`；`filename` 取 basename。
