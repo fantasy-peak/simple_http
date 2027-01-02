@@ -136,9 +136,9 @@ inline constexpr std::uint32_t h2_default_max_frame_size = 16384;
 // stops reading from growing the queue without bound. The writer's two outbound
 // strings keep at most max_retained_write_buffer of capacity warm between
 // batches; larger buffers are released once drained.
-inline constexpr std::size_t h2_outbound_high_water = 256 * 1024;
-inline constexpr std::size_t h2_outbound_low_water = 64 * 1024;
-inline constexpr std::size_t h2_max_retained_write_buffer = 64 * 1024;
+inline constexpr std::size_t h2_outbound_high_water = 32 * 1024;
+inline constexpr std::size_t h2_outbound_low_water = 8 * 1024;
+inline constexpr std::size_t h2_max_retained_write_buffer = 8 * 1024;
 
 // HTTP/2 connection limits.
 struct H2Limits {
