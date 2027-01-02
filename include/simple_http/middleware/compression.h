@@ -77,7 +77,7 @@ inline Middleware compression(CompressionConfig config = {}, std::function<bool(
                 co_await res.send("not acceptable");
                 co_return;
             }
-            if (has_accept && config.vary) {
+            if (config.vary) {
                 ResponseSink &previous_sink = res.sink();
                 detail::ConditionalVarySink vary_sink{previous_sink, config, true};
                 res.set_sink(vary_sink);

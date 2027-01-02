@@ -392,6 +392,7 @@ class H2ResponseReader {
 
     [[nodiscard]] bool headers_done() const noexcept { return m_headers_done; }
     [[nodiscard]] bool in_header_block() const noexcept { return m_header_partial; }
+    [[nodiscard]] int status() const noexcept { return m_status; }
 
     // 0 = need more, 1 = complete, -1 = error (error()).
     int on_headers(const h2::H2FrameHeader &frame, std::string_view payload) {
@@ -550,6 +551,7 @@ class H2ResponseReader {
             return 0;
         }
         m_response.status = status;
+        m_status = status;
         for (const auto &field : fields) {
             if (!field.name.empty() && field.name.front() == ':') {
                 continue;
@@ -640,6 +642,7 @@ class H2ResponseReader {
     bool m_pending_end_stream{false};
     bool m_response_headers{false};
     bool m_headers_done{false};
+    int m_status{0};
     bool m_complete{false};
     std::size_t m_continuation_frames{0};
     Error m_error{};
@@ -671,13 +674,22 @@ capy::task<Result<H2ReadFrame>> read_h2_frame(Reader &reader, const H2ResponseRe
     if (response.in_header_block() && type != h2::H2FrameType::Continuation) {
         co_return Result<H2ReadFrame>{make_error_code(std::errc::protocol_error), {}};
     }
-    if ((type == h2::H2FrameType::Ping || type == h2::H2FrameType::Settings) && frame.stream_id != 0) {
+    if ((type == h2::H2FrameType::Ping || type == h2::H2FrameType::Settings || type == h2::H2FrameType::Goaway) &&
+        frame.stream_id != 0) {
         co_return Result<H2ReadFrame>{make_error_code(std::errc::protocol_error), {}};
     }
+    // The one-shot exchange owns exactly one client stream (stream 1). Frames
+    // that belong to another client stream target an idle stream and are a
+    // connection error (RFC 9113 §5.1).
     if ((type == h2::H2FrameType::Data || type == h2::H2FrameType::Headers || type == h2::H2FrameType::RstStream ||
-         type == h2::H2FrameType::Priority || type == h2::H2FrameType::PushPromise ||
-         type == h2::H2FrameType::Continuation) &&
-        frame.stream_id == 0) {
+         type == h2::H2FrameType::PushPromise || type == h2::H2FrameType::Continuation) &&
+        frame.stream_id != 1) {
+        co_return Result<H2ReadFrame>{make_error_code(std::errc::protocol_error), {}};
+    }
+    if (type == h2::H2FrameType::Priority && frame.stream_id == 0) {
+        co_return Result<H2ReadFrame>{make_error_code(std::errc::protocol_error), {}};
+    }
+    if (type == h2::H2FrameType::WindowUpdate && frame.stream_id != 0 && frame.stream_id != 1) {
         co_return Result<H2ReadFrame>{make_error_code(std::errc::protocol_error), {}};
     }
     // Fixed-length and ACK-payload checks from RFC 9113 §6.4/§6.5/§6.7/§6.9.
@@ -974,10 +986,11 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
     std::uint32_t peer_max_frame = h2_default_max_frame_payload;
     std::size_t offset = 0;
     bool body_sent = body.empty();
+    bool upload_aborted = false;
     bool head_timer_started = false;
     bool first_frame = true;
     for (;;) {
-        while (!body_sent) {
+        while (!body_sent && !upload_aborted) {
             const auto allowed = std::min({conn_window, stream_window, static_cast<std::int64_t>(peer_max_frame)});
             if (allowed <= 0) {
                 break;
@@ -1105,6 +1118,20 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
         case h2::H2FrameType::Goaway: {
             auto outcome = co_await handle_h2_response_frame(stream, reader, response, f.header, f.payload);
             if (outcome) {
+                // Only a normally completed early response leaves the request
+                // side open for us to reset. Error outcomes (RST_STREAM, GOAWAY,
+                // protocol errors) already closed the stream; sending another
+                // RST_STREAM would violate RFC 9113 §5.1.
+                if (!body_sent && response.complete() && response.status() >= 300) {
+                    // Go stops uploading on an early non-2xx response and
+                    // resets the unread request side with NO_ERROR.
+                    std::string rst;
+                    h2::append_u32(rst, h2::H2_NO_ERROR);
+                    auto [rst_ec, rst_written] = co_await io_with_timeout(
+                        write_frame_result(stream, h2::H2FrameType::RstStream, 0, 1, rst), frame_progress);
+                    (void)rst_ec;
+                    (void)rst_written;
+                }
                 co_return std::move(*outcome);
             }
             break;
@@ -1115,6 +1142,9 @@ capy::task<Result<ClientResponse>> h2_exchange(Stream &stream, Method method, co
             co_return Result<ClientResponse>{make_error_code(std::errc::protocol_error), {}};
         default:
             break;
+        }
+        if (response.headers_done() && response.status() >= 300) {
+            upload_aborted = true;
         }
     }
 }

@@ -226,7 +226,9 @@ inline std::string_view detect_content_type(std::string_view data) noexcept {
 
     // Audio and video.
     if (const auto ct = masked(sv_lit("\xFF\xFF\xFF\xFF\x00\x00\x00\x00\xFF\xFF\xFF\xFF"),
-                               sv_lit("FORM\x00\x00\x00\x00AIFF"), false, "audio/aiff");
+                               sv_lit("FORM\x00\x00\x00\x00"
+                                      "AIFF"),
+                               false, "audio/aiff");
         !ct.empty()) {
         return ct;
     }
@@ -243,7 +245,9 @@ inline std::string_view detect_content_type(std::string_view data) noexcept {
         return ct;
     }
     if (const auto ct = masked(sv_lit("\xFF\xFF\xFF\xFF\x00\x00\x00\x00\xFF\xFF\xFF\xFF"),
-                               sv_lit("RIFF\x00\x00\x00\x00AVI "), false, "video/avi");
+                               sv_lit("RIFF\x00\x00\x00\x00"
+                                      "AVI "),
+                               false, "video/avi");
         !ct.empty()) {
         return ct;
     }

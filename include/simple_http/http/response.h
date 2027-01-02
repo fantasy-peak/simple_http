@@ -168,6 +168,7 @@ class ForwardingSink : public ResponseSink {
         co_return co_await m_inner.finish_body(last, std::move(trailers));
     }
     [[nodiscard]] bool supports_trailers() const noexcept override { return m_inner.supports_trailers(); }
+    [[nodiscard]] bool finish_body_needed() const noexcept override { return m_inner.finish_body_needed(); }
     [[nodiscard]] bool head_request() const noexcept override { return m_inner.head_request(); }
     [[nodiscard]] std::optional<std::size_t> head_representation_body_limit() const noexcept override {
         return m_inner.head_representation_body_limit();

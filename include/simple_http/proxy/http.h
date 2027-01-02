@@ -209,7 +209,7 @@ proxy_open_stream(proxy::ProxyTransport &transport, const std::string &url, cons
         const bool stale = ec == std::errc::connection_reset || ec == std::errc::broken_pipe ||
                            ec == std::errc::connection_aborted || ec == std::errc::not_connected ||
                            ec == capy::cond::eof;
-        if (stale && stale_used < stale_retries) {
+        if (stale && idempotent && stale_used < stale_retries) {
             ++stale_used;
             continue;
         }

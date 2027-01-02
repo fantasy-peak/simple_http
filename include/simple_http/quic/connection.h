@@ -135,7 +135,8 @@ struct QuicPacketSpan {
     bool is_short{false};
 };
 
-inline bool split_quic_packets(span<const std::uint8_t> datagram, std::vector<QuicPacketSpan> &out) noexcept {
+template <class PushPacket>
+inline bool split_quic_packets_impl(span<const std::uint8_t> datagram, PushPacket &&push) noexcept {
     const auto read_varint = [&datagram](std::size_t &pos, std::uint64_t &out_value) noexcept -> bool {
         if (pos >= datagram.size()) {
             return false;
@@ -152,11 +153,15 @@ inline bool split_quic_packets(span<const std::uint8_t> datagram, std::vector<Qu
         return true;
     };
     std::size_t pos = 0;
+    std::size_t count = 0;
     while (pos < datagram.size()) {
         const std::size_t start = pos;
         const std::uint8_t first = datagram[pos];
         if ((first & 0x80U) == 0) {
-            out.push_back(QuicPacketSpan{datagram.subspan(pos), false, true});
+            if (!push(QuicPacketSpan{datagram.subspan(pos), false, true})) {
+                return false;
+            }
+            ++count;
             return true;
         }
         if ((first & 0x40U) == 0 || datagram.size() - pos < 5) {
@@ -202,38 +207,63 @@ inline bool split_quic_packets(span<const std::uint8_t> datagram, std::vector<Qu
             return false;
         }
         const std::size_t packet_len = (pos - start) + static_cast<std::size_t>(length);
-        out.push_back(QuicPacketSpan{datagram.subspan(start, packet_len), type == 1, false});
+        if (!push(QuicPacketSpan{datagram.subspan(start, packet_len), type == 1, false})) {
+            return false;
+        }
+        ++count;
         pos += static_cast<std::size_t>(length);
     }
-    return !out.empty();
+    return count != 0;
+}
+
+inline bool split_quic_packets(span<const std::uint8_t> datagram, std::vector<QuicPacketSpan> &out) noexcept {
+    out.clear();
+    return split_quic_packets_impl(datagram, [&out](QuicPacketSpan packet) noexcept {
+        out.push_back(packet);
+        return true;
+    });
+}
+
+template <std::size_t N>
+inline bool split_quic_packets(span<const std::uint8_t> datagram, std::array<QuicPacketSpan, N> &out,
+                               std::size_t &count) noexcept {
+    count = 0;
+    return split_quic_packets_impl(datagram, [&out, &count](QuicPacketSpan packet) noexcept {
+        if (count >= N) {
+            return false;
+        }
+        out[count++] = packet;
+        return true;
+    });
 }
 
 inline bool datagram_has_0rtt_packet(span<const std::uint8_t> datagram) noexcept {
-    std::vector<QuicPacketSpan> packets;
-    if (split_quic_packets(datagram, packets)) {
-        for (const auto &packet : packets) {
-            if (packet.is_0rtt) {
+    // 1-RTT short headers never carry 0-RTT, and the long-header split uses a
+    // fixed stack buffer so this hot path never allocates.
+    if (datagram.empty() || (datagram[0] & 0x80U) == 0) {
+        return false;
+    }
+    // The common case fits in a small stack buffer; longer coalesced datagrams
+    // are scanned without storing spans so a fixed capacity never hides a
+    // 0-RTT packet later in the datagram.
+    std::array<QuicPacketSpan, 8> packets{};
+    std::size_t count = 0;
+    if (split_quic_packets(datagram, packets, count)) {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (packets[i].is_0rtt) {
                 return true;
             }
         }
         return false;
     }
-    std::size_t pos = 0;
-    while (pos < datagram.size()) {
-        const std::uint8_t first = datagram[pos];
-        if ((first & 0x80U) == 0 || (first & 0x40U) == 0 || datagram.size() - pos < 5) {
-            return false;
+    bool seen_0rtt = false;
+    const bool parsed = split_quic_packets_impl(datagram, [&seen_0rtt](QuicPacketSpan packet) noexcept {
+        if (packet.is_0rtt) {
+            seen_0rtt = true;
         }
-        const std::uint32_t version = (static_cast<std::uint32_t>(datagram[pos + 1]) << 24) |
-                                      (static_cast<std::uint32_t>(datagram[pos + 2]) << 16) |
-                                      (static_cast<std::uint32_t>(datagram[pos + 3]) << 8) |
-                                      static_cast<std::uint32_t>(datagram[pos + 4]);
-        if (version != kQuicVersion1 && version != kQuicVersion2) {
-            return false;
-        }
-        return quic_long_packet_type(version, first) == 1;
-    }
-    return false;
+        return true;
+    });
+    return parsed && seen_0rtt;
 }
 
 // The largest datagram we will produce. QUIC's minimum MTU is 1200; 1500 covers
@@ -935,7 +965,7 @@ inline bool QuicConnection::init() {
         // uses.
         ngtcp2_cid dcid{};
         std::array<std::uint8_t, 16> dcid_bytes{};
-        const std::size_t scid_len = std::min<std::size_t>(m_config.connection_id_length, NGTCP2_MAX_CIDLEN);
+        const std::size_t scid_len = normalize_connection_id_length(m_config.connection_id_length);
         if (RAND_bytes(dcid_bytes.data(), static_cast<int>(dcid_bytes.size())) != 1 ||
             RAND_bytes(m_scid.data, static_cast<int>(scid_len)) != 1) {
             SIMPLE_HTTP_ERROR_LOG("quic: could not generate a client connection id");
@@ -980,7 +1010,7 @@ inline bool QuicConnection::init() {
     // Our Source Connection ID: the name the client will use from now on. It is
     // ours to choose and must not be predictable (RFC 9000 §7.3), so it comes
     // from the CSPRNG rather than a counter.
-    m_scid.datalen = std::min<std::size_t>(m_config.connection_id_length, NGTCP2_MAX_CIDLEN);
+    m_scid.datalen = normalize_connection_id_length(m_config.connection_id_length);
     if (RAND_bytes(m_scid.data, static_cast<int>(m_scid.datalen)) != 1) {
         SIMPLE_HTTP_ERROR_LOG("quic: could not generate a source connection id");
         return false;
@@ -1084,16 +1114,18 @@ inline void QuicConnection::on_datagram(span<const std::uint8_t> datagram, const
     const auto ts = now();
     int rv = 0;
     const bool has_0rtt = datagram_has_0rtt_packet(datagram);
-    std::vector<QuicPacketSpan> packets;
     bool split_0rtt_1rtt = false;
-    if (has_0rtt && split_quic_packets(datagram, packets)) {
+    if (has_0rtt) {
         bool has_short = false;
         bool has_zero_rtt = false;
-        for (const auto &packet : packets) {
+        std::size_t packet_count = 0;
+        (void)split_quic_packets_impl(datagram, [&](QuicPacketSpan packet) noexcept {
             has_short = has_short || packet.is_short;
             has_zero_rtt = has_zero_rtt || packet.is_0rtt;
-        }
-        split_0rtt_1rtt = packets.size() > 1 && has_short && has_zero_rtt;
+            ++packet_count;
+            return true;
+        });
+        split_0rtt_1rtt = packet_count > 1 && has_short && has_zero_rtt;
     }
     if (split_0rtt_1rtt) {
         // A coalesced datagram can carry a 0-RTT packet followed by a 1-RTT
@@ -1101,14 +1133,13 @@ inline void QuicConnection::on_datagram(span<const std::uint8_t> datagram, const
         // stream data from the 1-RTT packet is not misclassified. Always keep
         // multi-packet 0-RTT/handshake datagrams (no short header) on the
         // original single-read path so ngtcp2's protocol error handling is
-        // unchanged.
-        for (const auto &packet : packets) {
+        // unchanged. The callback form handles datagrams with more than the
+        // tiny stack-buffer capacity without allocating.
+        (void)split_quic_packets_impl(datagram, [&](QuicPacketSpan packet) noexcept {
             m_in_0rtt_packet = packet.is_0rtt;
             rv = ngtcp2_conn_read_pkt(m_conn, &ps.path, &pi, packet.bytes.data(), packet.bytes.size(), ts);
-            if (rv != 0 || m_close_deferred) {
-                break;
-            }
-        }
+            return rv == 0 && !m_close_deferred;
+        });
     } else {
         m_in_0rtt_packet = has_0rtt;
         rv = ngtcp2_conn_read_pkt(m_conn, &ps.path, &pi, datagram.data(), datagram.size(), ts);

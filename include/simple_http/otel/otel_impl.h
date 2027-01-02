@@ -445,9 +445,11 @@ struct OtelContextDeleter {
 
 std::shared_ptr<void> make_context_token(Context context) {
     auto box = std::make_unique<OtelContextBox>(OtelContextBox{std::move(context)});
-    std::shared_ptr<void> token(box.get(), OtelContextDeleter{});
-    box.release();
-    return token;
+    // Release before handing ownership to shared_ptr: if control-block
+    // allocation throws, shared_ptr invokes the deleter, and the unique_ptr
+    // must no longer own the same pointer.
+    void *raw = box.release();
+    return std::shared_ptr<void>(raw, OtelContextDeleter{});
 }
 
 OtelContextBox *context_box(const std::shared_ptr<void> &token) noexcept {

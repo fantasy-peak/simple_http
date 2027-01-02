@@ -724,6 +724,8 @@ template <typename T> std::optional<T> parse_scalar(std::string_view value) {
         return std::string{value};
     } else {
 #if SIMPLE_HTTP_HAS_GLAZE
+        static_assert(!simple_http::detail::has_non_owning_view_fields<T>(),
+                      "Header/Cookie<T>: non-owning view fields (string_view/span) would dangle; use std::string");
         constexpr simple_http::detail::StrictJsonOpts strict_json{};
         T out{};
         if (glz::read<strict_json>(out, value)) {

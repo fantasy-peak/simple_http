@@ -144,34 +144,35 @@ inline std::string unix_peer_string(const corosio::local_stream_socket &socket) 
 }
 
 inline capy::task<> dispatch_unix_session(corosio::local_stream_socket peer, Router &router,
-                                          const UnixListenerRuntime &listener, std::string peer_text,
-                                          corosio::io_context &context) {
+                                          const UnixListenerRuntime &listener, ServerRuntime &runtime,
+                                          std::string peer_text, corosio::io_context &context) {
     const auto &config = listener.config;
     if (listener.tls != nullptr) {
-        co_await tls_session(std::move(peer), *listener.tls, router, config, std::move(peer_text), context);
+        co_await tls_session(std::move(peer), *listener.tls, router, config, std::move(peer_text), context,
+                             &runtime.draining);
         co_return;
     }
-    co_await dispatch_plain_session(std::move(peer), router, config, std::move(peer_text), context);
+    co_await dispatch_plain_session(std::move(peer), router, config, std::move(peer_text), context, &runtime.draining);
 }
 
 inline capy::task<> dispatch_unix_local([[maybe_unused]] std::shared_ptr<UnixActiveCounter> active,
                                         corosio::local_stream_socket peer, Router &router,
-                                        const UnixListenerRuntime &listener, std::string peer_text,
-                                        corosio::io_context &context) {
-    co_await dispatch_unix_session(std::move(peer), router, listener, std::move(peer_text), context);
+                                        const UnixListenerRuntime &listener, ServerRuntime &runtime,
+                                        std::string peer_text, corosio::io_context &context) {
+    co_await dispatch_unix_session(std::move(peer), router, listener, runtime, std::move(peer_text), context);
 }
 
 inline capy::task<> dispatch_unix_remote([[maybe_unused]] std::shared_ptr<UnixActiveCounter> active,
                                          std::shared_ptr<UnixPendingHandle> pending, Router &router,
-                                         const UnixListenerRuntime &listener, std::string peer_text,
-                                         corosio::io_context &context) {
+                                         const UnixListenerRuntime &listener, ServerRuntime &runtime,
+                                         std::string peer_text, corosio::io_context &context) {
     corosio::local_stream_socket peer(context);
     const auto handle = pending->take();
     if (auto ec = peer.assign(handle)) {
         pending->restore(handle);
         co_return;
     }
-    co_await dispatch_unix_session(std::move(peer), router, listener, std::move(peer_text), context);
+    co_await dispatch_unix_session(std::move(peer), router, listener, runtime, std::move(peer_text), context);
 }
 
 inline capy::task<> unix_accept_loop(corosio::io_context &context, corosio::local_stream_acceptor &acceptor,
@@ -221,8 +222,8 @@ inline capy::task<> unix_accept_loop(corosio::io_context &context, corosio::loca
             ++next_target;
         }
         if (target == &context) {
-            auto task = dispatch_unix_local(std::move(counter), std::move(peer), router, listener, std::move(peer_text),
-                                            context);
+            auto task = dispatch_unix_local(std::move(counter), std::move(peer), router, listener, runtime,
+                                            std::move(peer_text), context);
             capy::run_async(executor, token)(std::move(task));
         } else {
             auto [release_ec, handle] = peer.release();
@@ -231,7 +232,7 @@ inline capy::task<> unix_accept_loop(corosio::io_context &context, corosio::loca
                 continue;
             }
             auto pending = std::make_shared<UnixPendingHandle>(handle);
-            auto task = dispatch_unix_remote(std::move(counter), std::move(pending), router, listener,
+            auto task = dispatch_unix_remote(std::move(counter), std::move(pending), router, listener, runtime,
                                              std::move(peer_text), *target);
             capy::run_async(target->get_executor(), std::move(target_token))(std::move(task));
         }

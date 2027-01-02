@@ -403,7 +403,7 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
         // octets. The configured length is a public knob; passing an
         // unchecked one to ngtcp2_pkt_decode_version_cid lets vc.dcidlen
         // exceed the fixed ngtcp2_cid buffer used by send_stateless_reset.
-        const std::size_t scid_len = std::min<std::size_t>(m_config.connection.connection_id_length, NGTCP2_MAX_CIDLEN);
+        const std::size_t scid_len = normalize_connection_id_length(m_config.connection.connection_id_length);
         switch (ngtcp2_pkt_decode_version_cid(&vc, data.data(), data.size(), scid_len)) {
         case 0:
             break;
@@ -799,7 +799,7 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
         // The Retry's own Source Connection ID, which the client will echo as
         // its DCID. Validating against it is what binds the token to the Retry.
         ngtcp2_cid retry_scid{};
-        retry_scid.datalen = std::min<std::size_t>(m_config.connection.connection_id_length, NGTCP2_MAX_CIDLEN);
+        retry_scid.datalen = normalize_connection_id_length(m_config.connection.connection_id_length);
         if (RAND_bytes(retry_scid.data, static_cast<int>(retry_scid.datalen)) != 1)
             return;
 

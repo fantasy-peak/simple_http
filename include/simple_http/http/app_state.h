@@ -34,6 +34,12 @@ class AppStateRegistry {
         m_frozen = true;
     }
 
+    // Roll back a failed start whose workers were never published.
+    void unfreeze() noexcept {
+        std::lock_guard<std::mutex> guard{m_mutex};
+        m_frozen = false;
+    }
+
   private:
     mutable std::mutex m_mutex;
     bool m_frozen{false};

@@ -801,7 +801,7 @@ capy::task<Result<std::unique_ptr<SseStream>>>
 sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size_t max_header_bytes = 64 * 1024,
               std::string_view absolute_target = {}, std::string_view proxy_authorization = {},
               std::chrono::milliseconds head_timeout = {}, std::shared_ptr<H1StreamLease> lease = nullptr,
-              std::shared_ptr<ClientObservation> observation = nullptr) {
+              std::shared_ptr<ClientObservation> observation = nullptr, bool head_timeout_is_request_cap = false) {
     std::string host{url.authority};
     if (const auto explicit_host = options.headers.get(field::host); explicit_host.has_value()) {
         if (!valid_request_authority(*explicit_host)) {
@@ -888,7 +888,8 @@ sse_handshake(Stream stream, const ParsedUrl &url, SseOptions options, std::size
                                          .observation = observation};
     if (const auto head_ec = co_await read_h1_response_head(stream, parser, head_options)) {
         // The whole-request budget, not ResponseHeaderTimeout, produced this.
-        if (head_ec == make_client_error(ClientErrc::response_head_timeout) && head_limited_by_request) {
+        if (head_ec == make_client_error(ClientErrc::response_head_timeout) &&
+            (head_limited_by_request || head_timeout_is_request_cap)) {
             co_return Result<std::unique_ptr<SseStream>>{make_error_code(std::errc::timed_out), nullptr};
         }
         co_return Result<std::unique_ptr<SseStream>>{head_ec, nullptr};

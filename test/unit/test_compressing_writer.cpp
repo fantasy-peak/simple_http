@@ -270,3 +270,38 @@ TEST_CASE("compressing_sink: bodyless responses pass straight through", "[compre
     CHECK(inner.sent_bodyless);
     CHECK_FALSE(inner.has_header(field::content_encoding));
 }
+
+TEST_CASE("compressing_sink: HEAD matches GET when compress_streamed is disabled", "[compression][head]") {
+    CompressionConfig config = policy();
+    config.compress_streamed = false;
+    const std::string body = big_text();
+
+    CaptureSink get_inner;
+    CompressingSink get_sink(get_inner, config, "gzip");
+    Error get_ec;
+    auto run_get = [&]() -> Task {
+        if (get_ec = co_await get_sink.send_head(status::ok, text_headers(), body.size(), false, Headers{})) {
+            co_return;
+        }
+        if (get_ec = co_await get_sink.write_body(body)) {
+            co_return;
+        }
+        get_ec = co_await get_sink.finish_body({}, Headers{});
+        co_return;
+    };
+    run_task(run_get());
+    REQUIRE_FALSE(get_ec);
+    REQUIRE(get_inner.header(field::content_encoding) == "gzip");
+
+    CaptureSink head_inner;
+    CompressingSink head_sink(head_inner, config, "gzip");
+    Error head_ec;
+    auto run_head = [&]() -> Task {
+        head_ec = co_await head_sink.send_head(status::ok, text_headers(), body.size(), true, Headers{});
+        co_return;
+    };
+    run_task(run_head());
+    REQUIRE_FALSE(head_ec);
+    CHECK(head_inner.header(field::content_encoding) == get_inner.header(field::content_encoding));
+    CHECK(head_inner.header(field::content_encoding) == "gzip");
+}

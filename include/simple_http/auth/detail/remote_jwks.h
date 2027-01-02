@@ -7,6 +7,7 @@
 
 #if SIMPLE_HTTP_HAS_GLAZE
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,11 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
+
+#include <boost/capy/ex/async_event.hpp>
+#include <boost/capy/ex/run_async.hpp>
+#include <boost/corosio/io_context.hpp>
 
 #include "simple_http/auth/detail/jwks_fetcher.h"
 #include "simple_http/auth/jwks.h"
@@ -39,6 +45,9 @@ class RemoteJwks {
             co_return Result<std::shared_ptr<const Jwks>>{make_error_code(JwtErrc::key_unavailable), nullptr};
         }
         std::shared_ptr<const Jwks> cached;
+        std::uint64_t wait_target = 0;
+        bool start_fetch = false;
+        std::shared_ptr<Waiter> waiter;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             cached = m_jwks;
@@ -48,12 +57,24 @@ class RemoteJwks {
                 co_return Result<std::shared_ptr<const Jwks>>{Error{}, std::move(cached)};
             }
             if (m_active_refreshes > 0) {
-                // A background refresh is already running. Serve cached keys
-                // when available; on a cold start (no cache yet) let this
-                // request fetch concurrently instead of rejecting a valid token
-                // with 401 or blocking the event-loop thread.
                 if (cached) {
-                    co_return Result<std::shared_ptr<const Jwks>>{Error{}, std::move(cached)};
+                    if (!force) {
+                        // A background refresh is already running; stale cached
+                        // keys are good enough for a non-forced lookup.
+                        co_return Result<std::shared_ptr<const Jwks>>{Error{}, std::move(cached)};
+                    }
+                    // An unknown kid forced a refresh while another refresh is
+                    // in flight. Wait for that refresh instead of handing back
+                    // the stale snapshot that is known not to contain the kid.
+                    // The waiter's event is bound to this coroutine's executor;
+                    // Reset posts the wake-up there instead of polling.
+                    waiter = std::make_shared<Waiter>(context.get_executor());
+                    wait_target = m_refresh_completions + 1;
+                    m_waiters.push_back(waiter);
+                } else {
+                    // Cold start (no cache yet): let this request fetch
+                    // concurrently, matching the reentrant-fetch contract.
+                    start_fetch = true;
                 }
             } else {
                 const bool cooling =
@@ -66,15 +87,70 @@ class RemoteJwks {
                     }
                     co_return Result<std::shared_ptr<const Jwks>>{make_error_code(JwtErrc::key_unavailable), nullptr};
                 }
+                start_fetch = true;
             }
-            ++m_active_refreshes;
-            m_last_attempt = now;
+            if (start_fetch) {
+                ++m_active_refreshes;
+                m_last_attempt = now;
+            }
+        }
+        if (waiter) {
+            struct WaiterCleanup {
+                RemoteJwks *self;
+                std::shared_ptr<Waiter> waiter;
+                ~WaiterCleanup() {
+                    {
+                        std::lock_guard<std::mutex> lock(waiter->mutex);
+                        waiter->active = false;
+                    }
+                    std::lock_guard<std::mutex> lock(self->m_mutex);
+                    const auto it = std::find(self->m_waiters.begin(), self->m_waiters.end(), waiter);
+                    if (it != self->m_waiters.end()) {
+                        self->m_waiters.erase(it);
+                    }
+                }
+            } cleanup{this, waiter};
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_refresh_completions >= wait_target || m_active_refreshes == 0) {
+                    if (m_jwks) {
+                        co_return Result<std::shared_ptr<const Jwks>>{Error{}, m_jwks};
+                    }
+                    co_return Result<std::shared_ptr<const Jwks>>{make_error_code(JwtErrc::key_unavailable), nullptr};
+                }
+            }
+            auto [wait_ec] = co_await waiter->ready.wait();
+            if (wait_ec) {
+                co_return Result<std::shared_ptr<const Jwks>>{wait_ec, nullptr};
+            }
+            // The event is only set by Reset after it advanced
+            // m_refresh_completions and the refresh result was published.
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_jwks) {
+                co_return Result<std::shared_ptr<const Jwks>>{Error{}, m_jwks};
+            }
+            co_return Result<std::shared_ptr<const Jwks>>{make_error_code(JwtErrc::key_unavailable), nullptr};
         }
         struct Reset {
             RemoteJwks *self;
             ~Reset() {
-                std::lock_guard<std::mutex> lock(self->m_mutex);
-                --self->m_active_refreshes;
+                std::vector<std::shared_ptr<Waiter>> waiters;
+                {
+                    std::lock_guard<std::mutex> lock(self->m_mutex);
+                    --self->m_active_refreshes;
+                    ++self->m_refresh_completions;
+                    waiters.swap(self->m_waiters);
+                }
+                for (auto &item : waiters) {
+                    if (!item) {
+                        continue;
+                    }
+                    std::lock_guard<std::mutex> lock(item->mutex);
+                    if (!item->active) {
+                        continue;
+                    }
+                    capy::run_async(item->executor)(notify_waiter(item));
+                }
             }
         } reset{this};
 
@@ -95,6 +171,23 @@ class RemoteJwks {
     }
 
   private:
+    // One waiting caller's wake-up event. Events are owner-executor only
+    // (Model A); a cross-thread refresh completion posts the set() to the
+    // waiter's executor via reset.
+    struct Waiter {
+        explicit Waiter(corosio::io_context::executor_type executor_arg) : executor(std::move(executor_arg)) {}
+
+        std::mutex mutex;
+        corosio::io_context::executor_type executor;
+        capy::async_event ready;
+        bool active{true};
+    };
+
+    static capy::task<void> notify_waiter(std::shared_ptr<Waiter> waiter) {
+        waiter->ready.set();
+        co_return;
+    }
+
     std::string m_url;
     std::size_t m_max_bytes{0};
     std::chrono::seconds m_ttl{300};
@@ -105,6 +198,8 @@ class RemoteJwks {
     std::int64_t m_last_success{0};
     std::int64_t m_last_attempt{0};
     std::size_t m_active_refreshes{0};
+    std::uint64_t m_refresh_completions{0};
+    std::vector<std::shared_ptr<Waiter>> m_waiters;
 };
 
 // Ensures the header JSON is escaped as a JSON string in the payload builder.

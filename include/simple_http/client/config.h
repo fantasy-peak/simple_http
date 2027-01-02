@@ -141,9 +141,33 @@ struct ClientConfig {
 
 // Head budget for the streaming entry points (open_stream/open_sse): the same
 // ResponseHeaderTimeout as read_h1_response, never longer than the whole-request
-// timeout. 0 when both are disabled.
+// timeout. 0 when both are disabled. `request_timeout_is_cap` records whether
+// ClientConfig::request_timeout (Go Client.Timeout) supplied the budget, so
+// expiry can be reported as timed_out rather than response_head_timeout on
+// every protocol.
+struct StreamHeadBudget {
+    std::chrono::milliseconds budget{0};
+    bool request_timeout_is_cap{false};
+};
+
+inline StreamHeadBudget stream_head_budget(const ClientConfig &config) noexcept {
+    const auto rht = config.response_header_timeout;
+    const auto req = config.request_timeout;
+    if (rht.count() > 0 && (req.count() <= 0 || rht <= req)) {
+        return StreamHeadBudget{rht, false};
+    }
+    if (req.count() > 0) {
+        return StreamHeadBudget{req, true};
+    }
+    return StreamHeadBudget{std::chrono::milliseconds{0}, false};
+}
+
 inline std::chrono::milliseconds effective_stream_head_timeout(const ClientConfig &config) noexcept {
-    return detail::min_positive(config.response_header_timeout, config.request_timeout);
+    return stream_head_budget(config).budget;
+}
+
+inline bool stream_head_is_request_cap(const ClientConfig &config) noexcept {
+    return stream_head_budget(config).request_timeout_is_cap;
 }
 
 struct ClientResponse {

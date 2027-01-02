@@ -600,9 +600,10 @@ class Client {
                 if (const auto budget_ec = apply_remaining()) {
                     co_return SseResult{budget_ec, nullptr};
                 }
-                auto [ec, stream] = co_await detail::sse_handshake(
-                    std::move(*h2_stream), parsed, std::move(options), m_config.max_header_bytes, {}, {},
-                    effective_stream_head_timeout(m_config), nullptr, observation);
+                auto [ec, stream] = co_await detail::sse_handshake(std::move(*h2_stream), parsed, std::move(options),
+                                                                   m_config.max_header_bytes, {}, {},
+                                                                   effective_stream_head_timeout(m_config), nullptr,
+                                                                   observation, stream_head_is_request_cap(m_config));
                 if (!ec && stream) {
                     stream->hold_resource(std::make_shared<BudgetPermit>(std::move(permit)));
                 }
@@ -868,9 +869,9 @@ class Client {
                     co_return StreamResult{budget_ec, nullptr};
                 }
                 // ALPN chose http/1.1: reuse the connection for the h1 stream.
-                auto [ec, stream] =
-                    co_await detail::stream_handshake(std::move(*h2_stream), parsed, std::move(options), {}, {},
-                                                      effective_stream_head_timeout(m_config), nullptr, observation);
+                auto [ec, stream] = co_await detail::stream_handshake(
+                    std::move(*h2_stream), parsed, std::move(options), {}, {}, effective_stream_head_timeout(m_config),
+                    nullptr, observation, stream_head_is_request_cap(m_config));
                 if (!ec && stream) {
                     stream->hold_resource(std::make_shared<BudgetPermit>(std::move(permit)));
                 }
@@ -1700,7 +1701,8 @@ class Client {
                 }
                 auto [ec, client] =
                     co_await detail::stream_handshake(std::move(raw), parsed, std::move(options), target, authorization,
-                                                      effective_stream_head_timeout(m_config), nullptr, observation);
+                                                      effective_stream_head_timeout(m_config), nullptr, observation,
+                                                      stream_head_is_request_cap(m_config));
                 if (!ec && client) {
                     client->hold_resource(std::make_shared<BudgetPermit>(std::move(permit)));
                 }
@@ -1732,9 +1734,9 @@ class Client {
             if (observation) {
                 observation->note_got_conn(false);
             }
-            auto [ec, client] =
-                co_await detail::stream_handshake(std::move(*tls), parsed, std::move(options), target, authorization,
-                                                  effective_stream_head_timeout(m_config), nullptr, observation);
+            auto [ec, client] = co_await detail::stream_handshake(
+                std::move(*tls), parsed, std::move(options), target, authorization,
+                effective_stream_head_timeout(m_config), nullptr, observation, stream_head_is_request_cap(m_config));
             if (!ec && client) {
                 client->hold_resource(std::make_shared<BudgetPermit>(std::move(permit)));
             }
@@ -1797,7 +1799,7 @@ class Client {
             }
             auto [ec, client] = co_await detail::stream_handshake(
                 std::move(raw), parsed, attempt_options, target, authorization, effective_stream_head_timeout(m_config),
-                std::move(lease), observation);
+                std::move(lease), observation, stream_head_is_request_cap(m_config));
             if (!ec) {
                 co_return StreamResult{Error{}, std::move(client)};
             }
@@ -1860,9 +1862,10 @@ class Client {
                 if (observation) {
                     observation->note_got_conn(false);
                 }
-                auto [ec, stream] = co_await detail::sse_handshake(
-                    std::move(raw), parsed, std::move(options), m_config.max_header_bytes, target, authorization,
-                    effective_stream_head_timeout(m_config), nullptr, observation);
+                auto [ec, stream] = co_await detail::sse_handshake(std::move(raw), parsed, std::move(options),
+                                                                   m_config.max_header_bytes, target, authorization,
+                                                                   effective_stream_head_timeout(m_config), nullptr,
+                                                                   observation, stream_head_is_request_cap(m_config));
                 if (!ec && stream) {
                     stream->hold_resource(std::make_shared<BudgetPermit>(std::move(permit)));
                 }
@@ -1896,7 +1899,7 @@ class Client {
             }
             auto [ec, stream] = co_await detail::sse_handshake(
                 std::move(*tls), parsed, std::move(options), m_config.max_header_bytes, target, authorization,
-                effective_stream_head_timeout(m_config), nullptr, observation);
+                effective_stream_head_timeout(m_config), nullptr, observation, stream_head_is_request_cap(m_config));
             if (!ec && stream) {
                 stream->hold_resource(std::make_shared<BudgetPermit>(std::move(permit)));
             }
@@ -1957,9 +1960,10 @@ class Client {
             if (observation) {
                 observation->set_retry_attempt(attempt);
             }
-            auto [ec, sse] = co_await detail::sse_handshake(
-                std::move(raw), parsed, attempt_options, m_config.max_header_bytes, target, authorization,
-                effective_stream_head_timeout(m_config), std::move(lease), observation);
+            auto [ec, sse] =
+                co_await detail::sse_handshake(std::move(raw), parsed, attempt_options, m_config.max_header_bytes,
+                                               target, authorization, effective_stream_head_timeout(m_config),
+                                               std::move(lease), observation, stream_head_is_request_cap(m_config));
             if (!ec) {
                 co_return SseResult{Error{}, std::move(sse)};
             }

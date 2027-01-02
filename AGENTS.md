@@ -37,13 +37,16 @@
 
 - 异步 API 只有 `capy::task<T>` + `co_await`，没有 completion token 或回调重载；
   不要引入其他 I/O 框架或回调式 API。
+- 禁止用 `delay(1ms)` 等固定短周期轮询等待异步状态或共享状态变化；优先使用异步事件唤醒
+  （如 `capy::async_event`），跨 executor 时按模型 A 用 `capy::run_async` 将唤醒投递到
+  等待者所属 executor。确实无法事件化时才允许有界回退，并注明原因。
 - 失败用 `std::error_code`（`Error` / `Result<T...>`）；库内不以异常做控制流；
   客户端失败不抛异常。
 - 纯头文件（`include/` 下无 `.cpp`），最低 C++23；入口 `#include <simple_http.h>`
   （不需要 glaze 用 `no_glaze.h`；只用单方向用 `server/server.h` / `client/client.h`）。
 - 不在 `core/http_field.h` 之外引入 HTTP 字段名字面量（`python3 test/lint_field_literals.py`）。
 - 头文件包含、分层边界与轻量头约束受 `python3 test/lint_headers.py` 门禁约束。
-- 路由配置在 `Server::start()` 前完成；`start()` 会冻结路由与 `app_state`，之后修改抛异常。
+- 路由配置在 `Server::start()` 前完成；`start()` 会冻结路由与 `app_state`，之后路由修改抛异常，`app_state` 替换被忽略（运行期不抛异常）。
 - 文档门禁：`python3 test/lint_agents_docs.py` 检查 AGENTS.md 长度与文档链接。
   不要把易腐统计数字（测试计数、核对日期）写进文档。
 

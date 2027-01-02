@@ -169,37 +169,16 @@ inline Middleware csrf(CsrfConfig config = {}) {
 
         bool exempt = false;
         if (!safe && !config.exempt_paths.empty()) {
-            // Canonicalize so `..` and encoded segments cannot bypass an exemption.
-            // A path that cannot be normalized (traversal, bad escape) is never
-            // exempt: falling back to the raw path would let `/hook/../admin`
-            // inherit the `/hook/` exemption.
-            const std::string_view raw_path = req.path();
+            // Compare against the wire target decoded exactly once. Router
+            // already normalized req.path(); decoding req.path() again would
+            // unfold a literal "%2e" segment into "." and could exempt a path
+            // the router matched as something else. A path that cannot be
+            // normalized (traversal, bad escape) is never exempt.
+            const std::string_view raw_target = req.target();
+            const std::size_t query_pos = raw_target.find('?');
+            const std::string_view wire_path = raw_target.substr(0, query_pos);
             PathError path_error = PathError::None;
-            auto normalized = decode_and_normalize(raw_path, path_error);
-            if (!normalized.has_value() && path_error == PathError::Malformed && !raw_path.empty() &&
-                raw_path.front() == '/') {
-                // Router has already decoded req.path(); decoded spaces or '%'
-                // make re-decoding Malformed. Accept that canonical shape only
-                // if it carries no dot-segment traversal.
-                bool traversal = false;
-                std::size_t pos = 1;
-                for (;;) {
-                    const std::size_t slash = raw_path.find('/', pos);
-                    const std::string_view segment =
-                        raw_path.substr(pos, slash == std::string_view::npos ? std::string_view::npos : slash - pos);
-                    if (segment == "." || segment == "..") {
-                        traversal = true;
-                        break;
-                    }
-                    if (slash == std::string_view::npos) {
-                        break;
-                    }
-                    pos = slash + 1;
-                }
-                if (!traversal) {
-                    normalized = std::string{raw_path};
-                }
-            }
+            auto normalized = decode_and_normalize(wire_path, path_error);
             if (normalized.has_value()) {
                 for (const auto &prefix : config.exempt_paths) {
                     if (prefix.empty()) {

@@ -132,7 +132,8 @@ inline capy::task<Error> send_open_file(Response &response, corosio::stream_file
     // engine drops the body because the request is HEAD.
     constexpr std::uint64_t kHeadBufferLimit = 1024 * 1024;
     const auto head_body_limit = response.sink().head_representation_body_limit();
-    const bool head_needs_body = head_body_limit.has_value() && remaining <= *head_body_limit;
+    const bool head_needs_body =
+        head_body_limit.has_value() && remaining <= std::min<std::uint64_t>(*head_body_limit, kHeadBufferLimit);
     if (response.sink().head_request() && (remaining <= kHeadBufferLimit || head_needs_body)) {
         std::string body(static_cast<std::size_t>(remaining), '\0');
         std::size_t have = 0;

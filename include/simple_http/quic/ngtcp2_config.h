@@ -23,6 +23,14 @@
 
 namespace simple_http::quic {
 
+// The endpoint routes incoming packets by connection ID (associate_cid drops
+// empty CIDs), so a zero-length ID would create an unroutable connection.
+inline constexpr std::size_t kMinConnectionIdLength = 1;
+
+inline constexpr std::size_t normalize_connection_id_length(std::size_t value) noexcept {
+    return std::clamp<std::size_t>(value, kMinConnectionIdLength, NGTCP2_MAX_CIDLEN);
+}
+
 // Tunables for a connection, all advertised to the peer in transport
 // parameters except the purely local ones.
 //

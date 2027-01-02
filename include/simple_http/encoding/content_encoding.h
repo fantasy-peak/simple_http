@@ -92,7 +92,12 @@ inline std::string_view mime_essence(std::string_view content_type) {
 // stream. One instance encodes exactly one response body.
 class ContentEncoder {
   public:
+    ContentEncoder() = default;
     virtual ~ContentEncoder() = default;
+    ContentEncoder(const ContentEncoder &) = delete;
+    ContentEncoder &operator=(const ContentEncoder &) = delete;
+    ContentEncoder(ContentEncoder &&) = delete;
+    ContentEncoder &operator=(ContentEncoder &&) = delete;
     virtual std::string write(std::string_view data) = 0;
     virtual std::string finish() = 0;
     // Emit bytes buffered by the codec without ending the stream (flush).
@@ -119,7 +124,12 @@ struct BoundedDecodeResult {
 // instance decodes exactly one body.
 class ContentDecoder {
   public:
+    ContentDecoder() = default;
     virtual ~ContentDecoder() = default;
+    ContentDecoder(const ContentDecoder &) = delete;
+    ContentDecoder &operator=(const ContentDecoder &) = delete;
+    ContentDecoder(ContentDecoder &&) = delete;
+    ContentDecoder &operator=(ContentDecoder &&) = delete;
     virtual std::string write(std::string_view data) = 0;
     virtual std::string finish() = 0;
     virtual bool failed() const = 0;

@@ -420,41 +420,15 @@ inline std::optional<std::string> h2_request_authority(const Headers &headers, s
     return std::string{*host};
 }
 
-// Whether `initial` already contains a complete final response head (possibly
-// after skipped 1xx heads). The persistent connection's read loop uses this to
-// answer an early final response while the request body is still being written,
-// without starting the response-header timeout early for an incomplete 1xx head.
-inline bool h1_initial_has_complete_head(std::string_view initial, std::size_t max_header_bytes) {
-    h1::H1ResponseParser parser{true};
-    parser.feed(initial);
-    std::size_t total_header_bytes = 0;
-    for (;;) {
-        const auto state = parser.parse_head();
-        if (state == h1::H1ResponseParser::State::Error) {
-            return true;
-        }
-        if (state == h1::H1ResponseParser::State::NeedMore) {
-            return false;
-        }
-        if (max_header_bytes != 0 &&
-            (total_header_bytes >= max_header_bytes || parser.consumed() > max_header_bytes - total_header_bytes)) {
-            return true;
-        }
-        if (parser.head().status >= 200 || parser.head().status == 101) {
-            return true;
-        }
-        total_header_bytes += parser.consumed();
-        parser.reset_after_head();
-    }
-}
-
 // Reads and parses one HTTP/1.1 response. `initial` carries bytes already read
 // by a persistent connection's idle read loop.
 template <ByteStream Stream>
-capy::task<Result<ClientResponse>> read_h1_response(Stream &stream, Method method, const ClientConfig &config,
-                                                    const RequestOptions &options, std::string initial = {},
-                                                    bool *reusable = nullptr, Deadline absolute_head_deadline = {},
-                                                    std::shared_ptr<detail::ClientObservation> observation = nullptr) {
+capy::task<Result<ClientResponse>>
+read_h1_response(Stream &stream, Method method, const ClientConfig &config, const RequestOptions &options,
+                 std::string initial = {}, bool *reusable = nullptr, Deadline absolute_head_deadline = {},
+                 std::shared_ptr<detail::ClientObservation> observation = nullptr,
+                 const Deadline *dynamic_head_deadline = nullptr, bool defer_head_timeout = false,
+                 capy::async_event *head_done = nullptr) {
     if (reusable != nullptr) {
         *reusable = false;
     }
@@ -469,9 +443,14 @@ capy::task<Result<ClientResponse>> read_h1_response(Stream &stream, Method metho
                                          .head_timeout = effective_head_timeout,
                                          .absolute_deadline = absolute_head_deadline,
                                          .skip_informational = true,
-                                         .observation = observation};
+                                         .observation = observation,
+                                         .dynamic_deadline = dynamic_head_deadline,
+                                         .defer_deadline_until_armed = defer_head_timeout};
     if (const auto head_ec = co_await read_h1_response_head(stream, parser, head_options)) {
         co_return Result<ClientResponse>{head_ec, {}};
+    }
+    if (head_done != nullptr) {
+        head_done->set();
     }
 
     const std::size_t max_body_bytes = effective_max_body_bytes(config, options);
@@ -652,18 +631,14 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
         RequestOptions options;
         std::shared_ptr<detail::ClientObservation> observation;
         capy::async_event done;
-        // Set by the reader as soon as the first response bytes arrive. The
-        // head budget covers only the wait for this event; the body has its own
-        // per-read idle budget.
-        capy::async_event response_started;
-        // Wakes the reader when the writer has finished this job's write
-        // attempt (success or failure) so an early 1xx head does not start the
-        // response-header timeout before the request body is fully written.
-        capy::async_event write_done;
-        bool write_finished = false;
+        // Set by the reader once the response head has been parsed (or by
+        // complete_job on failure). The writer arms the response-header budget
+        // after finishing the request body and waits on this event, so an early
+        // 1xx/final response never stalls behind an unfinished body write.
+        capy::async_event head_done;
         // Absolute ResponseHeaderTimeout for the whole head phase. The writer
-        // arms it while waiting for the first byte; the reader hands it to the
-        // head parser so the budget is not restarted midway.
+        // arms it when the request body write finishes; the reader reads it
+        // dynamically so the budget is neither started early nor restarted.
         Deadline head_deadline;
         ClientResponse response;
         Error error;
@@ -681,7 +656,7 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
         job->error = ec;
         // Wake a writer parked on the head budget even when the connection
         // failed before any response byte arrived.
-        job->response_started.set();
+        job->head_done.set();
         job->done.set();
     }
 
@@ -735,31 +710,16 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
                 job->observation->note_got_first_response_byte();
             }
             std::string initial(buffer.data(), n);
-            if (!job->fully_written && !job->write_finished &&
-                !detail::h1_initial_has_complete_head(initial, m_config.max_header_bytes)) {
-                // The first bytes arrived while the request body was still
-                // being written (typically 103 Early Hints). Wait for the
-                // writer to finish before applying the response-header budget,
-                // matching Go's ResponseHeaderTimeout starting after write.
-                while (!job->write_finished && m_job == job && !m_closed) {
-                    job->write_done.clear();
-                    if (job->write_finished || m_job != job || m_closed) {
-                        break;
-                    }
-                    auto [wait_ec] = co_await job->write_done.wait();
-                    if (wait_ec) {
-                        break;
-                    }
-                }
-                if (m_job != job || m_closed) {
-                    break;
-                }
-            }
-            job->response_started.set();
+            // Never wait for the request body to finish here: a response
+            // (1xx, or an early final status) may arrive while the writer is
+            // still uploading, and stalling the reader can deadlock a peer that
+            // stopped reading the body. The head budget is armed by the writer
+            // after the body write completes (Go's ResponseHeaderTimeout).
             bool reusable = false;
             auto [response_ec, response] =
                 co_await read_h1_response(*m_stream, job->method, m_config, job->options, std::move(initial), &reusable,
-                                          job->head_deadline, job->observation);
+                                          Deadline{}, job->observation, &job->head_deadline,
+                                          /*defer_head_timeout=*/true, &job->head_done);
             job->response = std::move(response);
             m_awaiting_response = false;
             m_last_used = std::chrono::steady_clock::now();
@@ -798,8 +758,6 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
                 if (const auto build_ec = build_h1_request(request, job->method, job->path_query, m_authority,
                                                            job->headers, job->body.size(), true, target,
                                                            m_proxy_authorization, job->options.method_token)) {
-                    job->write_finished = true;
-                    job->write_done.set();
                     if (job->observation) {
                         job->observation->note_wrote_request(build_ec);
                     }
@@ -810,8 +768,6 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
                 // soon as the request hits the wire.
                 m_awaiting_response = true;
                 if (const auto write_ec = co_await write_all_counted(*m_stream, request, job->written)) {
-                    job->write_finished = true;
-                    job->write_done.set();
                     if (job->observation) {
                         job->observation->note_wrote_request(write_ec);
                     }
@@ -823,8 +779,6 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
                 }
                 if (!job->body.empty()) {
                     if (const auto write_ec = co_await write_all_counted(*m_stream, job->body, job->written)) {
-                        job->write_finished = true;
-                        job->write_done.set();
                         if (job->observation) {
                             job->observation->note_wrote_request(write_ec);
                         }
@@ -837,26 +791,22 @@ class H1ClientConnection : public std::enable_shared_from_this<H1ClientConnectio
                 }
             }
             job->fully_written = true;
-            job->write_finished = true;
-            job->write_done.set();
-            // The head budget only covers the wait for the first response
-            // bytes; `read_h1_response` applies it to the rest of the head and
-            // `idle_timeout` to the body. The per-request override falls back
-            // to ResponseHeaderTimeout, exactly like `read_h1_response`.
+            // The head budget starts only after the request body has been
+            // written (Go's ResponseHeaderTimeout), and covers the whole head
+            // phase: the reader re-reads this absolute deadline dynamically and
+            // the writer wakes on head_done or times out here.
             const auto head_budget = (job->options.head_timeout_set || job->options.head_timeout.count() > 0)
                                          ? job->options.head_timeout
                                          : m_config.response_header_timeout;
-            // One absolute deadline for both the first-byte wait here and the
-            // rest of the head parsed by the reader.
             job->head_deadline = detail::deadline_after(head_budget);
             if (head_budget.count() > 0) {
-                auto [ec] = co_await corosio::timeout(job->response_started.wait(), head_budget);
-                if (ec == capy::cond::timeout) {
+                auto [ec] = co_await corosio::timeout(job->head_done.wait(), head_budget);
+                if (ec == capy::cond::timeout && m_job == job) {
                     fail_job(make_client_error(ClientErrc::response_head_timeout));
                     finish_loops();
                     break;
                 }
-                if (ec) {
+                if (ec && m_job == job) {
                     break;
                 }
             }

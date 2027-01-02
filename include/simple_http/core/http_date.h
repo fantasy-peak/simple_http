@@ -26,6 +26,8 @@ namespace detail {
 // invalid HTTP date. Every real server sends this header, so a malformed one
 // stands out more than a missing one.
 inline constexpr std::string_view kDays[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+inline constexpr std::string_view kLongDays[] = {"Sunday",   "Monday", "Tuesday", "Wednesday",
+                                                 "Thursday", "Friday", "Saturday"};
 inline constexpr std::string_view kMonths[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
                                                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
 
@@ -182,71 +184,47 @@ inline std::string_view http_date_now() {
     return cached;
 }
 
-// Parses an IMF-fixdate, returning Unix seconds, or nullopt if it is not one.
-//
-// The two obsolete formats — RFC 850's "Sunday, 06-Nov-94 08:49:37 GMT" and
-// asctime's "Sun Nov  6 08:49:37 1994" — are deliberately refused rather than
-// tolerated. They are the historical vehicle for cache-poisoning and
-// request-smuggling tricks, and no client worth supporting sends them.
-inline std::optional<std::int64_t> parse_http_date(std::string_view s) {
-    // "Sun, 06 Nov 1994 08:49:37 GMT" — exactly 29 bytes, GMT suffix included.
-    // Trailing junk or a different zone would otherwise be accepted as GMT.
-    if (s.size() != 29 || s.compare(26, 3, "GMT") != 0)
+namespace detail {
+
+inline std::optional<int> http_date_digits(std::string_view s, std::size_t pos, std::size_t n) {
+    if (pos > s.size() || n > s.size() - pos)
         return std::nullopt;
-    auto digits = [&](std::size_t pos, std::size_t n) -> std::optional<int> {
-        if (pos + n > s.size())
+    int v = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const char c = s[pos + i];
+        if (c < '0' || c > '9')
             return std::nullopt;
-        int v = 0;
-        for (std::size_t i = 0; i < n; ++i) {
-            const char c = s[pos + i];
-            if (c < '0' || c > '9')
-                return std::nullopt;
-            v = v * 10 + (c - '0');
-        }
-        return v;
-    };
-    if (s[3] != ',' || s[4] != ' ')
-        return std::nullopt;
-    bool valid_day = false;
-    for (const auto day_name : detail::kDays) {
-        if (s.compare(0, 3, day_name) == 0) {
-            valid_day = true;
-            break;
-        }
+        v = v * 10 + (c - '0');
     }
-    if (!valid_day)
-        return std::nullopt;
+    return v;
+}
 
-    auto day = digits(5, 2);
-    auto year = digits(12, 4);
-    auto hour = digits(17, 2);
-    auto minute = digits(20, 2);
-    auto second = digits(23, 2);
-    if (!day || !year || !hour || !minute || !second)
-        return std::nullopt;
-    if (s[7] != ' ' || s[11] != ' ' || s[16] != ' ' || s[19] != ':' || s[22] != ':' || s[25] != ' ') {
-        return std::nullopt;
-    }
-
-    int mon = -1;
+inline int http_date_month_index(std::string_view s, std::size_t pos) {
+    if (pos + 3 > s.size())
+        return -1;
     for (int i = 0; i < 12; ++i) {
-        if (s.compare(8, 3, detail::kMonths[i]) == 0) {
-            mon = i;
-            break;
-        }
+        if (s.compare(pos, 3, kMonths[i]) == 0)
+            return i;
     }
-    if (mon < 0)
-        return std::nullopt;
+    return -1;
+}
 
-    // timegm normalises `tm` in place, so keep the parsed fields: the round-trip
-    // check below must compare against what the request said, not the normalised
-    // struct timegm left behind.
-    const int in_mday = *day;
+inline bool http_date_day_name(std::string_view s) {
+    for (const auto day_name : kDays) {
+        if (s.size() >= 3 && s.compare(0, 3, day_name) == 0)
+            return true;
+    }
+    return false;
+}
+
+// Shared UTC field validation for all three HTTP-date forms.
+inline std::optional<std::int64_t> http_date_seconds(int year, int mon, int mday, int hour, int minute, int second) {
+    const int in_mday = mday;
     const int in_mon = mon;
-    const int in_year = *year;
-    const int in_hour = *hour;
-    const int in_min = *minute;
-    const int in_sec = *second;
+    const int in_year = year;
+    const int in_hour = hour;
+    const int in_min = minute;
+    const int in_sec = second;
 
     std::tm tm{};
     tm.tm_mday = in_mday;
@@ -257,7 +235,7 @@ inline std::optional<std::int64_t> parse_http_date(std::string_view s) {
     tm.tm_sec = in_sec;
     // timegm is not ISO C++ (it is POSIX and glibc); the Windows spelling is
     // _mkgmtime. Both treat the fields as UTC, which is what the "GMT" in an
-    // IMF-fixdate means -- mktime would apply the process timezone and shift
+    // HTTP-date means -- mktime would apply the process timezone and shift
     // every validator by the local offset.
 #if defined(_WIN32)
     const std::time_t t = _mkgmtime(&tm);
@@ -277,6 +255,117 @@ inline std::optional<std::int64_t> parse_http_date(std::string_view s) {
         back.tm_min != in_min || back.tm_sec != in_sec)
         return std::nullopt;
     return static_cast<std::int64_t>(t);
+}
+
+inline std::optional<std::int64_t> parse_imf_fixdate(std::string_view s) {
+    // "Sun, 06 Nov 1994 08:49:37 GMT" — exactly 29 bytes, GMT suffix included.
+    // Trailing junk or a different zone would otherwise be accepted as GMT.
+    if (s.size() != 29 || s.compare(26, 3, "GMT") != 0)
+        return std::nullopt;
+    if (s[3] != ',' || s[4] != ' ' || !http_date_day_name(s))
+        return std::nullopt;
+    auto day = http_date_digits(s, 5, 2);
+    auto year = http_date_digits(s, 12, 4);
+    auto hour = http_date_digits(s, 17, 2);
+    auto minute = http_date_digits(s, 20, 2);
+    auto second = http_date_digits(s, 23, 2);
+    if (!day || !year || !hour || !minute || !second)
+        return std::nullopt;
+    if (s[7] != ' ' || s[11] != ' ' || s[16] != ' ' || s[19] != ':' || s[22] != ':' || s[25] != ' ')
+        return std::nullopt;
+    const int mon = http_date_month_index(s, 8);
+    if (mon < 0)
+        return std::nullopt;
+    return http_date_seconds(*year, mon, *day, *hour, *minute, *second);
+}
+
+// RFC 850: "Sunday, 06-Nov-94 08:49:37 GMT".
+inline std::optional<std::int64_t> parse_rfc850_date(std::string_view s) {
+    std::size_t name_len = 0;
+    for (const auto name : kLongDays) {
+        if (s.starts_with(name)) {
+            name_len = name.size();
+            break;
+        }
+    }
+    if (name_len == 0 || s.size() != name_len + 24)
+        return std::nullopt;
+    const std::size_t date = name_len + 2;
+    if (s[name_len] != ',' || s[name_len + 1] != ' ')
+        return std::nullopt;
+    auto day = http_date_digits(s, date, 2);
+    auto yy = http_date_digits(s, date + 7, 2);
+    auto hour = http_date_digits(s, date + 10, 2);
+    auto minute = http_date_digits(s, date + 13, 2);
+    auto second = http_date_digits(s, date + 16, 2);
+    if (!day || !yy || !hour || !minute || !second)
+        return std::nullopt;
+    if (s[date + 2] != '-' || s[date + 6] != '-' || s[date + 9] != ' ' || s[date + 12] != ':' || s[date + 15] != ':' ||
+        s[date + 18] != ' ' || s.compare(date + 19, 3, "GMT") != 0)
+        return std::nullopt;
+    const int mon = http_date_month_index(s, date + 3);
+    if (mon < 0)
+        return std::nullopt;
+
+    // RFC 9110 §5.6.7: a two-digit year more than 50 years in the future means
+    // the most recent past year with the same last two digits.
+    const std::time_t tnow = static_cast<std::time_t>(now_unix());
+    std::tm tm_now{};
+#if defined(_WIN32)
+    if (gmtime_s(&tm_now, &tnow) != 0)
+        return std::nullopt;
+#else
+    if (gmtime_r(&tnow, &tm_now) == nullptr)
+        return std::nullopt;
+#endif
+    const int current_year = tm_now.tm_year + 1900;
+    int year = (current_year / 100) * 100 + *yy;
+    if (year > current_year + 50)
+        year -= 100;
+    return http_date_seconds(year, mon, *day, *hour, *minute, *second);
+}
+
+// asctime: "Sun Nov  6 08:49:37 1994".
+inline std::optional<std::int64_t> parse_asctime_date(std::string_view s) {
+    if (s.size() != 24 || !http_date_day_name(s))
+        return std::nullopt;
+    if (s[3] != ' ' || s[7] != ' ' || s[10] != ' ' || s[19] != ' ')
+        return std::nullopt;
+    const int mon = http_date_month_index(s, 4);
+    if (mon < 0)
+        return std::nullopt;
+    int day = 0;
+    if (s[8] == ' ') {
+        if (s[9] < '0' || s[9] > '9')
+            return std::nullopt;
+        day = s[9] - '0';
+    } else {
+        const auto parsed_day = http_date_digits(s, 8, 2);
+        if (!parsed_day)
+            return std::nullopt;
+        day = *parsed_day;
+    }
+    auto hour = http_date_digits(s, 11, 2);
+    auto minute = http_date_digits(s, 14, 2);
+    auto second = http_date_digits(s, 17, 2);
+    auto year = http_date_digits(s, 20, 4);
+    if (!hour || !minute || !second || !year)
+        return std::nullopt;
+    if (s[13] != ':' || s[16] != ':')
+        return std::nullopt;
+    return http_date_seconds(*year, mon, day, *hour, *minute, *second);
+}
+
+} // namespace detail
+
+// Parses any RFC 9110 §5.6.7 HTTP-date (IMF-fixdate, RFC 850, asctime),
+// returning Unix seconds, or nullopt when none of the strict forms match.
+inline std::optional<std::int64_t> parse_http_date(std::string_view s) {
+    if (auto v = detail::parse_imf_fixdate(s))
+        return v;
+    if (auto v = detail::parse_rfc850_date(s))
+        return v;
+    return detail::parse_asctime_date(s);
 }
 
 } // namespace simple_http

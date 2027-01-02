@@ -96,8 +96,9 @@ inline Middleware request_decompression(RequestDecompressionConfig config = {},
                 fail_body =
                     read_ec == std::errc::message_size ? "request body too large" : "could not read request body";
             } else if ((decoder = make_decoder(coding == ContentCoding::Gzip ? kEncodingGzip : kEncodingBrotli))) {
-                const std::size_t cap =
+                const std::size_t configured_cap =
                     config.max_decoded_bytes == 0 ? std::numeric_limits<std::size_t>::max() : config.max_decoded_bytes;
+                const std::size_t cap = route_limit ? std::min(configured_cap, *route_limit) : configured_cap;
                 auto bounded = decoder->write_bounded(wire, cap);
                 std::string decoded = std::move(bounded.data);
                 if (!bounded.limit_exceeded) {
@@ -113,10 +114,13 @@ inline Middleware request_decompression(RequestDecompressionConfig config = {},
                     fail_body = "malformed content-encoding";
                 } else {
                     // Replace the body with the decoded bytes. Trailers decoded
-                    // while the wire body was consumed are carried over.
+                    // while the wire body was consumed are carried over. The
+                    // wire bytes were already reported by the Body read
+                    // callback; the replay must not report them a second time.
                     auto payload = std::make_shared<std::string>(std::move(decoded));
                     auto consumed = std::make_shared<bool>(false);
                     auto trailers = std::make_shared<Headers>(req.body().trailers());
+                    req.body().set_read_callback({});
                     req.body().replace_reader(
                         [payload, consumed]() -> capy::task<Result<ReadResult>> {
                             if (*consumed) {

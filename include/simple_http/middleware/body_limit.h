@@ -23,10 +23,15 @@ namespace simple_http::middleware {
 inline Middleware body_limit(std::size_t max_bytes) {
     const std::optional<std::size_t> limit = max_bytes == 0 ? std::nullopt : std::optional<std::size_t>{max_bytes};
     return [limit](Request &req, Response &, Next next) -> capy::task<void> {
+        struct RestoreBodyLimit {
+            Request &req;
+            std::optional<std::size_t> previous;
+            ~RestoreBodyLimit() { req.set_body_limit(previous); }
+        };
         const auto previous = req.body_limit();
+        RestoreBodyLimit restore{req, previous};
         req.set_body_limit(limit);
         co_await next();
-        req.set_body_limit(previous);
     };
 }
 

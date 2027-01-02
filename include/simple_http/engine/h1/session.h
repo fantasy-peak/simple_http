@@ -2190,6 +2190,27 @@ session(Stream stream_arg, Router &router, H1Limits limits, std::string peer, st
             break;
         }
 
+        // Go net/http parity: a non-empty Expect that does not include
+        // 100-continue is answered with 417 before the handler runs.
+        if (version == Version::Http11 || version == Version::Http1) {
+            bool has_expect = false;
+            bool expects_continue = false;
+            head.headers.for_each(field::expect, [&](std::string_view value) {
+                if (!value.empty()) {
+                    has_expect = true;
+                }
+                expects_continue = expects_continue || value_has_token(value, "100-continue");
+            });
+            if (has_expect && !expects_continue) {
+                co_await detail::send_plain(stream, status::expectation_failed, "expectation failed\n",
+                                            detail::deadline_after(limits.effective_write_timeout()),
+                                            std::chrono::milliseconds{0}, head_request, version);
+                lingering_close =
+                    head.headers.contains(field::content_length) || head.headers.contains(field::transfer_encoding);
+                break;
+            }
+        }
+
         // A `Content-Length: 0` request has no body to replay; treat it like
         // bodyless for upgrade purposes.
         const bool no_request_body = mode == BodyMode::none || (mode == BodyMode::fixed && body_length == 0);

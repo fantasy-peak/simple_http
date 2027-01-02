@@ -34,12 +34,30 @@ struct H1HeadReadOptions {
     bool reset_on_read_error{false};
     // Optional observation state for the first-response-byte trace phase.
     std::shared_ptr<ClientObservation> observation;
+    // When set, re-read every loop iteration so a deadline armed after the
+    // request body finished writing can bound the remaining head.
+    const Deadline *dynamic_deadline = nullptr;
+    // With dynamic_deadline, an unset deadline means "not armed yet": wait
+    // without a head timeout instead of starting one from head_timeout.
+    bool defer_deadline_until_armed = false;
 };
 
 template <ByteStream Stream>
 capy::task<Error> read_h1_response_head(Stream &stream, h1::H1ResponseParser &parser, H1HeadReadOptions options) {
-    const Deadline deadline =
-        options.absolute_deadline.has_value() ? options.absolute_deadline : deadline_after(options.head_timeout);
+    const auto current_deadline = [&]() -> Deadline {
+        if (options.absolute_deadline.has_value()) {
+            return options.absolute_deadline;
+        }
+        if (options.dynamic_deadline != nullptr) {
+            if (options.dynamic_deadline->has_value()) {
+                return *options.dynamic_deadline;
+            }
+            if (options.defer_deadline_until_armed) {
+                return std::nullopt;
+            }
+        }
+        return deadline_after(options.head_timeout);
+    };
     std::size_t total_header_bytes = 0;
     const auto head_exceeds = [&](std::size_t extra) {
         if (options.max_header_bytes == 0) {
@@ -56,6 +74,7 @@ capy::task<Error> read_h1_response_head(Stream &stream, h1::H1ResponseParser &pa
             }
             std::array<char, 8192> buffer{};
             std::size_t n = 0;
+            const Deadline deadline = current_deadline();
             if (deadline.has_value()) {
                 auto [ec, got] = co_await corosio::timeout(
                     stream.read_some(capy::mutable_buffer(buffer.data(), buffer.size())), *deadline);

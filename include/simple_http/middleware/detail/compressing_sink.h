@@ -11,6 +11,7 @@
 //   * an unknown-length response (begin/write/finish) is compressed as it
 //     streams, because its length is only known at the end.
 
+#include <algorithm>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -93,6 +94,25 @@ class CompressingSink final : public ResponseSink {
                         (m_config.max_buffer_bytes != 0 && *content_length > m_config.max_buffer_bytes) &&
                         (*content_length >= m_config.min_bytes || m_require_encoding) &&
                         (m_config.compress_streamed || m_require_encoding);
+                    if (!streamed_compress && *content_length > 0) {
+                        // GET's buffered path would compress this body; without
+                        // the body we cannot know the packed length, so advertise
+                        // the coding and drop the misleading identity length.
+                        // compress_streamed only gates streaming; GET's buffered
+                        // send() path compresses regardless, so HEAD must too.
+                        const bool buffered_compress =
+                            (*content_length >= m_config.min_bytes || m_require_encoding) &&
+                            (m_config.max_buffer_bytes == 0 || *content_length <= m_config.max_buffer_bytes);
+                        if (buffered_compress) {
+                            if (auto encoder = make_encoder(m_encoding, m_config)) {
+                                m_mode = Mode::Passthrough;
+                                decorate(headers);
+                                headers.erase(field::content_length);
+                                co_return co_await m_inner.send_head(status, std::move(headers), std::nullopt, bodyless,
+                                                                     trailers);
+                            }
+                        }
+                    }
                 }
             }
             m_mode = Mode::Passthrough;
@@ -346,8 +366,10 @@ class CompressingSink final : public ResponseSink {
     [[nodiscard]] bool head_request() const noexcept override { return m_inner.head_request(); }
     [[nodiscard]] std::optional<std::size_t> head_representation_body_limit() const noexcept override {
         auto inner = m_inner.head_representation_body_limit();
-        const std::size_t own =
-            m_config.max_buffer_bytes == 0 ? std::numeric_limits<std::size_t>::max() : m_config.max_buffer_bytes;
+        constexpr std::size_t kMaxHeadRepresentationBytes = 1024 * 1024;
+        const std::size_t configured =
+            m_config.max_buffer_bytes == 0 ? kMaxHeadRepresentationBytes : m_config.max_buffer_bytes;
+        const std::size_t own = std::min(configured, kMaxHeadRepresentationBytes);
         if (!inner.has_value() || *inner < own) {
             return own;
         }

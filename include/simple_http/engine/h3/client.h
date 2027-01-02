@@ -370,10 +370,11 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
 
     capy::task<capy::results<>> wait_stopped() {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{100};
-        const auto parent_stop = co_await capy::this_coro::stop_token;
-        while (!parent_stop.stop_requested() && (m_loops_running != 0 || (m_conn && !m_conn->run_loop_stopped())) &&
-               std::chrono::steady_clock::now() < deadline) {
-            (void)co_await corosio::delay(std::chrono::milliseconds{1});
+        if (m_loops_running != 0) {
+            (void)co_await corosio::timeout(m_loops_stopped.wait(), deadline);
+        }
+        if (m_conn && !m_conn->run_loop_stopped()) {
+            (void)co_await corosio::timeout(wait_connection_stopped(m_conn), deadline);
         }
         co_return capy::results<>{};
     }
@@ -549,8 +550,17 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     // The early write keys are installed. If this request opted into 0-RTT and
     // the cached transport parameters let us open the control/QPACK streams,
     // create nghttp3 and submit now; the handshake is still in progress.
+    [[nodiscard]] bool zero_rtt_safe_request() const noexcept {
+        if (!m_request.method_token.empty()) {
+            return m_request.method_token == "GET" || m_request.method_token == "HEAD";
+        }
+        return m_request.method == Method::Get || m_request.method == Method::Head ||
+               m_request.method == Method::Get0RTT || m_request.method == Method::Head0RTT;
+    }
+
     void on_zero_rtt_keys_ready() noexcept override {
-        if (m_submitted || m_completed || !m_config.allow_zero_rtt || !m_conn->can_send_zero_rtt()) {
+        if (m_submitted || m_completed || !m_config.allow_zero_rtt || !m_conn->can_send_zero_rtt() ||
+            !zero_rtt_safe_request()) {
             return;
         }
         if (!ensure_h3(/*early=*/true)) {
@@ -849,6 +859,11 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
     }
 
   private:
+    static capy::task<capy::results<>> wait_connection_stopped(std::shared_ptr<quic::QuicConnection> conn) {
+        (void)co_await conn->await_stopped();
+        co_return capy::results<>{};
+    }
+
     void loop_exited() noexcept {
         if (m_loops_running > 0 && --m_loops_running == 0) {
             m_loops_stopped.set();
@@ -1100,6 +1115,9 @@ class Exchange final : public quic::Protocol, public H3CallbackSink, public std:
         if (!is_http_token(method)) {
             return make_error_code(std::errc::protocol_error);
         }
+        if (m_request.method == Method::Connect || method == "CONNECT") {
+            return make_error_code(std::errc::operation_not_supported);
+        }
         if (!valid_pseudo_path(m_request.path_query)) {
             return make_error_code(std::errc::protocol_error);
         }
@@ -1318,6 +1336,9 @@ inline quic::QuicConnectionConfig make_h3_client_quic_config(const H3ClientConfi
 // One buffered HTTP/3 exchange to `host:port`.
 inline capy::task<Result<H3Response>> exchange(corosio::io_context &context, std::string host, std::uint16_t port,
                                                H3Request request, H3ClientConfig config) {
+    if (request.method == Method::Connect || request.method_token == "CONNECT") {
+        co_return Result<H3Response>{make_error_code(std::errc::operation_not_supported), H3Response{}};
+    }
     simple_http::detail::ensure_openssl_initialized();
     const simple_http::detail::Deadline total_deadline = config.timeout.count() > 0
                                                              ? simple_http::detail::deadline_after(config.timeout)

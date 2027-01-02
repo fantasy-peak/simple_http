@@ -192,11 +192,13 @@ class ClientStream {
                  std::chrono::milliseconds request_timeout = {}, std::shared_ptr<detail::H1StreamLease> lease = nullptr,
                  std::shared_ptr<detail::ClientObservation> observation = nullptr, bool request_has_body = true,
                  std::optional<std::size_t> request_content_length = std::nullopt,
-                 std::chrono::milliseconds body_idle_timeout = {}, Deadline request_deadline = {})
+                 std::chrono::milliseconds body_idle_timeout = {}, Deadline request_deadline = {},
+                 bool head_timeout_is_request_cap = false)
         : m_stream(std::move(stream)), m_lease(std::move(lease)), m_observation(std::move(observation)),
           m_method(method), m_request_chunked(request_chunked), m_request_has_body(request_has_body),
           m_request_length(request_content_length), m_expect(expect_continue), m_auto_decompress(auto_decompress),
           m_max_body_bytes(max_body_bytes), m_max_header_bytes(max_header_bytes), m_head_timeout(head_timeout),
+          m_head_timeout_is_request_cap(head_timeout_is_request_cap),
           m_expect_continue_timeout(expect_continue_timeout),
           m_request_deadline(request_deadline.has_value() ? request_deadline : detail::deadline_after(request_timeout)),
           m_body_idle_timeout(body_idle_timeout) {
@@ -525,10 +527,11 @@ class ClientStream {
                                                      .reset_on_read_error = policy == ReadErrorPolicy::reset,
                                                      .observation = m_observation};
         if (const auto head_ec = co_await detail::read_h1_response_head(*m_stream, parser, head_options)) {
-            // A head timeout caused by the whole-stream budget is a request
+            // A head timeout caused by the whole-request budget is a request
             // deadline, not the narrower ResponseHeaderTimeout.
-            if (head_ec == make_client_error(ClientErrc::response_head_timeout) && m_request_deadline.has_value() &&
-                (request_limited || request_expired())) {
+            if (head_ec == make_client_error(ClientErrc::response_head_timeout) &&
+                (m_head_timeout_is_request_cap ||
+                 (m_request_deadline.has_value() && (request_limited || request_expired())))) {
                 co_return Result<h1::ParsedResponseHead>{make_error_code(std::errc::timed_out), {}};
             }
             co_return Result<h1::ParsedResponseHead>{head_ec, {}};
@@ -1034,6 +1037,7 @@ class ClientStream {
     std::size_t m_max_body_bytes = 0;
     std::size_t m_max_header_bytes = 64 * 1024;
     std::chrono::milliseconds m_head_timeout{0};
+    bool m_head_timeout_is_request_cap{false};
     std::chrono::milliseconds m_expect_continue_timeout{1000};
     detail::Deadline m_request_deadline;
     std::chrono::milliseconds m_body_idle_timeout{0};
@@ -1058,7 +1062,7 @@ capy::task<Result<std::unique_ptr<ClientStream>>>
 stream_handshake(Stream stream, const ParsedUrl &url, StreamOptions options, std::string_view absolute_target = {},
                  std::string_view proxy_authorization = {}, std::chrono::milliseconds head_timeout = {},
                  std::shared_ptr<H1StreamLease> lease = nullptr,
-                 std::shared_ptr<ClientObservation> observation = nullptr) {
+                 std::shared_ptr<ClientObservation> observation = nullptr, bool head_timeout_is_request_cap = false) {
     std::string request;
     request.reserve(256);
     const std::string method_text =
@@ -1141,11 +1145,12 @@ stream_handshake(Stream stream, const ParsedUrl &url, StreamOptions options, std
     auto owned = ClientByteStream(std::move(stream));
     const bool chunked = options.request_has_body && !options.request_content_length.has_value();
     co_return Result<std::unique_ptr<ClientStream>>{
-        Error{}, std::make_unique<ClientStream>(
-                     std::move(owned), options.method, chunked, options.auto_expect_continue, options.auto_decompress,
-                     options.max_body_bytes, options.max_header_bytes, head_timeout, options.expect_continue_timeout,
-                     body_request_timeout, std::move(lease), std::move(observation), options.request_has_body,
-                     options.request_content_length, options.body_idle_timeout, request_deadline)};
+        Error{},
+        std::make_unique<ClientStream>(
+            std::move(owned), options.method, chunked, options.auto_expect_continue, options.auto_decompress,
+            options.max_body_bytes, options.max_header_bytes, head_timeout, options.expect_continue_timeout,
+            body_request_timeout, std::move(lease), std::move(observation), options.request_has_body,
+            options.request_content_length, options.body_idle_timeout, request_deadline, head_timeout_is_request_cap)};
 }
 
 } // namespace detail

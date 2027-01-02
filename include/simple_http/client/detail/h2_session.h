@@ -395,6 +395,7 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         bool extended_connect = false;
         bool finished = false;
         bool headers_done = false;
+        bool error_before_headers = false;
         bool headers_sent = false;
         bool reset_after_finish = false;
         bool request_ended = false;
@@ -1290,6 +1291,9 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
             // write error). Record it so the transport can release the stream.
             if (ec && !state.error) {
                 state.error = ec;
+                if (!state.headers_done) {
+                    state.error_before_headers = true;
+                }
                 state.body_queue.clear();
                 state.done.set();
                 state.window.set();
@@ -1302,6 +1306,9 @@ class H2ClientSession : public std::enable_shared_from_this<H2ClientSession> {
         state.finished = true;
         state.error = ec;
         if (ec) {
+            if (!state.headers_done) {
+                state.error_before_headers = true;
+            }
             // Deadline/reset errors take precedence over buffered stream data.
             state.body_queue.clear();
         }
@@ -2250,8 +2257,17 @@ class H2SessionStreamTransport final : public StreamingTransport,
             co_return make_error_code(std::errc::operation_not_permitted);
         }
         for (;;) {
-            // A deadline/reset error wins even if headers or body data were
-            // already buffered; only a clean finish drains the EOF path.
+            // A response head already parsed is delivered even if the body
+            // framing fails before the caller reaches read_head(); Go and H1
+            // streaming keep the head and report the body error on read.
+            if (m_state->headers_done && !m_state->error_before_headers) {
+                m_head.status = m_state->response.status;
+                m_head.version = Version::Http2;
+                m_head.headers = m_state->response.headers;
+                co_return Error{};
+            }
+            // A deadline/reset error wins even if body data were buffered;
+            // only a clean finish drains the EOF path.
             if (m_error) {
                 maybe_release();
                 co_return m_error;
@@ -2259,12 +2275,6 @@ class H2SessionStreamTransport final : public StreamingTransport,
             if (m_state->finished && m_state->error) {
                 maybe_release();
                 co_return m_state->error;
-            }
-            if (m_state->headers_done) {
-                m_head.status = m_state->response.status;
-                m_head.version = Version::Http2;
-                m_head.headers = m_state->response.headers;
-                co_return Error{};
             }
             if (m_state->finished) {
                 maybe_release();
@@ -2421,12 +2431,9 @@ class H2SessionStreamTransport final : public StreamingTransport,
         if (!m_state) {
             return;
         }
-        const auto budget = effective_stream_head_timeout(m_config);
-        m_head_deadline = budget.count() > 0 ? deadline_after(budget) : Deadline{};
-        const bool rht_enabled = m_config.response_header_timeout.count() > 0;
-        const bool rht_is_cap =
-            m_config.request_timeout.count() <= 0 || m_config.response_header_timeout <= m_config.request_timeout;
-        m_head_deadline_is_response_header_timeout = rht_enabled && rht_is_cap;
+        const auto budget = stream_head_budget(m_config);
+        m_head_deadline = budget.budget.count() > 0 ? deadline_after(budget.budget) : Deadline{};
+        m_head_deadline_is_response_header_timeout = budget.budget.count() > 0 && !budget.request_timeout_is_cap;
         m_state->head_ready.set();
     }
 

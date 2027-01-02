@@ -197,6 +197,7 @@ inline bool h2_valid_host_value(std::string_view value) {
         case '$':
         case '%':
         case '&':
+        case '\'':
         case '(':
         case ')':
         case '*':
@@ -2074,6 +2075,15 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             threw = true;
         }
         active_request_guard.clear();
+        // Go parity: handler return closes the request body. If the handler
+        // moved the Body out, its queued bytes must not stay readable: they are
+        // discarded here and the connection window is restored exactly once by
+        // the branches below (a later pop would otherwise credit them again).
+        if (!stream->websocket && stream->body && (request.body().moved_out() || !request.body().valid())) {
+            stream->body->fail(make_error_code(std::errc::operation_canceled));
+            stream->body->clear();
+            stream->pending.clear();
+        }
         // Apply a cancel whose transport action is still queued, so the stream
         // is reset even when the request body had already ended.
         if (request.transport_cancelled() && !stream->reset) {

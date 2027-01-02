@@ -320,7 +320,7 @@ inline bool valid_datetime(std::string_view text) {
         return false;
     }
     const char sep = text[10];
-    if (sep != 'T' && sep != 't' && sep != ' ') {
+    if (sep != 'T' && sep != 't') {
         return false;
     }
     return valid_time(text.substr(11), true);
@@ -337,7 +337,7 @@ inline bool valid_duration(std::string_view text) {
     int last_time_order = -1; // H=0, M=1, S=2
     while (pos < text.size()) {
         if (text[pos] == 'T') {
-            if (in_time) {
+            if (in_time || last_date_order == 3) {
                 return false;
             }
             in_time = true;
@@ -369,6 +369,16 @@ inline bool valid_duration(std::string_view text) {
         }
         const char unit = text[pos++];
         if (!in_time) {
+            if (unit == 'W') {
+                // dur-week is a standalone branch: it cannot be combined with
+                // any date component, a time part, or trailing input.
+                if (last_date_order != -1 || pos != text.size()) {
+                    return false;
+                }
+                any = true;
+                last_date_order = 3;
+                continue;
+            }
             int order = -1;
             if (unit == 'Y') {
                 order = 0;
@@ -376,8 +386,6 @@ inline bool valid_duration(std::string_view text) {
                 order = 1;
             } else if (unit == 'D') {
                 order = 2;
-            } else if (unit == 'W') {
-                order = 3;
             } else {
                 return false;
             }
@@ -439,7 +447,8 @@ inline bool valid_relative_json_pointer(std::string_view text) {
 inline bool valid_uri_template(std::string_view text) {
     bool in_expression = false;
     bool expression_has_content = false;
-    for (const char c : text) {
+    for (const unsigned char uc : text) {
+        const char c = static_cast<char>(uc);
         if (c == '{') {
             if (in_expression) {
                 return false;
@@ -452,11 +461,11 @@ inline bool valid_uri_template(std::string_view text) {
             }
             in_expression = false;
         } else if (in_expression) {
-            if (c == ' ' || c <= 0x1F || c == 0x7F) {
+            if (uc <= 0x20 || uc == 0x7F || uc >= 0x80) {
                 return false;
             }
             expression_has_content = true;
-        } else if (c == ' ' || c <= 0x1F || c == 0x7F) {
+        } else if (uc <= 0x20 || uc == 0x7F) {
             return false;
         }
     }

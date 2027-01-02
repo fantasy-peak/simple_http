@@ -10,6 +10,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
+#include <ctime>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -46,12 +47,39 @@ TEST_CASE("http_date: parsing round-trips, across the awkward values", "[http_da
     }
 }
 
-TEST_CASE("http_date: parsing rejects what it should not accept", "[http_date]") {
-    // The two obsolete formats. They are the historical vehicle for cache
-    // poisoning and request smuggling, and no client worth supporting sends them.
-    CHECK_FALSE(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT").has_value()); // RFC 850
-    CHECK_FALSE(parse_http_date("Sun Nov  6 08:49:37 1994").has_value());       // asctime
+TEST_CASE("http_date: parsing accepts RFC 850 and asctime obs-dates", "[http_date]") {
+    // RFC 9110 §5.6.7: a recipient MUST accept all three HTTP-date formats.
+    const auto rfc850 = parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT");
+    REQUIRE(rfc850.has_value());
+    // RFC 9110 §5.6.7's 50-year window maps the two-digit year against the
+    // current year, so compute the expected century rather than hardcoding 1994.
+    const std::time_t now = std::time(nullptr);
+    std::tm utc{};
+#if defined(_WIN32)
+    REQUIRE(gmtime_s(&utc, &now) == 0);
+#else
+    REQUIRE(gmtime_r(&now, &utc) != nullptr);
+#endif
+    const int current_year = utc.tm_year + 1900;
+    int expected_year = (current_year / 100) * 100 + 94;
+    if (expected_year > current_year + 50) {
+        expected_year -= 100;
+    }
+    const auto expected = parse_http_date("Sun, 06 Nov " + std::to_string(expected_year) + " 08:49:37 GMT");
+    REQUIRE(expected.has_value());
+    CHECK(*rfc850 == *expected);
+    const auto asctime = parse_http_date("Sun Nov  6 08:49:37 1994");
+    REQUIRE(asctime.has_value());
+    CHECK(*asctime == 784111777);
 
+    // The obsolete forms are still held to strict field and separator rules.
+    CHECK_FALSE(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT ").has_value());
+    CHECK_FALSE(parse_http_date("Sunday, 31-Feb-94 08:49:37 GMT").has_value());
+    CHECK_FALSE(parse_http_date("Sun Nov  6 08:49:37 1994 ").has_value());
+    CHECK_FALSE(parse_http_date("Sun Nov 32 08:49:37 1994").has_value());
+}
+
+TEST_CASE("http_date: parsing rejects what it should not accept", "[http_date]") {
     // Truncated and malformed inputs.
     CHECK_FALSE(parse_http_date("").has_value());
     CHECK_FALSE(parse_http_date("Sun, 06 Nov 1994 08:49:37").has_value()); // under 29 bytes

@@ -74,6 +74,7 @@ class Router {
     // race with worker threads reading the route table.
     void freeze() {
         m_frozen = true;
+        m_app_state->freeze();
         for (auto &route : m_hosts) {
             if (route.router) {
                 route.router->freeze();
@@ -855,7 +856,10 @@ class Router {
         }
     }
 
-    void thaw() noexcept { m_frozen = false; }
+    void thaw() noexcept {
+        m_frozen = false;
+        m_app_state->unfreeze();
+    }
 
     // Normalizes a route pattern and rejects malformed template syntax at
     // registration time: partial `{name}` segments, empty/duplicate names, and
