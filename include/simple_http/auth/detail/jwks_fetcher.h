@@ -1,8 +1,8 @@
 #pragma once
 
 // Type of the pluggable remote JWKS fetcher. The context is the executor on
-// which the fetch must run; auth/ itself does not depend on HTTP Request or on
-// the middleware layer.
+// which the fetch must run; callers await it on that executor (Model A).
+// auth/ itself does not depend on HTTP Request or on the middleware layer.
 
 #include <cstddef>
 #include <functional>

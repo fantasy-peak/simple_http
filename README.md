@@ -485,7 +485,9 @@ server.router()
   challenges; `jwt` supports HS256/384/512, RS/PS256/384/512, ES256/384/512
   and EdDSA, `sign_jwt`/`JwtSigner`, multiple kid keys, `key_resolver`,
   `token_lookup` and lazy `jwks_url` refresh (TTL + unknown-kid refresh with a
-  cooldown; `make_jwks_fetcher()`); `cookie_session` encrypts the whole session
+  cooldown; `make_jwks_fetcher()`); `JwtVerifier::verify_async(context, ...)`
+  and `async_fetch_jwks_json` must be awaited on `context`'s executor (model A);
+  `cookie_session` encrypts the whole session
   with AES-256-GCM and supports key rotation; `csrf` accepts header, urlencoded
   form field and optional query tokens (form bodies are replayed);
   `auth/oauth2.h`/`auth/oidc.h`/`middleware/auth/oidc.h` provide PKCE authorization,

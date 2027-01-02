@@ -51,23 +51,14 @@ TEST_CASE("http_date: parsing accepts RFC 850 and asctime obs-dates", "[http_dat
     // RFC 9110 §5.6.7: a recipient MUST accept all three HTTP-date formats.
     const auto rfc850 = parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT");
     REQUIRE(rfc850.has_value());
-    // RFC 9110 §5.6.7's 50-year window maps the two-digit year against the
-    // current year, so compute the expected century rather than hardcoding 1994.
-    const std::time_t now = std::time(nullptr);
-    std::tm utc{};
-#if defined(_WIN32)
-    REQUIRE(gmtime_s(&utc, &now) == 0);
-#else
-    REQUIRE(gmtime_r(&now, &utc) != nullptr);
-#endif
-    const int current_year = utc.tm_year + 1900;
-    int expected_year = (current_year / 100) * 100 + 94;
-    if (expected_year > current_year + 50) {
-        expected_year -= 100;
-    }
-    const auto expected = parse_http_date("Sun, 06 Nov " + std::to_string(expected_year) + " 08:49:37 GMT");
-    REQUIRE(expected.has_value());
-    CHECK(*rfc850 == *expected);
+    CHECK(*rfc850 == 784111777);
+    // Go's net/http.ParseTime fixed two-digit-year pivot: 69-99 -> 19xx,
+    // 00-68 -> 20xx. Fiber and Echo inherit it through net/http.
+    CHECK(*parse_http_date("Friday, 31-Dec-77 23:59:59 GMT") == *parse_http_date("Fri, 31 Dec 1977 23:59:59 GMT"));
+    CHECK(*parse_http_date("Wednesday, 31-Dec-69 23:59:59 GMT") == *parse_http_date("Wed, 31 Dec 1969 23:59:59 GMT"));
+    CHECK(*parse_http_date("Monday, 31-Dec-68 23:59:59 GMT") == *parse_http_date("Mon, 31 Dec 2068 23:59:59 GMT"));
+    CHECK(*parse_http_date("Friday, 01-Jan-99 00:00:00 GMT") == *parse_http_date("Fri, 01 Jan 1999 00:00:00 GMT"));
+    CHECK(*parse_http_date("Friday, 01-Jan-00 00:00:00 GMT") == *parse_http_date("Sat, 01 Jan 2000 00:00:00 GMT"));
     const auto asctime = parse_http_date("Sun Nov  6 08:49:37 1994");
     REQUIRE(asctime.has_value());
     CHECK(*asctime == 784111777);

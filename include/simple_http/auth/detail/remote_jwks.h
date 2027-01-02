@@ -22,6 +22,7 @@
 #include <boost/corosio/io_context.hpp>
 
 #include "simple_http/auth/detail/jwks_fetcher.h"
+#include "simple_http/auth/detail/jwt_types.h"
 #include "simple_http/auth/jwks.h"
 #include "simple_http/core/async_types.h"
 
@@ -40,6 +41,8 @@ class RemoteJwks {
         return m_jwks;
     }
 
+    // Must be awaited on `context`'s executor (Model A): the waiter event and
+    // the fetcher both run there, so the event is touched on one executor.
     capy::task<Result<std::shared_ptr<const Jwks>>> ensure(corosio::io_context &context, std::int64_t now, bool force) {
         if (!m_fetcher) {
             co_return Result<std::shared_ptr<const Jwks>>{make_error_code(JwtErrc::key_unavailable), nullptr};
@@ -66,8 +69,9 @@ class RemoteJwks {
                     // An unknown kid forced a refresh while another refresh is
                     // in flight. Wait for that refresh instead of handing back
                     // the stale snapshot that is known not to contain the kid.
-                    // The waiter's event is bound to this coroutine's executor;
-                    // Reset posts the wake-up there instead of polling.
+                    // The waiter's event is bound to the context executor this
+                    // coroutine runs on; Reset posts the wake-up there instead
+                    // of polling.
                     waiter = std::make_shared<Waiter>(context.get_executor());
                     wait_target = m_refresh_completions + 1;
                     m_waiters.push_back(waiter);
@@ -172,8 +176,8 @@ class RemoteJwks {
 
   private:
     // One waiting caller's wake-up event. Events are owner-executor only
-    // (Model A); a cross-thread refresh completion posts the set() to the
-    // waiter's executor via reset.
+    // (Model A); ensure runs on the same `context` executor that reset posts
+    // the wake-up to.
     struct Waiter {
         explicit Waiter(corosio::io_context::executor_type executor_arg) : executor(std::move(executor_arg)) {}
 

@@ -50,6 +50,15 @@ namespace capy = boost::capy;
 namespace corosio = boost::corosio;
 using namespace std::chrono_literals;
 
+// Reflected by glaze: the type needs external linkage.
+namespace openapi_types {
+
+struct OpenApiReq {
+    int a{};
+};
+
+} // namespace openapi_types
+
 namespace {
 
 class OneShotSink final : public http::ResponseSink {
@@ -78,10 +87,6 @@ struct StaleTransport final : http::proxy::ProxyTransport {
         co_return http::Result<std::unique_ptr<http::ClientStream>>{make_error_code(std::errc::connection_reset),
                                                                     nullptr};
     }
-};
-
-struct OpenApiReq {
-    int a{};
 };
 
 http::CompressionConfig compression_policy() {
@@ -341,9 +346,26 @@ TEST_CASE("followup p2: async_read_body classifies unknown JSON fields as 400", 
     auto req = make_request("/x", http::Method::Post, {{"content-type", "application/json"}},
                             body_from(R"({"a":1,"extra":2})"));
     http::openapi::BodyReadError err{};
-    auto result = http::review_test::run_result(http::openapi::async_read_body<OpenApiReq>(*req, err));
+    auto result = http::review_test::run_result(http::openapi::async_read_body<openapi_types::OpenApiReq>(*req, err));
     CHECK_FALSE(result.has_value());
     CHECK(err.status == 400);
+}
+
+TEST_CASE("followup p2: csrf exempt paths honor strip_prefix rewrites", "[p2][followup][csrf]") {
+    using namespace http::coro_test;
+    http::Router router;
+    router.use(http::middleware::strip_prefix("/api"));
+    router.use(http::middleware::csrf(http::CsrfConfig{.secure = false, .exempt_paths = {"/webhooks/"}}));
+    bool hit = false;
+    router.post("/webhooks/{id}", [&hit](http::Request &, http::Response &res) -> http::Task {
+        hit = true;
+        res.status(http::status::no_content);
+        co_await res.send("");
+    });
+    auto sink = dispatch(router, make_request("/api/webhooks/42", http::Method::Post,
+                                              {{"host", "app.example"}, {"origin", "https://evil.example"}}));
+    CHECK(sink->last_status == http::status::no_content);
+    CHECK(hit);
 }
 
 TEST_CASE("followup p2: one-shot h2 aborts upload on early non-2xx response", "[p2][followup]") {

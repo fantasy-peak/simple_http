@@ -440,7 +440,9 @@ server.router()
   HS256/384/512、RS/PS256/384/512、ES256/384/512、EdDSA、签发
   `sign_jwt`/`JwtSigner`、多 key/kid、`key_resolver`、`token_lookup` 与
   `jwks_url` 惰性刷新（TTL + 未知 kid + 冷却，`jwks_fetcher` 可用
-  `make_jwks_fetcher()`）；`cookie_session` 用 AES-256-GCM 加密整个会话并支持
+  `make_jwks_fetcher()`）；`JwtVerifier::verify_async(context, ...)` 与
+  `async_fetch_jwks_json` 必须在 `context` 的 executor 上 await（模型 A）；
+  `cookie_session` 用 AES-256-GCM 加密整个会话并支持
   密钥轮换；`csrf` 支持 header、urlencoded 表单字段与可配置 query token；
   `auth/oauth2.h`/`auth/oidc.h`/`middleware/auth/oidc.h` 提供 PKCE 授权、token exchange/refresh、
   OIDC discovery、ID token 校验、UserInfo 与 session 登录/回调/登出流程。

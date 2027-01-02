@@ -150,21 +150,14 @@ TEST_CASE("p2: http_date accepts RFC 850 and asctime obs-dates", "[p2][http_date
 
     const auto rfc850 = http::parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT");
     REQUIRE(rfc850.has_value());
-    const std::time_t now = std::time(nullptr);
-    std::tm utc{};
-#if defined(_WIN32)
-    REQUIRE(gmtime_s(&utc, &now) == 0);
-#else
-    REQUIRE(gmtime_r(&now, &utc) != nullptr);
-#endif
-    const int current_year = utc.tm_year + 1900;
-    int expected_year = (current_year / 100) * 100 + 94;
-    if (expected_year > current_year + 50) {
-        expected_year -= 100;
-    }
-    const auto expected = http::parse_http_date("Sun, 06 Nov " + std::to_string(expected_year) + " 08:49:37 GMT");
-    REQUIRE(expected.has_value());
-    CHECK(*rfc850 == *expected);
+    CHECK(*rfc850 == 784111777);
+    // Go net/http.ParseTime's fixed pivot: 69-99 -> 19xx, 00-68 -> 20xx.
+    CHECK(*http::parse_http_date("Friday, 31-Dec-77 23:59:59 GMT") ==
+          *http::parse_http_date("Fri, 31 Dec 1977 23:59:59 GMT"));
+    CHECK(*http::parse_http_date("Wednesday, 31-Dec-69 23:59:59 GMT") ==
+          *http::parse_http_date("Wed, 31 Dec 1969 23:59:59 GMT"));
+    CHECK(*http::parse_http_date("Monday, 31-Dec-68 23:59:59 GMT") ==
+          *http::parse_http_date("Mon, 31 Dec 2068 23:59:59 GMT"));
 
     const auto asctime = http::parse_http_date("Sun Nov  6 08:49:37 1994");
     REQUIRE(asctime.has_value());

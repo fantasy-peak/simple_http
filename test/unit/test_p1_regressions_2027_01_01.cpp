@@ -34,7 +34,8 @@ namespace capy = boost::capy;
 namespace corosio = boost::corosio;
 using namespace std::chrono_literals;
 
-namespace {
+// Reflected by glaze: the types need external linkage.
+namespace p1_types {
 
 struct NestedView {
     struct Inner {
@@ -59,11 +60,15 @@ struct RecursiveNode {
     std::vector<RecursiveNode> children;
 };
 
-static_assert(http::detail::has_non_owning_view_fields<NestedView>());
-static_assert(http::detail::has_non_owning_view_fields<VecView>());
-static_assert(http::detail::has_non_owning_view_fields<MapView>());
-static_assert(!http::detail::has_non_owning_view_fields<NestedOwned>());
-static_assert(!http::detail::has_non_owning_view_fields<RecursiveNode>());
+} // namespace p1_types
+
+namespace {
+
+static_assert(http::detail::has_non_owning_view_fields<p1_types::NestedView>());
+static_assert(http::detail::has_non_owning_view_fields<p1_types::VecView>());
+static_assert(http::detail::has_non_owning_view_fields<p1_types::MapView>());
+static_assert(!http::detail::has_non_owning_view_fields<p1_types::NestedOwned>());
+static_assert(!http::detail::has_non_owning_view_fields<p1_types::RecursiveNode>());
 
 static_assert(!std::is_copy_constructible_v<http::detail::GzipEncoder>);
 static_assert(!std::is_copy_assignable_v<http::detail::GzipEncoder>);
@@ -137,7 +142,7 @@ std::uint64_t connection_window_update_credit(std::string_view out) {
 } // namespace
 
 TEST_CASE("p1: nested string_view fields are rejected by the params guard", "[p1][params][glaze]") {
-    auto parsed = http::form_params<NestedOwned>("inner[s]=hello");
+    auto parsed = http::form_params<p1_types::NestedOwned>("inner[s]=hello");
     REQUIRE(parsed.has_value());
     CHECK(parsed->inner.s == "hello");
 }

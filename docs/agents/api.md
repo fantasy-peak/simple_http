@@ -183,6 +183,8 @@ router.route({Method::Get, Method::Connect}, "/chat", ws_handler);
   多 issuer/audience（含 `aud` 数组）、`keys`（kid）、`key_resolver`、
   `jwks_url` 惰性刷新（`jwks_ttl`、`jwks_refresh_interval` 冷却；`jwks_fetcher`
   可接 `make_jwks_fetcher(client_config)`，在执行器上创建临时 Client）。
+  `verify_async(context, ...)` 与 `async_fetch_jwks_json` 必须在 `context` 的
+  executor 上 await（模型 A，不做跨 executor 投递）。
   `JwtClaims` 额外携带 `audiences`、`jti` 与 `raw_payload_json`（自定义 claim
   自行解析）；`claims(req)`/`principal(req)` 由 `middleware/auth/jwt.h` 提供。
   签发用 `auth/jwt.h` 的 `sign_jwt()` / `JwtSigner` / `jwt_claims_to_json()`

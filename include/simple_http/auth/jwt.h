@@ -94,9 +94,11 @@ class JwtVerifier {
     }
 
     // Async variant: refreshes a remote JWKS when the cache is empty/stale or
-    // the token names an unknown kid, then verifies. The executor is only used
-    // by the configured jwks_fetcher (local/static configurations never touch
-    // it).
+    // the token names an unknown kid, then verifies. Must be awaited on
+    // `context`'s executor (Model A); for a server request that is the
+    // connection executor from `req.io_context()`. Remote JWKS refresh uses
+    // the configured jwks_fetcher on that executor (local/static
+    // configurations never touch it).
     capy::task<Result<JwtClaims>> verify_async(corosio::io_context &context, std::string_view token,
                                                std::int64_t now) const {
         if (m_mode != KeyMode::RemoteJwks) {

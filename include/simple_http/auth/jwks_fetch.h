@@ -4,7 +4,6 @@
 // cap the body, and return the raw JSON. Parsing/validation lives in jwks.h;
 // callers decide when to refresh (there is no background cache).
 
-#include <boost/capy/ex/run.hpp>
 #include <boost/corosio/io_context.hpp>
 
 #include <chrono>
@@ -58,30 +57,20 @@ inline capy::task<Result<std::string>> async_fetch_jwks_json(Client &client, std
     co_return Result<std::string>{Error{}, std::move(response.body)};
 }
 
-namespace detail {
-
-inline capy::task<Result<std::string>> fetch_jwks_with_owned_client(corosio::io_context &context, ClientConfig config,
-                                                                    std::string url, std::size_t max_bytes) {
-    Client client(context, std::move(config));
-    auto [ec, body] = co_await async_fetch_jwks_json(client, std::move(url), max_bytes);
-    co_return Result<std::string>{ec, std::move(body)};
-}
-
-} // namespace detail
-
 // Convenience overload that owns the client for the duration of the fetch.
-// The whole client lifetime runs on the target io_context's executor, even when
-// the caller awaits it from a different executor.
+// Must be awaited on `context`'s executor (Model A): the owned Client runs
+// directly on that executor and does not hop threads.
 inline capy::task<Result<std::string>> async_fetch_jwks_json(corosio::io_context &context, ClientConfig config,
                                                              std::string url,
                                                              std::size_t max_bytes = std::size_t{1} << 20) {
-    co_return co_await capy::run(context.get_executor())(
-        detail::fetch_jwks_with_owned_client(context, std::move(config), std::move(url), max_bytes));
+    Client client(context, std::move(config));
+    co_return co_await async_fetch_jwks_json(client, std::move(url), max_bytes);
 }
 
 // Adapter for JwtConfig::jwks_url / jwks_fetcher: builds an owned Client on
 // the executor passed by the verifier, so no pool or session is shared across
-// worker threads.
+// worker threads. RemoteJwks invokes it on the request's executor, which must
+// be `context`'s executor (Model A).
 inline JwksFetcher make_jwks_fetcher(ClientConfig config = {}) {
     return [config = std::move(config)](corosio::io_context &context, std::string_view url,
                                         std::size_t max_bytes) -> capy::task<Result<std::string>> {

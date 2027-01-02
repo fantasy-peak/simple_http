@@ -307,21 +307,11 @@ inline std::optional<std::int64_t> parse_rfc850_date(std::string_view s) {
     if (mon < 0)
         return std::nullopt;
 
-    // RFC 9110 §5.6.7: a two-digit year more than 50 years in the future means
-    // the most recent past year with the same last two digits.
-    const std::time_t tnow = static_cast<std::time_t>(now_unix());
-    std::tm tm_now{};
-#if defined(_WIN32)
-    if (gmtime_s(&tm_now, &tnow) != 0)
-        return std::nullopt;
-#else
-    if (gmtime_r(&tnow, &tm_now) == nullptr)
-        return std::nullopt;
-#endif
-    const int current_year = tm_now.tm_year + 1900;
-    int year = (current_year / 100) * 100 + *yy;
-    if (year > current_year + 50)
-        year -= 100;
+    // Go's net/http.ParseTime (also used by Go web frameworks: Fiber's
+    // Fresh() and Echo's static handler via http.ServeContent) applies a fixed
+    // pivot: 69-99 -> 19xx, 00-68 -> 20xx. Match it so conditional requests
+    // agree with the Go reference server regardless of the current date.
+    const int year = *yy >= 69 ? 1900 + *yy : 2000 + *yy;
     return http_date_seconds(year, mon, *day, *hour, *minute, *second);
 }
 

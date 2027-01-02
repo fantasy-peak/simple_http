@@ -169,31 +169,26 @@ inline Middleware csrf(CsrfConfig config = {}) {
 
         bool exempt = false;
         if (!safe && !config.exempt_paths.empty()) {
-            // Compare against the wire target decoded exactly once. Router
-            // already normalized req.path(); decoding req.path() again would
-            // unfold a literal "%2e" segment into "." and could exempt a path
-            // the router matched as something else. A path that cannot be
-            // normalized (traversal, bad escape) is never exempt.
-            const std::string_view raw_target = req.target();
-            const std::size_t query_pos = raw_target.find('?');
-            const std::string_view wire_path = raw_target.substr(0, query_pos);
-            PathError path_error = PathError::None;
-            auto normalized = decode_and_normalize(wire_path, path_error);
-            if (normalized.has_value()) {
-                for (const auto &prefix : config.exempt_paths) {
-                    if (prefix.empty()) {
-                        continue;
-                    }
-                    std::string_view boundary{prefix};
-                    while (boundary.size() > 1 && boundary.back() == '/') {
-                        boundary.remove_suffix(1);
-                    }
-                    if (boundary == "/" || *normalized == boundary ||
-                        (normalized->size() > boundary.size() && normalized->starts_with(boundary) &&
-                         (*normalized)[boundary.size()] == '/')) {
-                        exempt = true;
-                        break;
-                    }
+            // Router already decoded and normalized req.path() once before the
+            // middleware chain, and path rewrites (strip_prefix, clean_path)
+            // update it. Match against that current path directly: decoding
+            // again would unfold a literal "%2e" segment into "." and could
+            // exempt a path the router matched as something else. Targets that
+            // cannot be normalized (traversal, bad escape) are rejected by
+            // Router before middleware runs.
+            const std::string_view path = req.path();
+            for (const auto &prefix : config.exempt_paths) {
+                if (prefix.empty()) {
+                    continue;
+                }
+                std::string_view boundary{prefix};
+                while (boundary.size() > 1 && boundary.back() == '/') {
+                    boundary.remove_suffix(1);
+                }
+                if (boundary == "/" || path == boundary ||
+                    (path.size() > boundary.size() && path.starts_with(boundary) && path[boundary.size()] == '/')) {
+                    exempt = true;
+                    break;
                 }
             }
         }

@@ -67,7 +67,9 @@ test/
     `token_lookup`/`scheme`/`optional`/`skip`/`error_handler`）、`jwt()`、
     `require_scope`、`require_role` 与 `claims()/principal()`；
     `middleware/auth/oidc.h` 放 `oidc_login`/`require_oidc`。中间件通过
-    `req.io_context()` 调用 `verify_async(context, ...)`。
+    `req.io_context()` 调用 `verify_async(context, ...)`；`verify_async` 必须在
+    `context` 的 executor 上 await（模型 A），`RemoteJwks` 与
+    `async_fetch_jwks_json` 不做跨 executor 投递。
   - 跨领域内部共享：`detail/form.h` 放 urlencoded 解析与 body 回放（CSRF 与认证中间件
     共用）；`detail/auth.h` 放 `AuthErrc`、lookup 语法、提取与统一拒绝响应，非 glaze。
 - `proto.h` 是轻量模型聚合头，不包含 `encoding/`、`websocket/` 或 `core/glaze_support.h`
