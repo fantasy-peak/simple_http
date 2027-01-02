@@ -126,6 +126,20 @@ TEST_CASE("core/limits: defaults are protocol-legal", "[core]") {
     CHECK(h2.initial_window > 0);
     CHECK(h2.initial_window <= 0x7FFFFFFF);
     CHECK(h2.max_concurrent_streams > 0);
+    CHECK(h2.effective_outbound_high_water() == h2_outbound_high_water);
+    CHECK(h2.effective_outbound_low_water() == h2_outbound_low_water);
+    CHECK(h2.effective_outbound_high_water() > h2.effective_outbound_low_water());
+    CHECK(h2.effective_max_retained_write_buffer() == h2_max_retained_write_buffer);
+
+    // 0 restores the library high-water default; low water never exceeds half
+    // of the effective high-water mark.
+    h2.outbound_high_water = 0;
+    CHECK(h2.effective_outbound_high_water() == h2_outbound_high_water);
+    h2.outbound_high_water = 128;
+    h2.outbound_low_water = 1024;
+    CHECK(h2.effective_outbound_low_water() == 64);
+    h2.max_retained_write_buffer = 0;
+    CHECK(h2.effective_max_retained_write_buffer() == 0);
 }
 
 TEST_CASE("core/compression: server-sent events are never compressed", "[core]") {

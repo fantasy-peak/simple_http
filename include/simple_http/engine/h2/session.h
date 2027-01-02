@@ -72,9 +72,6 @@ inline constexpr std::size_t h2_max_data_chunk = std::size_t{64} * 1024;
 // Time a closing connection gives its writer to flush a queued GOAWAY before
 // the transport is cancelled.
 inline constexpr std::chrono::milliseconds h2_writer_drain_grace{500};
-// Keep the writer's two outbound buffers warm across batches; release them
-// when a burst left an unusually large buffer behind.
-inline constexpr std::size_t h2_max_retained_write_buffer = 256 * 1024;
 
 // RFC 8441 upstream request replayed as stream 1 after an HTTP/1.1 h2c upgrade
 // (RFC 9113 §3.2). The original request is not sent again over HTTP/2.
@@ -758,14 +755,16 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
         // A fully buffered burst must not turn into an unbounded synchronous
         // await chain; yield so the stack is reused and other streams run.
         std::size_t frames_since_yield = 0;
+        const std::size_t out_high_water = m_limits.effective_outbound_high_water();
+        const std::size_t out_low_water = m_limits.effective_outbound_low_water();
         while (!m_closing) {
             // Control frames (PING/HEADERS/RST/...) are not flow controlled. A
             // peer that stops reading must not make the unsent queue grow
             // without bound; pause the read loop until the writer drains.
-            if (out_buffered() >= h2_outbound_high_water) {
-                while (!m_closing && out_buffered() > h2_outbound_low_water) {
+            if (out_buffered() >= out_high_water) {
+                while (!m_closing && out_buffered() > out_low_water) {
                     m_out_drained.clear();
-                    if (out_buffered() <= h2_outbound_low_water) {
+                    if (out_buffered() <= out_low_water) {
                         break;
                     }
                     auto [ec] = co_await m_out_drained.wait();
@@ -819,6 +818,11 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                 break;
             }
             consume(kH2FrameHeaderSize + frame.length);
+            if (m_streams.empty() && available() == 0 &&
+                m_in.capacity() > m_limits.effective_max_retained_write_buffer()) {
+                std::string().swap(m_in);
+                m_in_off = 0;
+            }
             if (++frames_since_yield >= 256) {
                 frames_since_yield = 0;
                 (void)co_await corosio::delay(std::chrono::milliseconds{0});
@@ -885,7 +889,7 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             if (it == m_streams.end() || it->second->reset) {
                 co_return make_error_code(std::errc::operation_canceled);
             }
-            if (out_buffered() < h2_outbound_high_water) {
+            if (out_buffered() < m_limits.effective_outbound_high_water()) {
                 co_return Error{};
             }
             m_out_space.clear();
@@ -2654,13 +2658,10 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
                         m_out_drained.set();
                     });
                 const Error ec = write_ec;
-                if (m_writing.capacity() > h2_max_retained_write_buffer) {
-                    std::string().swap(m_writing);
-                } else {
-                    m_writing.clear();
-                }
+                m_writing.clear();
+                trim_write_buffers();
                 m_out_drained.set();
-                if (out_buffered() <= h2_outbound_low_water) {
+                if (out_buffered() <= m_limits.effective_outbound_low_water()) {
                     m_out_space.set();
                 }
                 if (out_buffered() == 0 && m_idle_blocked_on_output) {
@@ -2699,6 +2700,29 @@ template <ByteStream Stream> class H2Connection : public std::enable_shared_from
             if (ec) {
                 m_writer_done.set();
                 co_return;
+            }
+        }
+    }
+
+    // Release write-buffer capacity once a burst is drained so an idle or
+    // low-traffic connection does not keep hundreds of KiB warm. Only empty
+    // buffers are trimmed; queued frames are never discarded.
+    void trim_write_buffers() noexcept {
+        const std::size_t retained = m_limits.effective_max_retained_write_buffer();
+        if (m_writing.empty() && m_writing.capacity() > retained) {
+            std::string().swap(m_writing);
+        }
+        if (m_out.empty() && m_out.capacity() > retained) {
+            std::string().swap(m_out);
+        }
+        // The retention budget covers both buffers: the swap in write_loop
+        // leaves one capacity warm in each string, which would double the
+        // configured per-connection cost.
+        if (m_writing.capacity() + m_out.capacity() > retained) {
+            if (m_writing.empty()) {
+                std::string().swap(m_writing);
+            } else if (m_out.empty()) {
+                std::string().swap(m_out);
             }
         }
     }

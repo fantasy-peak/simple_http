@@ -193,6 +193,9 @@
 | `H2Limits::max_header_list_size` | 64 KiB |
 | `H2Limits::max_body_bytes` | 64 MiB |
 | `H2Limits::body_queue_frames` | 16 |
+| `H2Limits::outbound_high_water` | 256 KiB（连接级待发队列高水位；0 回退默认值） |
+| `H2Limits::outbound_low_water` | 64 KiB（低水位；限制为不超过有效高水位的一半） |
+| `H2Limits::max_retained_write_buffer` | 64 KiB（writer 空缓冲保留容量上限，超出后释放） |
 | `H2Limits::websocket_compression` | false |
 | `H2Limits::websocket_max_message_bytes` | 16 MiB（0 使用默认值） |
 | `H3Limits::read_timeout` | 30 s（每流 body；≤ 0 禁用） |

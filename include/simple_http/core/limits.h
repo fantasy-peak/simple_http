@@ -133,9 +133,12 @@ inline constexpr std::uint32_t h2_default_max_frame_size = 16384;
 // Per-connection outbound buffering bounds. The HTTP/2 read loop pauses when the
 // unsent bytes exceed the high-water mark and resumes once they fall to the low
 // mark; control frames have no flow control, so this is what keeps a peer that
-// stops reading from growing the queue without bound.
-inline constexpr std::size_t h2_outbound_high_water = 2 * 1024 * 1024;
-inline constexpr std::size_t h2_outbound_low_water = 512 * 1024;
+// stops reading from growing the queue without bound. The writer's two outbound
+// strings keep at most max_retained_write_buffer of capacity warm between
+// batches; larger buffers are released once drained.
+inline constexpr std::size_t h2_outbound_high_water = 256 * 1024;
+inline constexpr std::size_t h2_outbound_low_water = 64 * 1024;
+inline constexpr std::size_t h2_max_retained_write_buffer = 64 * 1024;
 
 // HTTP/2 connection limits.
 struct H2Limits {
@@ -187,6 +190,13 @@ struct H2Limits {
     std::size_t max_header_list_size = 64 * 1024;
     std::size_t max_body_bytes = 64 * 1024 * 1024;
     std::size_t body_queue_frames = 16;
+    // Per-connection outbound buffering bounds. outbound_high_water == 0 keeps
+    // the library default; outbound_low_water is clamped to at most half of the
+    // effective high-water mark so the read loop always makes progress.
+    // max_retained_write_buffer caps the capacity kept warm after a drain.
+    std::size_t outbound_high_water = h2_outbound_high_water;
+    std::size_t outbound_low_water = h2_outbound_low_water;
+    std::size_t max_retained_write_buffer = h2_max_retained_write_buffer;
     std::size_t max_queued_streams = 0;
     bool enable_connect_protocol = true;
     // Negotiate permessage-deflate on RFC 8441 WebSocket streams.
@@ -222,6 +232,16 @@ struct H2Limits {
             return std::chrono::milliseconds{0};
         }
         return first_settings_timeout.count() > 0 ? first_settings_timeout : std::chrono::milliseconds{2000};
+    }
+    [[nodiscard]] std::size_t effective_outbound_high_water() const noexcept {
+        return outbound_high_water > 0 ? outbound_high_water : h2_outbound_high_water;
+    }
+    [[nodiscard]] std::size_t effective_outbound_low_water() const noexcept {
+        const std::size_t ceiling = effective_outbound_high_water() / 2;
+        return outbound_low_water < ceiling ? outbound_low_water : ceiling;
+    }
+    [[nodiscard]] std::size_t effective_max_retained_write_buffer() const noexcept {
+        return max_retained_write_buffer;
     }
 
     // Rapid Reset defense (CVE-2023-44487); 0 follows max_concurrent_streams.
